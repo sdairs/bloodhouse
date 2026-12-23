@@ -4788,16 +4788,50 @@ priv fn scan_handle_chunk_stats(src: bh_storage.ScanStats, mut stats: bh_storage
 // Streaming hash aggregation (`bh_agg.Aggregator`) integration
 // ---------------------------------------------------------------------------
 
+priv enum GroupKeySlot {
+    Dynamic(u64)
+    Const { name: str, dtype: bh_types.DataType, value: bh_types.Field }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AggBindingKind {
+    Direct(u64)
+    Linear(u64)
+}
+
+priv struct AggBinding {
+    call: bh_ast.Expr
+    key: str
+    kind: AggBindingKind
+}
+
+priv struct LinearAggDef {
+    sum_idx: u64
+    count_idx: u64
+    offset: i64
+    out_dtype: bh_types.DataType
+}
+
 priv struct StreamAggDef {
     call: bh_ast.Expr
+    key: str
     spec: bh_agg.AggSpec
     arg_exprs: Vec<bh_ast.Expr>
+    arg_eval_idxs: Vec<u64>
 }
 
 priv struct StreamAggPlan {
     key_exprs: Vec<bh_ast.Expr>
     key_types: Vec<bh_types.DataType>
+    key_slots: Vec<GroupKeySlot>
+    dyn_key_exprs: Vec<bh_ast.Expr>
+    dyn_key_types: Vec<bh_types.DataType>
+    key_eval_idxs: Vec<u64>
     defs: Vec<StreamAggDef>
+    eval_exprs: Vec<bh_ast.Expr>
+    bindings: Vec<AggBinding>
+    linear_defs: Vec<LinearAggDef>
+    had_group_by: bool
 }
 
 priv fn agg_canonical_supported(name: str) -> str {
@@ -4824,6 +4858,482 @@ priv fn clone_agg_spec(spec: bh_agg.AggSpec) -> bh_agg.AggSpec {
         return_type: spec.return_type.clone()
         is_if: spec.is_if
     }
+}
+
+priv fn agg_call_key(call: bh_ast.Expr) -> str {
+    match call {
+        bh_ast.Expr.Call { name, args, distinct } => {
+            let canon = agg_canonical_supported(name)
+            let cname = if canon.len() == 0u64 { std.text.ascii_lower_str(name) } else { canon }
+            let key = ""
+            std.text.push(mut key, cname)
+            if cname == "count" && !distinct {
+                if args.len() == 0u64 {
+                    std.text.push(mut key, "|0|*")
+                    return key
+                }
+                if args.len() == 1u64 {
+                    match args[0].clone() {
+                        bh_ast.Expr.Star => {
+                            std.text.push(mut key, "|0|*")
+                            return key
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            std.text.push(mut key, "|")
+            if distinct {
+                std.text.push(mut key, "1")
+            } else {
+                std.text.push(mut key, "0")
+            }
+            for arg in args {
+                std.text.push(mut key, "|")
+                std.text.push(mut key, expr_to_sql(arg))
+            }
+            key
+        }
+        other => expr_to_sql(other),
+    }
+}
+
+priv fn find_stream_agg_def_index(defs: Vec<StreamAggDef>, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < defs.len() {
+        if defs[i].key == key {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn find_stream_agg_binding_index(bindings: Vec<AggBinding>, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < bindings.len() {
+        if bindings[i].key == key {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn make_stream_agg_def_entry(
+    call: bh_ast.Expr,
+    spec: bh_agg.AggSpec,
+    arg_exprs: Vec<bh_ast.Expr>
+) -> StreamAggDef {
+    StreamAggDef {
+        key: agg_call_key(call)
+        call: call.clone()
+        spec: clone_agg_spec(spec)
+        arg_exprs: arg_exprs.clone()
+        arg_eval_idxs: []
+    }
+}
+
+priv fn intern_eval_expr(
+    mut exprs: Vec<bh_ast.Expr>,
+    mut keys: Vec<str>,
+    e: bh_ast.Expr
+) -> u64 {
+    let k = expr_to_sql(e)
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == k {
+            return i
+        }
+        i += 1u64
+    }
+    let idx = exprs.len()
+    exprs.push(e.clone())
+    keys.push(k)
+    idx
+}
+
+// --- Constant GROUP BY key helpers ---------------------------------------
+
+priv fn call_is_nondeterministic(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low == "rand" || low == "rand64" || low == "randconstant" || low == "random" { return true }
+    if low == "now" || low == "now64" || low == "today" || low == "yesterday" { return true }
+    if low == "uuid" || low == "generateuuidv4" { return true }
+    if low == "rownumber" || low == "blocknumber" { return true }
+    false
+}
+
+priv fn ident_is_constant_pseudo(name: str, source: bh_types.Block) -> bool {
+    match block_column_index(source, name) {
+        .Some(_) => false,
+        .None => {
+            let base = strip_qualifier(name)
+            match block_column_index(source, base) {
+                .Some(_) => false,
+                .None => {
+                    std.text.eq_ignore_ascii_case(name, "nan")
+                        || std.text.eq_ignore_ascii_case(name, "inf")
+                        || std.text.eq_ignore_ascii_case(name, "infinity")
+                }
+            }
+        }
+    }
+}
+
+priv fn expr_is_dynamic_group_key(e: bh_ast.Expr, source: bh_types.Block) -> bool needs { bh_funcs.Functions } {
+    match e {
+        bh_ast.Expr.Lit(_) => false,
+        bh_ast.Expr.Ident(name) => !ident_is_constant_pseudo(name, source),
+        bh_ast.Expr.Star => true,
+        bh_ast.Expr.Subquery(_) => true,
+        bh_ast.Expr.Unary { expr: inner, .. } => expr_is_dynamic_group_key(inner.get().clone(), source),
+        bh_ast.Expr.Binary { left, right, .. } => {
+            expr_is_dynamic_group_key(left.get().clone(), source)
+                || expr_is_dynamic_group_key(right.get().clone(), source)
+        }
+        bh_ast.Expr.Call { name, args, .. } => {
+            if func_is_aggregate(name) || call_is_nondeterministic(name) {
+                return true
+            }
+            for arg in args {
+                if expr_is_dynamic_group_key(arg, source) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Alias { expr: inner, .. } => expr_is_dynamic_group_key(inner.get().clone(), source),
+        bh_ast.Expr.Cast { expr: inner, .. } => expr_is_dynamic_group_key(inner.get().clone(), source),
+        bh_ast.Expr.Tuple(items) => {
+            for item in items {
+                if expr_is_dynamic_group_key(item, source) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, .. } => {
+            expr_is_dynamic_group_key(x.get().clone(), source)
+                || expr_is_dynamic_group_key(lo.get().clone(), source)
+                || expr_is_dynamic_group_key(hi.get().clone(), source)
+        }
+    }
+}
+
+priv fn eval_const_group_key_value(
+    e: bh_ast.Expr,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<bh_types.Field> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } {
+    let one_block = bh_types.Block { columns: [], rows: 1u64 }
+    let ctx = EvalCtx {
+        out_rows: 1u64
+        agg_block: .None
+        aliases: []
+        alias_depth: 0u64
+    }
+    let res: std.Result<bh_types.Column, Error> = try {
+        .Ok(eval_expr(e, one_block, ctx, mut stats, mut trace)?)
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match res {
+        .Ok(col) => if col.data.len() == 0u64 { Option.None } else { Option.Some(col.data.get_field(0u64)) },
+        .Err(_) => Option.None,
+    }
+}
+
+// --- Overflow-safe linear aggregate decomposition helpers -----------------
+
+@derive(Copy, Eq, Show)
+priv struct SignedMag {
+    neg: bool
+    mag: u64
+}
+
+priv fn sm_from_i64(v: i64) -> SignedMag {
+    if v < 0i64 {
+        let mag = if v == std.i64.MIN { 9223372036854775808u64 } else { (-v).to_u64() }
+        SignedMag { neg: true, mag: mag }
+    } else {
+        SignedMag { neg: false, mag: v.to_u64() }
+    }
+}
+
+priv fn sm_add_signed(a: SignedMag, b: SignedMag) -> Option<SignedMag> {
+    if a.mag == 0u64 { return Option.Some(SignedMag { neg: b.neg, mag: b.mag }) }
+    if b.mag == 0u64 { return Option.Some(SignedMag { neg: a.neg, mag: a.mag }) }
+    if a.neg == b.neg {
+        if a.mag > std.u64.MAX - b.mag {
+            return Option.None
+        }
+        return Option.Some(SignedMag { neg: a.neg, mag: a.mag + b.mag })
+    }
+    if a.mag == b.mag {
+        return Option.Some(SignedMag { neg: false, mag: 0u64 })
+    }
+    if a.mag > b.mag {
+        Option.Some(SignedMag { neg: a.neg, mag: a.mag - b.mag })
+    } else {
+        Option.Some(SignedMag { neg: b.neg, mag: b.mag - a.mag })
+    }
+}
+
+priv fn sm_le(a: SignedMag, b: SignedMag) -> bool {
+    if a.neg != b.neg {
+        return a.neg
+    }
+    if a.neg {
+        a.mag >= b.mag
+    } else {
+        a.mag <= b.mag
+    }
+}
+
+priv fn int_type_bounds(dt: bh_types.DataType) -> Option<(SignedMag, SignedMag)> {
+    match dtype_inner(dt) {
+        .Int8 => Option.Some((SignedMag { neg: true, mag: 128u64 }, SignedMag { neg: false, mag: 127u64 })),
+        .Int16 => Option.Some((SignedMag { neg: true, mag: 32768u64 }, SignedMag { neg: false, mag: 32767u64 })),
+        .Int32 => Option.Some((SignedMag { neg: true, mag: 2147483648u64 }, SignedMag { neg: false, mag: 2147483647u64 })),
+        .Int64 => Option.Some((SignedMag { neg: true, mag: 9223372036854775808u64 }, SignedMag { neg: false, mag: 9223372036854775807u64 })),
+        .UInt8 => Option.Some((SignedMag { neg: false, mag: 0u64 }, SignedMag { neg: false, mag: 255u64 })),
+        .UInt16 => Option.Some((SignedMag { neg: false, mag: 0u64 }, SignedMag { neg: false, mag: 65535u64 })),
+        .UInt32 => Option.Some((SignedMag { neg: false, mag: 0u64 }, SignedMag { neg: false, mag: 4294967295u64 })),
+        .UInt64 => Option.Some((SignedMag { neg: false, mag: 0u64 }, SignedMag { neg: false, mag: std.u64.MAX })),
+        _ => Option.None,
+    }
+}
+
+priv fn linear_rewrite_safe(a_dt: bh_types.DataType, expr_dt: bh_types.DataType, offset: i64) -> bool {
+    let a_bounds = match int_type_bounds(a_dt) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let e_bounds = match int_type_bounds(expr_dt) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let (a_min, a_max) = a_bounds
+    let (e_min, e_max) = e_bounds
+    let off = sm_from_i64(offset)
+    let res_min = match sm_add_signed(a_min, off) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let res_max = match sm_add_signed(a_max, off) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    sm_le(e_min, res_min) && sm_le(res_max, e_max)
+}
+
+priv fn const_i64_value(e: bh_ast.Expr) -> Option<i64> {
+    match e {
+        bh_ast.Expr.Lit(bh_ast.Literal.UInt(n)) => {
+            if n <= 9223372036854775807u64 {
+                Option.Some(n.to_i64())
+            } else {
+                Option.None
+            }
+        }
+        bh_ast.Expr.Lit(bh_ast.Literal.Int(v)) => Option.Some(v),
+        bh_ast.Expr.Unary { op, expr: inner } => {
+            match op {
+                bh_ast.UnaryOp.Neg => match const_i64_value(inner.get().clone()) {
+                    .Some(v) => if v == std.i64.MIN { Option.None } else { Option.Some(-v) },
+                    .None => Option.None,
+                },
+                _ => Option.None,
+            }
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            if !distinct && args.len() == 1u64
+                && (std.text.eq_ignore_ascii_case(name, "negate") || std.text.eq_ignore_ascii_case(name, "neg")) {
+                match const_i64_value(args[0].clone()) {
+                    .Some(v) => if v == std.i64.MIN { Option.None } else { Option.Some(-v) },
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn linear_sum_arg_parts(arg: bh_ast.Expr) -> Option<(bh_ast.Expr, i64)> {
+    match arg {
+        bh_ast.Expr.Binary { op, left, right } => {
+            match op {
+                bh_ast.BinaryOp.Add => {
+                    match const_i64_value(right.get().clone()) {
+                        .Some(c) => Option.Some((left.get().clone(), c)),
+                        .None => match const_i64_value(left.get().clone()) {
+                            .Some(c) => Option.Some((right.get().clone(), c)),
+                            .None => Option.None,
+                        },
+                    }
+                }
+                bh_ast.BinaryOp.Sub => {
+                    match const_i64_value(right.get().clone()) {
+                        .Some(c) => if c == std.i64.MIN {
+                            Option.None
+                        } else {
+                            Option.Some((left.get().clone(), -c))
+                        },
+                        .None => Option.None,
+                    }
+                }
+                _ => Option.None,
+            }
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            if distinct || args.len() != 2u64 {
+                return Option.None
+            }
+            if std.text.eq_ignore_ascii_case(name, "plus") {
+                match const_i64_value(args[1].clone()) {
+                    .Some(c) => Option.Some((args[0].clone(), c)),
+                    .None => match const_i64_value(args[0].clone()) {
+                        .Some(c) => Option.Some((args[1].clone(), c)),
+                        .None => Option.None,
+                    },
+                }
+            } else if std.text.eq_ignore_ascii_case(name, "minus") {
+                match const_i64_value(args[1].clone()) {
+                    .Some(c) => if c == std.i64.MIN {
+                        Option.None
+                    } else {
+                        Option.Some((args[0].clone(), -c))
+                    },
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn try_decompose_linear_sum(
+    name: str,
+    args: Vec<bh_ast.Expr>,
+    distinct: bool,
+    empty_source: bh_types.Block,
+    mut defs: Vec<StreamAggDef>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<(u64, LinearAggDef)> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    if agg_canonical_supported(name) != "sum" || distinct || args.len() != 1u64 {
+        return Option.None
+    }
+    let parts = match linear_sum_arg_parts(args[0].clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let (base_expr, offset) = parts
+    let a_dt = infer_expr_dtype(base_expr, empty_source.clone_block(), mut stats, mut trace)?
+    let expr_dt = infer_expr_dtype(args[0].clone(), empty_source.clone_block(), mut stats, mut trace)?
+    if dtype_is_nullable(a_dt) != dtype_is_nullable(expr_dt) {
+        return Option.None
+    }
+    if !linear_rewrite_safe(a_dt, expr_dt, offset) {
+        return Option.None
+    }
+    let out_dtype = func_agg_return_type("sum", [expr_dt])?
+    let nullable = dtype_is_nullable(a_dt)
+
+    let sum_call = bh_ast.Expr.Call { name: "sum", args: [base_expr.clone()], distinct: false }
+    let sum_key = agg_call_key(sum_call)
+    let count_call: bh_ast.Expr = if nullable {
+        bh_ast.Expr.Call { name: "count", args: [base_expr.clone()], distinct: false }
+    } else {
+        bh_ast.Expr.Call { name: "count", args: [bh_ast.Expr.Star], distinct: false }
+    }
+    let count_key = agg_call_key(count_call)
+
+    let existing_sum = find_stream_agg_def_index(defs, sum_key)
+    let existing_count = find_stream_agg_def_index(defs, count_key)
+    let made_sum_opt: Option<StreamAggDef> = match existing_sum {
+        .Some(_) => Option.None,
+        .None => make_stream_agg_def(sum_call, "sum", [base_expr.clone()], false, empty_source.clone_block(), mut stats, mut trace)?,
+    }
+    let count_args: Vec<bh_ast.Expr> = if nullable {
+        [base_expr.clone()]
+    } else {
+        [bh_ast.Expr.Star]
+    }
+    let made_count_opt: Option<StreamAggDef> = match existing_count {
+        .Some(_) => Option.None,
+        .None => make_stream_agg_def(count_call, "count", count_args, false, empty_source.clone_block(), mut stats, mut trace)?,
+    }
+
+    let sum_idx = match existing_sum {
+        .Some(i) => i,
+        .None => match made_sum_opt {
+            .Some(d) => {
+                let i = defs.len()
+                defs.push(d)
+                i
+            }
+            .None => return Option.None,
+        },
+    }
+    let count_idx = match existing_count {
+        .Some(i) => i,
+        .None => match made_count_opt {
+            .Some(d) => {
+                let i = defs.len()
+                defs.push(d)
+                i
+            }
+            .None => return Option.None,
+        },
+    }
+    Option.Some((sum_idx, LinearAggDef {
+        sum_idx: sum_idx
+        count_idx: count_idx
+        offset: offset
+        out_dtype: out_dtype
+    }))
+}
+
+priv fn build_linear_adjusted_column(
+    name: str,
+    out_dtype: bh_types.DataType,
+    sum_col: bh_types.Column,
+    count_col: bh_types.Column,
+    offset: i64,
+    rows: u64
+) -> bh_types.Column {
+    let off_mag = if offset == std.i64.MIN { 9223372036854775808u64 } else if offset < 0i64 { (-offset).to_u64() } else { offset.to_u64() }
+    let off_bits = if offset < 0i64 { 0u64.wrapping_sub(off_mag) } else { off_mag }
+    let out_base = dtype_inner(out_dtype)
+    let data = bh_types.ColumnData.new_empty(out_dtype)
+    let r = 0u64
+    while r < rows {
+        let sf = sum_col.data.get_field(r)
+        if sf is .Null {
+            data.push_field(.Null)
+        } else {
+            let sum_bits: u64 = match sf {
+                .Int64(v) => v.to_u64(),
+                .UInt64(v) => v,
+                _ => sf.to_u64(),
+            }
+            let cnt = count_col.data.get_field(r).to_u64()
+            let res_bits = sum_bits.wrapping_add(off_bits.wrapping_mul(cnt))
+            let out_f: bh_types.Field = match out_base {
+                .UInt64 => .UInt64(res_bits),
+                _ => .Int64(res_bits.to_i64()),
+            }
+            data.push_field(out_f)
+        }
+        r += 1u64
+    }
+    bh_types.Column { name: name.clone(), dtype: out_dtype.clone(), data: data }
 }
 
 priv fn infer_expr_dtype(
@@ -4872,7 +5382,7 @@ priv fn make_stream_agg_def(
             return_type: bh_types.DataType.UInt64
             is_if: false
         }
-        return Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+        return Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
     }
     if canon == "count" {
         let is_star = false
@@ -4893,7 +5403,7 @@ priv fn make_stream_agg_def(
                 return_type: bh_types.DataType.UInt64
                 is_if: false
             }
-            return Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+            return Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
         }
         if args.len() != 1u64 {
             return Option.None
@@ -4907,7 +5417,7 @@ priv fn make_stream_agg_def(
             return_type: bh_types.DataType.UInt64
             is_if: false
         }
-        return Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+        return Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
     }
     if canon == "countIf" {
         if args.len() == 1u64 {
@@ -4920,7 +5430,7 @@ priv fn make_stream_agg_def(
                 return_type: bh_types.DataType.UInt64
                 is_if: true
             }
-            return Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+            return Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
         }
         if args.len() == 2u64 {
             let d0 = infer_expr_dtype(args[0].clone(), empty_source, mut stats, mut trace)?
@@ -4933,7 +5443,7 @@ priv fn make_stream_agg_def(
                 return_type: bh_types.DataType.UInt64
                 is_if: true
             }
-            return Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+            return Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
         }
         return Option.None
     }
@@ -4961,7 +5471,7 @@ priv fn make_stream_agg_def(
             return_type: rt
             is_if: true
         }
-        return Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+        return Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
     }
     if args.len() != 1u64 {
         return Option.None
@@ -5001,75 +5511,108 @@ priv fn make_stream_agg_def(
         return_type: rt
         is_if: false
     }
-    Option.Some(StreamAggDef { call: call.clone(), spec: spec, arg_exprs: arg_exprs })
+    Option.Some(make_stream_agg_def_entry(call, spec, arg_exprs))
 }
 
 priv fn collect_stream_agg_calls(
     e: bh_ast.Expr,
     empty_source: bh_types.Block,
     mut defs: Vec<StreamAggDef>,
+    mut bindings: Vec<AggBinding>,
+    mut linear_defs: Vec<LinearAggDef>,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> bool needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     match e.clone() {
         bh_ast.Expr.Call { name, args, distinct } => {
             if func_is_aggregate(name) {
-                let existing = false
-                for d in defs.clone() {
-                    if d.call == e {
-                        existing = true
-                    }
+                let key = agg_call_key(e)
+                match find_stream_agg_binding_index(bindings, key) {
+                    .Some(_) => return true,
+                    .None => (),
                 }
-                if existing {
-                    return true
+                match try_decompose_linear_sum(
+                    name, args, distinct, empty_source.clone_block(),
+                    mut defs, mut stats, mut trace
+                )? {
+                    .Some(pair) => {
+                        let (sum_idx, ldef) = pair
+                        let _ = sum_idx
+                        let li = linear_defs.len()
+                        linear_defs.push(ldef)
+                        bindings.push(AggBinding {
+                            call: e.clone()
+                            key: key.clone()
+                            kind: AggBindingKind.Linear(li)
+                        })
+                        return true
+                    }
+                    .None => (),
+                }
+                match find_stream_agg_def_index(defs, key) {
+                    .Some(idx) => {
+                        bindings.push(AggBinding {
+                            call: e.clone()
+                            key: key.clone()
+                            kind: AggBindingKind.Direct(idx)
+                        })
+                        return true
+                    }
+                    .None => (),
                 }
                 let made = make_stream_agg_def(e, name, args, distinct, empty_source, mut stats, mut trace)?
                 match made {
                     .Some(d) => {
+                        let idx = defs.len()
                         defs.push(d)
+                        bindings.push(AggBinding {
+                            call: e.clone()
+                            key: key.clone()
+                            kind: AggBindingKind.Direct(idx)
+                        })
                         return true
                     }
                     .None => return false,
                 }
             }
             for arg in args {
-                if !(collect_stream_agg_calls(arg, empty_source, mut defs, mut stats, mut trace)?) {
+                if !(collect_stream_agg_calls(arg, empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
                     return false
                 }
             }
             true
         }
         bh_ast.Expr.Unary { expr: inner, .. } => {
-            collect_stream_agg_calls(inner.get().clone(), empty_source, mut defs, mut stats, mut trace)?
+            collect_stream_agg_calls(inner.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?
         }
         bh_ast.Expr.Binary { left, right, .. } => {
-            if !(collect_stream_agg_calls(left.get().clone(), empty_source, mut defs, mut stats, mut trace)?) {
+            if !(collect_stream_agg_calls(left.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
                 return false
             }
-            collect_stream_agg_calls(right.get().clone(), empty_source, mut defs, mut stats, mut trace)?
+            collect_stream_agg_calls(right.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?
         }
         bh_ast.Expr.Alias { expr: inner, .. } => {
-            collect_stream_agg_calls(inner.get().clone(), empty_source, mut defs, mut stats, mut trace)?
+            collect_stream_agg_calls(inner.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?
         }
         bh_ast.Expr.Cast { expr: inner, .. } => {
-            collect_stream_agg_calls(inner.get().clone(), empty_source, mut defs, mut stats, mut trace)?
+            collect_stream_agg_calls(inner.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?
         }
         bh_ast.Expr.Tuple(items) => {
             for item in items {
-                if !(collect_stream_agg_calls(item, empty_source, mut defs, mut stats, mut trace)?) {
+                if !(collect_stream_agg_calls(item, empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
                     return false
                 }
             }
             true
         }
         bh_ast.Expr.Between { expr: x, low: lo, high: hi, .. } => {
-            if !(collect_stream_agg_calls(x.get().clone(), empty_source, mut defs, mut stats, mut trace)?) {
+            if !(collect_stream_agg_calls(x.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
                 return false
             }
-            if !(collect_stream_agg_calls(lo.get().clone(), empty_source, mut defs, mut stats, mut trace)?) {
+            if !(collect_stream_agg_calls(lo.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
                 return false
             }
-            collect_stream_agg_calls(hi.get().clone(), empty_source, mut defs, mut stats, mut trace)?
+            collect_stream_agg_calls(hi.get().clone(), empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?
         }
         _ => true,
     }
@@ -5096,16 +5639,18 @@ priv fn build_stream_agg_plan(
     mut trace: bh_trace.TraceMetrics
 ) -> Option<StreamAggPlan> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let defs: Vec<StreamAggDef> = []
+    let bindings: Vec<AggBinding> = []
+    let linear_defs: Vec<LinearAggDef> = []
     for item in expanded_proj.clone() {
         let pe = proj_eval_expr(item, aliases)
-        if !(collect_stream_agg_calls(pe, empty_source, mut defs, mut stats, mut trace)?) {
+        if !(collect_stream_agg_calls(pe, empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
             return Option.None
         }
     }
     match q.having {
         .Some(h) => {
             let hs = substitute_aliases(h, aliases, 0u64)
-            if !(collect_stream_agg_calls(hs, empty_source, mut defs, mut stats, mut trace)?) {
+            if !(collect_stream_agg_calls(hs, empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
                 return Option.None
             }
         }
@@ -5113,12 +5658,15 @@ priv fn build_stream_agg_plan(
     }
     for o in q.order_by.clone() {
         let os = substitute_aliases(o.expr, aliases, 0u64)
-        if !(collect_stream_agg_calls(os, empty_source, mut defs, mut stats, mut trace)?) {
+        if !(collect_stream_agg_calls(os, empty_source, mut defs, mut bindings, mut linear_defs, mut stats, mut trace)?) {
             return Option.None
         }
     }
     let key_exprs: Vec<bh_ast.Expr> = []
     let key_types: Vec<bh_types.DataType> = []
+    let key_slots: Vec<GroupKeySlot> = []
+    let dyn_key_exprs: Vec<bh_ast.Expr> = []
+    let dyn_key_types: Vec<bh_types.DataType> = []
     for g in q.group_by.clone() {
         let resolved = resolve_group_by_expr(g, expanded_proj, aliases)?
         if expr_has_aggregate(resolved) {
@@ -5126,13 +5674,60 @@ priv fn build_stream_agg_plan(
         }
         let gsub = substitute_aliases(resolved, aliases, 0u64)
         let dt = infer_expr_dtype(gsub, empty_source.clone_block(), mut stats, mut trace)?
+        let orig_idx = key_exprs.len()
+        let key_name = "__gk$orig_idx"
+        let const_value: Option<bh_types.Field> = if !expr_is_dynamic_group_key(gsub, empty_source.clone_block()) {
+            eval_const_group_key_value(gsub, mut stats, mut trace)
+        } else {
+            Option.None
+        }
+        match const_value {
+            .Some(value) => {
+                key_slots.push(GroupKeySlot.Const {
+                    name: key_name
+                    dtype: dt.clone()
+                    value: value
+                })
+            }
+            .None => {
+                let dyn_idx = dyn_key_exprs.len()
+                key_slots.push(GroupKeySlot.Dynamic(dyn_idx))
+                dyn_key_exprs.push(gsub.clone())
+                dyn_key_types.push(dt.clone())
+            }
+        }
         key_exprs.push(gsub)
         key_types.push(dt)
     }
+
+    let eval_exprs: Vec<bh_ast.Expr> = []
+    let eval_keys: Vec<str> = []
+    let key_eval_idxs: Vec<u64> = []
+    for kexpr in dyn_key_exprs.clone() {
+        key_eval_idxs.push(intern_eval_expr(mut eval_exprs, mut eval_keys, kexpr))
+    }
+    let di = 0u64
+    while di < defs.len() {
+        let idxs: Vec<u64> = []
+        for aexpr in defs[di].arg_exprs.clone() {
+            idxs.push(intern_eval_expr(mut eval_exprs, mut eval_keys, aexpr))
+        }
+        defs[di].arg_eval_idxs = idxs
+        di += 1u64
+    }
+
     Option.Some(StreamAggPlan {
         key_exprs: key_exprs
         key_types: key_types
+        key_slots: key_slots
+        dyn_key_exprs: dyn_key_exprs
+        dyn_key_types: dyn_key_types
+        key_eval_idxs: key_eval_idxs
         defs: defs
+        eval_exprs: eval_exprs
+        bindings: bindings
+        linear_defs: linear_defs
+        had_group_by: q.group_by.len() > 0u64
     })
 }
 
@@ -5160,77 +5755,84 @@ priv fn expr_matches_group_index(e: bh_ast.Expr, group_exprs: Vec<bh_ast.Expr>) 
     Option.None
 }
 
-priv fn find_stream_agg_index(e: bh_ast.Expr, defs: Vec<StreamAggDef>) -> Option<u64> {
-    let i = 0u64
-    while i < defs.len() {
-        if defs[i].call == e {
-            return Option.Some(i)
+priv fn find_stream_agg_binding_kind(e: bh_ast.Expr, bindings: Vec<AggBinding>) -> Option<AggBindingKind> {
+    let key = agg_call_key(e)
+    match find_stream_agg_binding_index(bindings, key) {
+        .Some(idx) => {
+            match bindings[idx].kind {
+                AggBindingKind.Direct(i) => Option.Some(AggBindingKind.Direct(i)),
+                AggBindingKind.Linear(i) => Option.Some(AggBindingKind.Linear(i)),
+            }
         }
-        i += 1u64
+        .None => Option.None,
     }
-    Option.None
 }
 
 priv fn rewrite_stream_agg_expr(
     e: bh_ast.Expr,
-    group_exprs: Vec<bh_ast.Expr>,
-    defs: Vec<StreamAggDef>
+    plan: StreamAggPlan
 ) -> bh_ast.Expr needs { bh_funcs.Functions } {
-    match expr_matches_group_index(e, group_exprs) {
+    match expr_matches_group_index(e, plan.key_exprs) {
         .Some(i) => return bh_ast.Expr.Ident("__gk$i"),
         .None => (),
     }
     match e {
         bh_ast.Expr.Call { name: n, args: a, distinct: dist } => {
             if func_is_aggregate(n) {
-                match find_stream_agg_index(bh_ast.Expr.Call { name: n.clone(), args: a.clone(), distinct: dist }, defs) {
-                    .Some(i) => return bh_ast.Expr.Ident("__ag$i"),
+                let call = bh_ast.Expr.Call { name: n.clone(), args: a.clone(), distinct: dist }
+                match find_stream_agg_binding_kind(call, plan.bindings) {
+                    .Some(kind) => {
+                        match kind {
+                            AggBindingKind.Direct(i) => return bh_ast.Expr.Ident("__ag$i"),
+                            AggBindingKind.Linear(li) => return bh_ast.Expr.Ident("__aglin$li"),
+                        }
+                    }
                     .None => (),
                 }
             }
             let new_args: Vec<bh_ast.Expr> = []
             for arg in a {
-                new_args.push(rewrite_stream_agg_expr(arg, group_exprs, defs))
+                new_args.push(rewrite_stream_agg_expr(arg, plan))
             }
             bh_ast.Expr.Call { name: n.clone(), args: new_args, distinct: dist }
         }
         bh_ast.Expr.Unary { op: op, expr: inner } => {
             bh_ast.Expr.Unary {
                 op: op
-                expr: std.Box.new(rewrite_stream_agg_expr(inner.get().clone(), group_exprs, defs))
+                expr: std.Box.new(rewrite_stream_agg_expr(inner.get().clone(), plan))
             }
         }
         bh_ast.Expr.Binary { op: op, left: l, right: r } => {
             bh_ast.Expr.Binary {
                 op: op
-                left: std.Box.new(rewrite_stream_agg_expr(l.get().clone(), group_exprs, defs))
-                right: std.Box.new(rewrite_stream_agg_expr(r.get().clone(), group_exprs, defs))
+                left: std.Box.new(rewrite_stream_agg_expr(l.get().clone(), plan))
+                right: std.Box.new(rewrite_stream_agg_expr(r.get().clone(), plan))
             }
         }
         bh_ast.Expr.Alias { expr: inner, name: n } => {
             bh_ast.Expr.Alias {
-                expr: std.Box.new(rewrite_stream_agg_expr(inner.get().clone(), group_exprs, defs))
+                expr: std.Box.new(rewrite_stream_agg_expr(inner.get().clone(), plan))
                 name: n.clone()
             }
         }
         bh_ast.Expr.Cast { expr: inner, target_type: t } => {
             bh_ast.Expr.Cast {
-                expr: std.Box.new(rewrite_stream_agg_expr(inner.get().clone(), group_exprs, defs))
+                expr: std.Box.new(rewrite_stream_agg_expr(inner.get().clone(), plan))
                 target_type: t.clone()
             }
         }
         bh_ast.Expr.Tuple(items) => {
             let new_items: Vec<bh_ast.Expr> = []
             for item in items {
-                new_items.push(rewrite_stream_agg_expr(item, group_exprs, defs))
+                new_items.push(rewrite_stream_agg_expr(item, plan))
             }
             bh_ast.Expr.Tuple(new_items)
         }
         bh_ast.Expr.Between { expr: x, low: lo, high: hi, negated: neg } => {
             bh_ast.Expr.Between {
-                expr: std.Box.new(rewrite_stream_agg_expr(x.get().clone(), group_exprs, defs))
-                low: std.Box.new(rewrite_stream_agg_expr(lo.get().clone(), group_exprs, defs))
-                high: std.Box.new(rewrite_stream_agg_expr(hi.get().clone(), group_exprs, defs))
+                expr: std.Box.new(rewrite_stream_agg_expr(x.get().clone(), plan))
+                low: std.Box.new(rewrite_stream_agg_expr(lo.get().clone(), plan))
+                high: std.Box.new(rewrite_stream_agg_expr(hi.get().clone(), plan))
                 negated: neg
             }
         }
@@ -5244,7 +5846,7 @@ priv fn new_stream_agg_config(plan: StreamAggPlan, cfg: bh_agg.AggConfig) -> bh_
         specs.push(clone_agg_spec(d.spec))
     }
     try {
-        bh_agg.Aggregator.new_with_config(plan.key_types, specs, cfg)?
+        bh_agg.Aggregator.new_with_config(plan.dyn_key_types, specs, cfg)?
     } catch {
         bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
     }
@@ -5323,16 +5925,19 @@ priv fn stream_agg_eval_cols(
     mut trace: bh_trace.TraceMetrics
 ) -> (Vec<bh_types.ColumnData>, Vec<Vec<bh_types.ColumnData>>) needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let key_cols: Vec<bh_types.ColumnData> = []
-    for kexpr in plan.key_exprs {
-        let col = eval_chunk_expr(kexpr, work, mut stats, mut trace)?
-        key_cols.push(col.data)
-    }
     let arg_cols: Vec<Vec<bh_types.ColumnData>> = []
+    let eval_cols: Vec<bh_types.ColumnData> = []
+    for e in plan.eval_exprs {
+        let col = eval_chunk_expr(e, work, mut stats, mut trace)?
+        eval_cols.push(col.data)
+    }
+    for idx in plan.key_eval_idxs {
+        key_cols.push(eval_cols[idx].clone_data())
+    }
     for d in plan.defs {
         let acs: Vec<bh_types.ColumnData> = []
-        for aexpr in d.arg_exprs {
-            let col = eval_chunk_expr(aexpr, work, mut stats, mut trace)?
-            acs.push(col.data)
+        for idx in d.arg_eval_idxs {
+            acs.push(eval_cols[idx].clone_data())
         }
         arg_cols.push(acs)
     }
@@ -5444,7 +6049,7 @@ priv fn stream_agg_having_filter(
     match q.having {
         .Some(h) => {
             let hs = substitute_aliases(h, aliases, 0u64)
-            let hrw = rewrite_stream_agg_expr(hs, plan.key_exprs, plan.defs)
+            let hrw = rewrite_stream_agg_expr(hs, plan)
             let cond = eval_chunk_expr(hrw, gblock, mut stats, mut trace)?
             filter_block(gblock, cond)
         }
@@ -5472,7 +6077,7 @@ priv fn stream_agg_output_from_filtered(
     for item in expanded_proj.clone() {
         let out_name = expr_output_name(item.expr)
         let pe = proj_eval_expr(item, aliases)
-        let rw = rewrite_stream_agg_expr(pe, plan.key_exprs, plan.defs)
+        let rw = rewrite_stream_agg_expr(pe, plan)
         let col = eval_chunk_expr(rw, gblock, mut stats, mut trace)?
         result_cols.push(bh_types.Column { name: out_name, dtype: col.dtype.clone(), data: col.data })
     }
@@ -5500,7 +6105,7 @@ priv fn stream_agg_output_from_filtered(
                     .Some(ci) => key_cols.push(fields_of_column(result.columns[ci].clone(), rows)),
                     .None => {
                         let os = substitute_aliases(item.expr, aliases, 0u64)
-                        let orw = rewrite_stream_agg_expr(os, plan.key_exprs, plan.defs)
+                        let orw = rewrite_stream_agg_expr(os, plan)
                         let ocol = eval_chunk_expr(orw, gblock, mut stats, mut trace)?
                         key_cols.push(fields_of_column(ocol, rows))
                     }
@@ -5531,8 +6136,11 @@ priv fn finalize_stream_agg_output(
 priv fn stream_agg_key_names(plan: StreamAggPlan) -> Vec<str> {
     let key_names: Vec<str> = []
     let ki = 0u64
-    while ki < plan.key_types.len() {
-        key_names.push("__gk$ki")
+    while ki < plan.key_slots.len() {
+        match plan.key_slots[ki] {
+            GroupKeySlot.Dynamic(_) => key_names.push("__gk$ki"),
+            GroupKeySlot.Const { name: _, dtype: _, value: _ } => (),
+        }
         ki += 1u64
     }
     key_names
@@ -5549,20 +6157,74 @@ priv fn stream_agg_agg_names(plan: StreamAggPlan) -> Vec<str> {
 }
 
 priv fn empty_stream_agg_block(plan: StreamAggPlan) -> bh_types.Block {
-    let key_names = stream_agg_key_names(plan)
-    let agg_names = stream_agg_agg_names(plan)
     let cols: Vec<bh_types.Column> = []
     let ki = 0u64
     while ki < plan.key_types.len() {
-        cols.push(empty_column(key_names[ki].clone(), plan.key_types[ki].clone()))
+        cols.push(empty_column("__gk$ki", plan.key_types[ki].clone()))
         ki += 1u64
     }
     let ai = 0u64
     while ai < plan.defs.len() {
-        cols.push(empty_column(agg_names[ai].clone(), plan.defs[ai].spec.return_type.clone()))
+        cols.push(empty_column("__ag$ai", plan.defs[ai].spec.return_type.clone()))
         ai += 1u64
     }
+    let li = 0u64
+    while li < plan.linear_defs.len() {
+        cols.push(empty_column("__aglin$li", plan.linear_defs[li].out_dtype.clone()))
+        li += 1u64
+    }
     bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn restore_stream_agg_block(plan: StreamAggPlan, finalized: bh_types.Block) -> bh_types.Block {
+    let rows = finalized.rows
+    let dyn_count = plan.dyn_key_types.len()
+    let cols: Vec<bh_types.Column> = []
+    let ki = 0u64
+    while ki < plan.key_slots.len() {
+        let key_name = "__gk$ki"
+        match plan.key_slots[ki] {
+            GroupKeySlot.Dynamic(di) => {
+                let src = finalized.columns[di]
+                cols.push(bh_types.Column {
+                    name: key_name
+                    dtype: src.dtype.clone()
+                    data: src.data.clone_data()
+                })
+            }
+            GroupKeySlot.Const { name: cname, dtype, value } => {
+                let dt = dtype.clone()
+                cols.push(bh_types.Column {
+                    name: cname.clone()
+                    dtype: dt.clone()
+                    data: bh_types.ColumnData.fill_from_field(dt, value, rows)
+                })
+            }
+        }
+        ki += 1u64
+    }
+    let ai = 0u64
+    while ai < plan.defs.len() {
+        let src = finalized.columns[dyn_count + ai]
+        cols.push(bh_types.Column {
+            name: "__ag$ai"
+            dtype: src.dtype.clone()
+            data: src.data.clone_data()
+        })
+        ai += 1u64
+    }
+    let li = 0u64
+    while li < plan.linear_defs.len() {
+        let ld = plan.linear_defs[li]
+        let sum_col = finalized.columns[dyn_count + ld.sum_idx]
+        let count_col = finalized.columns[dyn_count + ld.count_idx]
+        let lcol = build_linear_adjusted_column(
+            "__aglin$li", ld.out_dtype, sum_col, count_col, ld.offset, rows
+        )
+        cols.push(lcol)
+        li += 1u64
+    }
+    bh_types.Block { columns: cols, rows: rows }
 }
 
 priv fn finalize_stream_agg(
@@ -5575,23 +6237,18 @@ priv fn finalize_stream_agg(
     mut trace: bh_trace.TraceMetrics
 ) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     trace.groups_created += agg.groups_count()
-    let key_names: Vec<str> = []
-    let ki = 0u64
-    while ki < plan.key_types.len() {
-        key_names.push("__gk$ki")
-        ki += 1u64
+    if plan.had_group_by && plan.dyn_key_types.len() == 0u64 && agg.groups_count() == 0u64 {
+        let empty = empty_stream_agg_block(plan)
+        return finalize_stream_agg_output(q, expanded_proj, aliases, plan, empty, mut stats, mut trace)?
     }
-    let agg_names: Vec<str> = []
-    let ai = 0u64
-    while ai < plan.defs.len() {
-        agg_names.push("__ag$ai")
-        ai += 1u64
-    }
-    let finalized = try {
+    let key_names = stream_agg_key_names(plan)
+    let agg_names = stream_agg_agg_names(plan)
+    let raw = try {
         agg.finalize(key_names, agg_names)?
     } catch {
         bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
     }
+    let finalized = restore_stream_agg_block(plan, raw)
     finalize_stream_agg_output(q, expanded_proj, aliases, plan, finalized, mut stats, mut trace)?
 }
 
@@ -5834,6 +6491,7 @@ priv fn merge_bucket_states(
     move states: Vec<bh_agg.BucketState>,
     key_names: Vec<str>,
     agg_names: Vec<str>,
+    plan: StreamAggPlan,
     mut trace: bh_trace.TraceMetrics
 ) -> Option<bh_types.Block> needs { std.sys.Fs } fails { Error } {
     let acc_opt: Option<bh_agg.BucketState> = Option.None
@@ -5871,7 +6529,7 @@ priv fn merge_bucket_states(
                 } catch {
                     bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
                 }
-                Option.Some(blk)
+                Option.Some(restore_stream_agg_block(plan, blk))
             }
         }
     }
@@ -5892,7 +6550,7 @@ priv fn eval_stream_agg_bucket_key_cols(
         match maybe_ordinal {
             .Some(ci) => {
                 let pe = proj_eval_expr(expanded_proj[ci].clone(), aliases)
-                let rw = rewrite_stream_agg_expr(pe, plan.key_exprs, plan.defs)
+                let rw = rewrite_stream_agg_expr(pe, plan)
                 key_cols.push(eval_chunk_expr(rw, filtered_gblock, mut stats, mut trace)?)
             }
             .None => {
@@ -5903,12 +6561,12 @@ priv fn eval_stream_agg_bucket_key_cols(
                 match maybe_alias_col {
                     .Some(ci) => {
                         let pe = proj_eval_expr(expanded_proj[ci].clone(), aliases)
-                        let rw = rewrite_stream_agg_expr(pe, plan.key_exprs, plan.defs)
+                        let rw = rewrite_stream_agg_expr(pe, plan)
                         key_cols.push(eval_chunk_expr(rw, filtered_gblock, mut stats, mut trace)?)
                     }
                     .None => {
                         let os = substitute_aliases(item.expr, aliases, 0u64)
-                        let orw = rewrite_stream_agg_expr(os, plan.key_exprs, plan.defs)
+                        let orw = rewrite_stream_agg_expr(os, plan)
                         key_cols.push(eval_chunk_expr(orw, filtered_gblock, mut stats, mut trace)?)
                     }
                 }
@@ -6017,7 +6675,7 @@ priv fn parallel_bucket_agg_worker(
             }
             out
         } })
-        match merge_bucket_states(move states, key_names, agg_names, mut trace)? {
+        match merge_bucket_states(move states, key_names, agg_names, plan, mut trace)? {
             .Some(fin) => {
                 groups += fin.rows
                 seq = bucket_block_into_topk(
@@ -6088,11 +6746,16 @@ priv fn finalize_aggs_core(
             .None => fail Error { code: 43u32, msg: "aggregation produced no worker state" },
         }
         trace.groups_created += dst.groups_count()
-        let finalized = try {
+        if plan.had_group_by && plan.dyn_key_types.len() == 0u64 && dst.groups_count() == 0u64 {
+            let empty = empty_stream_agg_block(plan)
+            return finalize_stream_agg_output(q, expanded_proj, aliases, plan, empty, mut stats, mut trace)?
+        }
+        let raw = try {
             dst.finalize(key_names, agg_names)?
         } catch {
             bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
         }
+        let finalized = restore_stream_agg_block(plan, raw)
         return finalize_stream_agg_output(q, expanded_proj, aliases, plan, finalized, mut stats, mut trace)?
     }
 
@@ -6206,7 +6869,7 @@ priv fn finalize_aggs_core(
                 states.push(aggs[wi].extract_bucket(b))
                 wi += 1u64
             }
-            match merge_bucket_states(move states, key_names, agg_names, mut trace)? {
+            match merge_bucket_states(move states, key_names, agg_names, plan, mut trace)? {
                 .Some(fin) => {
                     trace.groups_created += fin.rows
                     seq = bucket_block_into_topk(
@@ -6232,7 +6895,7 @@ priv fn finalize_aggs_core(
             states.push(aggs[wi].extract_bucket(b))
             wi += 1u64
         }
-        match merge_bucket_states(move states, key_names, agg_names, mut trace)? {
+        match merge_bucket_states(move states, key_names, agg_names, plan, mut trace)? {
             .Some(fin) => {
                 total_groups += fin.rows
                 let filtered = stream_agg_having_filter(q, aliases, plan, move fin, mut stats, mut trace)?

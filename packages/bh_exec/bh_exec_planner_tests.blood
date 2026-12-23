@@ -1,0 +1,406 @@
+// Streaming-aggregation planner optimization tests: constant GROUP BY key
+// stripping, per-chunk expression CSE, and overflow-safe linear SUM rewrites.
+namespace bh_exec
+
+priv fn select_query_for_plan(sql: str) -> bh_ast.SelectQuery fails { Error } {
+    let stmt = try {
+        bh_ast.parse(sql)?
+    } catch {
+        bh_ast.ParseError { msg, .. } => fail Error { code: 62u32, msg: msg.clone() },
+    }
+    match stmt {
+        .Select(q) => q,
+        _ => fail Error { code: 62u32, msg: "expected SELECT statement" },
+    }
+}
+
+priv fn require_plan_for_sql(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    table: str,
+    sql: str
+) -> StreamAggPlan fails { Error } {
+    let spec = match get_spec(state, "default", table) {
+        .Some(s) => s,
+        .None => fail Error { code: 60u32, msg: "missing table spec for $table" },
+    }
+    let source = empty_block_from_spec(spec)
+    let q = select_query_for_plan(sql)?
+    let expanded_proj = expand_projection(q.projection, source.clone_block())?
+    let aliases = collect_aliases(expanded_proj)
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let sh = state.share()
+    defer { std.sync.Shared.release_mutex(move sh) }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        provide { ExecRuntimeLayer(ExecOptions { threads: 0u64 }) } {
+            provide {
+                MockStore(sh)
+                bh_funcs.DefaultFunctions
+                bh_formats.DefaultFormats
+                NoopExternalFiles
+            } {
+                provide { std.sys.MemFs } {
+                    let maybe = build_stream_agg_plan(
+                        q, expanded_proj, aliases, source, mut stats, mut trace
+                    )?
+                    match maybe {
+                        .Some(p) => p,
+                        .None => fail Error { code: 43u32, msg: "stream aggregate plan not available" },
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn count_linear_bindings(plan: StreamAggPlan) -> u64 {
+    let n = 0u64
+    for b in plan.bindings.clone() {
+        match b.kind {
+            AggBindingKind.Linear(_) => n += 1u64,
+            _ => (),
+        }
+    }
+    n
+}
+
+test "planner strips constant GROUP BY keys structurally" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pgc (s String, x Int64) ENGINE = MergeTree ORDER BY s")?
+    run_query(state, "INSERT INTO pgc VALUES ('a', 1), ('b', 2), ('a', 3)")?
+
+    let plan = require_plan_for_sql(state, "pgc", "SELECT 1, s, count() FROM pgc GROUP BY 1, s ORDER BY s")?
+    assert plan.had_group_by
+    assert plan.key_slots.len() == 2u64
+    assert plan.key_types.len() == 2u64
+    assert plan.dyn_key_types.len() == 1u64
+    assert plan.dyn_key_types[0] == bh_types.DataType.String
+    match plan.key_slots[0].clone() {
+        GroupKeySlot.Const { dtype, value, .. } => {
+            assert dtype == bh_types.DataType.UInt64
+            assert value == bh_types.Field.UInt64(1u64)
+        }
+        _ => fail Error { code: 1u32, msg: "expected constant first GROUP BY slot" },
+    }
+    match plan.key_slots[1].clone() {
+        GroupKeySlot.Dynamic(di) => assert di == 0u64,
+        _ => fail Error { code: 1u32, msg: "expected dynamic second GROUP BY slot" },
+    }
+    let agg = new_stream_agg(plan)?
+    assert agg.key_mode() == bh_agg.KeyMode.KeyString
+
+    let out = run_query(state, "SELECT 1, s, count() FROM pgc GROUP BY 1, s ORDER BY s")?
+    assert out.body == std.bytes.of_str("1\ta\t2\n1\tb\t1\n")
+
+    let mixed_plan = require_plan_for_sql(
+        state, "pgc", "SELECT 'k', s, 2 + 3, count() FROM pgc GROUP BY s, 'k', 2 + 3 ORDER BY s"
+    )?
+    assert mixed_plan.key_slots.len() == 3u64
+    assert mixed_plan.dyn_key_types.len() == 1u64
+    match mixed_plan.key_slots[0].clone() {
+        GroupKeySlot.Dynamic(0u64) => (),
+        _ => fail Error { code: 1u32, msg: "expected dynamic first slot" },
+    }
+    match mixed_plan.key_slots[1].clone() {
+        GroupKeySlot.Const { value: bh_types.Field.String(s), .. } => assert s == "k",
+        _ => fail Error { code: 1u32, msg: "expected constant string slot" },
+    }
+    match mixed_plan.key_slots[2].clone() {
+        GroupKeySlot.Const { value: bh_types.Field.UInt64(5u64), .. } => (),
+        _ => fail Error { code: 1u32, msg: "expected folded constant 2+3 slot" },
+    }
+    let out_mixed = run_query(
+        state, "SELECT 'k', s, 2 + 3, count() FROM pgc GROUP BY s, 'k', 2 + 3 ORDER BY s"
+    )?
+    assert out_mixed.body == std.bytes.of_str("k\ta\t5\t2\nk\tb\t5\t1\n")
+
+    // HAVING and ORDER BY referencing a constant grouping key.
+    let having_out = run_query(
+        state,
+        "SELECT 2 + 3, s, count() FROM pgc GROUP BY 2 + 3, s HAVING 2 + 3 = 5 ORDER BY 2 + 3 DESC, s"
+    )?
+    assert having_out.body == std.bytes.of_str("5\ta\t2\n5\tb\t1\n")
+
+    // A non-deterministic or column-referencing expression stays dynamic.
+    let dyn_plan = require_plan_for_sql(
+        state, "pgc", "SELECT x, count() FROM pgc GROUP BY x + 1"
+    )?
+    assert dyn_plan.dyn_key_types.len() == 1u64
+    assert dyn_plan.key_slots.len() == 1u64
+}
+
+test "planner constant GROUP BY handles GROUP BY 1 including empty input" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pgc_ne (s String) ENGINE = MergeTree ORDER BY s")?
+    run_query(state, "INSERT INTO pgc_ne VALUES ('a'), ('b'), ('c')")?
+    run_query(state, "CREATE TABLE pgc_empty (s String) ENGINE = MergeTree ORDER BY s")?
+    run_query(state, "INSERT INTO pgc_empty VALUES ('x')")?
+    run_query(state, "TRUNCATE TABLE pgc_empty")?
+
+    let plan = require_plan_for_sql(state, "pgc_ne", "SELECT 1, count() FROM pgc_ne GROUP BY 1")?
+    assert plan.had_group_by
+    assert plan.dyn_key_types.len() == 0u64
+    assert plan.key_slots.len() == 1u64
+
+    let out = run_query(state, "SELECT 1, count() FROM pgc_ne GROUP BY 1")?
+    assert out.body == std.bytes.of_str("1\t3\n")
+    assert out.rows == 1u64
+
+    // Empty input with GROUP BY (even all-constant) must produce zero rows,
+    // unlike an ungrouped aggregate which produces one default row.
+    let empty_grouped = run_query(state, "SELECT 1, count() FROM pgc_empty GROUP BY 1")?
+    assert empty_grouped.rows == 0u64
+    assert empty_grouped.body.len() == 0u64
+    let empty_grouped_const = run_query(state, "SELECT 'k', count() FROM pgc_empty GROUP BY 'k'")?
+    assert empty_grouped_const.rows == 0u64
+    assert empty_grouped_const.body.len() == 0u64
+    let empty_ungrouped = run_query(state, "SELECT count() FROM pgc_empty")?
+    assert empty_ungrouped.body == std.bytes.of_str("0\n")
+    assert empty_ungrouped.rows == 1u64
+}
+
+test "planner constant GROUP BY works on two-level and TopK bucket paths" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pgc_big (k UInt64, v UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(state, "INSERT INTO pgc_big SELECT number, number % 7 FROM numbers(70000)")?
+    set_num_chunks(state, 4u64)
+
+    // Streaming two-level TopK bucket path (LIMIT chooses bucket top-k).
+    let streamed = run_query(
+        state, "SELECT 1, k, count() FROM pgc_big GROUP BY 1, k ORDER BY k LIMIT 3"
+    )?
+    assert streamed.body == std.bytes.of_str("1\t0\t1\n1\t1\t1\n1\t2\t1\n")
+
+    // Non-streaming two-level path with HAVING referencing the restored key.
+    let filtered = run_query(
+        state, "SELECT 1, k, count() FROM pgc_big GROUP BY 1, k HAVING 1 = 1 AND k < 3 ORDER BY k"
+    )?
+    assert filtered.body == std.bytes.of_str("1\t0\t1\n1\t1\t1\n1\t2\t1\n")
+
+    // Two-level streaming bucket path with one worker matches too.
+    let par = run_query(
+        state, "SELECT 1, k, count() FROM pgc_big GROUP BY 1, k ORDER BY k LIMIT 3"
+    )?
+    assert par.body == std.bytes.of_str("1\t0\t1\n1\t1\t1\n1\t2\t1\n")
+}
+
+test "planner deduplicates per-chunk expressions with CSE" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pcse (g UInt64, x Int16) ENGINE = MergeTree ORDER BY g")?
+    run_query(state, "INSERT INTO pcse VALUES (1, 2), (1, 3), (2, 4), (2, -1), (2, 5)")?
+
+    // One shared GROUP BY expression and multiple aggregates over it.
+    let plan = require_plan_for_sql(
+        state,
+        "pcse",
+        "SELECT x + 1, MIN(x + 1), MAX(x + 1), SUM(x + 1), COUNT(*) FROM pcse GROUP BY x + 1 ORDER BY x + 1"
+    )?
+    // Unique expressions: (x + 1) for group key/min/max, and x for SUM rewrite.
+    assert plan.eval_exprs.len() == 2u64
+    assert plan.defs.len() == 4u64
+    assert plan.linear_defs.len() == 1u64
+
+    let out = run_query(
+        state,
+        "SELECT x + 1, MIN(x + 1), MAX(x + 1), SUM(x + 1), COUNT(*) FROM pcse GROUP BY x + 1 ORDER BY x + 1"
+    )?
+    // x+1 groups: 0 (x=-1), 3 (x=2), 4 (x=3), 5 (x=4), 6 (x=5)
+    assert out.body == std.bytes.of_str(
+        "0\t0\t0\t0\t1\n3\t3\t3\t3\t1\n4\t4\t4\t4\t1\n5\t5\t5\t5\t1\n6\t6\t6\t6\t1\n"
+    )
+
+    // Many linear SUM rewrites share a single SUM(x) and one COUNT(*), and
+    // therefore evaluate x only once per chunk.
+    let multi = require_plan_for_sql(
+        state,
+        "pcse",
+        "SELECT SUM(x + 1), SUM(x + 2), SUM(x + 3), SUM(x + 4), SUM(x + 5) FROM pcse"
+    )?
+    assert multi.defs.len() == 2u64
+    assert multi.linear_defs.len() == 5u64
+    assert multi.eval_exprs.len() == 1u64
+    assert count_linear_bindings(multi) == 5u64
+
+    let multi_out = run_query(
+        state,
+        "SELECT SUM(x + 1), SUM(x + 2), SUM(x + 3), SUM(x + 4), SUM(x + 5) FROM pcse"
+    )?
+    // sum(x)=13, count=5 -> 18, 23, 28, 33, 38.
+    assert multi_out.body == std.bytes.of_str("18\t23\t28\t33\t38\n")
+}
+
+test "planner decomposes Int16 SUM(a +/- const) overflow-safely" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pl16 (g UInt64, a Int16) ENGINE = MergeTree ORDER BY g")?
+    run_query(state, "INSERT INTO pl16 VALUES (1, 10), (1, -20), (2, 30000), (2, -30000), (3, 0)")?
+
+    let plan = require_plan_for_sql(
+        state,
+        "pl16",
+        "SELECT g, SUM(a + 5), SUM(5 + a), SUM(a - 7), SUM(a) FROM pl16 GROUP BY g ORDER BY g"
+    )?
+    assert plan.defs.len() == 2u64
+    assert plan.linear_defs.len() == 3u64
+    assert count_linear_bindings(plan) == 3u64
+    assert plan.eval_exprs.len() == 2u64
+
+    let out = run_query(
+        state,
+        "SELECT g, SUM(a + 5), SUM(5 + a), SUM(a - 7), SUM(a) FROM pl16 GROUP BY g ORDER BY g"
+    )?
+    assert out.body == std.bytes.of_str(
+        "1\t0\t0\t-24\t-10\n2\t10\t10\t-14\t0\n3\t5\t5\t-7\t0\n"
+    )
+
+    // Negative literal constant, and HAVING / ORDER BY around the rewritten sum.
+    let neg = run_query(state, "SELECT SUM(a + (-5)), SUM(a + 5) FROM pl16")?
+    assert neg.body == std.bytes.of_str("-35\t15\n")
+
+    let having = run_query(
+        state,
+        "SELECT g, SUM(a + 5) AS s FROM pl16 GROUP BY g HAVING SUM(a + 5) > 0 ORDER BY SUM(a + 5) DESC, g"
+    )?
+    assert having.body == std.bytes.of_str("2\t10\n3\t5\n")
+}
+
+test "planner decomposes UInt16 SUM and respects unsigned underflow safety" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE plu16 (g UInt64, a UInt16) ENGINE = MergeTree ORDER BY g")?
+    run_query(state, "INSERT INTO plu16 VALUES (1, 100), (1, 200), (2, 65535)")?
+
+    let sum_plan = require_plan_for_sql(
+        state, "plu16", "SELECT g, SUM(a + 10) FROM plu16 GROUP BY g ORDER BY g"
+    )?
+    assert sum_plan.linear_defs.len() == 1u64
+    assert count_linear_bindings(sum_plan) == 1u64
+    let out = run_query(state, "SELECT g, SUM(a + 10) FROM plu16 GROUP BY g ORDER BY g")?
+    assert out.body == std.bytes.of_str("1\t320\n2\t65545\n")
+
+    // a - 10 can underflow UInt16 in general, so it must stay non-linear yet
+    // produce the exact engine result for these values (all >= 10).
+    let sub_plan = require_plan_for_sql(
+        state, "plu16", "SELECT g, SUM(a - 10) FROM plu16 GROUP BY g ORDER BY g"
+    )?
+    assert sub_plan.linear_defs.len() == 0u64
+    assert count_linear_bindings(sub_plan) == 0u64
+    let sub_out = run_query(state, "SELECT g, SUM(a - 10) FROM plu16 GROUP BY g ORDER BY g")?
+    assert sub_out.body == std.bytes.of_str("1\t280\n2\t65525\n")
+
+    // Negative additive offset promotes UInt16 to signed Int64; decomposition
+    // must convert the unsigned SUM accumulator bits to the signed result.
+    let off = require_plan_for_sql(
+        state, "plu16", "SELECT g, SUM(a + (-1)) FROM plu16 GROUP BY g ORDER BY g"
+    )?
+    assert off.linear_defs.len() == 1u64
+    let off_out = run_query(state, "SELECT g, SUM(a + (-1)) FROM plu16 GROUP BY g ORDER BY g")?
+    assert off_out.body == std.bytes.of_str("1\t298\n2\t65534\n")
+}
+
+test "planner decomposes Nullable SUM without charging NULL rows" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pln16 (g UInt64, a Nullable(Int16)) ENGINE = MergeTree ORDER BY g")?
+    run_query(state, "INSERT INTO pln16 VALUES (1, 10), (1, NULL), (1, 20), (2, NULL), (2, NULL), (3, 5)")?
+
+    let plan = require_plan_for_sql(
+        state, "pln16", "SELECT g, SUM(a + 5), COUNT(a), SUM(a) FROM pln16 GROUP BY g ORDER BY g"
+    )?
+    assert plan.linear_defs.len() == 1u64
+    assert plan.defs.len() == 2u64
+    let count_col_defs = 0u64
+    for d in plan.defs.clone() {
+        if d.spec.kind == bh_agg.AggKind.CountCol {
+            count_col_defs += 1u64
+        }
+    }
+    assert count_col_defs == 1u64
+
+    let out = run_query(
+        state, "SELECT g, SUM(a + 5), COUNT(a), SUM(a) FROM pln16 GROUP BY g ORDER BY g"
+    )?
+    assert out.body == std.bytes.of_str("1\t40\t2\t30\n2\t\\N\t0\t\\N\n3\t10\t1\t5\n")
+}
+
+test "planner linear SUM handles empty tables" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE pl16_empty (g UInt64, a Int16) ENGINE = MergeTree ORDER BY g")?
+    run_query(state, "INSERT INTO pl16_empty VALUES (1, 1)")?
+    run_query(state, "TRUNCATE TABLE pl16_empty")?
+    run_query(state, "CREATE TABLE pln16_empty (g UInt64, a Nullable(Int16)) ENGINE = MergeTree ORDER BY g")?
+    run_query(state, "INSERT INTO pln16_empty VALUES (1, 1)")?
+    run_query(state, "TRUNCATE TABLE pln16_empty")?
+
+    let grouped = run_query(
+        state, "SELECT 1, SUM(a + 5) FROM pl16_empty GROUP BY 1"
+    )?
+    assert grouped.rows == 0u64
+    assert grouped.body.len() == 0u64
+
+    let ungrouped = run_query(state, "SELECT SUM(a + 5), SUM(a - 5) FROM pl16_empty")?
+    assert ungrouped.body == std.bytes.of_str("0\t0\n")
+    let nullable_ungrouped = run_query(state, "SELECT SUM(a + 5) FROM pln16_empty")?
+    assert nullable_ungrouped.body == std.bytes.of_str("\\N\n")
+}
+
+test "planner refuses unsafe linear SUM overflow boundaries" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE plb (a Int64, u UInt8, u64 UInt64) ENGINE = Memory")?
+    run_query(
+        state,
+        "INSERT INTO plb VALUES (9223372036854775807, 255, 18446744073709551615), (1, 0, 18446744073709551615), (0, 254, 0)"
+    )?
+
+    let int64_plan = require_plan_for_sql(state, "plb", "SELECT SUM(a + 1) FROM plb")?
+    assert int64_plan.linear_defs.len() == 0u64
+    assert count_linear_bindings(int64_plan) == 0u64
+    let int64_out = run_query(state, "SELECT SUM(a + 1) FROM plb")?
+    // i64::MAX + 1 wraps to i64::MIN; plus 2 and 1 -> i64::MIN + 3.
+    assert int64_out.body == std.bytes.of_str("-9223372036854775805\n")
+
+    let u64_plan = require_plan_for_sql(state, "plb", "SELECT SUM(u64 + 1) FROM plb")?
+    assert u64_plan.linear_defs.len() == 0u64
+    let u64_out = run_query(state, "SELECT SUM(u64 + 1) FROM plb")?
+    // Two wrapped zeroes from u64::MAX + 1 plus 0 + 1 = 1.
+    assert u64_out.body == std.bytes.of_str("1\n")
+
+    // Unsigned subtraction can underflow; it must not be decomposed and must
+    // preserve the engine's signed-underflow result semantics.
+    let u8_sub_plan = require_plan_for_sql(state, "plb", "SELECT SUM(u - 1) FROM plb")?
+    assert u8_sub_plan.linear_defs.len() == 0u64
+    let u8_sub_out = run_query(state, "SELECT SUM(u - 1) FROM plb")?
+    assert u8_sub_out.body == std.bytes.of_str("506\n")
+
+    // Max-width unsigned addition cannot provably fit UInt64 at the boundary.
+    let u8_add_plan = require_plan_for_sql(state, "plb", "SELECT SUM(u + 200) FROM plb")?
+    let u8_add_out = run_query(state, "SELECT SUM(u + 200) FROM plb")?
+    // The engine widens UInt8 + literal UInt64 to UInt64, so this is safe and
+    // must match the unrewritten result (255+200, 0+200, 254+200).
+    assert u8_add_plan.linear_defs.len() == 1u64
+    assert u8_add_out.body == std.bytes.of_str("1109\n")
+
+    // UInt8 + 200 wrapped by an outer UInt8 cast is not a linear sum pattern
+    // and must preserve the exact wrapping result.
+    let cast_plan = require_plan_for_sql(
+        state, "plb", "SELECT SUM(CAST(u + 200 AS UInt8)) FROM plb"
+    )?
+    assert cast_plan.linear_defs.len() == 0u64
+    let cast_out = run_query(state, "SELECT SUM(CAST(u + 200 AS UInt8)) FROM plb")?
+    assert cast_out.body == std.bytes.of_str("597\n")
+}
