@@ -14,6 +14,8 @@
 #   BENCH_REMOTE      SSH host (default: rust-worker)
 #   BENCH_TIMEOUT     per-query timeout seconds (default: 600)
 #   BENCH_SUT_ARGS    extra args for bloodhouse-local (default: empty)
+#   BENCH_OPT         Blood optimizer level for the SUT build (default: 3)
+#   BENCH_LTO         Blood LTO mode for the SUT build (default: thin)
 set -euo pipefail
 
 export TZ=UTC
@@ -26,6 +28,10 @@ SCALE="100m"
 QUERIES="all"
 TIMEOUT="${BENCH_TIMEOUT:-600}"
 SUT_ARGS="${BENCH_SUT_ARGS:-}"
+OPT_LEVEL="${BENCH_OPT:-3}"
+LTO_MODE="${BENCH_LTO:-thin}"
+SUT_STATE_DIR_OVERRIDE=""
+REPORT_LOCAL_OVERRIDE=""
 FRESH=0
 SKIP_BUILD=0
 FETCH_REPORT=1
@@ -40,6 +46,9 @@ Options:
   --timeout SECS    Per-query timeout in seconds (default: ${TIMEOUT})
   --sut-args ARGS   Extra arguments passed to bloodhouse-local (e.g.
                     "--threads 18 --max-bytes-before-external-group-by 4294967296")
+  --sut-state-dir PATH  Remote SUT state directory to reuse (default:
+                    \$HOME/builds/bloodhouse/bench100m/sut_state_<scale>)
+  --report-local PATH   Local path to copy the JSON report to
   --fresh           Remove the remote SUT state directory before loading
   --skip-build      Skip rsync + Blood rebuild, reuse the existing remote binary
   --no-fetch        Do not copy the JSON report back to this checkout
@@ -83,6 +92,24 @@ while [[ $# -gt 0 ]]; do
             ;;
         --sut-args=*)
             SUT_ARGS="${1#*=}"
+            shift
+            ;;
+        --sut-state-dir)
+            [[ $# -ge 2 ]] || { echo "error: --sut-state-dir requires a value" >&2; exit 2; }
+            SUT_STATE_DIR_OVERRIDE="$2"
+            shift 2
+            ;;
+        --sut-state-dir=*)
+            SUT_STATE_DIR_OVERRIDE="${1#*=}"
+            shift
+            ;;
+        --report-local)
+            [[ $# -ge 2 ]] || { echo "error: --report-local requires a value" >&2; exit 2; }
+            REPORT_LOCAL_OVERRIDE="$2"
+            shift 2
+            ;;
+        --report-local=*)
+            REPORT_LOCAL_OVERRIDE="${1#*=}"
             shift
             ;;
         --fresh)
@@ -129,10 +156,18 @@ ORACLE_BIN="${REMOTE_HOME}/data/clickbench/bin/clickhouse"
 DATA_DIR="${REMOTE_HOME}/data/clickbench/hits_100m_parquet"
 CACHE_DIR="${REMOTE_HOME}/data/clickbench/oracle_${SCALE}_ref"
 ORACLE_STATE_DIR="${REMOTE_HOME}/data/clickbench/ch_${SCALE}_db"
-SUT_STATE_DIR="${REMOTE_ROOT}/sut_state_${SCALE}"
+if [[ -n "$SUT_STATE_DIR_OVERRIDE" ]]; then
+    SUT_STATE_DIR="$SUT_STATE_DIR_OVERRIDE"
+else
+    SUT_STATE_DIR="${REMOTE_ROOT}/sut_state_${SCALE}"
+fi
 TRACE_DIR="${REMOTE_ROOT}/traces_${SCALE}"
 REPORT_REMOTE="${REMOTE_ROOT}/report_${SCALE}.json"
-REPORT_LOCAL="${SCRIPT_DIR}/bench_${SCALE}_report.json"
+if [[ -n "$REPORT_LOCAL_OVERRIDE" ]]; then
+    REPORT_LOCAL="$REPORT_LOCAL_OVERRIDE"
+else
+    REPORT_LOCAL="${SCRIPT_DIR}/bench_${SCALE}_report.json"
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "==> Syncing ${REPO_ROOT} -> ${REMOTE}:${REMOTE_ROOT}/"
@@ -168,8 +203,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
             . | ssh "$REMOTE" "tar -xzf - -C '${REMOTE_ROOT}'"
     fi
 
-    echo "==> Building bloodhouse-local --release on ${REMOTE}"
-    ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release -o \"${SUT_BIN}\"'"
+    echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
+    ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
 fi
 
 if [[ "$FRESH" -eq 1 ]]; then
