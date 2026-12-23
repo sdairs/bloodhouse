@@ -18,6 +18,18 @@ priv struct EvalCtx {
     alias_depth: u64
 }
 
+priv struct ProjItem {
+    expr: bh_ast.Expr
+    from_star: bool
+}
+
+priv struct SchemaCol {
+    name: str
+    dtype: bh_types.DataType
+    type_display: str
+    alias_expr: Option<bh_ast.Expr>
+}
+
 // ---------------------------------------------------------------------------
 // Error conversion and service wrappers
 // ---------------------------------------------------------------------------
@@ -281,6 +293,38 @@ priv fn parse_f64_soft(s: str) -> f64 {
     std.num.parse_f64(s) ?? 0.0
 }
 
+// Normalizies ClickHouse type spellings that the core type model folds onto its
+// V1 scalar set (used by VALUES/format table functions and schema inference).
+priv fn normalize_type_name(raw: str) -> str {
+    let name = std.text.trim(raw)
+    if std.text.starts_with(name, "LowCardinality(") && std.text.ends_with(name, ")") && name.len() > 15u64 {
+        return normalize_type_name(name[15u64..name.len() - 1u64])
+    }
+    if std.text.starts_with(name, "Nullable(") && std.text.ends_with(name, ")") && name.len() > 10u64 {
+        let inner = normalize_type_name(name[9u64..name.len() - 1u64])
+        return std.text.concat("Nullable(", std.text.concat(inner, ")"))
+    }
+    if name == "Date32" {
+        return "Date"
+    }
+    if name == "Bool" || name == "Nothing" {
+        return "UInt8"
+    }
+    if std.text.starts_with(name, "Decimal") {
+        return "Float64"
+    }
+    name
+}
+
+priv fn parse_type_normalized(raw: str) -> bh_types.DataType fails { Error } {
+    let name = normalize_type_name(raw)
+    try {
+        bh_types.parse_type(name)?
+    } catch {
+        bh_types.Error { msg: m } => fail Error { code: 43u32, msg: m },
+    }
+}
+
 priv fn coerce_field(f: bh_types.Field, dt: bh_types.DataType) -> bh_types.Field fails { Error } {
     match dt {
         .Nullable(inner) => {
@@ -404,6 +448,97 @@ priv fn compare_fields_safe(a: bh_types.Field, b: bh_types.Field) -> Ordering {
             std.text.cmp(sa, sb)
         }
     }
+}
+
+priv fn string_to_field_for_dtype(s: str, dt: bh_types.DataType) -> bh_types.Field {
+    let base = dtype_inner(dt)
+    match base {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
+            if std.text.eq_ignore_ascii_case(s, "true") {
+                .UInt64(1u64)
+            } else if std.text.eq_ignore_ascii_case(s, "false") {
+                .UInt64(0u64)
+            } else {
+                .UInt64(parse_u64_soft(s))
+            }
+        }
+        .Int8 | .Int16 | .Int32 | .Int64 => .Int64(parse_i64_soft(s)),
+        .Float32 => .Float64(parse_f64_soft(s).to_f32().to_f64()),
+        .Float64 => .Float64(parse_f64_soft(s)),
+        .String => .String(s.clone()),
+        .Date => {
+            let sub = if s.len() >= 10u64 { s[0u64..10u64] } else { s }
+            .Date(bh_types.parse_date(sub))
+        }
+        .DateTime => .DateTime(bh_types.parse_datetime(s)),
+        .Nullable(_) => .String(s.clone()),
+    }
+}
+
+priv fn compare_typed_values(a: bh_types.Field, b: bh_types.Field, dt_a: bh_types.DataType, dt_b: bh_types.DataType) -> Ordering {
+    let ba = dtype_inner(dt_a)
+    let bb = dtype_inner(dt_b)
+    if ba is .String && bb is .String {
+        return compare_fields_safe(a, b)
+    }
+    if ba is .String && !(bb is .String) {
+        let raw = match a { .String(s) => s, _ => "" }
+        let converted = string_to_field_for_dtype(raw, dt_b)
+        return compare_typed_values(converted, b, dt_b, dt_b)
+    }
+    if !(ba is .String) && bb is .String {
+        let raw = match b { .String(s) => s, _ => "" }
+        let converted = string_to_field_for_dtype(raw, dt_a)
+        return compare_typed_values(a, converted, dt_a, dt_a)
+    }
+    if ba is .Date && bb is .DateTime {
+        let df = match a { .Date(d) => bh_types.Field.DateTime(d.to_u64().to_u32() * 86400u32), _ => a.clone_field() }
+        return compare_fields_safe(df, b)
+    }
+    if ba is .DateTime && bb is .Date {
+        let rf = match b { .Date(d) => bh_types.Field.DateTime(d.to_u64().to_u32() * 86400u32), _ => b.clone_field() }
+        return compare_fields_safe(a, rf)
+    }
+    compare_fields_safe(a, b)
+}
+
+priv fn fields_equal_typed(a: bh_types.Field, b: bh_types.Field, dt_a: bh_types.DataType, dt_b: bh_types.DataType) -> bool {
+    if a is .Null || b is .Null {
+        return false
+    }
+    compare_typed_values(a, b, dt_a, dt_b) == .Equal
+}
+
+priv fn eval_comparison(lc: bh_types.Column, rc: bh_types.Column, op: bh_ast.BinaryOp, rows: u64) -> bh_types.Column {
+    let nullable = dtype_is_nullable(lc.dtype) || dtype_is_nullable(rc.dtype)
+    let result_dt: bh_types.DataType = if nullable {
+        .Nullable(std.Box.new(bh_types.DataType.UInt8))
+    } else {
+        .UInt8
+    }
+    let data = bh_types.ColumnData.new_empty(result_dt)
+    let r = 0u64
+    while r < rows {
+        let lf = lc.data.get_field(r)
+        let rf = rc.data.get_field(r)
+        if lf is .Null || rf is .Null {
+            data.push_field(.Null)
+        } else {
+            let ord = compare_typed_values(lf, rf, lc.dtype, rc.dtype)
+            let ok = match op {
+                .Eq => ord == .Equal,
+                .Ne => ord != .Equal,
+                .Lt => ord == .Less,
+                .Le => ord != .Greater,
+                .Gt => ord == .Greater,
+                .Ge => ord != .Less,
+                _ => false,
+            }
+            data.push_field(.UInt64(if ok { 1u64 } else { 0u64 }))
+        }
+        r += 1u64
+    }
+    bh_types.Column { name: binary_op_name(op), dtype: result_dt, data: data }
 }
 
 priv fn reverse_ordering(o: Ordering) -> Ordering {
@@ -700,12 +835,38 @@ priv fn reverse_cmp_op(op: bh_ast.BinaryOp) -> bh_ast.BinaryOp {
     }
 }
 
-priv fn eval_tuple_in_subquery(left_items: Vec<bh_ast.Expr>, right_q: bh_ast.SelectQuery, negated: bool, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn exec_subquery_for_tuple(q: bh_ast.SelectQuery, expected_cols: u64, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    if expected_cols > 1u64 && q.projection.len() == 1u64 {
+        match q.projection[0].clone() {
+            bh_ast.Expr.Tuple(items) => {
+                if items.len() == expected_cols {
+                    let expanded = bh_ast.SelectQuery {
+                        distinct: q.distinct
+                        projection: items.clone()
+                        from: q.from.clone()
+                        where_clause: q.where_clause.clone()
+                        group_by: q.group_by.clone()
+                        having: q.having.clone()
+                        order_by: q.order_by.clone()
+                        limit: q.limit
+                        offset: q.offset
+                        format: q.format.clone()
+                    }
+                    return exec_select_block(expanded, mut stats)?
+                }
+            }
+            _ => (),
+        }
+    }
+    exec_select_block(q, mut stats)?
+}
+
+priv fn eval_tuple_in_subquery(left_items: Vec<bh_ast.Expr>, right_q: bh_ast.SelectQuery, negated: bool, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let left_cols: Vec<bh_types.Column> = []
     for item in left_items {
         left_cols.push(eval_expr(item, ctx, mut stats)?)
     }
-    let sub_block = exec_select_block(right_q, mut stats)?
+    let sub_block = exec_subquery_for_tuple(right_q, left_cols.len(), mut stats)?
     let rows = ctx.out_rows
     let data = bh_types.ColumnData.UInt8([])
     let r = 0u64
@@ -719,7 +880,7 @@ priv fn eval_tuple_in_subquery(left_items: Vec<bh_ast.Expr>, right_q: bh_ast.Sel
                 while ci < left_cols.len() {
                     let lf = left_cols[ci].data.get_field(r)
                     let rf = sub_block.columns[ci].data.get_field(si)
-                    if !fields_equal(lf, rf) {
+                    if !fields_equal_typed(lf, rf, left_cols[ci].dtype, sub_block.columns[ci].dtype) {
                         all_eq = false
                         break
                     }
@@ -742,12 +903,93 @@ priv fn eval_tuple_in_subquery(left_items: Vec<bh_ast.Expr>, right_q: bh_ast.Sel
     bh_types.Column { name: "in", dtype: bh_types.DataType.UInt8, data: data }
 }
 
-priv fn eval_in_expr(left: bh_ast.Expr, right: bh_ast.Expr, negated: bool, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
-    match left {
+priv fn eval_tuple_in_list(left_items: Vec<bh_ast.Expr>, right_items: Vec<bh_ast.Expr>, negated: bool, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    let left_arity = left_items.len()
+    let left_cols: Vec<bh_types.Column> = []
+    for item in left_items {
+        left_cols.push(eval_expr(item, ctx, mut stats)?)
+    }
+    let candidates: Vec<Vec<bh_ast.Expr>> = []
+    let all_tuples = right_items.len() > 0u64
+    for item in right_items.clone() {
+        match item {
+            bh_ast.Expr.Tuple(inner) => {
+                if inner.len() == left_arity {
+                    candidates.push(inner.clone())
+                } else {
+                    all_tuples = false
+                }
+            }
+            _ => {
+                all_tuples = false
+            }
+        }
+    }
+    if !all_tuples {
+        candidates.clear()
+        if right_items.len() == left_arity {
+            candidates.push(right_items.clone())
+        }
+    }
+    let rows = ctx.out_rows
+    let matches: Vec<u8> = []
+    let r = 0u64
+    while r < rows {
+        matches.push(0u8)
+        r += 1u64
+    }
+    for cand in candidates {
+        let cand_cols: Vec<bh_types.Column> = []
+        for ce in cand {
+            cand_cols.push(eval_expr(ce, ctx, mut stats)?)
+        }
+        if cand_cols.len() == left_cols.len() {
+            let ri = 0u64
+            while ri < rows {
+                if matches[ri] == 0u8 {
+                    let all_eq = true
+                    let ci = 0u64
+                    while ci < left_cols.len() {
+                        let lf = left_cols[ci].data.get_field(ri)
+                        let rf = cand_cols[ci].data.get_field(ri)
+                        if !fields_equal_typed(lf, rf, left_cols[ci].dtype, cand_cols[ci].dtype) {
+                            all_eq = false
+                            break
+                        }
+                        ci += 1u64
+                    }
+                    if all_eq {
+                        matches[ri] = 1u8
+                    }
+                }
+                ri += 1u64
+            }
+        }
+    }
+    let data = bh_types.ColumnData.UInt8([])
+    let ri = 0u64
+    while ri < rows {
+        let v = matches[ri]
+        let out_v = if negated {
+            if v == 0u8 { 1u8 } else { 0u8 }
+        } else {
+            v
+        }
+        data.push_field(.UInt64(out_v.to_u64()))
+        ri += 1u64
+    }
+    bh_types.Column { name: "in", dtype: bh_types.DataType.UInt8, data: data }
+}
+
+priv fn eval_in_expr(left: bh_ast.Expr, right: bh_ast.Expr, negated: bool, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    match left.clone() {
         bh_ast.Expr.Tuple(items) => {
-            match right {
+            match right.clone() {
                 bh_ast.Expr.Subquery(q) => {
                     return eval_tuple_in_subquery(items, q.get(), negated, ctx, mut stats)?
+                }
+                bh_ast.Expr.Tuple(r_items) => {
+                    return eval_tuple_in_list(items, r_items, negated, ctx, mut stats)?
                 }
                 _ => (),
             }
@@ -771,7 +1013,7 @@ priv fn eval_in_expr(left: bh_ast.Expr, right: bh_ast.Expr, negated: bool, ctx: 
                     if matches[ri] == 0u8 {
                         let lf = left_col.data.get_field(ri)
                         let rf = item_col.data.get_field(ri)
-                        if fields_equal(lf, rf) {
+                        if fields_equal_typed(lf, rf, left_col.dtype, item_col.dtype) {
                             matches[ri] = 1u8
                         }
                     }
@@ -792,7 +1034,7 @@ priv fn eval_in_expr(left: bh_ast.Expr, right: bh_ast.Expr, negated: bool, ctx: 
                     let si = 0u64
                     while si < sub_block.rows {
                         let rf = rhs_col.data.get_field(si)
-                        if fields_equal(lf, rf) {
+                        if fields_equal_typed(lf, rf, left_col.dtype, rhs_col.dtype) {
                             matches[ri] = 1u8
                             break
                         }
@@ -809,7 +1051,7 @@ priv fn eval_in_expr(left: bh_ast.Expr, right: bh_ast.Expr, negated: bool, ctx: 
                 if matches[ri] == 0u8 {
                     let lf = left_col.data.get_field(ri)
                     let rf = rhs_col.data.get_field(ri)
-                    if fields_equal(lf, rf) {
+                    if fields_equal_typed(lf, rf, left_col.dtype, rhs_col.dtype) {
                         matches[ri] = 1u8
                     }
                 }
@@ -817,22 +1059,70 @@ priv fn eval_in_expr(left: bh_ast.Expr, right: bh_ast.Expr, negated: bool, ctx: 
             }
         }
     }
-    let data = bh_types.ColumnData.UInt8([])
+    let nullable = dtype_is_nullable(left_col.dtype)
+    let result_dt: bh_types.DataType = if nullable {
+        .Nullable(std.Box.new(bh_types.DataType.UInt8))
+    } else {
+        .UInt8
+    }
+    let data = bh_types.ColumnData.new_empty(result_dt)
     let ri = 0u64
     while ri < rows {
-        let v = matches[ri]
-        let out_v = if negated {
-            if v == 0u8 { 1u8 } else { 0u8 }
+        let lf = left_col.data.get_field(ri)
+        if lf is .Null {
+            if nullable {
+                data.push_field(.Null)
+            } else {
+                data.push_field(.UInt64(0u64))
+            }
         } else {
-            v
+            let v = matches[ri]
+            let out_v = if negated {
+                if v == 0u8 { 1u8 } else { 0u8 }
+            } else {
+                v
+            }
+            data.push_field(.UInt64(out_v.to_u64()))
         }
-        data.push_field(.UInt64(out_v.to_u64()))
         ri += 1u64
     }
-    bh_types.Column { name: "in", dtype: bh_types.DataType.UInt8, data: data }
+    bh_types.Column { name: "in", dtype: result_dt, data: data }
 }
 
-priv fn eval_expr(e: bh_ast.Expr, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn eval_subtract(lc: bh_types.Column, rc: bh_types.Column, rows: u64) -> bh_types.Column needs { bh_funcs.Functions } fails { Error } {
+    let ba = dtype_inner(lc.dtype)
+    let bb = dtype_inner(rc.dtype)
+    let l_unsigned = ba is .UInt8 || ba is .UInt16 || ba is .UInt32 || ba is .UInt64 || ba is .Date || ba is .DateTime
+    let r_unsigned = bb is .UInt8 || bb is .UInt16 || bb is .UInt32 || bb is .UInt64 || bb is .Date || bb is .DateTime
+    if l_unsigned && r_unsigned && !dtype_is_nullable(lc.dtype) && !dtype_is_nullable(rc.dtype) {
+        let any_underflow = false
+        let r = 0u64
+        while r < rows {
+            let lf = lc.data.get_field(r)
+            let rf = rc.data.get_field(r)
+            if lf.to_u64() < rf.to_u64() {
+                any_underflow = true
+                break
+            }
+            r += 1u64
+        }
+        if any_underflow {
+            let data = bh_types.ColumnData.Int64([])
+            let ri = 0u64
+            while ri < rows {
+                let lf = lc.data.get_field(ri)
+                let rf = rc.data.get_field(ri)
+                let res = lf.to_i64().wrapping_sub(rf.to_i64())
+                data.push_field(.Int64(res))
+                ri += 1u64
+            }
+            return bh_types.Column { name: "minus", dtype: bh_types.DataType.Int64, data: data }
+        }
+    }
+    eval_scalar_call("minus", [clone_column(lc), clone_column(rc)], rows, "minus")?
+}
+
+priv fn eval_expr(e: bh_ast.Expr, ctx: EvalCtx, mut stats: bh_storage.ScanStats) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     match e {
         bh_ast.Expr.Lit(lit) => {
             let dt: bh_types.DataType = match lit {
@@ -877,7 +1167,14 @@ priv fn eval_expr(e: bh_ast.Expr, ctx: EvalCtx, mut stats: bh_storage.ScanStats)
                     }
                 }
                 .None => {
-                    fail Error { code: 47u32, msg: "unknown identifier: $name" }
+                    if std.text.eq_ignore_ascii_case(name, "nan") {
+                        column_of_field("nan", bh_types.DataType.Float64, .Float64(std.f64.NAN), ctx.out_rows)
+                    } else if std.text.eq_ignore_ascii_case(name, "inf")
+                        || std.text.eq_ignore_ascii_case(name, "infinity") {
+                        column_of_field(name, bh_types.DataType.Float64, .Float64(std.f64.INFINITY), ctx.out_rows)
+                    } else {
+                        fail Error { code: 47u32, msg: "unknown identifier: $name" }
+                    }
                 }
             }
         }
@@ -903,6 +1200,16 @@ priv fn eval_expr(e: bh_ast.Expr, ctx: EvalCtx, mut stats: bh_storage.ScanStats)
             match op {
                 .In => eval_in_expr(l.get(), r.get(), false, ctx, mut stats)?,
                 .NotIn => eval_in_expr(l.get(), r.get(), true, ctx, mut stats)?,
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                    let lc = eval_expr(l.get(), ctx, mut stats)?
+                    let rc = eval_expr(r.get(), ctx, mut stats)?
+                    eval_comparison(lc, rc, op, ctx.out_rows)
+                }
+                .Sub => {
+                    let lc = eval_expr(l.get(), ctx, mut stats)?
+                    let rc = eval_expr(r.get(), ctx, mut stats)?
+                    eval_subtract(lc, rc, ctx.out_rows)?
+                }
                 _ => {
                     let lc = eval_expr(l.get(), ctx, mut stats)?
                     let rc = eval_expr(r.get(), ctx, mut stats)?
@@ -936,6 +1243,17 @@ priv fn eval_expr(e: bh_ast.Expr, ctx: EvalCtx, mut stats: bh_storage.ScanStats)
                             for arg in a {
                                 arg_cols.push(eval_expr(arg, mut_ctx, mut stats)?)
                             }
+                        }
+                        if std.text.eq_ignore_ascii_case(n, "countIf") && arg_cols.len() > 1u64 {
+                            let comb = clone_column(arg_cols[0])
+                            let ai = 1u64
+                            while ai < arg_cols.len() {
+                                comb = eval_scalar_call("and", [comb, clone_column(arg_cols[ai])], agg.rows, "and")?
+                                ai += 1u64
+                            }
+                            let combined_args: Vec<bh_types.Column> = []
+                            combined_args.push(comb)
+                            arg_cols = combined_args
                         }
                         let arg_types: Vec<bh_types.DataType> = []
                         for ac in arg_cols {
@@ -1051,10 +1369,10 @@ priv fn find_alias(aliases: Vec<AliasDef>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn collect_aliases(projection: Vec<bh_ast.Expr>) -> Vec<AliasDef> {
+priv fn collect_aliases(projection: Vec<ProjItem>) -> Vec<AliasDef> {
     let out: Vec<AliasDef> = []
-    for e in projection {
-        match e {
+    for item in projection {
+        match item.expr {
             bh_ast.Expr.Alias { expr: inner, name: n } => {
                 out.push(AliasDef { name: n.clone(), expr: inner.get().clone() })
             }
@@ -1064,18 +1382,40 @@ priv fn collect_aliases(projection: Vec<bh_ast.Expr>) -> Vec<AliasDef> {
     out
 }
 
+priv fn aliases_without(aliases: Vec<AliasDef>, name: str) -> Vec<AliasDef> {
+    let out: Vec<AliasDef> = []
+    for a in aliases {
+        if a.name != name {
+            out.push(AliasDef { name: a.name.clone(), expr: a.expr.clone() })
+        }
+    }
+    out
+}
+
+priv fn name_is_qualified(name: str) -> bool {
+    let i = 0u64
+    let n = name.len()
+    while i < n {
+        if name.byte(i) == 46u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn substitute_aliases(e: bh_ast.Expr, aliases: Vec<AliasDef>, depth: u64) -> bh_ast.Expr {
     if depth >= 16u64 || aliases.len() == 0u64 {
         return e.clone()
     }
     match e {
         bh_ast.Expr.Ident(name) => {
-            let maybe_i = find_alias(aliases, own_str(name))
-            let found_i: Option<u64> = match maybe_i {
-                .Some(i) => Option.Some(i),
-                .None => find_alias(aliases, strip_qualifier(own_str(name))),
+            // Qualified references (`table.col`) always resolve to a source column.
+            if name_is_qualified(name) {
+                return bh_ast.Expr.Ident(own_str(name))
             }
-            match found_i {
+            let maybe_i = find_alias(aliases, own_str(name))
+            match maybe_i {
                 .Some(i) => {
                     let inner: bh_ast.Expr = aliases[i].expr.clone()
                     substitute_aliases(inner, aliases, depth + 1u64)
@@ -1274,24 +1614,33 @@ priv fn expr_output_name(e: bh_ast.Expr) -> str {
     }
 }
 
-priv fn expand_projection(projection: Vec<bh_ast.Expr>, source: bh_types.Block) -> Vec<bh_ast.Expr> fails { Error } {
-    let out: Vec<bh_ast.Expr> = []
+priv fn expand_projection(projection: Vec<bh_ast.Expr>, source: bh_types.Block) -> Vec<ProjItem> fails { Error } {
+    let out: Vec<ProjItem> = []
     for e in projection {
         match e {
             bh_ast.Expr.Star => {
                 let ci = 0u64
                 while ci < source.columns.len() {
-                    out.push(bh_ast.Expr.Ident(source.columns[ci].name.clone()))
+                    out.push(ProjItem { expr: bh_ast.Expr.Ident(source.columns[ci].name.clone()), from_star: true })
                     ci += 1u64
                 }
             }
-            _ => out.push(e.clone()),
+            _ => out.push(ProjItem { expr: e.clone(), from_star: false }),
         }
     }
     if out.len() == 0u64 && projection.len() > 0u64 {
         fail Error { code: 47u32, msg: "cannot expand * without a source" }
     }
     out
+}
+
+priv fn projection_items_have_aggregate(projection: Vec<ProjItem>) -> bool needs { bh_funcs.Functions } {
+    for item in projection {
+        if expr_has_aggregate(item.expr) {
+            return true
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,7 +1876,7 @@ priv fn build_numbers_block(start: u64, count: u64) -> bh_types.Block {
     bh_types.Block { columns: cols, rows: count }
 }
 
-priv fn eval_const_u64(e: bh_ast.Expr, mut stats: bh_storage.ScanStats) -> u64 needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn eval_const_u64(e: bh_ast.Expr, mut stats: bh_storage.ScanStats) -> u64 needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let ctx = EvalCtx {
         block: bh_types.Block { columns: [], rows: 1u64 }
         out_rows: 1u64
@@ -1635,7 +1984,620 @@ priv fn system_numbers_bound(q: bh_ast.SelectQuery) -> u64 {
     }
 }
 
-priv fn resolve_from(from: bh_ast.TableRef, q: bh_ast.SelectQuery, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn split_top_level_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start = 0u64
+    let depth = 0u64
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            let quote = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                } else if c == quote {
+                    if i + 1u64 < n && text.byte(i + 1u64) == quote {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == 40u8 || b == 91u8 {
+            depth += 1u64
+            i += 1u64
+        } else if b == 41u8 || b == 93u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            i += 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            out.push(std.text.trim(text[start..i]))
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        let tail = std.text.trim(text[start..n])
+        if tail.len() > 0u64 {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn find_top_level_alias(text: str) -> Option<u64> {
+    let n = text.len()
+    let depth = 0u64
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            let quote = b
+            i += 1u64
+            while i < n {
+                let c = text.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                } else if c == quote {
+                    if i + 1u64 < n && text.byte(i + 1u64) == quote {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == 40u8 || b == 91u8 {
+            depth += 1u64
+            i += 1u64
+        } else if b == 41u8 || b == 93u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            i += 1u64
+        } else if depth == 0u64 && i + 5u64 <= n && std.text.eq_ignore_ascii_case(text[i..i + 5u64], "ALIAS") {
+            let prev_ok = i == 0u64 || !is_ident_byte(text.byte(i - 1u64))
+            let next_i = i + 5u64
+            let next_ok = next_i >= n || !is_ident_byte(text.byte(next_i))
+            if prev_ok && next_ok {
+                return Option.Some(i)
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    Option.None
+}
+
+priv fn parse_schema_columns(text: str) -> Vec<SchemaCol> fails { Error } {
+    let out: Vec<SchemaCol> = []
+    let defs = split_top_level_commas(text)
+    for def in defs {
+        let trimmed = std.text.trim(def)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let n = trimmed.len()
+        let mut_end = false
+        let name_end: u64 = 0u64
+        let i = 0u64
+        while i < n {
+            let b = trimmed.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                name_end = i
+                mut_end = true
+                break
+            }
+            i += 1u64
+        }
+        if !mut_end {
+            name_end = n
+        }
+        let cname = trimmed[0u64..name_end].clone()
+        let rest = std.text.trim(trimmed[name_end..n])
+        let type_text: str = rest.clone()
+        let alias_expr: Option<bh_ast.Expr> = Option.None
+        match find_top_level_alias(rest) {
+            .Some(pos) => {
+                type_text = std.text.trim(rest[0u64..pos])
+                let expr_text = std.text.trim(rest[pos + 5u64..rest.len()])
+                let parsed = try {
+                    bh_ast.parse(std.text.concat("SELECT ", expr_text))?
+                } catch {
+                    bh_ast.ParseError { msg: m, .. } => fail Error { code: 62u32, msg: m },
+                }
+                let expr = match parsed {
+                    bh_ast.Statement.Select(q) => q.projection[0].clone(),
+                    _ => bh_ast.Expr.Lit(bh_ast.Literal.Null),
+                }
+                alias_expr = Option.Some(expr)
+            }
+            .None => (),
+        }
+        let dtype: bh_types.DataType = if type_text.len() == 0u64 && alias_expr.is_some() {
+            bh_types.DataType.String
+        } else {
+            parse_type_normalized(type_text)?
+        }
+        out.push(SchemaCol {
+            name: cname
+            dtype: dtype
+            type_display: type_text
+            alias_expr: alias_expr
+        })
+    }
+    out
+}
+
+priv fn arg_as_text(e: bh_ast.Expr, mut stats: bh_storage.ScanStats) -> str needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    match e.clone() {
+        bh_ast.Expr.Lit(lit) => {
+            match lit {
+                bh_ast.Literal.String(s) => s.clone(),
+                bh_ast.Literal.Null => "",
+                bh_ast.Literal.UInt(x) => field_to_text(.UInt64(x)),
+                bh_ast.Literal.Int(x) => field_to_text(.Int64(x)),
+                bh_ast.Literal.Float(x) => field_to_text(.Float64(x)),
+                bh_ast.Literal.Bool(b) => if b { "true" } else { "false" },
+            }
+        }
+        bh_ast.Expr.Ident(name) => name.clone(),
+        bh_ast.Expr.Alias { expr: inner, .. } => arg_as_text(inner.get(), mut stats)?,
+        _ => {
+            let ctx = EvalCtx {
+                block: bh_types.Block { columns: [], rows: 1u64 }
+                out_rows: 1u64
+                agg_block: .None
+                aliases: []
+                alias_depth: 0u64
+            }
+            let col = eval_expr(e, ctx, mut stats)?
+            field_to_text(col.data.get_field(0u64))
+        }
+    }
+}
+
+priv fn find_col_by_name(cols: Vec<bh_types.Column>, name: str) -> Option<bh_types.Column> {
+    for c in cols {
+        if c.name == name {
+            return Option.Some(clone_column(c))
+        }
+    }
+    Option.None
+}
+
+priv fn eval_values_table_function(args: Vec<bh_ast.Expr>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    if args.len() == 0u64 {
+        fail Error { code: 43u32, msg: "values() requires a schema argument" }
+    }
+    let schema_text = arg_as_text(args[0].clone(), mut stats)?
+    let schema = parse_schema_columns(schema_text)?
+    let row_exprs: Vec<Vec<bh_ast.Expr>> = []
+    let ai = 1u64
+    while ai < args.len() {
+        match args[ai].clone() {
+            bh_ast.Expr.Tuple(items) => row_exprs.push(items.clone()),
+            other => {
+                let one: Vec<bh_ast.Expr> = [other]
+                row_exprs.push(one)
+            }
+        }
+        ai += 1u64
+    }
+    let rows = row_exprs.len()
+    let base_cols: Vec<bh_types.Column> = []
+    let alias_cols_needed: Vec<SchemaCol> = []
+    let value_idx = 0u64
+    for sc in schema.clone() {
+        match sc.alias_expr {
+            .Some(_) => alias_cols_needed.push(sc.clone()),
+            .None => {
+                let data = bh_types.ColumnData.new_empty(sc.dtype)
+                let r = 0u64
+                while r < rows {
+                    let row = row_exprs[r]
+                    let f: bh_types.Field = if value_idx < row.len() {
+                        let ctx = EvalCtx {
+                            block: bh_types.Block { columns: [], rows: 1u64 }
+                            out_rows: 1u64
+                            agg_block: .None
+                            aliases: []
+                            alias_depth: 0u64
+                        }
+                        let vc = eval_expr(row[value_idx], ctx, mut stats)?
+                        vc.data.get_field(0u64)
+                    } else {
+                        default_field(sc.dtype)
+                    }
+                    data.push_field(coerce_field(f, sc.dtype.clone())?)
+                    r += 1u64
+                }
+                base_cols.push(bh_types.Column { name: sc.name.clone(), dtype: sc.dtype.clone(), data: data })
+                value_idx += 1u64
+            }
+        }
+    }
+    let eval_cols: Vec<bh_types.Column> = base_cols.clone()
+    for sc in alias_cols_needed {
+        let block_cols: Vec<bh_types.Column> = []
+        for c in eval_cols.clone() {
+            block_cols.push(clone_column(c))
+        }
+        let ctx = EvalCtx {
+            block: bh_types.Block { columns: block_cols, rows: rows }
+            out_rows: rows
+            agg_block: .None
+            aliases: []
+            alias_depth: 0u64
+        }
+        let expr = match sc.alias_expr {
+            .Some(x) => x,
+            .None => bh_ast.Expr.Lit(bh_ast.Literal.Null),
+        }
+        let acol = eval_expr(expr, ctx, mut stats)?
+        eval_cols.push(bh_types.Column { name: sc.name.clone(), dtype: acol.dtype.clone(), data: acol.data })
+    }
+    let out_cols: Vec<bh_types.Column> = []
+    for sc in schema {
+        match find_col_by_name(eval_cols.clone(), sc.name) {
+            .Some(c) => out_cols.push(c),
+            .None => out_cols.push(empty_column(sc.name, sc.dtype)),
+        }
+    }
+    bh_types.Block { columns: out_cols, rows: rows }
+}
+
+priv fn eval_null_table_function(args: Vec<bh_ast.Expr>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    let out_cols: Vec<bh_types.Column> = []
+    if args.len() == 0u64 {
+        out_cols.push(empty_column("dummy", bh_types.DataType.UInt8))
+        return bh_types.Block { columns: out_cols, rows: 0u64 }
+    }
+    let schema_text = arg_as_text(args[0].clone(), mut stats)?
+    if std.text.eq_ignore_ascii_case(std.text.trim(schema_text), "auto") {
+        out_cols.push(empty_column("dummy", bh_types.DataType.UInt8))
+        return bh_types.Block { columns: out_cols, rows: 0u64 }
+    }
+    let schema = parse_schema_columns(schema_text)?
+    for sc in schema {
+        out_cols.push(empty_column(sc.name, sc.dtype))
+    }
+    bh_types.Block { columns: out_cols, rows: 0u64 }
+}
+
+priv fn split_csv_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let cur = std.bytes.Bytes.new()
+    let in_quote = false
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if in_quote {
+            if b == 34u8 {
+                if i + 1u64 < n && line.byte(i + 1u64) == 34u8 {
+                    cur.push_byte(34u8)
+                    i += 2u64
+                } else {
+                    in_quote = false
+                    i += 1u64
+                }
+            } else {
+                cur.push_byte(b)
+                i += 1u64
+            }
+        } else if b == 34u8 {
+            in_quote = true
+            i += 1u64
+        } else if b == 44u8 {
+            out.push(std.bytes.Bytes.into_str_lossy(std.mem.replace(mut cur, std.bytes.Bytes.new())))
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.push(std.bytes.Bytes.into_str_lossy(cur))
+    out
+}
+
+priv fn is_numeric_text(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    if s.byte(0u64) == 43u8 || s.byte(0u64) == 45u8 {
+        i = 1u64
+    }
+    let has_digit = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+        } else if b != 46u8 && b != 101u8 && b != 69u8 && b != 43u8 && b != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    has_digit
+}
+
+priv fn is_integer_text(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    if s.byte(0u64) == 43u8 || s.byte(0u64) == 45u8 {
+        i = 1u64
+    }
+    if i >= s.len() {
+        return false
+    }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn first_line_of(text: str) -> str {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            return text[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    text.clone()
+}
+
+priv fn infer_csv_display(text: str) -> Vec<(str, str)> {
+    let first_line = first_line_of(text)
+    let cells = split_csv_line(first_line)
+    let out: Vec<(str, str)> = []
+    let ci = 0u64
+    while ci < cells.len() {
+        let raw = std.text.trim(cells[ci])
+        let tname: str = if raw.len() == 0u64 {
+            "Nullable(String)"
+        } else if raw.starts_with("[") || (raw.starts_with("\"") && raw.len() > 1u64 && raw[1u64..2u64] == "[") {
+            "Array(Nullable(String))"
+        } else if is_integer_text(raw) {
+            let fits = try {
+                let v = std.num.parse_i64(raw)?
+                v == v
+            } catch {
+                std.Malformed { .. } => false,
+                std.Overflow { .. } => false,
+            }
+            if fits { "Nullable(Int64)" } else { "Nullable(Float64)" }
+        } else if is_numeric_text(raw) {
+            "Nullable(Float64)"
+        } else {
+            "Nullable(String)"
+        }
+        out.push(("c${ci + 1u64}", tname))
+        ci += 1u64
+    }
+    out
+}
+
+priv fn infer_json_each_row_display(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let line = first_line_of(text)
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        if line.byte(i) == 123u8 {
+            let ks = i + 1u64
+            // Scan to the first string key and its value.
+            let j = ks
+            while j < n && line.byte(j) != 34u8 && line.byte(j) != 125u8 {
+                j += 1u64
+            }
+            if j < n && line.byte(j) == 34u8 {
+                let kstart = j + 1u64
+                let kend = kstart
+                while kend < n && line.byte(kend) != 34u8 {
+                    kend += 1u64
+                }
+                let key = line[kstart..kend].clone()
+                let vpos = kend + 1u64
+                // Skip ':' and whitespace.
+                let vp = vpos
+                while vp < n && (line.byte(vp) == 58u8 || line.byte(vp) == 32u8 || line.byte(vp) == 9u8) {
+                    vp += 1u64
+                }
+                let vtype = "Nullable(String)"
+                if vp < n && line.byte(vp) == 34u8 {
+                    vtype = "Nullable(String)"
+                } else if vp < n && line.byte(vp) >= 48u8 && line.byte(vp) <= 57u8 {
+                    vtype = "Nullable(Int64)"
+                }
+                out.push((key, vtype))
+                break
+            }
+            i = j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if out.len() == 0u64 {
+        out.push(("c1", "Nullable(String)"))
+    }
+    out
+}
+
+priv fn parse_format_name_loose(name: str) -> Option<bh_formats.Format> {
+    if std.text.eq_ignore_ascii_case(name, "TabSeparated") || std.text.eq_ignore_ascii_case(name, "TSV") {
+        Option.Some(.TabSeparated)
+    } else if std.text.eq_ignore_ascii_case(name, "TabSeparatedWithNames") || std.text.eq_ignore_ascii_case(name, "TSVWithNames") {
+        Option.Some(.TabSeparatedWithNames)
+    } else if std.text.eq_ignore_ascii_case(name, "CSV") {
+        Option.Some(.CSV)
+    } else if std.text.eq_ignore_ascii_case(name, "JSONEachRow") {
+        Option.Some(.JSONEachRow)
+    } else if std.text.eq_ignore_ascii_case(name, "RowBinary") {
+        Option.Some(.RowBinary)
+    } else {
+        Option.None
+    }
+}
+
+priv fn schema_dtype_for_display(type_name: str) -> bh_types.DataType fails { Error } {
+    let t = std.text.trim(type_name)
+    if std.text.starts_with(t, "Nullable(") && std.text.ends_with(t, ")") && t.len() > 10u64 {
+        let inner = schema_dtype_for_display(t[9u64..t.len() - 1u64])?
+        return .Nullable(std.Box.new(inner))
+    }
+    if t == "Nullable(String)" || t == "String" || std.text.starts_with(t, "Array(") {
+        return .String
+    }
+    if t == "Nullable(Int64)" || t == "Int64" {
+        return .Int64
+    }
+    if t == "Nullable(Float64)" || t == "Float64" {
+        return .Float64
+    }
+    if t == "Nullable(UInt64)" || t == "UInt64" {
+        return .UInt64
+    }
+    parse_type_normalized(t)?
+}
+
+priv fn infer_format_display(fmt_name: str, data: str) -> Vec<(str, str)> {
+    if std.text.eq_ignore_ascii_case(fmt_name, "CSV") {
+        infer_csv_display(data)
+    } else if std.text.eq_ignore_ascii_case(fmt_name, "JSONEachRow") {
+        infer_json_each_row_display(data)
+    } else if std.text.eq_ignore_ascii_case(fmt_name, "TabSeparated") || std.text.eq_ignore_ascii_case(fmt_name, "TSV") {
+        let first_line = first_line_of(data)
+        let cells = first_line.split("\t")
+        let out: Vec<(str, str)> = []
+        let ci = 0u64
+        while ci < cells.len() {
+            out.push(("c${ci + 1u64}", "Nullable(String)"))
+            ci += 1u64
+        }
+        out
+    } else if std.text.eq_ignore_ascii_case(fmt_name, "Values") {
+        let out: Vec<(str, str)> = [("c1", "Nullable(String)")]
+        out
+    } else {
+        let out: Vec<(str, str)> = [("c1", "Nullable(String)")]
+        out
+    }
+}
+
+priv fn eval_format_table_function(args: Vec<bh_ast.Expr>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    if args.len() < 2u64 {
+        fail Error { code: 43u32, msg: "format() requires a format and data" }
+    }
+    let fmt_name = arg_as_text(args[0].clone(), mut stats)?
+    let schema: Vec<SchemaCol> = []
+    let data_text: str = ""
+    if args.len() >= 3u64 {
+        let schema_text = arg_as_text(args[1].clone(), mut stats)?
+        schema = parse_schema_columns(schema_text)?
+        data_text = arg_as_text(args[2].clone(), mut stats)?
+    } else {
+        data_text = arg_as_text(args[1].clone(), mut stats)?
+        let disp = infer_format_display(fmt_name, data_text)
+        for item in disp {
+            let dt = schema_dtype_for_display(item.1)?
+            schema.push(SchemaCol {
+                name: item.0.clone()
+                dtype: dt
+                type_display: item.1.clone()
+                alias_expr: Option.None
+            })
+        }
+    }
+    let fmt = match parse_format_name_loose(fmt_name) {
+        .Some(f) => f,
+        .None => fail Error { code: 43u32, msg: "unknown format: $fmt_name" },
+    }
+    let schema_cols: Vec<bh_types.Column> = []
+    for sc in schema {
+        schema_cols.push(empty_column(sc.name, sc.dtype))
+    }
+    let data_bytes = std.bytes.of_str(data_text)
+    fmt_read_block(schema_cols, data_bytes, fmt)?
+}
+
+priv fn describe_table_function_schema(fname: str, args: Vec<bh_ast.Expr>, mut stats: bh_storage.ScanStats) -> Vec<(str, str)> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    if std.text.eq_ignore_ascii_case(fname, "null") {
+        let out: Vec<(str, str)> = []
+        if args.len() == 0u64 {
+            out.push(("dummy", "UInt8"))
+        } else {
+            let schema_text = arg_as_text(args[0].clone(), mut stats)?
+            if std.text.eq_ignore_ascii_case(std.text.trim(schema_text), "auto") {
+                out.push(("dummy", "UInt8"))
+            } else {
+                let schema = parse_schema_columns(schema_text)?
+                for sc in schema {
+                    out.push((sc.name.clone(), sc.type_display.clone()))
+                }
+            }
+        }
+        return out
+    }
+    if std.text.eq_ignore_ascii_case(fname, "format") {
+        if args.len() < 2u64 {
+            fail Error { code: 43u32, msg: "format() requires a format and data" }
+        }
+        let fmt_name = arg_as_text(args[0].clone(), mut stats)?
+        if args.len() >= 3u64 {
+            let schema_text = arg_as_text(args[1].clone(), mut stats)?
+            let schema = parse_schema_columns(schema_text)?
+            let out: Vec<(str, str)> = []
+            for sc in schema {
+                out.push((sc.name.clone(), sc.type_display.clone()))
+            }
+            return out
+        }
+        let data = arg_as_text(args[1].clone(), mut stats)?
+        return infer_format_display(fmt_name, data)
+    }
+    if std.text.eq_ignore_ascii_case(fname, "values") {
+        let out: Vec<(str, str)> = []
+        if args.len() == 0u64 {
+            return out
+        }
+        let schema_text = arg_as_text(args[0].clone(), mut stats)?
+        let schema = parse_schema_columns(schema_text)?
+        for sc in schema {
+            out.push((sc.name.clone(), sc.type_display.clone()))
+        }
+        return out
+    }
+    let out: Vec<(str, str)> = []
+    out
+}
+
+priv fn resolve_from(from: bh_ast.TableRef, q: bh_ast.SelectQuery, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     match from {
         bh_ast.TableRef.Named { database: db_opt, table: t, alias: _ } => {
             let db = match db_opt {
@@ -1663,7 +2625,7 @@ priv fn resolve_from(from: bh_ast.TableRef, q: bh_ast.SelectQuery, mut stats: bh
             return concat_scan_blocks(res.blocks, empty_schema)
         }
         bh_ast.TableRef.TableFunction { name: fname, args: a, alias: _ } => {
-            if fname == "numbers" {
+            if std.text.eq_ignore_ascii_case(fname, "numbers") {
                 let start = 0u64
                 let count = 0u64
                 if a.len() == 1u64 {
@@ -1692,6 +2654,15 @@ priv fn resolve_from(from: bh_ast.TableRef, q: bh_ast.SelectQuery, mut stats: bh
                     }
                 }
                 return build_numbers_block(start, count)
+            }
+            if std.text.eq_ignore_ascii_case(fname, "values") {
+                return eval_values_table_function(a, mut stats)?
+            }
+            if std.text.eq_ignore_ascii_case(fname, "null") {
+                return eval_null_table_function(a, mut stats)?
+            }
+            if std.text.eq_ignore_ascii_case(fname, "format") {
+                return eval_format_table_function(a, mut stats)?
             }
             fail Error { code: 46u32, msg: "unknown table function: $fname" }
         }
@@ -1732,7 +2703,7 @@ priv fn require_table_spec(db: str, table: str) -> bh_storage.TableSpec needs { 
 // SELECT execution
 // ---------------------------------------------------------------------------
 
-priv fn exec_select_block(q: bh_ast.SelectQuery, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn exec_select_block(q: bh_ast.SelectQuery, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let source = match q.from {
         .Some(f) => resolve_from(f, q, mut stats)?,
         .None => {
@@ -1744,7 +2715,7 @@ priv fn exec_select_block(q: bh_ast.SelectQuery, mut stats: bh_storage.ScanStats
     let expanded_proj = expand_projection(q.projection, source)?
     let aliases = collect_aliases(expanded_proj)
     let is_agg = q.group_by.len() > 0u64
-    if projection_has_aggregate(expanded_proj) {
+    if projection_items_have_aggregate(expanded_proj) {
         is_agg = true
     }
     match q.having {
@@ -1784,7 +2755,7 @@ priv fn exec_select_block(q: bh_ast.SelectQuery, mut stats: bh_storage.ScanStats
     return exec_aggregate(q, filtered, expanded_proj, aliases, mut stats)?
 }
 
-priv fn eval_order_keys_nonagg(q: bh_ast.SelectQuery, result: bh_types.Block, source: bh_types.Block, aliases: Vec<AliasDef>, mut stats: bh_storage.ScanStats) -> (Vec<Vec<bh_types.Field>>, Vec<bool>) needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn eval_order_keys_nonagg(q: bh_ast.SelectQuery, result: bh_types.Block, source: bh_types.Block, aliases: Vec<AliasDef>, mut stats: bh_storage.ScanStats) -> (Vec<Vec<bh_types.Field>>, Vec<bool>) needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let keys: Vec<Vec<bh_types.Field>> = []
     let descs: Vec<bool> = []
     let rows = result.rows
@@ -1845,7 +2816,7 @@ priv fn eval_order_keys_nonagg(q: bh_ast.SelectQuery, result: bh_types.Block, so
     (row_keys, descs)
 }
 
-priv fn exec_non_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projection: Vec<bh_ast.Expr>, aliases: Vec<AliasDef>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn exec_non_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projection: Vec<ProjItem>, aliases: Vec<AliasDef>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let work_block = filtered.clone_block()
     match q.having {
         .Some(h) => {
@@ -1864,10 +2835,17 @@ priv fn exec_non_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, proj
     }
     let out_rows = work_block.rows
     let result_cols: Vec<bh_types.Column> = []
-    let prior_aliases: Vec<AliasDef> = []
-    for e in projection {
+    for item in projection {
+        let e = item.expr
         let out_name = expr_output_name(e)
-        let eval_e = substitute_aliases(e, prior_aliases, 0u64)
+        let eval_e = if item.from_star {
+            e.clone()
+        } else {
+            match e {
+                bh_ast.Expr.Alias { expr: _, name: n } => substitute_aliases(e, aliases_without(aliases, n), 0u64),
+                _ => substitute_aliases(e, aliases, 0u64),
+            }
+        }
         let ctx = EvalCtx {
             block: work_block.clone_block()
             out_rows: out_rows
@@ -1877,19 +2855,13 @@ priv fn exec_non_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, proj
         }
         let col = eval_expr(eval_e, ctx, mut stats)?
         result_cols.push(bh_types.Column { name: out_name, dtype: col.dtype.clone(), data: col.data })
-        match e {
-            bh_ast.Expr.Alias { expr: inner, name: n } => {
-                prior_aliases.push(AliasDef { name: n.clone(), expr: inner.get().clone() })
-            }
-            _ => (),
-        }
     }
     let result = bh_types.Block { columns: result_cols, rows: out_rows }
     let (row_keys, descs) = eval_order_keys_nonagg(q, result.clone_block(), work_block, aliases, mut stats)?
     post_process_block(result, row_keys, descs, q.distinct, q.limit, q.offset)
 }
 
-priv fn exec_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projection: Vec<bh_ast.Expr>, aliases: Vec<AliasDef>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn exec_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projection: Vec<ProjItem>, aliases: Vec<AliasDef>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let groups: Vec<Vec<u64>> = []
     if q.group_by.len() == 0u64 {
         let idxs: Vec<u64> = []
@@ -1941,9 +2913,18 @@ priv fn exec_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projecti
         alias_depth: 0u64
     }
     let schema_cols: Vec<bh_types.Column> = []
-    for e in projection {
+    for item in projection.clone() {
+        let e = item.expr
         let out_name = expr_output_name(e)
-        let col = eval_expr(e, schema_ctx, mut stats)?
+        let eval_e = if item.from_star {
+            e.clone()
+        } else {
+            match e {
+                bh_ast.Expr.Alias { expr: _, name: n } => substitute_aliases(e, aliases_without(aliases, n), 0u64),
+                _ => substitute_aliases(e, aliases, 0u64),
+            }
+        }
+        let col = eval_expr(eval_e, schema_ctx, mut stats)?
         schema_cols.push(bh_types.Column { name: out_name, dtype: col.dtype.clone(), data: bh_types.ColumnData.new_empty(col.dtype) })
     }
 
@@ -1974,8 +2955,17 @@ priv fn exec_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projecti
         if keep {
             let proj_fields: Vec<bh_types.Field> = []
             let proj_cols: Vec<bh_types.Column> = []
-            for e in projection {
-                let pcol = eval_expr(e, gctx, mut stats)?
+            for item in projection.clone() {
+                let e = item.expr
+                let eval_e = if item.from_star {
+                    e.clone()
+                } else {
+                    match e {
+                        bh_ast.Expr.Alias { expr: _, name: n } => substitute_aliases(e, aliases_without(aliases, n), 0u64),
+                        _ => substitute_aliases(e, aliases, 0u64),
+                    }
+                }
+                let pcol = eval_expr(eval_e, gctx, mut stats)?
                 proj_fields.push(pcol.data.get_field(0u64))
                 proj_cols.push(pcol)
             }
@@ -2017,16 +3007,18 @@ priv fn exec_aggregate(q: bh_ast.SelectQuery, filtered: bh_types.Block, projecti
     post_process_block(result, row_keys, descs, q.distinct, q.limit, q.offset)
 }
 
-priv fn find_alias_col_index(projection: Vec<bh_ast.Expr>, name: str) -> Option<u64> {
+priv fn find_alias_col_index(projection: Vec<ProjItem>, name: str) -> Option<u64> {
     let i = 0u64
     while i < projection.len() {
-        match projection[i] {
-            bh_ast.Expr.Alias { expr: _, name: n } => {
-                if n == name {
-                    return .Some(i)
+        if !projection[i].from_star {
+            match projection[i].expr.clone() {
+                bh_ast.Expr.Alias { expr: _, name: n } => {
+                    if n == name {
+                        return .Some(i)
+                    }
                 }
+                _ => (),
             }
-            _ => (),
         }
         i += 1u64
     }
@@ -2036,6 +3028,79 @@ priv fn find_alias_col_index(projection: Vec<bh_ast.Expr>, name: str) -> Option<
 // ---------------------------------------------------------------------------
 // CREATE TABLE / INSERT / utility statements
 // ---------------------------------------------------------------------------
+
+priv fn is_simple_ident_text(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0 = s.byte(0u64)
+    if !((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8) {
+        return false
+    }
+    let i = 1u64
+    while i < n {
+        let b = s.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn columns_have_name(cols: Vec<bh_storage.ColumnDef>, name: str) -> bool {
+    for c in cols {
+        if c.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_order_by_column(expr: str, cols: Vec<bh_storage.ColumnDef>) -> str {
+    let original = std.text.trim(expr)
+    if columns_have_name(cols.clone(), original) {
+        return original
+    }
+    let cur = original.clone()
+    let guard = 0u64
+    while guard < 8u64 {
+        let n = cur.len()
+        let mut_found = false
+        let open: u64 = 0u64
+        let i = 0u64
+        while i < n {
+            if cur.byte(i) == 40u8 {
+                open = i
+                mut_found = true
+                break
+            }
+            i += 1u64
+        }
+        if !mut_found || n == 0u64 || cur.byte(n - 1u64) != 41u8 {
+            break
+        }
+        let inner = std.text.trim(cur[open + 1u64..n - 1u64])
+        if is_simple_ident_text(inner) {
+            if columns_have_name(cols.clone(), inner) {
+                return inner
+            }
+            break
+        }
+        cur = inner
+        guard += 1u64
+    }
+    original
+}
+
+priv fn normalize_create_order_by(order_by: Vec<str>, cols: Vec<bh_storage.ColumnDef>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in order_by {
+        out.push(extract_order_by_column(o, cols.clone()))
+    }
+    out
+}
 
 priv fn spec_from_create(stmt: bh_ast.CreateTableStmt) -> bh_storage.TableSpec fails { Error } {
     let db = match stmt.database {
@@ -2062,11 +3127,12 @@ priv fn spec_from_create(stmt: bh_ast.CreateTableStmt) -> bh_storage.TableSpec f
             gran = parse_u64_soft(s.value)
         }
     }
+    let order_by = normalize_create_order_by(stmt.order_by.clone(), cols.clone())
     bh_storage.TableSpec {
         database: db
         name: stmt.table.clone()
         columns: cols
-        order_by: stmt.order_by.clone()
+        order_by: order_by
         engine: engine
         index_granularity: gran
         default_codec: "LZ4"
@@ -2116,7 +3182,7 @@ priv fn insert_target_indices(spec: bh_storage.TableSpec, columns: Vec<str>) -> 
     out
 }
 
-priv fn build_insert_block_from_values(spec: bh_storage.TableSpec, target_idxs: Vec<u64>, rows_exprs: Vec<Vec<bh_ast.Expr>>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions } fails { Error } {
+priv fn build_insert_block_from_values(spec: bh_storage.TableSpec, target_idxs: Vec<u64>, rows_exprs: Vec<Vec<bh_ast.Expr>>, mut stats: bh_storage.ScanStats) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let rows_data: Vec<Vec<bh_types.Field>> = []
     for row_exprs in rows_exprs {
         let fields: Vec<bh_types.Field> = []
@@ -2293,6 +3359,125 @@ priv fn parse_output_format(name: str) -> bh_formats.Format fails { Error } {
     }
 }
 
+priv fn expand_scientific_mantissa(s: str) -> str {
+    let n = s.len()
+    let epos = n
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 101u8 || b == 69u8 {
+            epos = i
+            break
+        }
+        i += 1u64
+    }
+    if epos >= n {
+        return s.clone()
+    }
+    let mant = s[0u64..epos]
+    let exp = parse_i64_soft(s[epos + 1u64..n])
+    let neg = mant.len() > 0u64 && mant.byte(0u64) == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    let digits_buf = std.bytes.Bytes.with_capacity(mant.len())
+    let dot_pos = -1i64
+    let mi = start
+    while mi < mant.len() {
+        let b = mant.byte(mi)
+        if b == 46u8 {
+            dot_pos = digits_buf.len().to_i64()
+        } else {
+            digits_buf.push_byte(b)
+        }
+        mi += 1u64
+    }
+    let digits = std.bytes.Bytes.into_str_lossy(move digits_buf)
+    let int_before = if dot_pos >= 0i64 { dot_pos } else { digits.len().to_i64() }
+    let new_pos = int_before + exp
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    if new_pos <= 0i64 {
+        out.push("0.")
+        let z = 0i64
+        while z < -new_pos {
+            out.push("0")
+            z += 1i64
+        }
+        out.push(digits)
+    } else if new_pos >= digits.len().to_i64() {
+        out.push(digits)
+        let z = digits.len().to_i64()
+        while z < new_pos {
+            out.push("0")
+            z += 1i64
+        }
+    } else {
+        let p = new_pos.to_u64()
+        out.push(digits[0u64..p])
+        out.push(".")
+        out.push(digits[p..digits.len()])
+    }
+    out
+}
+
+priv fn format_float_clickhouse(x: f64) -> str {
+    let s: str = "$x"
+    if s.contains("e") || s.contains("E") {
+        return expand_scientific_mantissa(s)
+    }
+    if s.ends_with(".0") && s.len() > 2u64 {
+        return s[0u64..s.len() - 2u64].clone()
+    }
+    s
+}
+
+priv fn block_needs_fixed_float_output(block: bh_types.Block) -> bool {
+    if block.columns.len() != 1u64 {
+        return false
+    }
+    let base = dtype_inner(block.columns[0].dtype)
+    if !(base is .Float64 || base is .Float32) {
+        return false
+    }
+    let r = 0u64
+    while r < block.rows {
+        let f = block.columns[0].data.get_field(r)
+        match f {
+            .Float64(x) => {
+                let s: str = "$x"
+                if s.contains("e") || s.contains("E") {
+                    return true
+                }
+            }
+            _ => (),
+        }
+        r += 1u64
+    }
+    false
+}
+
+priv fn emit_fixed_float_tsv(block: bh_types.Block, stats: bh_storage.ScanStats) -> QueryOutput {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let r = 0u64
+    while r < block.rows {
+        let f = block.columns[0].data.get_field(r)
+        match f {
+            .Null => out.push_str("\\N"),
+            .Float64(x) => out.push_str(format_float_clickhouse(x)),
+            _ => out.push_str(field_to_text(f)),
+        }
+        out.push_byte(10u8)
+        r += 1u64
+    }
+    QueryOutput {
+        body: out.into_vec()
+        format: .TabSeparated
+        rows: block.rows
+        stats: stats
+    }
+}
+
 priv fn emit_result(block: bh_types.Block, fmt_opt: Option<str>, default_format: bh_formats.Format, stats: bh_storage.ScanStats) -> QueryOutput needs { bh_formats.Formats } fails { Error } {
     let fmt = match fmt_opt {
         .Some(name) => {
@@ -2309,6 +3494,9 @@ priv fn emit_result(block: bh_types.Block, fmt_opt: Option<str>, default_format:
         .None => default_format,
     }
     let include_header = fmt is .TabSeparatedWithNames
+    if fmt is .TabSeparated && block_needs_fixed_float_output(block.clone_block()) {
+        return emit_fixed_float_tsv(block, stats)
+    }
     let out = std.bytes.Bytes.with_capacity(256u64)
     fmt_write_block(block, fmt, include_header, mut out)?
     QueryOutput {
@@ -2484,6 +3672,159 @@ priv fn empty_output(default_format: bh_formats.Format) -> QueryOutput {
     }
 }
 
+priv fn skip_ws_comments_text(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let pos = start
+    loop {
+        let moved = false
+        while pos < n && is_space_byte(s.byte(pos)) {
+            pos += 1u64
+        }
+        if pos + 1u64 < n && s.byte(pos) == 45u8 && s.byte(pos + 1u64) == 45u8 {
+            pos += 2u64
+            while pos < n && s.byte(pos) != 10u8 && s.byte(pos) != 13u8 {
+                pos += 1u64
+            }
+            moved = true
+        } else if pos + 1u64 < n && s.byte(pos) == 47u8 && s.byte(pos + 1u64) == 42u8 {
+            pos += 2u64
+            while pos + 1u64 < n && !(s.byte(pos) == 42u8 && s.byte(pos + 1u64) == 47u8) {
+                pos += 1u64
+            }
+            if pos + 1u64 < n {
+                pos += 2u64
+            }
+            moved = true
+        }
+        if !moved {
+            break
+        }
+    }
+    pos
+}
+
+priv fn read_word_text(s: str, pos: u64) -> (str, u64) {
+    let n = s.len()
+    let i = pos
+    while i < n && is_ident_byte(s.byte(i)) {
+        i += 1u64
+    }
+    if i == pos {
+        ("", pos)
+    } else {
+        (s[pos..i].clone(), i)
+    }
+}
+
+priv fn build_describe_function_output(schema: Vec<(str, str)>, default_format: bh_formats.Format, fmt_opt: Option<str>, stats: bh_storage.ScanStats) -> QueryOutput needs { bh_formats.Formats } fails { Error } {
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    let blanks: Vec<str> = []
+    for item in schema {
+        names.push(item.0.clone())
+        types.push(item.1.clone())
+        blanks.push("")
+    }
+    let cols: Vec<bh_types.Column> = []
+    cols.push(string_column("name", names))
+    cols.push(string_column("type", types))
+    cols.push(string_column("default_type", blanks.clone()))
+    cols.push(string_column("default_expression", blanks.clone()))
+    cols.push(string_column("comment", blanks.clone()))
+    cols.push(string_column("codec_expression", blanks.clone()))
+    cols.push(string_column("ttl_expression", blanks.clone()))
+    let block = bh_types.Block { columns: cols, rows: schema.len() }
+    emit_result(block, fmt_opt, default_format, stats)?
+}
+
+priv fn try_execute_raw_special(raw: str, default_format: bh_formats.Format, mut stats: bh_storage.ScanStats) -> Option<QueryOutput> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
+    let s = raw
+    let n = s.len()
+    let p0 = skip_ws_comments_text(s, 0u64)
+    let (w0, p1) = read_word_text(s, p0)
+    if std.text.eq_ignore_ascii_case(w0, "DESCRIBE") || std.text.eq_ignore_ascii_case(w0, "DESC") {
+        let p2 = skip_ws_comments_text(s, p1)
+        let (w1, p3) = read_word_text(s, p2)
+        let p4 = skip_ws_comments_text(s, p3)
+        let fname_start = if std.text.eq_ignore_ascii_case(w1, "TABLE") { p4 } else { p2 }
+        let (fname, p5) = read_word_text(s, fname_start)
+        if fname.len() == 0u64 {
+            return Option.None
+        }
+        let p6 = skip_ws_comments_text(s, p5)
+        if p6 < n && s.byte(p6) == 40u8 {
+            let select_sql = std.text.concat("SELECT * FROM ", s[fname_start..n].trim())
+            let parsed = try {
+                bh_ast.parse(select_sql)?
+            } catch {
+                bh_ast.ParseError { msg: m, .. } => fail Error { code: 62u32, msg: m },
+            }
+            match parsed {
+                bh_ast.Statement.Select(q) => {
+                    match q.from.clone() {
+                        .Some(bh_ast.TableRef.TableFunction { name: tf_name, args: tf_args, alias: _ }) => {
+                            let schema = describe_table_function_schema(tf_name, tf_args, mut stats)?
+                            let out = build_describe_function_output(schema, default_format, q.format.clone(), stats)?
+                            return Option.Some(out)
+                        }
+                        _ => return Option.None,
+                    }
+                }
+                _ => return Option.None,
+            }
+        }
+        return Option.None
+    }
+    if std.text.eq_ignore_ascii_case(w0, "INSERT") {
+        let p2 = skip_ws_comments_text(s, p1)
+        let (w1, p3) = read_word_text(s, p2)
+        if !std.text.eq_ignore_ascii_case(w1, "INTO") {
+            return Option.None
+        }
+        let p4 = skip_ws_comments_text(s, p3)
+        let (w2, p5) = read_word_text(s, p4)
+        let after = if std.text.eq_ignore_ascii_case(w2, "TABLE") {
+            skip_ws_comments_text(s, p5)
+        } else {
+            p4
+        }
+        let (w3, p6) = read_word_text(s, after)
+        if std.text.eq_ignore_ascii_case(w3, "FUNCTION") {
+            let p7 = skip_ws_comments_text(s, p6)
+            let (tf_name, p8) = read_word_text(s, p7)
+            let p9 = skip_ws_comments_text(s, p8)
+            if std.text.eq_ignore_ascii_case(tf_name, "null") && p9 < n && s.byte(p9) == 40u8 {
+                return Option.Some(empty_output(default_format))
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn rewrite_insert_table_prefix(raw: str) -> str {
+    let s = raw
+    let p0 = skip_ws_comments_text(s, 0u64)
+    let (w0, p1) = read_word_text(s, p0)
+    if !std.text.eq_ignore_ascii_case(w0, "INSERT") {
+        return s.clone()
+    }
+    let p2 = skip_ws_comments_text(s, p1)
+    let (w1, p3) = read_word_text(s, p2)
+    if !std.text.eq_ignore_ascii_case(w1, "INTO") {
+        return s.clone()
+    }
+    let p4 = skip_ws_comments_text(s, p3)
+    let table_start = p4
+    let (w2, p5) = read_word_text(s, p4)
+    if !std.text.eq_ignore_ascii_case(w2, "TABLE") {
+        return s.clone()
+    }
+    let out = ""
+    std.text.push(mut out, s[0u64..table_start])
+    std.text.push(mut out, s[p5..s.len()])
+    out
+}
+
 priv fn execute_script(sql: str, input: [u8], default_format: bh_formats.Format) -> QueryOutput needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats } fails { Error } {
     let chunks = bh_ast.split_statements(sql)
     let body = std.bytes.Bytes.new()
@@ -2491,13 +3832,20 @@ priv fn execute_script(sql: str, input: [u8], default_format: bh_formats.Format)
     let total_stats = bh_storage.ScanStats.zero()
     let out_format = default_format
     for chunk in chunks {
-        let stmt = try {
-            bh_ast.parse(chunk)?
-        } catch {
-            bh_ast.ParseError { msg: m, .. } => fail Error { code: 62u32, msg: m },
-        }
         let stmt_stats = bh_storage.ScanStats.zero()
-        let out = exec_statement(stmt, chunk, input, default_format, mut stmt_stats)?
+        let special = try_execute_raw_special(chunk, default_format, mut stmt_stats)?
+        let out: QueryOutput = match special {
+            .Some(o) => o,
+            .None => {
+                let parse_sql = rewrite_insert_table_prefix(chunk)
+                let stmt = try {
+                    bh_ast.parse(parse_sql)?
+                } catch {
+                    bh_ast.ParseError { msg: m, .. } => fail Error { code: 62u32, msg: m },
+                }
+                exec_statement(stmt, chunk, input, default_format, mut stmt_stats)?
+            }
+        }
         if out.body.len() > 0u64 {
             body.push_bytes(out.body.view_of())
         }
