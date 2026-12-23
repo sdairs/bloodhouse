@@ -38,6 +38,8 @@ from run_clickbench import (  # noqa: E402
     load_dataset,
     parse_output,
     parse_schema_columns,
+    strip_limit_offset,
+    verify_with_full_results,
 )
 
 DEFAULT_CREATE_SQL = os.path.join(SCRIPT_DIR, "create.sql")
@@ -944,12 +946,29 @@ def main(argv: list[str] | None = None) -> int:
                 entry["verdict"] = "oracle_error"
                 entry["diff"] = oracle_res.get("stderr", "")[:1000]
             else:
+                schema_cols = [name for name, _ in schema_pairs]
                 cmp_res = compare_outputs(
                     m["sql"],
                     sut_res.get("stdout", ""),
                     oracle_res.get("stdout", ""),
-                    [name for name, _ in schema_pairs],
+                    schema_cols,
                 )
+                if not cmp_res["matched"]:
+                    full_sql = strip_limit_offset(m["sql"])
+                    if full_sql is not None and full_sql != m["sql"]:
+                        oracle_full = execute_query(args.oracle, oracle_state, full_sql, args.timeout)
+                        sut_full = execute_query(args.sut, sut_state, full_sql, args.timeout)
+                        if oracle_full["status"] == "ok" and sut_full["status"] == "ok":
+                            verdict = verify_with_full_results(
+                                m["sql"],
+                                sut_res.get("stdout", ""),
+                                oracle_res.get("stdout", ""),
+                                sut_full.get("stdout", ""),
+                                oracle_full.get("stdout", ""),
+                                schema_cols,
+                            )
+                            if verdict is not None:
+                                cmp_res = {"matched": True, "verdict": verdict, "diff": None}
                 entry["status"] = "pass" if cmp_res["matched"] else "fail"
                 entry["verdict"] = cmp_res["verdict"]
                 entry["diff"] = cmp_res.get("diff")

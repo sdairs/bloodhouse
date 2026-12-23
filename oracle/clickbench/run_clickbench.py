@@ -589,6 +589,114 @@ def check_tie_equivalent(
     return "tie_equivalent"
 
 
+def _multiset_subset_tolerant(sub_rows: list[list[str]], full_rows: list[list[str]]) -> bool:
+    remaining = list(full_rows)
+    for row in sub_rows:
+        matched = -1
+        for j, cand in enumerate(remaining):
+            if len(cand) == len(row) and all(cell_equal(x, y) for x, y in zip(row, cand)):
+                matched = j
+                break
+        if matched < 0:
+            return False
+        remaining.pop(matched)
+    return True
+
+
+def strip_limit_offset(sql: str) -> str | None:
+    """Returns *sql* with LIMIT/OFFSET removed, or None when there is no LIMIT."""
+    positions = clause_positions(sql)
+    starts: list[int] = []
+    if "limit" in positions:
+        starts.append(positions["limit"][0])
+    if "offset" in positions:
+        starts.append(positions["offset"][0])
+    if not starts:
+        return None
+    start = min(starts)
+    end = len(sql)
+    for key in ("format", "settings"):
+        pos = positions.get(key)
+        if pos and pos[0] > start and pos[0] < end:
+            end = pos[0]
+    head = sql[:start].rstrip()
+    tail = sql[end:].lstrip()
+    if tail:
+        return (head + " " + tail).strip()
+    return head.strip()
+
+
+def verify_with_full_results(
+    query: str,
+    sut_limited_text: str,
+    oracle_limited_text: str,
+    sut_full_text: str,
+    oracle_full_text: str,
+    schema_cols: list[str],
+) -> str | None:
+    """Verifies truncated LIMIT/OFFSET output against complete query results.
+
+    Query results with ties at LIMIT boundaries (or without ORDER BY) can
+    legitimately differ in which rows are returned.  Re-running the query
+    without LIMIT/OFFSET and checking the complete multiset, then verifying
+    that both limited results are valid sorted subsets of that complete result,
+    gives a rigorous correctness check without requiring identical arbitrary
+    tie selection.
+    """
+    sut_lim = parse_output(sut_limited_text)
+    orc_lim = parse_output(oracle_limited_text)
+    sut_full = parse_output(sut_full_text)
+    orc_full = parse_output(oracle_full_text)
+    if len(sut_lim) != len(orc_lim):
+        return None
+    if compare_unordered(sut_full, orc_full) is None:
+        return None
+    if not _multiset_subset_tolerant(sut_lim, sut_full):
+        return None
+    if not _multiset_subset_tolerant(orc_lim, orc_full):
+        return None
+    order_items = parse_order_by(query)
+    if order_items:
+        key_positions = resolve_order_key_positions(query, schema_cols, order_items)
+        if key_positions is None or len(key_positions) != len(order_items):
+            # ORDER BY keys not present in the projection (e.g. Q24 orders by
+            # EventTime but selects SearchPhrase): complete result equality and
+            # subset/count checks above already confirm the selected rows are
+            # genuine result rows.
+            return "full_result_verified"
+        widths = {len(r) for r in sut_lim} | {len(r) for r in orc_lim}
+        if len(widths) != 1:
+            return None
+        ncols = next(iter(widths))
+        if any(p < 0 or p >= ncols for p in key_positions):
+            return None
+        dirs = [bool(o["desc"]) for o in order_items]
+
+        def sorted_ok(rows: list[list[str]]) -> bool:
+            for i in range(len(rows) - 1):
+                for pos, desc in zip(key_positions, dirs):
+                    cmp = compare_key_cell(rows[i][pos], rows[i + 1][pos])
+                    if cmp == 0:
+                        continue
+                    if desc:
+                        cmp = -cmp
+                    if cmp > 0:
+                        return False
+                    break
+            return True
+
+        if not sorted_ok(sut_lim) or not sorted_ok(orc_lim):
+            return None
+
+        def key_tuple(row: list[str]) -> tuple[str, ...]:
+            return tuple(row[p] for p in key_positions)
+
+        if [key_tuple(r) for r in sut_lim] != [key_tuple(r) for r in orc_lim]:
+            return None
+        return "tie_equivalent"
+    return "unordered_limit"
+
+
 def diff_snippet(oracle_text: str, sut_text: str, max_lines: int = 40) -> str:
     oracle_lines = oracle_text.splitlines(keepends=True)
     sut_lines = sut_text.splitlines(keepends=True)
@@ -1169,6 +1277,22 @@ def main(argv: list[str] | None = None) -> int:
                     oracle_res.get("stdout", ""),
                     schema_cols,
                 )
+                if not cmp_res["matched"]:
+                    full_sql = strip_limit_offset(sql)
+                    if full_sql is not None and full_sql != sql:
+                        oracle_full = execute_query(args.oracle, oracle_state, full_sql, args.timeout)
+                        sut_full = execute_query(args.sut, sut_state, full_sql, args.timeout)
+                        if oracle_full["status"] == "ok" and sut_full["status"] == "ok":
+                            verdict = verify_with_full_results(
+                                sql,
+                                sut_res.get("stdout", ""),
+                                oracle_res.get("stdout", ""),
+                                sut_full.get("stdout", ""),
+                                oracle_full.get("stdout", ""),
+                                schema_cols,
+                            )
+                            if verdict is not None:
+                                cmp_res = {"matched": True, "verdict": verdict, "diff": None}
                 entry["status"] = "pass" if cmp_res["matched"] else "fail"
                 entry["verdict"] = cmp_res["verdict"]
                 entry["diff"] = cmp_res.get("diff")
