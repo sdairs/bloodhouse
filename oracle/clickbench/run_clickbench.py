@@ -169,6 +169,159 @@ def run_process_measured(
             pass
 
 
+def execute_query_to_file(
+    binary: str,
+    state_dir: str,
+    sql: str,
+    timeout: float,
+    out_path: str,
+    extra_args: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run a query with stdout redirected to *out_path* (no in-memory capture)."""
+    cmd = base_command(binary) + ["--path", state_dir]
+    if extra_args:
+        cmd += list(extra_args)
+    cmd += ["-q", sql]
+    t0 = time.perf_counter()
+    try:
+        with open(out_path, "wb") as out_f:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                env=utc_env(),
+            )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "status": "timeout",
+            "ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "returncode": None,
+            "stderr": (exc.stderr or b"").decode("utf-8", "replace")[:500]
+            if isinstance(exc.stderr, (bytes, bytearray))
+            else "",
+        }
+    except OSError as exc:
+        return {
+            "status": "error",
+            "ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "returncode": None,
+            "stderr": str(exc)[:500],
+        }
+    return {
+        "status": "ok" if proc.returncode == 0 else "error",
+        "ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "returncode": proc.returncode,
+        "stderr": proc.stderr.decode("utf-8", "replace")[:500],
+    }
+
+
+def _sorted_files_equal(path_a: str, path_b: str, tmp_dir: str) -> bool:
+    sorted_paths: list[str] = []
+    env = utc_env()
+    env["LC_ALL"] = "C"
+    for idx, src in enumerate((path_a, path_b)):
+        dst = os.path.join(tmp_dir, f"sorted_{idx}.tsv")
+        with open(dst, "wb") as out_f:
+            proc = subprocess.run(
+                ["sort", src],
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        if proc.returncode != 0:
+            return False
+        sorted_paths.append(dst)
+    with open(sorted_paths[0], "rb") as fa, open(sorted_paths[1], "rb") as fb:
+        while True:
+            ba = fa.read(1 << 20)
+            bb = fb.read(1 << 20)
+            if ba != bb:
+                return False
+            if not ba:
+                return True
+
+
+def _limited_subset_of_full_file(lim_rows: list[list[str]], full_path: str) -> bool:
+    needed: Counter[tuple[str, ...]] = Counter(tuple(r) for r in lim_rows)
+    remaining = sum(needed.values())
+    if remaining == 0:
+        return True
+    exact_ok = True
+    with open(full_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        for line in fh:
+            if line.endswith("\n"):
+                line = line[:-1]
+            if line.endswith("\r"):
+                line = line[:-1]
+            row = tuple(line.split("\t"))
+            if exact_ok and needed.get(row, 0) > 0:
+                needed[row] -= 1
+                remaining -= 1
+                if remaining == 0:
+                    return True
+    return False
+
+
+def verify_with_full_results_streamed(
+    query: str,
+    sut_limited_text: str,
+    oracle_limited_text: str,
+    sut_full_path: str,
+    oracle_full_path: str,
+    tmp_dir: str,
+    schema_cols: list[str],
+) -> str | None:
+    """Memory-safe full-result verification using temp files and external sort."""
+    sut_lim = parse_output(sut_limited_text)
+    orc_lim = parse_output(oracle_limited_text)
+    if len(sut_lim) != len(orc_lim):
+        return None
+    if not _sorted_files_equal(sut_full_path, oracle_full_path, tmp_dir):
+        return None
+    if not _limited_subset_of_full_file(sut_lim, sut_full_path):
+        return None
+    if not _limited_subset_of_full_file(orc_lim, oracle_full_path):
+        return None
+    order_items = parse_order_by(query)
+    if order_items:
+        key_positions = resolve_order_key_positions(query, schema_cols, order_items)
+        if key_positions is None or len(key_positions) != len(order_items):
+            return "full_result_verified"
+        widths = {len(r) for r in sut_lim} | {len(r) for r in orc_lim}
+        if len(widths) != 1:
+            return None
+        ncols = next(iter(widths))
+        if any(p < 0 or p >= ncols for p in key_positions):
+            return None
+        dirs = [bool(o["desc"]) for o in order_items]
+
+        def sorted_ok(rows: list[list[str]]) -> bool:
+            for i in range(len(rows) - 1):
+                for pos, desc in zip(key_positions, dirs):
+                    cmp = compare_key_cell(rows[i][pos], rows[i + 1][pos])
+                    if cmp == 0:
+                        continue
+                    if desc:
+                        cmp = -cmp
+                    if cmp > 0:
+                        return False
+                    break
+            return True
+
+        if not sorted_ok(sut_lim) or not sorted_ok(orc_lim):
+            return None
+
+        def key_tuple(row: list[str]) -> tuple[str, ...]:
+            return tuple(row[p] for p in key_positions)
+
+        if [key_tuple(r) for r in sut_lim] != [key_tuple(r) for r in orc_lim]:
+            return None
+    return "full_result_verified"
+
+
 # ---------------------------------------------------------------------------
 # SQL parsing helpers (enough for ClickBench + generated mutant queries)
 # ---------------------------------------------------------------------------
@@ -673,7 +826,15 @@ def check_tie_equivalent(
     orc_keys = [key_tuple(r) for r in oracle_rows]
     if not multisets_tolerant(sut_keys, orc_keys):
         return None
-    if not multisets_tolerant([tuple(r) for r in sut_rows], [tuple(r) for r in oracle_rows]):
+    # Rows whose ORDER BY key tuple is strictly better than the boundary key
+    # (the worst key tuple in the LIMIT window) are all fully included, so their
+    # complete rows must match as a multiset. Rows sharing the boundary key can
+    # be any subset of the underlying tie group, so only their ordering keys
+    # are required to match.
+    boundary_key = sut_keys[-1]
+    sut_prefix = [tuple(r) for r, k in zip(sut_rows, sut_keys) if k != boundary_key]
+    orc_prefix = [tuple(r) for r, k in zip(oracle_rows, orc_keys) if k != boundary_key]
+    if not multisets_tolerant(sut_prefix, orc_prefix):
         return None
     return "tie_equivalent"
 
@@ -1800,34 +1961,43 @@ def main(argv: list[str] | None = None) -> int:
                     if full_sql is not None and full_sql != sql:
                         ostatus = ensure_oracle_state()
                         if ostatus.get("status") == "ok":
-                            oracle_full = execute_query(
-                                args.oracle, oracle_state, full_sql, args.timeout
-                            )
-                            sut_full = execute_query(
-                                args.sut,
-                                sut_state,
-                                full_sql,
-                                args.timeout,
-                                extra_args=sut_args,
-                            )
-                            if (
-                                oracle_full["status"] == "ok"
-                                and sut_full["status"] == "ok"
-                            ):
-                                verdict = verify_with_full_results(
-                                    sql,
-                                    sut_res.get("stdout", ""),
-                                    oracle_res.get("stdout", ""),
-                                    sut_full.get("stdout", ""),
-                                    oracle_full.get("stdout", ""),
-                                    schema_cols,
+                            with tempfile.TemporaryDirectory(prefix="clickbench_full_") as full_dir:
+                                sut_full_path = os.path.join(full_dir, "sut_full.tsv")
+                                oracle_full_path = os.path.join(full_dir, "oracle_full.tsv")
+                                oracle_full = execute_query_to_file(
+                                    args.oracle,
+                                    oracle_state,
+                                    full_sql,
+                                    args.timeout,
+                                    oracle_full_path,
                                 )
-                                if verdict is not None:
-                                    cmp_res = {
-                                        "matched": True,
-                                        "verdict": verdict,
-                                        "diff": None,
-                                    }
+                                sut_full = execute_query_to_file(
+                                    args.sut,
+                                    sut_state,
+                                    full_sql,
+                                    args.timeout,
+                                    sut_full_path,
+                                    extra_args=sut_args,
+                                )
+                                if (
+                                    oracle_full["status"] == "ok"
+                                    and sut_full["status"] == "ok"
+                                ):
+                                    verdict = verify_with_full_results_streamed(
+                                        sql,
+                                        sut_res.get("stdout", ""),
+                                        oracle_res.get("stdout", ""),
+                                        sut_full_path,
+                                        oracle_full_path,
+                                        full_dir,
+                                        schema_cols,
+                                    )
+                                    if verdict is not None:
+                                        cmp_res = {
+                                            "matched": True,
+                                            "verdict": verdict,
+                                            "diff": None,
+                                        }
                 entry["status"] = "pass" if cmp_res["matched"] else "fail"
                 entry["verdict"] = cmp_res["verdict"]
                 entry["diff"] = cmp_res.get("diff")
