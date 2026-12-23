@@ -493,8 +493,16 @@ def run_sql(binary: str, sql: str, timeout: float) -> tuple[int, bytes, bytes]:
         if is_clickhouse_binary(binary):
             cmd.append("local")
         cmd += ["--path", tmp, "-q", sql]
+        env = os.environ.copy()
+        env["TZ"] = "UTC"
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, (bytes, bytearray)) else b""
             err = exc.stderr if isinstance(exc.stderr, (bytes, bytearray)) else b""
