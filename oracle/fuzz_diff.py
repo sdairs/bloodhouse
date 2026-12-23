@@ -379,8 +379,6 @@ def _agg_expr(rng: random.Random, cols: list[dict[str, Any]]) -> str:
         f"uniqExact({name})",
         f"min({name})",
         f"max({name})",
-        f"any({name})",
-        f"anyLast({name})",
         f"countIf(isNotNull({name}))",
         f"countIf(length(toString({name})) >= 0)",
     ]
@@ -450,10 +448,7 @@ def generate_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
         if rng.random() < 0.4:
             query += f" HAVING {_having_expr(rng, cols, agg_aliases)}"
         order_alias = rng.choice(aliases)
-        order_parts = [order_alias]
-        if len(aliases) > 1 and rng.random() < 0.35:
-            other = rng.choice([a for a in aliases if a != order_alias])
-            order_parts.append(other)
+        order_parts = [order_alias] + [a for a in aliases if a != order_alias]
         order_sql = ", ".join(
             a + (" DESC" if rng.random() < 0.35 else "") for a in order_parts
         )
@@ -476,10 +471,7 @@ def generate_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
     if where_sql:
         query += f" WHERE {where_sql}"
     order_alias = rng.choice(aliases)
-    order_parts = [order_alias]
-    if len(aliases) > 1 and rng.random() < 0.35:
-        other = rng.choice([a for a in aliases if a != order_alias])
-        order_parts.append(other)
+    order_parts = [order_alias] + [a for a in aliases if a != order_alias]
     order_sql = ", ".join(
         a + (" DESC" if rng.random() < 0.35 else "") for a in order_parts
     )
