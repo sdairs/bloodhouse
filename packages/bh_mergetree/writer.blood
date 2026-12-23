@@ -1,0 +1,357 @@
+/// Compact MergeTree part writer (ClickHouse 27.1.1.1793 compatible).
+namespace bh_mergetree
+
+
+priv fn substreams_for_type(name: str, type_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if type_name == "String" {
+        let size_name = name.clone()
+        size_name.push(".size")
+        out.push(size_name)
+        out.push(name.clone())
+    } else if type_name.starts_with("Nullable(") && type_name.ends_with(")") && type_name.len() > 10u64 {
+        let null_name = name.clone()
+        null_name.push(".null")
+        out.push(null_name)
+        let inner: view str = type_name[9u64..type_name.len() - 1u64]
+        if inner == "String" {
+            let size_name = name.clone()
+            size_name.push(".size")
+            out.push(size_name)
+            out.push(name.clone())
+        } else {
+            out.push(name.clone())
+        }
+    } else {
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn substreams_for_cols(cols: Vec<bh_part_format.ColumnEntry>) -> Vec<bh_part_format.ColumnSubstreams> {
+    let out: Vec<bh_part_format.ColumnSubstreams> = []
+    for col in cols {
+        let subs = substreams_for_type(col.name, col.type_name)
+        out.push(bh_part_format.ColumnSubstreams { name: col.name.clone(), substreams: subs })
+    }
+    out
+}
+
+priv fn total_substreams_for_cols(cols: Vec<bh_part_format.ColumnEntry>) -> u64 {
+    let total: u64 = 0
+    for col in cols {
+        total += substreams_for_type(col.name, col.type_name).len()
+    }
+    total
+}
+
+pub struct PartFile {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+pub struct GranuleChunk {
+    pub start: u64
+    pub rows: u64
+}
+
+/// Splits `total` rows the same way ClickHouse Compact parts fill adaptive index granularity.
+pub fn granule_chunks(total: u64, granularity: u64) -> Vec<GranuleChunk> {
+    let sizes: Vec<u64> = []
+    let gran = if granularity == 0 { 1u64 } else { granularity }
+    if total == 0 {
+        return []
+    }
+    if total < gran {
+        sizes.push(total)
+    } else {
+        let cur: u64 = 0
+        while cur < total {
+            let left = total - cur
+            if left < gran {
+                if left * 2 >= gran {
+                    sizes.push(left)
+                } else {
+                    let last = sizes.len()
+                    if last > 0 {
+                        sizes[last - 1] = sizes[last - 1] + left
+                    } else {
+                        sizes.push(left)
+                    }
+                }
+            } else {
+                sizes.push(gran)
+            }
+            cur += gran
+        }
+    }
+    let out: Vec<GranuleChunk> = []
+    let pos: u64 = 0
+    for sz in sizes {
+        out.push(GranuleChunk { start: pos, rows: sz })
+        pos += sz
+    }
+    out
+}
+
+priv fn write_col_owned(move data: bh_types.ColumnData, dt: bh_types.DataType, with_size: bool, mut out: std.bytes.Bytes) {
+    match dt {
+        .String => {
+            if with_size {
+                match move data {
+                    .String(c) => {
+                        let n = c.len()
+                        let i: u64 = 0
+                        while i < n {
+                            let s = c.offsets[i]
+                            let e = c.offsets[i + 1]
+                            out.push_u64_le(e - s)
+                            i += 1
+                        }
+                        out.push_bytes(c.bytes.view_of())
+                    },
+                    _ => {},
+                }
+            } else {
+                bh_types.write_column_data_native(data, mut out)
+            }
+        },
+        .Nullable(inner_dt) => {
+            let inner_type = inner_dt.get()
+            match move data {
+                .Nullable { inner, nulls } => {
+                    for n in nulls {
+                        out.push_byte(n)
+                    }
+                    let inner_cd = inner.take()
+                    write_col_owned(move inner_cd, inner_type, with_size, mut out)
+                },
+                _ => {},
+            }
+        },
+        _ => {
+            bh_types.write_column_data_native(data, mut out)
+        },
+    }
+}
+
+pub fn build_part_files(
+    spec: bh_storage.TableSpec,
+    sorted_block: bh_types.Block,
+    codec: bh_codec.Codec,
+    granularity: u64,
+    with_substreams: bool,
+) -> Vec<PartFile> needs { bh_codec.Codecs } fails { bh_storage.Error } {
+    let cols: Vec<bh_part_format.ColumnEntry> = []
+    for col in spec.columns {
+        let dt = col.dtype.clone()
+        cols.push(bh_part_format.ColumnEntry {
+            name: col.name.clone()
+            type_name: bh_types.type_name(dt)
+        })
+    }
+    let key_entries: Vec<bh_part_format.ColumnEntry> = []
+    let key_indices: Vec<u64> = []
+    let metas = metas_from_spec(spec)
+    for name in spec.order_by {
+        match meta_index(metas, name) {
+            .Some(idx) => {
+                key_indices.push(idx)
+                key_entries.push(bh_part_format.ColumnEntry {
+                    name: metas[idx].name.clone()
+                    type_name: bh_types.type_name(metas[idx].dtype.clone())
+                })
+            },
+            .None => fail table_err("order_by column '$name' not found in schema"),
+        }
+    }
+
+    let total_rows = sorted_block.rows
+    let chunks = granule_chunks(total_rows, granularity)
+    let data_bin = std.bytes.Bytes.new()
+    let data_unc = std.bytes.Bytes.new()
+    let marks: Vec<bh_part_format.Mark> = []
+
+    for ch in chunks {
+        let block_starts: Vec<u64> = []
+        let ci: u64 = 0
+        while ci < cols.len() {
+            let sl = sorted_block.columns[ci].data.slice(ch.start, ch.start + ch.rows)
+            let dt = sorted_block.columns[ci].dtype.clone()
+            let payload = std.bytes.Bytes.new()
+            write_col_owned(move sl, dt, true, mut payload)
+            let start_off = data_bin.len()
+            block_starts.push(start_off)
+            data_unc.push_bytes(payload.view_of())
+            try {
+                bh_codec.Codecs.compress(payload.view_of(), codec, mut data_bin)?
+            } catch {
+                bh_codec.Error { msg } => fail codec_err(msg),
+            }
+            ci += 1
+        }
+        let offsets: Vec<bh_part_format.MarkOffset> = []
+        if with_substreams {
+            let j: u64 = 0
+            while j < cols.len() {
+                let st = block_starts[j]
+                let tn = cols[j].type_name
+                if tn == "String" {
+                    offsets.push(bh_part_format.MarkOffset {
+                        offset_in_compressed_file: st
+                        offset_in_decompressed_block: 0u64
+                    })
+                    offsets.push(bh_part_format.MarkOffset {
+                        offset_in_compressed_file: st
+                        offset_in_decompressed_block: ch.rows * 8u64
+                    })
+                } else if tn.starts_with("Nullable(") && tn.ends_with(")") && tn.len() > 10u64 {
+                    offsets.push(bh_part_format.MarkOffset {
+                        offset_in_compressed_file: st
+                        offset_in_decompressed_block: 0u64
+                    })
+                    let inner: view str = tn[9u64..tn.len() - 1u64]
+                    if inner == "String" {
+                        offsets.push(bh_part_format.MarkOffset {
+                            offset_in_compressed_file: st
+                            offset_in_decompressed_block: ch.rows
+                        })
+                        offsets.push(bh_part_format.MarkOffset {
+                            offset_in_compressed_file: st
+                            offset_in_decompressed_block: ch.rows + ch.rows * 8u64
+                        })
+                    } else {
+                        offsets.push(bh_part_format.MarkOffset {
+                            offset_in_compressed_file: st
+                            offset_in_decompressed_block: ch.rows
+                        })
+                    }
+                } else {
+                    offsets.push(bh_part_format.MarkOffset {
+                        offset_in_compressed_file: st
+                        offset_in_decompressed_block: 0u64
+                    })
+                }
+                j += 1
+            }
+        } else {
+            let j: u64 = 0
+            while j < cols.len() {
+                offsets.push(bh_part_format.MarkOffset {
+                    offset_in_compressed_file: block_starts[j]
+                    offset_in_decompressed_block: 0u64
+                })
+                j += 1
+            }
+        }
+        marks.push(bh_part_format.Mark { offsets, rows_in_granule: ch.rows })
+    }
+
+    if total_rows > 0 {
+        let eof = data_bin.len()
+        let num_streams = if with_substreams { total_substreams_for_cols(cols) } else { cols.len() }
+        let final_offsets: Vec<bh_part_format.MarkOffset> = []
+        let i: u64 = 0
+        while i < num_streams {
+            final_offsets.push(bh_part_format.MarkOffset {
+                offset_in_compressed_file: eof
+                offset_in_decompressed_block: 0u64
+            })
+            i += 1
+        }
+        marks.push(bh_part_format.Mark { offsets: final_offsets, rows_in_granule: 0u64 })
+    }
+
+    let primary_rows: Vec<Vec<bh_types.Field>> = []
+    if key_entries.len() > 0 && total_rows > 0 {
+        let chunks2 = granule_chunks(total_rows, granularity)
+        for ch in chunks2 {
+            let row: Vec<bh_types.Field> = []
+            for ki in key_indices {
+                row.push(sorted_block.columns[ki].data.get_field(ch.start))
+            }
+            primary_rows.push(row)
+        }
+        let last: Vec<bh_types.Field> = []
+        for ki in key_indices {
+            last.push(sorted_block.columns[ki].data.get_field(total_rows - 1u64))
+        }
+        primary_rows.push(last)
+    }
+
+    let mark_kind: bh_part_format.MarkKind = if with_substreams { .Cmrk4 } else { .Cmrk3 }
+    let marks_file = "data${bh_part_format.mark_kind_extension(mark_kind)}"
+    let num_streams_all = if with_substreams { total_substreams_for_cols(cols) } else { cols.len() }
+    let marks_payload = try {
+        bh_part_format.write_marks_payload(marks, num_streams_all)?
+    } catch {
+        bh_part_format.Error { msg } => fail format_err(msg),
+    }
+    let marks_raw = try {
+        bh_part_format.write_marks(marks, .Zstd)?
+    } catch {
+        bh_part_format.Error { msg } => fail format_err(msg),
+    }
+
+    let columns_text = bh_part_format.write_columns_txt(cols)
+    let subs = substreams_for_cols(cols)
+    let subs_text = bh_part_format.write_columns_substreams_txt(subs)
+    let count_text = bh_part_format.write_count_txt(total_rows)
+    let codec_text = bh_part_format.write_compression_codec(codec)
+    let meta_version_text = bh_part_format.write_metadata_version(0i32)
+    let ser_text = bh_part_format.write_serialization_json_for_columns(cols, total_rows, true)
+
+    let files: Vec<PartFile> = []
+    files.push(PartFile { name: "columns.txt", data: std.bytes.of_str(columns_text) })
+    files.push(PartFile { name: "columns_substreams.txt", data: std.bytes.of_str(subs_text) })
+    files.push(PartFile { name: "count.txt", data: std.bytes.of_str(count_text) })
+    files.push(PartFile { name: "data.bin", data: data_bin.into_vec() })
+    files.push(PartFile { name: marks_file.clone(), data: marks_raw })
+    files.push(PartFile { name: "default_compression_codec.txt", data: std.bytes.of_str(codec_text) })
+    files.push(PartFile { name: "metadata_version.txt", data: std.bytes.of_str(meta_version_text) })
+    if key_entries.len() > 0 {
+        let pri_payload = try {
+            bh_part_format.write_primary_index_payload(primary_rows, key_entries)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        let pri_raw = try {
+            bh_part_format.write_primary_cidx(primary_rows, key_entries, .Zstd)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        files.push(PartFile { name: "primary.cidx", data: pri_raw })
+        // Checksums are computed below after serialization.json exists.
+        let cs = bh_part_format.Checksums.new()
+        cs.insert("count.txt", bh_part_format.compute_file_checksum(std.bytes.of_str(count_text)))
+        let data_bin_view = files[3].data.view_of()
+        cs.insert("data.bin", data_bin_compressed_checksum(data_bin_view, data_unc.view_of()))
+        cs.insert(marks_file, bh_part_format.compute_compressed_file_checksum(files[4].data.view_of(), marks_payload))
+        cs.insert("primary.cidx", bh_part_format.compute_compressed_file_checksum(files[7].data.view_of(), pri_payload))
+        let ser_bytes = std.bytes.of_str(ser_text)
+        files.push(PartFile { name: "serialization.json", data: ser_bytes })
+        cs.insert("serialization.json", bh_part_format.compute_file_checksum(files[8].data.view_of()))
+        let checksums_raw = try {
+            bh_part_format.write_checksums_v4(cs, .Zstd)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        files.push(PartFile { name: "checksums.txt", data: checksums_raw })
+    } else {
+        let cs = bh_part_format.Checksums.new()
+        cs.insert("count.txt", bh_part_format.compute_file_checksum(std.bytes.of_str(count_text)))
+        cs.insert("data.bin", data_bin_compressed_checksum(files[3].data.view_of(), data_unc.view_of()))
+        cs.insert(marks_file, bh_part_format.compute_compressed_file_checksum(files[4].data.view_of(), marks_payload))
+        let ser_bytes = std.bytes.of_str(ser_text)
+        files.push(PartFile { name: "serialization.json", data: ser_bytes })
+        cs.insert("serialization.json", bh_part_format.compute_file_checksum(files[7].data.view_of()))
+        let checksums_raw = try {
+            bh_part_format.write_checksums_v4(cs, .Zstd)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        files.push(PartFile { name: "checksums.txt", data: checksums_raw })
+    }
+    files
+}
