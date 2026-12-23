@@ -101,6 +101,7 @@ def run_process(
                 capture_output=True,
                 timeout=timeout,
                 cwd=tests_dir,
+                stdin=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as exc:
             duration = round((time.perf_counter() - start) * 1000, 3)
