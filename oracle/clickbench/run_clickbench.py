@@ -21,11 +21,14 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import glob
 import json
 import math
 import os
 import re
+import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -47,6 +50,8 @@ SCALE_ROWS = {
     "10k": 10000,
     "100k": 100000,
     "1m": 1000000,
+    "10m": 10000000,
+    "100m": 99997497,
 }
 
 FLOAT_RE = re.compile(
@@ -133,7 +138,7 @@ def run_process_measured(
                     except ChildProcessError:
                         status = 1
                     break
-                time.sleep(0.01)
+                time.sleep(0.001)
             proc.returncode = os.waitstatus_to_exitcode(status) if status is not None else 1
             out_f.seek(0)
             err_f.seek(0)
@@ -904,13 +909,17 @@ def load_dataset(
     create_sql_text: str,
     data_file: str,
     format_name: str,
-    expected_rows: int,
+    expected_rows: int | None,
     timeout: float,
+    extra_args: list[str] | None = None,
+    load_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Create the hits table and load the dataset into *state_dir* once."""
-    base = base_command(binary)
+    base = base_command(binary) + list(extra_args or [])
     os.makedirs(state_dir, exist_ok=True)
-    load_timeout = max(timeout, 300.0)
+    if load_timeout is None:
+        load_timeout = max(timeout, 300.0)
+    load_timeout = max(load_timeout, timeout)
 
     # 1. Create table from unmodified create.sql.
     if is_clickhouse_binary(binary):
@@ -969,7 +978,9 @@ def load_dataset(
                     break
                 except ValueError:
                     pass
-    ok = count_res["status"] == "ok" and row_count == expected_rows
+    ok = count_res["status"] == "ok" and (
+        expected_rows is None or row_count == expected_rows
+    )
     return {
         "status": "ok" if ok else "error",
         "stage": None if ok else "count",
@@ -992,56 +1003,51 @@ def load_dataset(
     }
 
 
+def probe_table_rows(
+    binary: str,
+    state_dir: str,
+    timeout: float,
+    extra_args: list[str] | None = None,
+) -> int | None:
+    """Return SELECT count() FROM hits for an existing state dir, or None."""
+    if not os.path.isdir(state_dir):
+        return None
+    cmd = base_command(binary) + list(extra_args or []) + [
+        "--path",
+        state_dir,
+        "-q",
+        "SELECT count() FROM hits",
+    ]
+    res = run_load_step(cmd, max(timeout, 60.0))
+    if res["status"] != "ok":
+        return None
+    for line in res["stdout"].splitlines():
+        line = line.strip()
+        if line:
+            try:
+                return int(line)
+            except ValueError:
+                pass
+    return None
+
+
 def execute_query(
     binary: str,
     state_dir: str,
     sql: str,
     timeout: float,
     trace_path: str | None = None,
+    extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     cmd = base_command(binary) + ["--path", state_dir]
+    if extra_args:
+        cmd += list(extra_args)
     if trace_path is not None:
         cmd += ["--trace-json", trace_path]
     cmd += ["-q", sql]
-    t0 = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout,
-            env=utc_env(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        out = {
-            "status": "timeout",
-            "ms": ms,
-            "returncode": None,
-            "stdout": exc.stdout.decode("utf-8", "replace")
-            if isinstance(exc.stdout, (bytes, bytearray))
-            else "",
-            "stderr": exc.stderr.decode("utf-8", "replace")
-            if isinstance(exc.stderr, (bytes, bytearray))
-            else "",
-        }
-        return _attach_trace(out, trace_path)
-    except OSError as exc:
-        return {
-            "status": "error",
-            "ms": round((time.perf_counter() - t0) * 1000.0, 3),
-            "returncode": None,
-            "stdout": "",
-            "stderr": str(exc),
-        }
-    ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    out = {
-        "status": "ok" if proc.returncode == 0 else "error",
-        "ms": ms,
-        "returncode": proc.returncode,
-        "stdout": proc.stdout.decode("utf-8", "replace"),
-        "stderr": proc.stderr.decode("utf-8", "replace"),
-    }
+    out = run_process_measured(cmd, timeout)
+    out.setdefault("stdout", "")
+    out.setdefault("stderr", "")
     return _attach_trace(out, trace_path)
 
 
@@ -1061,6 +1067,177 @@ def _attach_trace(result: dict[str, Any], trace_path: str | None) -> dict[str, A
     except json.JSONDecodeError:
         result["trace"] = raw
     return result
+
+
+def _find_oracle_summary(cache_dir: str, scale: str) -> str | None:
+    candidates = [
+        f"oracle_{scale}_summary.json",
+        f"oracle_{scale}_ref_summary.json",
+        f"oracle_summary_{scale}.json",
+        "oracle_summary.json",
+        "summary.json",
+    ]
+    for name in candidates:
+        path = os.path.join(cache_dir, name)
+        if os.path.isfile(path):
+            return path
+    matches = sorted(glob.glob(os.path.join(cache_dir, "*summary*.json")))
+    return matches[0] if matches else None
+
+
+def _parse_summary_query_entries(summary: Any) -> dict[int, dict[str, Any]]:
+    entries: dict[int, dict[str, Any]] = {}
+    if not isinstance(summary, dict):
+        return entries
+    qlist = summary.get("queries")
+    if qlist is None:
+        qlist = summary.get("results")
+    items: list[dict[str, Any]] = []
+    if isinstance(qlist, list):
+        items = [x for x in qlist if isinstance(x, dict)]
+    elif isinstance(qlist, dict):
+        for key, val in qlist.items():
+            if isinstance(val, dict):
+                item = dict(val)
+                item.setdefault("id", key)
+                items.append(item)
+    for item in items:
+        idx: int | None = None
+        raw_idx = item.get("query_index")
+        if isinstance(raw_idx, int):
+            idx = raw_idx
+        elif isinstance(raw_idx, str) and raw_idx.strip().isdigit():
+            idx = int(raw_idx.strip())
+        if idx is None:
+            qid = str(item.get("id", "")).strip()
+            m = re.fullmatch(r"[Qq]?(\d+)", qid)
+            if m:
+                idx = int(m.group(1))
+        if idx is None:
+            m = re.fullmatch(r"q(\d+)\.tsv", os.path.basename(str(item.get("file", ""))))
+            if m:
+                idx = int(m.group(1))
+        if idx is not None:
+            entries[idx] = item
+    return entries
+
+
+def _first_number(meta: dict[str, Any], keys: list[str]) -> float | int | None:
+    for key in keys:
+        val = meta.get(key)
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)):
+            return val
+        if isinstance(val, str):
+            try:
+                return float(val)
+            except ValueError:
+                continue
+    return None
+
+
+def load_oracle_cache(cache_dir: str, scale: str) -> tuple[dict[int, dict[str, Any]], dict[str, Any], str | None]:
+    """Load precomputed qNN.tsv outputs + timings from *cache_dir*."""
+    cache: dict[int, dict[str, Any]] = {}
+    summary_meta: dict[str, Any] = {}
+    summary_path = _find_oracle_summary(cache_dir, scale)
+    summary_entries: dict[int, dict[str, Any]] = {}
+    if summary_path is not None:
+        try:
+            with open(summary_path, "r", encoding="utf-8") as fh:
+                summary = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"failed to read oracle cache summary {summary_path}: {exc}")
+        if isinstance(summary, dict):
+            summary_meta = {
+                k: v for k, v in summary.items() if k not in ("queries", "results")
+            }
+        summary_entries = _parse_summary_query_entries(summary)
+
+    indices: set[int] = set(summary_entries)
+    for path in glob.glob(os.path.join(cache_dir, "q*.tsv")):
+        m = re.fullmatch(r"q(\d+)\.tsv", os.path.basename(path))
+        if m:
+            indices.add(int(m.group(1)))
+    for idx in sorted(indices):
+        path = os.path.join(cache_dir, f"q{idx:02d}.tsv")
+        if not os.path.isfile(path):
+            alt = os.path.join(cache_dir, f"q{idx}.tsv")
+            if os.path.isfile(alt):
+                path = alt
+            else:
+                continue
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        meta = summary_entries.get(idx, {})
+        warm_ms = _first_number(meta, ["warm_ms", "warm_runtime_ms", "warm_ms_median"])
+        cold_ms = _first_number(meta, ["cold_ms", "cold_runtime_ms"])
+        timing_ms = _first_number(
+            meta, ["ms", "elapsed_ms", "time_ms", "runtime_ms", "median_ms", "best_ms"]
+        )
+        if timing_ms is None:
+            timing_ms = warm_ms if warm_ms is not None else cold_ms
+        peak_rss_mib = _first_number(
+            meta, ["peak_rss_mib", "peak_rss_mb", "max_rss_mib", "rss_mib"]
+        )
+        if peak_rss_mib is None:
+            peak_kb = _first_number(meta, ["peak_rss_kb", "maxrss_kb"])
+            if peak_kb is not None:
+                peak_rss_mib = round(float(peak_kb) / 1024.0, 3)
+        cache[idx] = {
+            "stdout": text,
+            "meta": meta,
+            "timing_ms": timing_ms,
+            "warm_ms": warm_ms,
+            "cold_ms": cold_ms,
+            "peak_rss_mib": peak_rss_mib,
+            "file": path,
+        }
+    return cache, summary_meta, summary_path
+
+
+def oracle_result_from_cache(entry: dict[str, Any]) -> dict[str, Any]:
+    text = entry["stdout"]
+    return {
+        "status": "ok",
+        "ms": entry.get("timing_ms"),
+        "returncode": 0,
+        "stdout": text,
+        "stderr": "",
+        "peak_rss_kb": (
+            round(float(entry["peak_rss_mib"]) * 1024.0)
+            if isinstance(entry.get("peak_rss_mib"), (int, float))
+            else 0
+        ),
+        "cached": True,
+        "cold_ms": entry.get("cold_ms"),
+        "warm_ms": entry.get("warm_ms"),
+        "peak_rss_mib": entry.get("peak_rss_mib"),
+    }
+
+
+def summarize_timings(results: list[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for label, field in (("sut", "sut_ms"), ("oracle", "oracle_ms")):
+        vals = [
+            float(r[field])
+            for r in results
+            if isinstance(r.get(field), (int, float)) and not isinstance(r.get(field), bool)
+        ]
+        if not vals:
+            continue
+        out[label] = {
+            "count": len(vals),
+            "min_ms": round(min(vals), 3),
+            "median_ms": round(statistics.median(vals), 3),
+            "max_ms": round(max(vals), 3),
+            "total_ms": round(sum(vals), 3),
+        }
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1118,9 +1295,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--scale",
-        choices=["10k", "100k", "1m"],
+        choices=["10k", "100k", "1m", "10m", "100m"],
         default="10k",
-        help="dataset scale (default: 10k)",
+        help="dataset scale (default: 10k; 10m=parquet hits_0..9, 100m=all hits_*.parquet)",
     )
     p.add_argument(
         "--format",
@@ -1138,12 +1315,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="pass --trace-json <tmp> to the SUT and capture per-query trace JSON",
     )
+    p.add_argument(
+        "--trace-dir",
+        default=None,
+        help="persist SUT trace JSON files in PATH (implies --trace)",
+    )
+    p.add_argument(
+        "--sut-args",
+        default="",
+        help='extra arguments passed to the SUT (e.g. "--threads 18")',
+    )
+    p.add_argument(
+        "--reuse-sut-dir",
+        default=None,
+        help="persistent SUT state directory; reuse existing hits table instead of re-ingesting",
+    )
+    p.add_argument(
+        "--oracle-state-dir",
+        default=None,
+        help="persistent oracle ClickHouse state directory (reused/kept across runs)",
+    )
+    p.add_argument(
+        "--oracle-cache-dir",
+        default=None,
+        help="precomputed oracle cache dir with oracle_<scale>_summary.json and qNN.tsv files",
+    )
     p.add_argument("--out", default=None, help="write structured JSON report to PATH")
     p.add_argument(
         "--timeout",
         type=float,
         default=60.0,
         help="per-query timeout in seconds (default: 60)",
+    )
+    p.add_argument(
+        "--load-timeout",
+        type=float,
+        default=None,
+        help="dataset load timeout in seconds (default: 300; 3600 for 10m/100m)",
     )
     p.add_argument(
         "--oracle-only",
@@ -1165,6 +1373,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    args.data_dir = os.path.expanduser(args.data_dir)
+    if args.reuse_sut_dir:
+        args.reuse_sut_dir = os.path.expanduser(args.reuse_sut_dir)
+    if args.oracle_state_dir:
+        args.oracle_state_dir = os.path.expanduser(args.oracle_state_dir)
+    if args.oracle_cache_dir:
+        args.oracle_cache_dir = os.path.expanduser(args.oracle_cache_dir)
+    if args.trace_dir:
+        args.trace_dir = os.path.expanduser(args.trace_dir)
+        args.trace = True
+    try:
+        sut_args = shlex.split(args.sut_args or "")
+    except ValueError as exc:
+        print(f"error: invalid --sut-args: {exc}", file=sys.stderr)
+        return 2
 
     if not os.path.isfile(args.oracle) or not os.access(args.oracle, os.X_OK):
         print(f"error: oracle binary not executable: {args.oracle}", file=sys.stderr)
@@ -1196,6 +1419,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ext = "tsv" if args.format == "tsv" else "parquet"
+    data_files: list[str] = []
     if args.scale == "1m" and args.format == "parquet":
         # The official ClickBench 1M-row Parquet partition is `hits_0.parquet`
         # (the generated 10k/100k files are derived from it). Prefer it, with a
@@ -1208,9 +1432,25 @@ def main(argv: list[str] | None = None) -> int:
             (p for p in candidates if os.path.isfile(p) and os.path.getsize(p) > 0),
             candidates[0],
         )
+        if os.path.isfile(data_file):
+            data_files = [data_file]
+    elif args.scale == "10m" and args.format == "parquet":
+        # hits_0.parquet .. hits_9.parquet (single-digit `?` glob works for both
+        # ClickHouse and BloodHouse glob implementations).
+        data_file = os.path.join(args.data_dir, "hits_?.parquet")
+        data_files = sorted(
+            p for p in glob.glob(data_file) if os.path.isfile(p) and os.path.getsize(p) > 0
+        )
+    elif args.scale == "100m" and args.format == "parquet":
+        data_file = os.path.join(args.data_dir, "hits_*.parquet")
+        data_files = sorted(
+            p for p in glob.glob(data_file) if os.path.isfile(p) and os.path.getsize(p) > 0
+        )
     else:
         data_file = os.path.join(args.data_dir, f"hits_{args.scale}.{ext}")
-    if not os.path.isfile(data_file) or os.path.getsize(data_file) == 0:
+        if os.path.isfile(data_file) and os.path.getsize(data_file) > 0:
+            data_files = [data_file]
+    if not data_files:
         print(
             f"error: dataset not found: {data_file}\n"
             f"       run oracle/clickbench/fetch_clickbench.sh --data-dir {args.data_dir}",
@@ -1219,13 +1459,54 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     format_name = "TabSeparated" if args.format == "tsv" else "Parquet"
     expected_rows = SCALE_ROWS[args.scale]
+    if args.load_timeout is not None:
+        load_timeout = args.load_timeout
+    elif args.scale in ("10m", "100m"):
+        load_timeout = max(args.timeout, 3600.0)
+    else:
+        load_timeout = max(args.timeout, 300.0)
+
+    oracle_cache: dict[int, dict[str, Any]] = {}
+    oracle_cache_meta: dict[str, Any] = {}
+    oracle_cache_summary: str | None = None
+    if args.oracle_cache_dir:
+        if not os.path.isdir(args.oracle_cache_dir):
+            print(
+                f"error: oracle cache dir not found: {args.oracle_cache_dir}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            oracle_cache, oracle_cache_meta, oracle_cache_summary = load_oracle_cache(
+                args.oracle_cache_dir, args.scale
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"Loaded oracle cache: {len(oracle_cache)} queries from "
+            f"{args.oracle_cache_dir}"
+            + (f" (summary: {os.path.basename(oracle_cache_summary)})" if oracle_cache_summary else "")
+        )
+        cached_scale = oracle_cache_meta.get("scale")
+        if isinstance(cached_scale, str) and cached_scale != args.scale:
+            print(
+                f"error: oracle cache {args.oracle_cache_dir} is for scale "
+                f"{cached_scale!r}, not {args.scale!r}",
+                file=sys.stderr,
+            )
+            return 2
 
     tmp_root = tempfile.mkdtemp(prefix="clickbench_run_")
-    oracle_state = os.path.join(tmp_root, "oracle_state")
-    sut_state = os.path.join(tmp_root, "sut_state")
-    trace_dir = os.path.join(tmp_root, "traces")
-    if args.trace:
+    oracle_state = args.oracle_state_dir or os.path.join(tmp_root, "oracle_state")
+    sut_state = args.reuse_sut_dir or os.path.join(tmp_root, "sut_state")
+    if args.trace_dir:
+        trace_dir = args.trace_dir
         os.makedirs(trace_dir, exist_ok=True)
+    else:
+        trace_dir = os.path.join(tmp_root, "traces")
+        if args.trace:
+            os.makedirs(trace_dir, exist_ok=True)
 
     report: dict[str, Any] = {
         "scale": args.scale,
@@ -1233,23 +1514,61 @@ def main(argv: list[str] | None = None) -> int:
         "sut": args.sut,
         "oracle": args.oracle,
         "data_file": data_file,
+        "data_files": data_files,
         "create_sql": args.create_sql,
         "queries_sql": args.queries_sql,
+        "sut_args": sut_args,
+        "reuse_sut_dir": args.reuse_sut_dir,
+        "oracle_state_dir": args.oracle_state_dir,
+        "oracle_cache_dir": args.oracle_cache_dir,
         "oracle_only": bool(args.oracle_only),
         "trace_enabled": bool(args.trace),
         "timeout_seconds": args.timeout,
+        "load_timeout_seconds": load_timeout,
+        "oracle_cache": {
+            "dir": args.oracle_cache_dir,
+            "summary": oracle_cache_summary,
+            "queries_available": sorted(oracle_cache.keys()),
+            "meta": oracle_cache_meta,
+        }
+        if args.oracle_cache_dir
+        else None,
         "load": {},
         "summary": {},
+        "timings": {},
         "results": [],
     }
 
-    results: list[dict[str, Any]] = []
-    try:
+    oracle_load_attempted = False
+    oracle_load_status: dict[str, Any] | None = None
+
+    def ensure_oracle_state() -> dict[str, Any]:
+        nonlocal oracle_load_attempted, oracle_load_status
+        if oracle_load_attempted:
+            return oracle_load_status or {
+                "status": "error",
+                "detail": "oracle state unavailable",
+            }
+        oracle_load_attempted = True
+        if args.oracle_state_dir:
+            rows = probe_table_rows(args.oracle, oracle_state, args.timeout)
+            if rows is not None and (expected_rows is None or rows == expected_rows):
+                oracle_load_status = {
+                    "status": "ok",
+                    "reused": True,
+                    "row_count": rows,
+                    "expected_rows": expected_rows,
+                    "ingest_ms": None,
+                    "ingest_peak_rss_kb": 0,
+                }
+                report["load"]["oracle"] = oracle_load_status
+                print(f"Oracle state reused from {oracle_state}: rows={rows}")
+                return oracle_load_status
         print(
             f"Loading {os.path.basename(data_file)} ({args.format}) into "
             f"oracle state..."
         )
-        oracle_load = load_dataset(
+        res = load_dataset(
             args.oracle,
             oracle_state,
             args.create_sql,
@@ -1258,55 +1577,85 @@ def main(argv: list[str] | None = None) -> int:
             format_name,
             expected_rows,
             args.timeout,
+            extra_args=None,
+            load_timeout=load_timeout,
         )
-        report["load"]["oracle"] = oracle_load
-        if oracle_load["status"] == "ok":
+        oracle_load_status = res
+        report["load"]["oracle"] = res
+        if res["status"] == "ok":
             print(
-                f"Oracle load ok: ingest={oracle_load.get('ingest_ms')}ms "
-                f"peak_rss={round(oracle_load.get('ingest_peak_rss_kb', 0) / 1024.0, 1)}MiB "
-                f"rows={oracle_load.get('row_count')}"
+                f"Oracle load ok: ingest={res.get('ingest_ms')}ms "
+                f"peak_rss={round(res.get('ingest_peak_rss_kb', 0) / 1024.0, 1)}MiB "
+                f"rows={res.get('row_count')}"
+                + (" (reused)" if res.get("reused") else "")
             )
-        if oracle_load["status"] != "ok":
-            print(
-                f"error: oracle load failed ({oracle_load.get('stage')}): "
-                f"{oracle_load.get('detail', '')[:500]}",
-                file=sys.stderr,
-            )
-            report["summary"] = {
-                "total": len(selected),
-                "passed": 0,
-                "failed": 0,
-                "errors": len(selected),
-                "timeouts": 0,
-                "verdicts": {},
-            }
-            if args.out:
-                _write_report(args.out, report)
-            return 1
+        return res
 
-        sut_load: dict[str, Any] | None = None
+    results: list[dict[str, Any]] = []
+    try:
+        if not args.oracle_cache_dir:
+            oracle_load = ensure_oracle_state()
+            if oracle_load["status"] != "ok":
+                print(
+                    f"error: oracle load failed ({oracle_load.get('stage')}): "
+                    f"{oracle_load.get('detail', '')[:500]}",
+                    file=sys.stderr,
+                )
+                report["summary"] = {
+                    "total": len(selected),
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": len(selected),
+                    "timeouts": 0,
+                    "verdicts": {},
+                }
+                if args.out:
+                    _write_report(args.out, report)
+                return 1
+
         if not args.oracle_only:
-            print(
-                f"Loading {os.path.basename(data_file)} ({args.format}) into "
-                f"SUT state..."
-            )
-            sut_load = load_dataset(
-                args.sut,
-                sut_state,
-                args.create_sql,
-                create_sql_text,
-                data_file,
-                format_name,
-                expected_rows,
-                args.timeout,
-            )
+            sut_load: dict[str, Any] | None = None
+            if args.reuse_sut_dir:
+                rows = probe_table_rows(args.sut, sut_state, args.timeout, sut_args)
+                if rows is not None and (expected_rows is None or rows == expected_rows):
+                    sut_load = {
+                        "status": "ok",
+                        "reused": True,
+                        "row_count": rows,
+                        "expected_rows": expected_rows,
+                        "ingest_ms": None,
+                        "ingest_peak_rss_kb": 0,
+                    }
+                    print(f"SUT state reused from {sut_state}: rows={rows}")
+            if sut_load is None:
+                print(
+                    f"Loading {os.path.basename(data_file)} ({args.format}) into "
+                    f"SUT state..."
+                )
+                sut_load = load_dataset(
+                    args.sut,
+                    sut_state,
+                    args.create_sql,
+                    create_sql_text,
+                    data_file,
+                    format_name,
+                    expected_rows,
+                    args.timeout,
+                    extra_args=sut_args,
+                    load_timeout=load_timeout,
+                )
             report["load"]["sut"] = sut_load
             if sut_load["status"] == "ok":
-                print(
-                    f"SUT load ok: ingest={sut_load.get('ingest_ms')}ms "
-                    f"peak_rss={round(sut_load.get('ingest_peak_rss_kb', 0) / 1024.0, 1)}MiB "
-                    f"rows={sut_load.get('row_count')}"
-                )
+                if sut_load.get("reused"):
+                    print(
+                        f"SUT load ok: reused rows={sut_load.get('row_count')}"
+                    )
+                else:
+                    print(
+                        f"SUT load ok: ingest={sut_load.get('ingest_ms')}ms "
+                        f"peak_rss={round(sut_load.get('ingest_peak_rss_kb', 0) / 1024.0, 1)}MiB "
+                        f"rows={sut_load.get('row_count')}"
+                    )
             if sut_load["status"] != "ok":
                 print(
                     f"error: SUT load failed ({sut_load.get('stage')}): "
@@ -1339,18 +1688,47 @@ def main(argv: list[str] | None = None) -> int:
                 "verdict": "mismatch",
                 "sut_ms": None,
                 "oracle_ms": None,
+                "sut_peak_rss_mib": None,
+                "oracle_peak_rss_mib": None,
+                "oracle_cached": False,
                 "diff": None,
             }
 
-            oracle_res = execute_query(
-                args.oracle, oracle_state, sql, args.timeout
-            )
+            oracle_cached = False
+            if idx in oracle_cache:
+                oracle_res = oracle_result_from_cache(oracle_cache[idx])
+                oracle_cached = True
+            else:
+                ostatus = ensure_oracle_state()
+                if ostatus.get("status") != "ok":
+                    oracle_res = {
+                        "status": "error",
+                        "ms": None,
+                        "returncode": None,
+                        "stdout": "",
+                        "stderr": ostatus.get("detail", "oracle state unavailable"),
+                    }
+                else:
+                    oracle_res = execute_query(args.oracle, oracle_state, sql, args.timeout)
+
             entry["oracle_ms"] = oracle_res.get("ms")
+            entry["oracle_cached"] = oracle_cached
+            if oracle_res.get("cold_ms") is not None:
+                entry["oracle_cold_ms"] = oracle_res.get("cold_ms")
+            if oracle_res.get("warm_ms") is not None:
+                entry["oracle_warm_ms"] = oracle_res.get("warm_ms")
+            if oracle_res.get("peak_rss_mib") is not None:
+                entry["oracle_peak_rss_mib"] = oracle_res.get("peak_rss_mib")
+            elif oracle_res.get("peak_rss_kb"):
+                entry["oracle_peak_rss_mib"] = round(
+                    oracle_res["peak_rss_kb"] / 1024.0, 3
+                )
             entry["oracle"] = {
                 "status": oracle_res.get("status"),
                 "returncode": oracle_res.get("returncode"),
                 "rows": len(parse_output(oracle_res.get("stdout", ""))),
                 "stderr": oracle_res.get("stderr", "")[:500],
+                "cached": oracle_cached,
             }
             if args.oracle_only:
                 if oracle_res["status"] == "ok":
@@ -1367,6 +1745,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"{qid} {entry['status']} ({entry['verdict']}) "
                     f"oracle={entry['oracle_ms']}ms"
+                    + (" [cached]" if oracle_cached else "")
                 )
                 continue
 
@@ -1374,9 +1753,18 @@ def main(argv: list[str] | None = None) -> int:
                 os.path.join(trace_dir, f"{qid}.json") if args.trace else None
             )
             sut_res = execute_query(
-                args.sut, sut_state, sql, args.timeout, trace_path=trace_path
+                args.sut,
+                sut_state,
+                sql,
+                args.timeout,
+                trace_path=trace_path,
+                extra_args=sut_args,
             )
             entry["sut_ms"] = sut_res.get("ms")
+            if sut_res.get("peak_rss_kb") is not None:
+                entry["sut_peak_rss_mib"] = round(
+                    sut_res["peak_rss_kb"] / 1024.0, 3
+                )
             entry["sut"] = {
                 "status": sut_res.get("status"),
                 "returncode": sut_res.get("returncode"),
@@ -1410,19 +1798,36 @@ def main(argv: list[str] | None = None) -> int:
                 if not cmp_res["matched"]:
                     full_sql = strip_limit_offset(sql)
                     if full_sql is not None and full_sql != sql:
-                        oracle_full = execute_query(args.oracle, oracle_state, full_sql, args.timeout)
-                        sut_full = execute_query(args.sut, sut_state, full_sql, args.timeout)
-                        if oracle_full["status"] == "ok" and sut_full["status"] == "ok":
-                            verdict = verify_with_full_results(
-                                sql,
-                                sut_res.get("stdout", ""),
-                                oracle_res.get("stdout", ""),
-                                sut_full.get("stdout", ""),
-                                oracle_full.get("stdout", ""),
-                                schema_cols,
+                        ostatus = ensure_oracle_state()
+                        if ostatus.get("status") == "ok":
+                            oracle_full = execute_query(
+                                args.oracle, oracle_state, full_sql, args.timeout
                             )
-                            if verdict is not None:
-                                cmp_res = {"matched": True, "verdict": verdict, "diff": None}
+                            sut_full = execute_query(
+                                args.sut,
+                                sut_state,
+                                full_sql,
+                                args.timeout,
+                                extra_args=sut_args,
+                            )
+                            if (
+                                oracle_full["status"] == "ok"
+                                and sut_full["status"] == "ok"
+                            ):
+                                verdict = verify_with_full_results(
+                                    sql,
+                                    sut_res.get("stdout", ""),
+                                    oracle_res.get("stdout", ""),
+                                    sut_full.get("stdout", ""),
+                                    oracle_full.get("stdout", ""),
+                                    schema_cols,
+                                )
+                                if verdict is not None:
+                                    cmp_res = {
+                                        "matched": True,
+                                        "verdict": verdict,
+                                        "diff": None,
+                                    }
                 entry["status"] = "pass" if cmp_res["matched"] else "fail"
                 entry["verdict"] = cmp_res["verdict"]
                 entry["diff"] = cmp_res.get("diff")
@@ -1431,14 +1836,21 @@ def main(argv: list[str] | None = None) -> int:
                     entry["oracle_rows"] = cmp_res["oracle_rows"]
 
             results.append(entry)
+            rss_str = (
+                f" sut_rss={entry['sut_peak_rss_mib']}MiB"
+                if entry.get("sut_peak_rss_mib") is not None
+                else ""
+            )
             print(
                 f"{qid} {entry['status']} ({entry['verdict']}) "
-                f"sut={entry['sut_ms']}ms oracle={entry['oracle_ms']}ms"
+                f"sut={entry['sut_ms']}ms oracle={entry['oracle_ms']}ms{rss_str}"
+                + (" [oracle cached]" if oracle_cached else "")
             )
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
     report["results"] = results
+    report["timings"] = summarize_timings(results)
 
     verdict_counts: Counter[str] = Counter()
     passed = failed = errors = timeouts = 0
