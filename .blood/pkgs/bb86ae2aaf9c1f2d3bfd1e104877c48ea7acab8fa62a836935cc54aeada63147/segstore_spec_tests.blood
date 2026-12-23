@@ -1,0 +1,991 @@
+/// Abstract `SegStore` WAL/pack/crash-recovery & multi-handle generation-fencing model (`S2-F`).
+///
+/// Standalone specification plus an in-file byte-framed reference SUT modeling the two-tier WAL/pack/manifest
+/// truth protocol (kept standalone here, not linked directly against `compiler/store_v2/`):
+/// - `pack.wal` generation header (`disk_gen`), `Durability { Unsynced, Stable }`, failed-flush
+///   handle index rollback (`seg_wal_flush`), and torn-tail quarantine (`seg_wal_catchup_and_clean`);
+/// - three-step non-atomic seal (`seg-<id>.pack` -> `seg-<id>.bmt` -> `pack.wal` `gen + 1`),
+///   orphan `.pack` sweep (`seg_sweep_orphan_packs`), and duplicate-only `SealOutcome.Cleared`;
+/// - multi-handle `WalGenMismatch` fencing across concurrent writers and `seg_reload`;
+/// - power-loss crash (`Unsynced` page-cache loss + un-bumped `pack.wal` / orphan `.pack`) and
+///   `seg_open` recovery.
+///
+/// Verified purely (`needs {}`, `TestTier.Pure` -> `Key.TestVerdict` sealed in `ReceiptBank`) across
+/// all four `pkg/verify` engines: exhaustive safety (`Spec.explore`), temporal liveness (`Spec.liveness`),
+/// byte-framed SUT refinement (`Spec.refine`), and multi-client linearizability (`linearizable`
+/// + seeded `blood test --seeds` sweeps), plus four fail-first mutants (`verify.assert_breaks_id`).
+namespace verify.segstore_spec
+
+/// Control phase of a `SegStore` directory on disk.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub enum SegPhase {
+    @verify.Statechart(initial: true, label: "WAL Open")
+    WalOpen,
+    @verify.Statechart(label: "Seal: .pack Staged")
+    SealPackStaged,
+    @verify.Statechart(label: "Seal: .bmt Published")
+    SealBmtPublished,
+    @verify.Statechart(label: "Power-Loss Crash")
+    Crashed,
+    @verify.Statechart(terminal: true, label: "Corrupt Halted")
+    CorruptHalted,
+}
+
+/// Model state of one `SegStore` truth directory and two concurrent writer handles (`w0`, `w1`).
+/// Tag values for the tracked content key: `0` = absent, `1` = `TagA`, `2` = `TagB`.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub struct SegState {
+    pub phase: SegPhase,
+    pub disk_gen: u8,
+    pub sealed_tag: u8,
+    pub staged_pack_tag: u8,
+    pub staged_has_bmt: bool,
+    pub wal_stable_tag: u8,
+    pub wal_unsynced_tag: u8,
+    pub wal_torn: bool,
+    /// Ghost specification register: the tag acknowledged durable by `Stable` flush or `.bmt` seal.
+    pub acked_durable_tag: u8,
+    pub w0_gen: u8,
+    pub w0_idx_tag: u8,
+    pub w1_gen: u8,
+    pub w1_idx_tag: u8,
+    pub crashes_left: u8,
+}
+
+/// Transitions of the `SegStore` truth protocol.
+@derive(Eq, Hash, Show, Copy)
+pub enum SegAct {
+    AppendUnsynced { writer: u8, tag: u8 },
+    AppendTorn { writer: u8 },
+    FlushStable { writer: u8 },
+    PutStableFail { writer: u8, tag: u8 },
+    SealWritePack { writer: u8 },
+    SealWriteBmt,
+    SealBumpWalGen { writer: u8 },
+    ReloadHandle { writer: u8 },
+    PowerLossCrash,
+    RecoverMount,
+}
+
+/// Sound protocol versus four deliberate bugs matching real `seg_pack`/`seg_write` failure modes.
+@derive(Eq, Copy)
+pub enum SegFault {
+    None,
+    /// Skips `disk_gen != s.wal_gen` check in `seg_put_locked`, letting a stale writer corrupt WAL/index.
+    SkipGenFence,
+    /// Replaces an existing key's payload instead of content-addressed first-writer-wins dedup.
+    OverwriteFirstWriter,
+    /// Omits `s.wal_index.shift_remove(k)` when `seg_wal_flush` fails on `IoFailed`.
+    SkipFlushRollback,
+    /// Mounts `packs/seg-*.pack` before its `.bmt` index trailer lands on disk.
+    MountOrphanPack,
+}
+
+@derive(Copy)
+pub struct SegSpec {
+    pub max_gen: u8,
+    pub fault: SegFault,
+}
+
+/// Active WAL entry tag (stable before unsynced), excluding sealed pack segments.
+priv fn active_wal_tag(s: SegState) -> u8 {
+    if s.wal_stable_tag != 0 { s.wal_stable_tag } else { s.wal_unsynced_tag }
+}
+
+/// First-writer-wins resolution of the active WAL + sealed segments on disk.
+priv fn live_disk_tag(s: SegState) -> u8 {
+    if s.sealed_tag != 0 { s.sealed_tag } else { active_wal_tag(s) }
+}
+
+/// Durable truth surviving a power loss right now (unsynced page cache dropped).
+priv fn crash_surviving_tag(s: SegState) -> u8 {
+    if s.sealed_tag != 0 { s.sealed_tag } else { s.wal_stable_tag }
+}
+
+priv fn writer_gen(s: SegState, w: u8) -> u8 {
+    if w == 0 { s.w0_gen } else { s.w1_gen }
+}
+
+priv fn writer_idx_tag(s: SegState, w: u8) -> u8 {
+    if w == 0 { s.w0_idx_tag } else { s.w1_idx_tag }
+}
+
+priv fn with_writer(s: SegState, w: u8, g: u8, idx: u8) -> SegState {
+    if w == 0 {
+        SegState { w0_gen: g, w0_idx_tag: idx, ..s }
+    } else {
+        SegState { w1_gen: g, w1_idx_tag: idx, ..s }
+    }
+}
+
+impl verify.Model<SegState, SegAct> for SegSpec {
+    fn init(_m: Self, mut out: Vec<SegState>) {
+        out.push(SegState {
+            phase: SegPhase.WalOpen,
+            disk_gen: 1,
+            sealed_tag: 0,
+            staged_pack_tag: 0,
+            staged_has_bmt: false,
+            wal_stable_tag: 0,
+            wal_unsynced_tag: 0,
+            wal_torn: false,
+            acked_durable_tag: 0,
+            w0_gen: 1,
+            w0_idx_tag: 0,
+            w1_gen: 1,
+            w1_idx_tag: 0,
+            crashes_left: 1,
+        })
+    }
+
+    fn actions(m: Self, s: SegState, mut out: Vec<SegAct>) {
+        match s.phase {
+            SegPhase.WalOpen => {
+                for w in 0u8..2u8 {
+                    let wg: u8 = writer_gen(s, w)
+                    if wg != s.disk_gen {
+                        out.push(SegAct.ReloadHandle { writer: w })
+                        if m.fault is SegFault.SkipGenFence {
+                            out.push(SegAct.AppendUnsynced { writer: w, tag: 2 })
+                        }
+                    } else {
+                        if writer_idx_tag(s, w) != active_wal_tag(s) {
+                            out.push(SegAct.ReloadHandle { writer: w })
+                        }
+                        out.push(SegAct.AppendUnsynced { writer: w, tag: 1 })
+                        out.push(SegAct.AppendUnsynced { writer: w, tag: 2 })
+                        if live_disk_tag(s) == 0 {
+                            out.push(SegAct.PutStableFail { writer: w, tag: 1 })
+                        }
+                        if !s.wal_torn {
+                            out.push(SegAct.AppendTorn { writer: w })
+                        }
+                        if s.wal_unsynced_tag != 0 {
+                            out.push(SegAct.FlushStable { writer: w })
+                        }
+                        if s.disk_gen < m.max_gen && (s.wal_stable_tag != 0 || s.wal_unsynced_tag != 0 || s.wal_torn) {
+                            out.push(SegAct.SealWritePack { writer: w })
+                        }
+                    }
+                }
+                if s.crashes_left > 0 {
+                    out.push(SegAct.PowerLossCrash)
+                }
+            },
+            SegPhase.SealPackStaged => {
+                out.push(SegAct.SealWriteBmt)
+                if s.crashes_left > 0 {
+                    out.push(SegAct.PowerLossCrash)
+                }
+            },
+            SegPhase.SealBmtPublished => {
+                out.push(SegAct.SealBumpWalGen { writer: 0 })
+                if s.crashes_left > 0 {
+                    out.push(SegAct.PowerLossCrash)
+                }
+            },
+            SegPhase.Crashed => {
+                out.push(SegAct.RecoverMount)
+            },
+            SegPhase.CorruptHalted => (),
+        }
+    }
+
+    fn step(m: Self, s: SegState, a: SegAct) -> Option<SegState> {
+        match a {
+            SegAct.AppendUnsynced { writer, tag } => {
+                if !(s.phase is SegPhase.WalOpen) { return .None }
+                let wg: u8 = writer_gen(s, writer)
+                if wg != s.disk_gen {
+                    if m.fault is SegFault.SkipGenFence {
+                        return .Some(with_writer(s, writer, wg, tag))
+                    }
+                    return .None
+                }
+                let existing: u8 = live_disk_tag(s)
+                let overwrite_durable: bool = existing != 0 && s.acked_durable_tag != 0 && m.fault is SegFault.OverwriteFirstWriter
+                let next_unsynced: u8 = if existing == 0 || overwrite_durable { tag } else { s.wal_unsynced_tag }
+                let next_sealed: u8 = if overwrite_durable && s.sealed_tag != 0 { tag } else { s.sealed_tag }
+                let next_stable: u8 = if overwrite_durable && s.wal_stable_tag != 0 { tag } else { s.wal_stable_tag }
+                let cleaned = SegState {
+                    sealed_tag: next_sealed,
+                    wal_stable_tag: next_stable,
+                    wal_unsynced_tag: next_unsynced,
+                    wal_torn: false,
+                    ..s
+                }
+                let visible_wal: u8 = active_wal_tag(cleaned);
+                .Some(with_writer(cleaned, writer, s.disk_gen, visible_wal))
+            },
+            SegAct.AppendTorn { writer } => {
+                if !(s.phase is SegPhase.WalOpen) || writer_gen(s, writer) != s.disk_gen || s.wal_torn {
+                    return .None
+                }
+                .Some(SegState { wal_torn: true, ..s })
+            },
+            SegAct.FlushStable { writer } => {
+                if !(s.phase is SegPhase.WalOpen) || writer_gen(s, writer) != s.disk_gen || s.wal_unsynced_tag == 0 {
+                    return .None
+                }
+                let promoted: u8 = if s.wal_stable_tag != 0 { s.wal_stable_tag } else { s.wal_unsynced_tag }
+                let acked: u8 = if s.acked_durable_tag != 0 { s.acked_durable_tag } else if s.sealed_tag != 0 { s.sealed_tag } else { promoted }
+                let flushed = SegState {
+                    wal_stable_tag: promoted,
+                    wal_unsynced_tag: 0,
+                    acked_durable_tag: acked,
+                    ..s
+                };
+                .Some(with_writer(flushed, writer, s.disk_gen, promoted))
+            },
+            SegAct.PutStableFail { writer, tag } => {
+                if !(s.phase is SegPhase.WalOpen) || writer_gen(s, writer) != s.disk_gen || live_disk_tag(s) != 0 {
+                    return .None
+                }
+                // `seg_put(..., Durability.Stable)` when `seg_wal_flush` hits `IoFailed`:
+                // sound `SegStore` drops `key` from `writer`'s `wal_index` (`shift_remove`);
+                // `SkipFlushRollback` leaves phantom `tag` in `writer`'s `wal_index`!
+                if m.fault is SegFault.SkipFlushRollback {
+                    .Some(with_writer(s, writer, s.disk_gen, tag))
+                } else {
+                    .Some(with_writer(s, writer, s.disk_gen, 0))
+                }
+            },
+            SegAct.SealWritePack { writer } => {
+                if !(s.phase is SegPhase.WalOpen) || writer_gen(s, writer) != s.disk_gen || s.disk_gen >= m.max_gen {
+                    return .None
+                }
+                let wal_tag: u8 = if s.wal_stable_tag != 0 { s.wal_stable_tag } else { s.wal_unsynced_tag }
+                if wal_tag == 0 && !s.wal_torn { return .None }
+                if wal_tag == 0 || s.sealed_tag != 0 {
+                    let next_g: u8 = s.disk_gen + 1
+                    let cleared = SegState {
+                        phase: SegPhase.WalOpen,
+                        disk_gen: next_g,
+                        staged_pack_tag: 0,
+                        staged_has_bmt: false,
+                        wal_stable_tag: 0,
+                        wal_unsynced_tag: 0,
+                        wal_torn: false,
+                        ..s
+                    }
+                    return .Some(with_writer(cleared, writer, next_g, 0))
+                }
+                .Some(SegState {
+                    phase: SegPhase.SealPackStaged,
+                    staged_pack_tag: wal_tag,
+                    staged_has_bmt: false,
+                    wal_torn: false,
+                    ..s
+                })
+            },
+            SegAct.SealWriteBmt => {
+                if !(s.phase is SegPhase.SealPackStaged) || s.staged_pack_tag == 0 { return .None }
+                let sealed: u8 = if s.sealed_tag != 0 { s.sealed_tag } else { s.staged_pack_tag }
+                let acked: u8 = if s.acked_durable_tag != 0 { s.acked_durable_tag } else { sealed };
+                .Some(SegState {
+                    phase: SegPhase.SealBmtPublished,
+                    sealed_tag: sealed,
+                    staged_has_bmt: true,
+                    acked_durable_tag: acked,
+                    ..s
+                })
+            },
+            SegAct.SealBumpWalGen { writer } => {
+                if !(s.phase is SegPhase.SealBmtPublished) || s.disk_gen >= m.max_gen { return .None }
+                let next_g: u8 = s.disk_gen + 1
+                let bumped = SegState {
+                    phase: SegPhase.WalOpen,
+                    disk_gen: next_g,
+                    staged_pack_tag: 0,
+                    staged_has_bmt: false,
+                    wal_stable_tag: 0,
+                    wal_unsynced_tag: 0,
+                    wal_torn: false,
+                    ..s
+                };
+                .Some(with_writer(bumped, writer, next_g, 0))
+            },
+            SegAct.ReloadHandle { writer } => {
+                if !(s.phase is SegPhase.WalOpen) { return .None }
+                let wal_tag: u8 = active_wal_tag(s);
+                .Some(with_writer(s, writer, s.disk_gen, wal_tag))
+            },
+            SegAct.PowerLossCrash => {
+                if s.phase is SegPhase.Crashed | SegPhase.CorruptHalted || s.crashes_left == 0 { return .None }
+                .Some(SegState {
+                    phase: SegPhase.Crashed,
+                    wal_unsynced_tag: 0,
+                    w0_idx_tag: 0,
+                    w1_idx_tag: 0,
+                    crashes_left: s.crashes_left - 1,
+                    ..s
+                })
+            },
+            SegAct.RecoverMount => {
+                if !(s.phase is SegPhase.Crashed) { return .None }
+                let mounted_sealed: u8 = if s.staged_pack_tag != 0 && !s.staged_has_bmt && m.fault is SegFault.MountOrphanPack {
+                    99
+                } else {
+                    s.sealed_tag
+                };
+                .Some(SegState {
+                    phase: SegPhase.WalOpen,
+                    sealed_tag: mounted_sealed,
+                    w0_gen: s.disk_gen,
+                    w0_idx_tag: s.wal_stable_tag,
+                    w1_gen: s.disk_gen,
+                    w1_idx_tag: s.wal_stable_tag,
+                    ..s
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SegState, mut broken: Vec<verify.FailureId>) {
+        if s.sealed_tag == 99 {
+            broken.push(verify.FailureId.invariant("pack", verify.FailureKind.Custom("bmt_atomic")))
+        }
+        if s.acked_durable_tag != 0 {
+            let have: u8 = if s.phase is SegPhase.Crashed { crash_surviving_tag(s) } else { live_disk_tag(s) }
+            if have != s.acked_durable_tag {
+                broken.push(verify.FailureId.invariant("durable", verify.FailureKind.Custom("no_loss")))
+            }
+        }
+        if s.w0_gen > s.disk_gen || s.w1_gen > s.disk_gen {
+            broken.push(verify.FailureId.invariant("wal", verify.FailureKind.Custom("gen_fence")))
+        }
+        if !(s.phase is SegPhase.Crashed) {
+            let live: u8 = live_disk_tag(s)
+            if s.w0_gen == s.disk_gen && s.w0_idx_tag != 0 && s.w0_idx_tag != live {
+                broken.push(verify.FailureId.invariant("handle", verify.FailureKind.Custom("sound_index")))
+            }
+            if s.w1_gen == s.disk_gen && s.w1_idx_tag != 0 && s.w1_idx_tag != live {
+                broken.push(verify.FailureId.invariant("handle", verify.FailureKind.Custom("sound_index")))
+            }
+            if s.w0_gen < s.disk_gen && s.w0_idx_tag != 0 && s.w0_idx_tag != s.sealed_tag {
+                broken.push(verify.FailureId.invariant("wal", verify.FailureKind.Custom("gen_fence")))
+            }
+            if s.w1_gen < s.disk_gen && s.w1_idx_tag != 0 && s.w1_idx_tag != s.sealed_tag {
+                broken.push(verify.FailureId.invariant("wal", verify.FailureKind.Custom("gen_fence")))
+            }
+        }
+    }
+}
+
+impl verify.Named<SegAct> for SegSpec {
+    fn action_name(_m: Self, a: SegAct) -> str {
+        match a {
+            SegAct.AppendUnsynced { writer, tag } => "w${writer}_append(${tag})",
+            SegAct.AppendTorn { writer } => "w${writer}_append_torn",
+            SegAct.FlushStable { writer } => "w${writer}_flush_stable",
+            SegAct.PutStableFail { writer, tag } => "w${writer}_put_stable_fail(${tag})",
+            SegAct.SealWritePack { writer } => "w${writer}_seal_pack",
+            SegAct.SealWriteBmt => "seal_bmt",
+            SegAct.SealBumpWalGen { writer } => "w${writer}_seal_bump_gen",
+            SegAct.ReloadHandle { writer } => "w${writer}_reload",
+            SegAct.PowerLossCrash => "power_loss",
+            SegAct.RecoverMount => "seg_open_recover",
+        }
+    }
+}
+
+/// Temporal predicates and fairness laws for `SegStore` crash-recovery & seal progress.
+@derive(Eq, Hash, Copy)
+pub enum SegPred { Operational, CrashExhaustedAndDirty, CleanOrSealed }
+
+@derive(Eq, Hash, Copy)
+pub enum SegLaw { Recover, CompleteSeal }
+
+impl verify.Temporal<SegState, SegAct, SegPred, SegLaw> for SegSpec {
+    fn holds(_m: Self, p: SegPred, s: SegState) -> bool {
+        match p {
+            SegPred.Operational => !(s.phase is SegPhase.Crashed | SegPhase.CorruptHalted),
+            SegPred.CrashExhaustedAndDirty => s.crashes_left == 0 && (s.phase is SegPhase.SealPackStaged | SegPhase.SealBmtPublished),
+            SegPred.CleanOrSealed => s.phase is SegPhase.WalOpen && s.sealed_tag != 0,
+        }
+    }
+    fn law(_m: Self, a: SegAct) -> Option<SegLaw> {
+        match a {
+            SegAct.RecoverMount => .Some(SegLaw.Recover),
+            SegAct.SealWriteBmt | SegAct.SealBumpWalGen { .. } => .Some(SegLaw.CompleteSeal),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: SegLaw) -> u8 {
+        match law { SegLaw.Recover => 0, SegLaw.CompleteSeal => 1 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<SegPred>>, mut fair: Vec<verify.Fairness<SegLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: SegPred.Operational })
+        props.push(verify.Property.LeadsTo { trigger: SegPred.CrashExhaustedAndDirty, response: SegPred.CleanOrSealed })
+        fair.push(verify.Fairness.Weak { law: SegLaw.Recover })
+        fair.push(verify.Fairness.Weak { law: SegLaw.CompleteSeal })
+    }
+}
+
+/// Byte-framed `SegStore` SUT implementing real MAC-checked 4-byte WAL frames `[gen, tag, len, mac]`,
+/// synced vs unsynced byte buffers, `.pack` + `.bmt` files, orphan `.pack` sweep, and two handles,
+/// tested for refinement conformance against `SegSpec` on every reachable edge (`Spec.refine`).
+@derive(Eq)
+pub struct ByteSegSut {
+    pub max_gen: u8,
+    pub phase: SegPhase,
+    pub wal_disk_synced: Vec<u8>,
+    pub wal_page_cache: Vec<u8>,
+    pub pack_files: Vec<u8>,
+    pub bmt_files: Vec<u8>,
+    pub staged_pack_byte: u8,
+    pub staged_bmt_byte: u8,
+    pub acked_tag: u8,
+    pub h0_gen: u8,
+    pub h0_idx: u8,
+    pub h1_gen: u8,
+    pub h1_idx: u8,
+    pub crashes_left: u8,
+}
+
+@inline
+priv fn frame_mac(gen_b: u8, tag_b: u8) -> u8 {
+    ((gen_b.to_u64() * 131u64 + tag_b.to_u64() * 17u64 + 0x5Au64) & 0xFFu64).to_u8()
+}
+
+priv fn wal_header_bytes(gen_b: u8) -> Vec<u8> {
+    [0x42u8, 0x32u8, 0x57u8, gen_b]
+}
+
+priv fn scan_wal_bytes(bytes: Vec<u8>, expect_gen: u8) -> (u64, u8) {
+    if bytes.len() < 4 || bytes[3] != expect_gen { return (0, 0) }
+    let at: u64 = 4
+    let found: u8 = 0
+    while at + 4 <= bytes.len() {
+        let fg: u8 = bytes[at]
+        let ft: u8 = bytes[at + 1]
+        let fl: u8 = bytes[at + 2]
+        let fm: u8 = bytes[at + 3]
+        if fg != expect_gen || fl != 1 || fm != frame_mac(fg, ft) { break }
+        if found == 0 { found = ft }
+        at += 4
+    }
+    (at, found)
+}
+
+pub fn ByteSegSut.fresh(max_gen: u8) -> ByteSegSut {
+    ByteSegSut {
+        max_gen,
+        phase: SegPhase.WalOpen,
+        wal_disk_synced: wal_header_bytes(1),
+        wal_page_cache: wal_header_bytes(1),
+        pack_files: [],
+        bmt_files: [],
+        staged_pack_byte: 0,
+        staged_bmt_byte: 0,
+        acked_tag: 0,
+        h0_gen: 1,
+        h0_idx: 0,
+        h1_gen: 1,
+        h1_idx: 0,
+        crashes_left: 1,
+    }
+}
+
+impl verify.Snapshot<ByteSegSut> for ByteSegSut {
+    fn save(sut: Self) -> ByteSegSut { sut.clone() }
+    fn restore(mut sut: Self, move snap: ByteSegSut) { sut = snap }
+}
+
+impl verify.Sut<SegState, SegAct> for ByteSegSut {
+    fn reset(mut sut: Self) {
+        sut = ByteSegSut.fresh(sut.max_gen)
+    }
+
+    fn observe(sut: Self) -> SegState {
+        let disk_gen: u8 = if sut.wal_page_cache.len() >= 4 { sut.wal_page_cache[3] } else { 1 }
+        let (_, stable_tag) = scan_wal_bytes(sut.wal_disk_synced.clone(), disk_gen)
+        let (valid_end, page_tag) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+        let unsynced_tag: u8 = if stable_tag == 0 && page_tag != 0 { page_tag } else { 0 }
+        let torn: bool = valid_end < sut.wal_page_cache.len()
+        let sealed_tag: u8 = if sut.bmt_files.len() > 0 && sut.pack_files.len() >= sut.bmt_files.len() {
+            sut.pack_files[0]
+        } else {
+            0
+        }
+        SegState {
+            phase: sut.phase,
+            disk_gen,
+            sealed_tag,
+            staged_pack_tag: sut.staged_pack_byte,
+            staged_has_bmt: sut.staged_bmt_byte != 0,
+            wal_stable_tag: stable_tag,
+            wal_unsynced_tag: unsynced_tag,
+            wal_torn: torn,
+            acked_durable_tag: sut.acked_tag,
+            w0_gen: sut.h0_gen,
+            w0_idx_tag: sut.h0_idx,
+            w1_gen: sut.h1_gen,
+            w1_idx_tag: sut.h1_idx,
+            crashes_left: sut.crashes_left,
+        }
+    }
+
+    fn apply(mut sut: Self, a: SegAct) fails { verify.Refused } {
+        let disk_gen: u8 = sut.wal_page_cache[3]
+        match a {
+            SegAct.AppendUnsynced { writer, tag } => {
+                if !(sut.phase is SegPhase.WalOpen) { fail verify.Refused {} }
+                let hg: u8 = if writer == 0 { sut.h0_gen } else { sut.h1_gen }
+                if hg != disk_gen { fail verify.Refused {} }
+                let (valid_end, wal_tag) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                sut.wal_page_cache.truncate(valid_end)
+                let sealed_has: bool = sut.bmt_files.len() > 0
+                let final_wal_tag: u8 = if sealed_has {
+                    wal_tag
+                } else if wal_tag != 0 {
+                    wal_tag
+                } else {
+                    sut.wal_page_cache.push(disk_gen)
+                    sut.wal_page_cache.push(tag)
+                    sut.wal_page_cache.push(1u8)
+                    sut.wal_page_cache.push(frame_mac(disk_gen, tag))
+                    tag
+                }
+                if writer == 0 { sut.h0_idx = final_wal_tag } else { sut.h1_idx = final_wal_tag }
+            },
+            SegAct.AppendTorn { writer } => {
+                let hg: u8 = if writer == 0 { sut.h0_gen } else { sut.h1_gen }
+                let (valid_end, _) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                if !(sut.phase is SegPhase.WalOpen) || hg != disk_gen || valid_end < sut.wal_page_cache.len() {
+                    fail verify.Refused {}
+                }
+                sut.wal_page_cache.push(0xFFu8)
+                sut.wal_page_cache.push(0xEEu8)
+            },
+            SegAct.FlushStable { writer } => {
+                let hg: u8 = if writer == 0 { sut.h0_gen } else { sut.h1_gen }
+                let (_, st_tag) = scan_wal_bytes(sut.wal_disk_synced.clone(), disk_gen)
+                let (valid_end, pg_tag) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                if !(sut.phase is SegPhase.WalOpen) || hg != disk_gen || st_tag != 0 || pg_tag == 0 {
+                    fail verify.Refused {}
+                }
+                let synced: Vec<u8> = [sut.wal_page_cache[i] for i in 0..valid_end]
+                sut.wal_disk_synced = synced
+                if sut.acked_tag == 0 {
+                    sut.acked_tag = if sut.bmt_files.len() > 0 { sut.pack_files[0] } else { pg_tag }
+                }
+                if writer == 0 { sut.h0_idx = pg_tag } else { sut.h1_idx = pg_tag }
+            },
+            SegAct.PutStableFail { writer, .. } => {
+                let hg: u8 = if writer == 0 { sut.h0_gen } else { sut.h1_gen }
+                let (_, pg_tag) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                if !(sut.phase is SegPhase.WalOpen) || hg != disk_gen || pg_tag != 0 || sut.bmt_files.len() > 0 {
+                    fail verify.Refused {}
+                }
+                if writer == 0 { sut.h0_idx = 0 } else { sut.h1_idx = 0 }
+            },
+            SegAct.SealWritePack { writer } => {
+                let hg: u8 = if writer == 0 { sut.h0_gen } else { sut.h1_gen }
+                if !(sut.phase is SegPhase.WalOpen) || hg != disk_gen || disk_gen >= sut.max_gen {
+                    fail verify.Refused {}
+                }
+                let (valid_end, pg_tag) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                let had_torn: bool = valid_end < sut.wal_page_cache.len()
+                if pg_tag == 0 && !had_torn { fail verify.Refused {} }
+                if sut.pack_files.len() > sut.bmt_files.len() {
+                    sut.pack_files.truncate(sut.bmt_files.len())
+                }
+                sut.wal_page_cache.truncate(valid_end)
+                if pg_tag == 0 || sut.bmt_files.len() > 0 {
+                    let next_g: u8 = disk_gen + 1
+                    sut.wal_disk_synced = wal_header_bytes(next_g)
+                    sut.wal_page_cache = wal_header_bytes(next_g)
+                    sut.staged_pack_byte = 0
+                    sut.staged_bmt_byte = 0
+                    if writer == 0 { sut.h0_gen = next_g; sut.h0_idx = 0 } else { sut.h1_gen = next_g; sut.h1_idx = 0 }
+                    return
+                }
+                sut.pack_files.push(pg_tag)
+                sut.staged_pack_byte = pg_tag
+                sut.staged_bmt_byte = 0
+                sut.phase = SegPhase.SealPackStaged
+            },
+            SegAct.SealWriteBmt => {
+                if !(sut.phase is SegPhase.SealPackStaged) || sut.staged_pack_byte == 0 {
+                    fail verify.Refused {}
+                }
+                sut.bmt_files.push(sut.staged_pack_byte)
+                sut.staged_bmt_byte = sut.staged_pack_byte
+                if sut.acked_tag == 0 { sut.acked_tag = sut.bmt_files[0] }
+                sut.phase = SegPhase.SealBmtPublished
+            },
+            SegAct.SealBumpWalGen { writer } => {
+                if !(sut.phase is SegPhase.SealBmtPublished) || disk_gen >= sut.max_gen {
+                    fail verify.Refused {}
+                }
+                let next_g: u8 = disk_gen + 1
+                sut.wal_disk_synced = wal_header_bytes(next_g)
+                sut.wal_page_cache = wal_header_bytes(next_g)
+                sut.staged_pack_byte = 0
+                sut.staged_bmt_byte = 0
+                sut.phase = SegPhase.WalOpen
+                if writer == 0 { sut.h0_gen = next_g; sut.h0_idx = 0 } else { sut.h1_gen = next_g; sut.h1_idx = 0 }
+            },
+            SegAct.ReloadHandle { writer } => {
+                if !(sut.phase is SegPhase.WalOpen) { fail verify.Refused {} }
+                let (_, pg_tag) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                if writer == 0 { sut.h0_gen = disk_gen; sut.h0_idx = pg_tag } else { sut.h1_gen = disk_gen; sut.h1_idx = pg_tag }
+            },
+            SegAct.PowerLossCrash => {
+                if sut.phase is SegPhase.Crashed | SegPhase.CorruptHalted || sut.crashes_left == 0 {
+                    fail verify.Refused {}
+                }
+                let (valid_end, _) = scan_wal_bytes(sut.wal_page_cache.clone(), disk_gen)
+                let had_torn: bool = valid_end < sut.wal_page_cache.len()
+                sut.wal_page_cache = sut.wal_disk_synced.clone()
+                if had_torn {
+                    sut.wal_page_cache.push(0xFFu8)
+                    sut.wal_page_cache.push(0xEEu8)
+                }
+                sut.h0_idx = 0
+                sut.h1_idx = 0
+                sut.crashes_left -= 1
+                sut.phase = SegPhase.Crashed
+            },
+            SegAct.RecoverMount => {
+                if !(sut.phase is SegPhase.Crashed) { fail verify.Refused {} }
+                let (_, st_tag) = scan_wal_bytes(sut.wal_disk_synced.clone(), disk_gen)
+                sut.h0_gen = disk_gen
+                sut.h0_idx = st_tag
+                sut.h1_gen = disk_gen
+                sut.h1_idx = st_tag
+                sut.phase = SegPhase.WalOpen
+            },
+        }
+    }
+}
+
+/// Per-key first-writer-wins atomic register model for `SegStore` multi-client linearizability.
+@derive(Eq, Ord, Hash, Copy)
+pub enum KvSegOp { Put { v: u64 }, Get { v: u64 } }
+
+@derive(Copy)
+pub struct FirstWriterReg {}
+
+impl verify.Model<u64, KvSegOp> for FirstWriterReg {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, s: u64, mut out: Vec<KvSegOp>) {
+        out.push(KvSegOp.Put { v: if s == 0 { 1 } else { s } })
+        out.push(KvSegOp.Get { v: s })
+    }
+    fn step(_m: Self, s: u64, a: KvSegOp) -> Option<u64> {
+        match a {
+            KvSegOp.Put { v } => .Some(if s == 0 { v } else { s }),
+            KvSegOp.Get { v } => if v == s { .Some(s) } else { .None },
+        }
+    }
+}
+
+impl verify.Named<KvSegOp> for FirstWriterReg {
+    fn action_name(_m: Self, a: KvSegOp) -> str {
+        match a { KvSegOp.Put { v } => "seg_put(${v})", KvSegOp.Get { v } => "seg_get->${v}" }
+    }
+}
+
+/// Multi-key `SegStore` simulator driving concurrent overlapping client batches across WAL appends,
+/// `seg_seal` `.pack + .bmt` rotation, `WalGenMismatch` reloads, and crash-reopen cycles.
+pub struct MultiKeySegSim {
+    pub wal_gen: u64,
+    pub client_gen: Vec<u64>,
+    pub sealed: Vec<u64>,
+    pub wal_stable: Vec<u64>,
+    pub wal_unsynced: Vec<u64>,
+    pub wal_unsynced_client: Vec<u16>,
+    pub unsynced_dropped: u64,
+    pub gen_rejects: u64,
+    pub gen_reloads: u64,
+}
+
+pub fn MultiKeySegSim.new(keys: u64) -> MultiKeySegSim {
+    MultiKeySegSim {
+        wal_gen: 1,
+        client_gen: Vec.filled(4, 1u64),
+        sealed: Vec.filled(keys, 0u64),
+        wal_stable: Vec.filled(keys, 0u64),
+        wal_unsynced: Vec.filled(keys, 0u64),
+        wal_unsynced_client: Vec.filled(keys, 0u16),
+        unsynced_dropped: 0,
+        gen_rejects: 0,
+        gen_reloads: 0,
+    }
+}
+
+pub fn MultiKeySegSim.read_durable(s: MultiKeySegSim, k: u64) -> u64 {
+    if s.sealed[k] != 0 { s.sealed[k] } else { s.wal_stable[k] }
+}
+
+pub fn MultiKeySegSim.read_key(s: MultiKeySegSim, k: u64) -> u64 {
+    let dur: u64 = s.read_durable(k)
+    if dur != 0 { dur } else { s.wal_unsynced[k] }
+}
+
+pub fn MultiKeySegSim.reload(mut s: MultiKeySegSim, client: u16) {
+    s.client_gen[client.to_u64()] = s.wal_gen
+    s.gen_reloads += 1
+}
+
+pub fn MultiKeySegSim.put_unsynced(mut s: MultiKeySegSim, client: u16, k: u64, v: u64) -> bool {
+    if s.client_gen[client.to_u64()] != s.wal_gen {
+        s.gen_rejects += 1
+        return false
+    }
+    if s.read_key(k) == 0 {
+        s.wal_unsynced[k] = v
+        s.wal_unsynced_client[k] = client
+    }
+    true
+}
+
+pub fn MultiKeySegSim.put_stable(mut s: MultiKeySegSim, client: u16, k: u64, v: u64) -> bool {
+    if s.client_gen[client.to_u64()] != s.wal_gen {
+        s.gen_rejects += 1
+        return false
+    }
+    if s.read_durable(k) == 0 {
+        let chosen: u64 = if s.wal_unsynced[k] != 0 { s.wal_unsynced[k] } else { v }
+        s.wal_stable[k] = chosen
+        s.wal_unsynced[k] = 0
+    }
+    true
+}
+
+pub fn MultiKeySegSim.seal(mut s: MultiKeySegSim, mut calls: Vec<verify.Call<KvSegOp>>, clock: u64) {
+    for k in 0..s.sealed.len() {
+        let cur: u64 = s.read_key(k)
+        if s.sealed[k] == 0 && cur != 0 {
+            if s.wal_stable[k] == 0 && s.wal_unsynced[k] != 0 {
+                calls.push(verify.Call.completed<KvSegOp>(s.wal_unsynced_client[k], clock, clock + 1, k, KvSegOp.Put { v: cur }))
+            }
+            s.sealed[k] = cur
+        }
+        s.wal_stable[k] = 0
+        s.wal_unsynced[k] = 0
+    }
+    s.wal_gen += 1
+}
+
+pub fn MultiKeySegSim.crash_recover(mut s: MultiKeySegSim) {
+    for k in 0..s.wal_unsynced.len() {
+        if s.wal_unsynced[k] != 0 {
+            s.wal_unsynced[k] = 0
+            s.unsynced_dropped += 1
+        }
+    }
+}
+
+priv fn record_put_stable_call(
+    mut sim: MultiKeySegSim,
+    mut calls: Vec<verify.Call<KvSegOp>>,
+    client: u16,
+    key: u64,
+    val: u64,
+    invoke_t: u64,
+    return_t: u64,
+) {
+    let pre_unsynced: u64 = sim.wal_unsynced[key]
+    let pre_uclient: u16 = sim.wal_unsynced_client[key]
+    let pre_dur: u64 = sim.read_durable(key)
+    if !sim.put_stable(client, key, val) {
+        assert sim.read_durable(key) == pre_dur && sim.wal_unsynced[key] == pre_unsynced
+        sim.reload(client)
+        assert sim.put_stable(client, key, val)
+    }
+    if pre_dur == 0 && pre_unsynced != 0 {
+        calls.push(verify.Call.completed<KvSegOp>(pre_uclient, invoke_t, return_t, key, KvSegOp.Put { v: pre_unsynced }))
+    }
+    calls.push(verify.Call.completed<KvSegOp>(client, invoke_t, return_t, key, KvSegOp.Put { v: val }))
+}
+
+priv fn seeded_segstore_run(seed: u64, steps: u64) -> (Vec<verify.Call<KvSegOp>>, u64, u64) {
+    let t: std.Tape = std.tape.fresh(seed)
+    let sim: MultiKeySegSim = MultiKeySegSim.new(4)
+    let calls: Vec<verify.Call<KvSegOp>> = []
+    let clock: u64 = 10
+    for _step in 0..steps {
+        let kind: u64 = t.pick(6)
+        if kind <= 1 {
+            let batch_n: u64 = 2 + t.pick(2)
+            let inv_t: u64 = clock
+            let ret_t: u64 = clock + 20
+            for b in 0..batch_n {
+                let client: u16 = ((b + t.pick(4)) % 4).to_u16()
+                let key: u64 = t.pick(4)
+                let val: u64 = 1 + t.pick(31)
+                record_put_stable_call(mut sim, mut calls, client, key, val, inv_t + b, ret_t)
+            }
+            clock += 24
+        } else if kind == 2 {
+            let client: u16 = t.pick(4).to_u16()
+            let key: u64 = t.pick(4)
+            let val: u64 = 1 + t.pick(31)
+            let pre_u: u64 = sim.read_key(key)
+            if !sim.put_unsynced(client, key, val) {
+                assert sim.read_key(key) == pre_u
+                sim.reload(client)
+                assert sim.put_unsynced(client, key, val)
+            }
+            clock += 3
+        } else if kind == 3 {
+            let client: u16 = t.pick(4).to_u16()
+            let key: u64 = t.pick(4)
+            let got: u64 = sim.read_durable(key)
+            calls.push(verify.Call.completed<KvSegOp>(client, clock, clock + 8, key, KvSegOp.Get { v: got }))
+            clock += 10
+        } else if kind == 4 {
+            sim.seal(mut calls, clock)
+            clock += 4
+        } else {
+            sim.crash_recover()
+            clock += 4
+        }
+    }
+    assert sim.gen_rejects == sim.gen_reloads
+    (calls, sim.unsynced_dropped, sim.gen_reloads)
+}
+
+priv fn seeded_segstore_history(seed: u64, steps: u64) -> Vec<verify.Call<KvSegOp>> {
+    seeded_segstore_run(seed, steps).0
+}
+
+test "SegStore truth protocol: exhaustive BFS safety, LTL liveness, byte-framed SUT refinement, and statechart proof" {
+    let spec = SegSpec { max_gen: 3, fault: SegFault.None }
+    let seg = verify.spec<SegSpec, SegState, SegAct>(spec)
+    let found = seg.try_explore(.{ name: "segstore" })
+    assert match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => states >= 100 && edges >= 300 && depth >= 6u32,
+        _ => false,
+    }
+
+    let live = seg.try_liveness(found.space, .{ name: "segstore" })
+    assert live is verify.Proof.Proved { .. }
+
+    let sut = ByteSegSut.fresh(3)
+    let refined = seg.try_refine(found.space, mut sut, .{ name: "segstore_sut" }, |st: SegState| -> SegState { st })
+    assert match refined {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => states == found.space.states_len() && edges == found.space.generated_edges(),
+        _ => false,
+    }
+
+    let chart: str = verify.Spec.render_statechart(spec, "segstore", found)
+    assert chart.contains("%% verdict: PROVED segstore")
+    assert chart.contains("[*] --> WalOpen\n")
+    assert chart.contains("WalOpen --> SealPackStaged :")
+    assert chart.contains("SealPackStaged --> SealBmtPublished : seal_bmt\n")
+    assert chart.contains("SealBmtPublished --> WalOpen :")
+    assert chart.contains("Crashed --> WalOpen : seg_open_recover\n")
+    assert chart.contains("%% unreachable: CorruptHalted\n")
+}
+
+test "SegStore fail-first mutation gate: all 4 protocol bugs (stale gen, overwrite, flush leak, orphan pack) are caught" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_gen_fence", verify.spec<SegSpec, SegState, SegAct>(SegSpec { max_gen: 3, fault: SegFault.SkipGenFence }).try_explore(.{ name: "segstore" }).verdict, op: Option.Some("wal"), kind: Option.Some(verify.FailureKind.Custom("gen_fence"))),
+        verify.breaks("overwrite_first_writer", verify.spec<SegSpec, SegState, SegAct>(SegSpec { max_gen: 3, fault: SegFault.OverwriteFirstWriter }).try_explore(.{ name: "segstore" }).verdict, op: Option.Some("durable"), kind: Option.Some(verify.FailureKind.Custom("no_loss"))),
+        verify.breaks("skip_flush_rollback", verify.spec<SegSpec, SegState, SegAct>(SegSpec { max_gen: 3, fault: SegFault.SkipFlushRollback }).try_explore(.{ name: "segstore" }).verdict, op: Option.Some("handle"), kind: Option.Some(verify.FailureKind.Custom("sound_index"))),
+        verify.breaks("mount_orphan_pack", verify.spec<SegSpec, SegState, SegAct>(SegSpec { max_gen: 3, fault: SegFault.MountOrphanPack }).try_explore(.{ name: "segstore" }).verdict, op: Option.Some("pack"), kind: Option.Some(verify.FailureKind.Custom("bmt_atomic"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(4)
+
+    let faulty = SegSpec { max_gen: 3, fault: SegFault.SkipFlushRollback }
+    let fspec = verify.spec<SegSpec, SegState, SegAct>(faulty)
+    let camp = fspec.try_campaign(.{ name: "segstore_flush_bug", seed: 3, trials: 128, max_steps: 10, shrink_replays: 128 })
+    verify.breaks("taped_flush_rollback", camp.clone(), op: Option.Some("handle"), kind: Option.Some(verify.FailureKind.Custom("sound_index"))).assert_caught()
+    let Option.Some(tok) = camp.token() else { assert false; return }
+    let verify.Replay.Fails { info: replay_info, .. } = fspec.replay_trace(tok, .Some(10)) else { assert false; return }
+    let trace_txt: str = replay_info.text
+    assert trace_txt.contains("FAIL segstore_flush_bug handle custom:sound_index")
+    assert trace_txt.contains("put_stable_fail(1) --> WalOpen(")
+}
+
+test "SegStore concurrent multi-client WAL/pack/crash history linearizes, and stale/phantom reads break linearizability" {
+    let total_dropped: u64 = 0
+    let total_reloads: u64 = 0
+    for s_i in 0u64..16u64 {
+        let (_, dr, rl) = seeded_segstore_run(s_i + 1u64, 32)
+        total_dropped += dr
+        total_reloads += rl
+    }
+    assert total_dropped > 0u64 && total_reloads > 0u64
+    let reg = verify.spec<FirstWriterReg, u64, KvSegOp>(FirstWriterReg {})
+    let clean: Vec<verify.Call<KvSegOp>> = seeded_segstore_history(42, 32)
+    let verdict = reg.try_linearizable(clean.clone(), name: "segstore_lin")
+    assert match verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Linear { calls: n_calls, configs, .. } } => n_calls == clean.len() && configs >= n_calls,
+        _ => false,
+    }
+
+    let stale: Vec<verify.Call<KvSegOp>> = [
+        verify.Call.completed<KvSegOp>(0, 10, 25, 2, KvSegOp.Put { v: 19 }),
+        verify.Call.completed<KvSegOp>(1, 12, 25, 2, KvSegOp.Put { v: 77 }),
+        verify.Call.completed<KvSegOp>(2, 30, 35, 2, KvSegOp.Get { v: 0 }),
+    ]
+    let bad = reg.try_linearizable(stale, name: "segstore_stale")
+    verify.breaks("stale_read_after_seal", bad, op: Option.Some("history"), kind: Option.Some(verify.FailureKind.Linearizability)).assert_caught()
+}
+
+/// Seeded `blood test --seeds` linearizability property across arbitrary multi-client WAL/seal/crash schedules.
+test "SegStore seeded concurrent WAL/pack/crash schedule linearizes on every seed" (seed: u64) {
+    let history: Vec<verify.Call<KvSegOp>> = seeded_segstore_history(seed, 20)
+    verify.spec<FirstWriterReg, u64, KvSegOp>(FirstWriterReg {}).linearizable(history, name: "segstore_sim")
+}
+
+test "segstore promotes unsynced put at seal time after intervening zero read and skips ReloadHandle self-loop on empty post-seal WAL" {
+    let reg = verify.spec<FirstWriterReg, u64, KvSegOp>(FirstWriterReg {})
+    // 1. Client 0 appends unsynced 7, reads durable 0, then seals: history must remain linearizable.
+    let sim: MultiKeySegSim = MultiKeySegSim.new(1)
+    let calls: Vec<verify.Call<KvSegOp>> = []
+    assert sim.put_unsynced(0u16, 0u64, 7u64)
+    let got0: u64 = sim.read_durable(0u64)
+    assert got0 == 0u64
+    calls.push(verify.Call.completed<KvSegOp>(0u16, 13u64, 21u64, 0u64, KvSegOp.Get { v: got0 }))
+    sim.seal(mut calls, 23u64)
+    assert calls.len() == 2u64 && calls[1u64].client == 0u16 && calls[1u64].invoke_t == 23u64 && calls[1u64].return_t == Option.Some(24u64)
+    assert match calls[1u64].op { KvSegOp.Put { v } => v == 7u64, _ => false }
+    let got1: u64 = sim.read_durable(0u64)
+    assert got1 == 7u64
+    calls.push(verify.Call.completed<KvSegOp>(0u16, 27u64, 35u64, 0u64, KvSegOp.Get { v: got1 }))
+    reg.linearizable(calls, name: "segstore_r6v19_seal")
+
+    // 2. Same client promotes unsynced 7 via put_stable(9) after an intervening zero read.
+    let sim2: MultiKeySegSim = MultiKeySegSim.new(1)
+    let calls2: Vec<verify.Call<KvSegOp>> = []
+    assert sim2.put_unsynced(0u16, 0u64, 7u64)
+    calls2.push(verify.Call.completed<KvSegOp>(0u16, 13u64, 21u64, 0u64, KvSegOp.Get { v: sim2.read_durable(0u64) }))
+    record_put_stable_call(mut sim2, mut calls2, 0u16, 0u64, 9u64, 23u64, 43u64)
+    assert calls2.len() == 3u64
+    assert calls2[1u64].client == 0u16 && calls2[1u64].invoke_t == 23u64 && calls2[1u64].return_t == Option.Some(43u64)
+    assert match calls2[1u64].op { KvSegOp.Put { v } => v == 7u64, _ => false }
+    assert calls2[2u64].client == 0u16 && calls2[2u64].invoke_t == 23u64 && calls2[2u64].return_t == Option.Some(43u64)
+    assert match calls2[2u64].op { KvSegOp.Put { v } => v == 9u64, _ => false }
+    calls2.push(verify.Call.completed<KvSegOp>(0u16, 47u64, 55u64, 0u64, KvSegOp.Get { v: sim2.read_durable(0u64) }))
+    assert sim2.read_durable(0u64) == 7u64
+    reg.linearizable(calls2, name: "segstore_r6v19_stable")
+
+    // 3. Post-seal empty WAL with synced writer handle does not emit redundant ReloadHandle self-loop.
+    let post_seal: SegState = SegState {
+        phase: SegPhase.WalOpen,
+        disk_gen: 2,
+        sealed_tag: 1,
+        staged_pack_tag: 0,
+        staged_has_bmt: false,
+        wal_stable_tag: 0,
+        wal_unsynced_tag: 0,
+        wal_torn: false,
+        acked_durable_tag: 1,
+        w0_gen: 2,
+        w0_idx_tag: 0,
+        w1_gen: 2,
+        w1_idx_tag: 0,
+        crashes_left: 0,
+    }
+    let acts: Vec<SegAct> = []
+    verify.Model.actions(SegSpec { max_gen: 2, fault: SegFault.None }, post_seal, mut acts)
+    for a in acts {
+        assert !(a is SegAct.ReloadHandle { .. })
+    }
+}

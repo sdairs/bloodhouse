@@ -1,0 +1,934 @@
+namespace csv
+
+priv const ALL: u64 = 0xffff_ffff_ffff_ffff
+
+/// Inline 64-bit cumulative quote-parity XOR (`prefix_xor(q) ^ prev`) in pure GPR ALU.
+/// Avoids an out-of-line `+pclmul` call + `vzeroupper` register clobber per 64-byte quoted block.
+@inline(always)
+@overflow(wrap)
+priv fn prefix_xor_carry(q: u64, prev: u64) -> u64 {
+    let p = q ^ (q << 1)
+    p ^= p << 2
+    p ^= p << 4
+    p ^= p << 8
+    p ^= p << 16
+    (p ^ (p << 32)) ^ prev
+}
+
+/// Carry between 64-byte structural blocks: whether a quoted field is open entering the block,
+/// whether the previous block ended on a closing quote (lane 63), or neither.
+@derive(Copy)
+priv enum QuoteCarry { Closed, Inside, AfterClose }
+
+/// Raw structural masks of one 64-byte block before quote parity.
+@derive(Copy)
+priv struct BlockMasks { priv delim: u64, priv quote: u64, priv lf: u64, priv cr: u64 }
+
+/// Result of one shared 64-byte structural quote-parity step.
+@derive(Copy)
+priv struct QuoteBlock {
+    priv in_q: u64
+    priv q_open: u64
+    priv real_delim: u64
+    priv real_lf: u64
+    priv real_cr: u64
+    priv real_sep: u64
+    priv after_q_close: u64
+    priv esc_mask: u64
+    priv next: QuoteCarry
+}
+
+@inline
+@overflow(wrap)
+priv fn block_masks_of(v: simd<u8, 64>, dch: u8, qch: u8) -> BlockMasks {
+    BlockMasks {
+        delim: (v == dch).bitmask(),
+        quote: (v == qch).bitmask(),
+        lf: (v == '\n').bitmask(),
+        cr: (v == '\r').bitmask(),
+    }
+}
+
+/// The one 64-byte structural quote-parity step: quote mask -> prefix-XOR with typed carry ->
+/// open/close masks, escape-doubling mask, and outside-quote delimiter/newline masks.
+@inline(always)
+@overflow(wrap)
+priv fn quote_block_step(m: BlockMasks, carry: QuoteCarry) -> QuoteBlock {
+    let prev_in_q: u64 = if carry is .Inside { ALL } else { 0 }
+    let in_q = prefix_xor_carry(m.quote, prev_in_q)
+    let q_open = m.quote & in_q
+    let q_close = m.quote & ~in_q
+    let unquoted = ~in_q
+    let real_delim = m.delim & unquoted
+    let real_lf = m.lf & unquoted
+    let real_cr = m.cr & unquoted
+    let prior_close: u64 = if carry is .AfterClose { 1 } else { 0 }
+    let after_q_close = (q_close << 1) | prior_close
+    let next = if (in_q >> 63) != 0 {
+        QuoteCarry.Inside
+    } else if (q_close >> 63) != 0 {
+        QuoteCarry.AfterClose
+    } else {
+        QuoteCarry.Closed
+    }
+    QuoteBlock {
+        in_q,
+        q_open,
+        real_delim,
+        real_lf,
+        real_cr,
+        real_sep: real_delim | real_lf | real_cr,
+        after_q_close,
+        esc_mask: q_open & after_q_close,
+        next,
+    }
+}
+
+@overflow(wrap)
+priv fn next_after_nl_masks(data: [u8], lf: u64, cr: u64, sbit: u64, stop: u64) -> u64 {
+    if ((cr >> (sbit & 63)) & 1) == 0 {
+        stop + 1
+    } else if sbit < 63 {
+        stop + 1 + ((lf >> ((sbit + 1) & 63)) & 1)
+    } else {
+        skip_cr(data, stop)
+    }
+}
+
+/// Precompute 64-bit CRLF mask once per block so row loops compute `next = stop + 1 + ((crlf >> ebit) & 1)`
+/// branchlessly without keeping `real_lf` and `real_cr` live across rows.
+@inline(always)
+@overflow(wrap)
+priv fn crlf_mask(data: [u8], base: u64, real_lf: u64, real_cr: u64) -> u64 {
+    if real_cr == 0 { return 0 }
+    let m = real_cr & (real_lf >> 1)
+    if (real_cr >> 63) != 0 && base + 64 < data.len && data[base + 64] == '\n' {
+        m = m | (1u64 << 63)
+    }
+    m
+}
+
+/// Generic-inlined `u8x64` (`vptest`) skip over interior 64-byte blocks of an unquoted field (`0` `callq`s).
+@inline
+@overflow(wrap)
+priv fn skip_plain_64(data: [u8], start_base: u64, field_start: u64, lim64: u64, field_lim: u64, dch: u8, qch: u8, strict: bool) -> u64 {
+    let cap_end = if lim64 > field_start && lim64 - field_start > field_lim { field_start + field_lim } else { lim64 }
+    let base = start_base
+    if !strict {
+        while base <= cap_end && base + 64 <= data.len {
+            let v = std.simd.u8x64.load(data, base)
+            if ((v == dch) | (v == '\n') | (v == '\r')).bitmask() != 0 { return base }
+            base += 64
+        }
+        return base
+    }
+    while base <= cap_end && base + 64 <= data.len {
+        let v = std.simd.u8x64.load(data, base)
+        if ((v == dch) | (v == '\n') | (v == '\r') | (v == qch)).bitmask() != 0 { return base }
+        base += 64
+    }
+    base
+}
+
+/// Generic-inlined `u8x64` (`vptest`) skip over interior 64-byte blocks of a quoted field (`0` `callq`s).
+@inline
+@overflow(wrap)
+priv fn skip_quoted_64(data: [u8], start_base: u64, field_start: u64, lim64: u64, field_lim: u64, qch: u8, prev_all_cr_in: u64, track_lines: bool) -> (u64, u64, u64) {
+    let cap_end = if lim64 > field_start && lim64 - field_start > field_lim { field_start + field_lim } else { lim64 }
+    let base = start_base
+    if !track_lines {
+        while base <= cap_end && base + 64 <= data.len {
+            let v = std.simd.u8x64.load(data, base)
+            if (v == qch).bitmask() != 0 { return (base, 0, 0) }
+            base += 64
+        }
+        return (base, 0, 0)
+    }
+    let lines: u64 = 0
+    let prev_all_cr = prev_all_cr_in
+    while base <= cap_end && base + 64 <= data.len {
+        let v = std.simd.u8x64.load(data, base)
+        if (v == qch).bitmask() != 0 { return (base, lines, prev_all_cr) }
+        if ((v == '\n') | (v == '\r')).bitmask() != 0 {
+            let lf = (v == '\n').bitmask()
+            let cr = (v == '\r').bitmask()
+            lines += (cr | (lf & ~((cr << 1) | prev_all_cr))).popcount()
+            prev_all_cr = cr >> 63
+        } else {
+            prev_all_cr = 0
+        }
+        base += 64
+    }
+    (base, lines, prev_all_cr)
+}
+
+// Packed per-block flags in `flags: u64` for linear 64-byte streaming (saves GPRs in hot loops):
+//   bit 1: prev_sep      bit 2: prev_cr      bit 3: prev_all_cr
+//   bit 4: carry_quoted  bit 5: carry_esc
+priv const F_SEP: u64 = 2
+priv const F_PCR: u64 = 4
+priv const F_ACR: u64 = 8
+priv const F_CQUOTED: u64 = 16
+priv const F_CESC: u64 = 32
+
+/// Translate a cold-row failure once: stream-relative offsets always shift by `base_offset`,
+/// and lazy scans add the line at `row_start` from their fixed origin only on this error path.
+@cold
+priv fn cold_step_error(data: [u8], row_start: u64, track_lines: bool, base_offset: u64, origin: LineOrigin, e: Error) -> Error {
+    let shifted = Error.shifted(e, base_offset)
+    if track_lines { shifted } else { shift_err_line(shifted, line_at(data, origin.at, origin.line, row_start)) }
+}
+
+/// Complete one cold/tail row starting at `field_start`. At EOF,
+/// emits directly to `sink`; for `StreamState` (`eof = false`), buffers in `pending` and flushes only if complete.
+@cold
+priv fn finish_cold_step<S: FieldSink, P: Pending + FieldSink>(
+    data: [u8],
+    row_start: u64,
+    field_start: u64,
+    row_fields: u64,
+    line: u64,
+    track_lines: bool,
+    plan: ScanPlan,
+    o: Options,
+    mut pending: P,
+    mut sink: S,
+    mut scratch: [u8],
+    mut overflow: std.bytes.Bytes,
+) -> Option<Row> fails { Error } {
+    let ex = if field_start > row_start { count_newlines(data, row_start, field_start) } else { 0 }
+    let cold_line = if track_lines { line } else { 0 }
+    let base_offset = plan.base_offset
+    let origin = plan.origin
+    if !Pending.buffered(pending) {
+        let r_raw: Row = try {
+            finish_one_cold_row(data, field_start, row_fields, cold_line + ex, o, mut sink, mut scratch, mut overflow)?
+        } catch {
+            e => fail cold_step_error(data, row_start, track_lines, base_offset, origin, e),
+        }
+        let r = if track_lines { r_raw } else { Row { next: r_raw.next, fields: r_raw.fields, line: 0 } }
+        FieldSink.on_row(mut sink, r)
+        return .Some(r)
+    }
+    let r: Row = try {
+        finish_one_cold_row(data, field_start, row_fields, line + ex, o, mut pending, mut scratch, mut overflow)?
+    } catch {
+        Error.UnclosedQuote { .. } => {
+            Pending.clear(mut pending)
+            return .None
+        },
+        e => {
+            Pending.clear(mut pending)
+            fail cold_step_error(data, row_start, track_lines, base_offset, origin, e)
+        },
+    }
+    if !row_is_complete(data, r.next, o, false) {
+        Pending.clear(mut pending)
+        return .None
+    }
+    flush_buf(mut pending, mut sink, data, o, mut scratch, mut overflow)
+    FieldSink.on_row(mut sink, r)
+    .Some(r)
+}
+
+/// An opening quote must follow a separator or close (the second
+/// half of an escape). A close must precede a separator or another
+/// quote. A violation hands the record to the exact grammar, which
+/// decides whether this dialect permits the offending byte.
+@inline(always)
+@overflow(wrap)
+priv fn quote_faults(opens: u64, separators: u64, start_sep: u64, after_close: u64) -> u64 {
+    let after_sep = (separators << 1) | start_sep
+    (opens & ~(after_sep | after_close)) | (after_close & ~(separators | opens))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn plain_quotes(q: u64, separators: u64, start_sep: u64, strict: bool) -> bool {
+    q == 0 || (!strict && (q & ((separators << 1) | start_sep)) == 0)
+}
+
+/// The one linear 64-byte SIMD CSV scanner behind [[scan_all]], [[fold_all]], batched
+/// [[for_each_row]]/[[scan_rows]]/[[fold_rows]], single-row [[Cursor.scan_row]], and chunked
+/// [[StreamReader]]. Its shape and line policy arrive as types, so each caller monomorphizes to
+/// its own loop with no dynamic dispatch and no mode test inside the 64-byte block.
+@overflow(wrap)
+priv fn scan_core<S: FieldSink, L: LinePolicy, B: BatchSpan, P: Pending + FieldSink>(
+    data: [u8],
+    mut sink: S,
+    mut plan: ScanPlan,
+    o: Options,
+    mut ubuf: UnescBuf,
+    lines: L,
+    batch: B,
+    mut pending: P,
+) -> PrefixResult fails { Error } {
+    let eof = !Pending.buffered(pending)
+    let batch_rows = BatchSpan.rows(batch)
+    let stepped = batch_rows != 0
+    let track_lines = LinePolicy.enabled(lines)
+    let start_at = plan.start_at
+    let start_line = plan.start_line
+    let do_unesc = FieldSink.unescape(sink)
+    if !eof { Pending.clear(mut pending) }
+    if start_at >= data.len { return PrefixResult { consumed: start_at, rows: 0, fields: 0, line: if track_lines { start_line } else { 0 } } }
+    if do_unesc && ubuf.scratch.len() < SCRATCH_INIT {
+        grow_scratch(mut ubuf.scratch, SCRATCH_INIT)
+    }
+    let scratch: [u8] = if do_unesc && ubuf.scratch.len() >= SCRATCH_INIT {
+        ubuf.scratch.slice_mut(0, SCRATCH_INIT)
+    } else {
+        ubuf.scratch.slice_mut(0, 0)
+    }
+    let dch = o.delimiter
+    let qch = o.quote
+    let strict = o.strict_quotes
+    let max_field = o.max_field_bytes
+    let max_fields = o.max_fields_per_row
+    if is_bad_opts(data.len, o) || (!eof && data.len < 65) || (stepped && start_at > data.len - 64) {
+        let at = start_at
+        let line: u64 = if track_lines { start_line } else { 0 }
+        let rows: u64 = 0
+        let total_fields: u64 = 0
+        while at < data.len {
+            match finish_cold_step(data, at, at, 0, line, track_lines, plan, o, mut pending, mut sink, mut scratch, mut ubuf.overflow)? {
+                .Some(r) => {
+                    rows += 1; total_fields += r.fields
+                    if batch_full(batch_rows, rows, total_fields) {
+                        plan.blk_valid = false
+                        return PrefixResult { consumed: r.next, rows, fields: total_fields, line: r.line }
+                    }
+                    at = r.next; line = r.line
+                },
+                .None => break,
+            }
+        }
+        return PrefixResult { consumed: at, rows, fields: total_fields, line }
+    }
+    let lim64 = data.len - 64
+    let stop_lim: u64 = if eof { lim64 } else { data.len - 65 }
+    let field_lim = max_field - 64
+    let cols_lim = max_fields - 65
+    let blk = plan.blk
+    let use_cached_first = stepped && plan.blk_valid
+    let base: u64 = if use_cached_first { blk.base } else { start_at }
+    let row_start = start_at
+    let field_start = start_at
+    let row_fields: u64 = 0
+    let line: u64 = if track_lines { start_line } else { 0 }
+    let extra: u64 = 0
+    let rows: u64 = 0
+    let total_fields: u64 = 0
+    let flags: u64 = F_SEP
+    let carry: QuoteCarry = .Closed
+
+    while base <= stop_lim {
+        let hit_cold = false
+        while base <= stop_lim {
+            if (base > field_start && base - field_start > field_lim) || row_fields > cols_lim {
+                hit_cold = true
+                break
+            }
+            if field_start + 64 <= base {
+                if carry is .Inside {
+                    let (nb, add_l, nacr) = skip_quoted_64(data, base, field_start, stop_lim, field_lim, qch, (flags >> 3) & 1, track_lines)
+                    if nb != base {
+                        if track_lines {
+                            if eof { line += add_l } else { extra += add_l }
+                        }
+                        flags = (flags & (F_CQUOTED | F_CESC)) | (nacr << 3)
+                        base = nb
+                        if base > stop_lim || base - field_start > field_lim { continue }
+                    }
+                } else if carry is .Closed {
+                    let nb = skip_plain_64(data, base, field_start, stop_lim, field_lim, dch, qch, strict)
+                    if nb != base {
+                        flags = 0
+                        base = nb
+                        if base > stop_lim || base - field_start > field_lim { continue }
+                    }
+                }
+            }
+
+            let delim: u64 = 0
+            let q: u64 = 0
+            let lf: u64 = 0
+            let cr: u64 = 0
+            let start_sep: u64 = (flags >> 1) & 1
+            if stepped && use_cached_first {
+                use_cached_first = false
+                let rel = start_at - base
+                let shift = ALL << (rel & 63)
+                delim = blk.delim & shift
+                q = blk.quote & shift
+                lf = blk.lf & shift
+                cr = blk.cr & shift
+                start_sep = 1u64 << (rel & 63)
+            } else {
+                let w = data[base..base + 64]
+                let v = std.simd.u8x64.load(w, 0)
+                let qv = v == qch
+                let crv = v == '\r'
+                if eof && carry is .Closed && (flags & F_PCR) == 0 && !(qv | crv).any() {
+                    let d_fast = (v == dch).bitmask()
+                    let lf_fast = (v == '\n').bitmask()
+                    if stepped {
+                        blk = Block { base, delim: d_fast, quote: 0, lf: lf_fast, cr: 0 }
+                    }
+                    let d_all = d_fast
+                    let nl = lf_fast
+                    while nl != 0 {
+                        let ebit = nl.trailing_zeros() & 63
+                        nl = nl.clear_lowest()
+                        let before = (1u64 << ebit) - 1
+                        let d = d_all & before
+                        d_all = d_all & ~before
+                        row_fields += d.popcount()
+                        while d != 0 {
+                            let stop = base + (d.trailing_zeros() & 63)
+                            d = d.clear_lowest()
+                            emit_clamped(mut sink, data, o, field_start, stop, .Plain)
+                            field_start = stop + 1
+                        }
+                        let stop = base + ebit
+                        if row_fields != 0 || stop != field_start {
+                            row_fields += 1
+                            emit_clamped(mut sink, data, o, field_start, stop, .Plain)
+                        }
+                        let next = stop + 1
+                        if track_lines { line += 1 }
+                        FieldSink.on_row(mut sink, Row { next, fields: row_fields, line })
+                        rows += 1; total_fields += row_fields
+                        if batch_full(batch_rows, rows, total_fields) {
+                            cache_block(mut plan, blk, next)
+                            return PrefixResult { consumed: next, rows, fields: total_fields, line }
+                        }
+                        field_start = next; row_fields = 0
+                    }
+                    if d_all != 0 {
+                        row_fields += d_all.popcount()
+                        while d_all != 0 {
+                            let stop = base + (d_all.trailing_zeros() & 63)
+                            d_all = d_all.clear_lowest()
+                            emit_clamped(mut sink, data, o, field_start, stop, .Plain)
+                            field_start = stop + 1
+                        }
+                    }
+                    flags = ((d_fast | lf_fast) >> 63) << 1
+                    base += 64
+                    continue
+                }
+                delim = (v == dch).bitmask()
+                q = qv.bitmask()
+                lf = (v == '\n').bitmask()
+                cr = crv.bitmask()
+                if stepped {
+                    blk = Block { base, delim, quote: q, lf, cr }
+                }
+            }
+
+            let prev_cr = (flags >> 2) & 1
+
+            // Pure unquoted block (CRLF, bare-CR, cached first block, or non-strict mid-field bare quotes).
+            if carry is .Closed && plain_quotes(q, delim | lf | cr, start_sep, strict) {
+                let rec_end = cr | (lf & ~((cr << 1) | prev_cr))
+                let crlf = crlf_mask(data, base, lf, cr)
+                let d_all = delim
+                let nl = rec_end
+                if !eof && nl != 0 && Pending.len(pending) != 0 {
+                    flush_buf(mut pending, mut sink, data, o, mut scratch, mut ubuf.overflow)
+                }
+                while nl != 0 {
+                    let ebit = nl.trailing_zeros() & 63
+                    nl = nl.clear_lowest()
+                    let before = (1u64 << ebit) - 1
+                    let d = d_all & before
+                    d_all = d_all & ~before
+                    row_fields += d.popcount()
+                    while d != 0 {
+                        let stop = base + (d.trailing_zeros() & 63)
+                        d = d.clear_lowest()
+                        emit_clamped(mut sink, data, o, field_start, stop, .Plain)
+                        field_start = stop + 1
+                    }
+                    let stop = base + ebit
+                    if row_fields != 0 || stop != field_start {
+                        row_fields += 1
+                        emit_clamped(mut sink, data, o, field_start, stop, .Plain)
+                    }
+                    let next = stop + 1 + ((crlf >> ebit) & 1)
+                    let next_line: u64 = if track_lines { if eof { line + 1 } else { line + 1 + extra } } else { 0 }
+                    FieldSink.on_row(mut sink, Row { next, fields: row_fields, line: next_line })
+                    rows += 1; total_fields += row_fields
+                    if batch_full(batch_rows, rows, total_fields) {
+                        cache_block(mut plan, blk, next)
+                        return PrefixResult { consumed: next, rows, fields: total_fields, line: next_line }
+                    }
+                    if !eof { row_start = next; extra = 0 }
+                    field_start = next; row_fields = 0; line = next_line
+                }
+                let d_cnt = d_all.popcount()
+                row_fields += d_cnt
+                if eof {
+                    while d_all != 0 {
+                        let stop = base + (d_all.trailing_zeros() & 63)
+                        d_all = d_all.clear_lowest()
+                        emit_clamped(mut sink, data, o, field_start, stop, .Plain)
+                        field_start = stop + 1
+                    }
+                } else {
+                    field_start = Pending.plain_block(mut pending, base, d_all, field_start)
+                }
+                let c63 = cr >> 63
+                flags = (((delim | lf | cr) >> 63) << 1) | (c63 << 2) | (c63 << 3)
+                base += 64
+                continue
+            }
+
+            // Linear 64-byte quoted/escaped streaming via the shared quote-parity step.
+            let step = quote_block_step(BlockMasks { delim, quote: q, lf, cr }, carry)
+            let q_open = step.q_open
+            let real_d = step.real_delim
+            let real_lf = step.real_lf
+            let real_cr = step.real_cr
+            let real_sep = step.real_sep
+            if quote_faults(q_open, real_sep, start_sep, step.after_q_close) != 0 {
+                hit_cold = true
+                break
+            }
+
+            let esc_mask = step.esc_mask
+            let nl = real_cr | (real_lf & ~((real_cr << 1) | prev_cr))
+            let crlf = crlf_mask(data, base, real_lf, real_cr)
+            let rem_nl_q: u64 = if track_lines && ((lf | cr) & step.in_q) != 0 { (cr | (lf & ~((cr << 1) | ((flags >> 3) & 1)))) & step.in_q } else { 0 }
+            let both = real_d | nl
+            let nf_tail = ((real_sep >> 63) << 1) | ((real_cr >> 63) << 2) | ((cr >> 63) << 3)
+
+            if field_start < base && both == 0 {
+                let nf = (flags & (F_CQUOTED | F_CESC)) | (if esc_mask != 0 { F_CESC } else { 0 })
+                if track_lines && rem_nl_q != 0 {
+                    if eof { line += rem_nl_q.popcount() } else { extra += rem_nl_q.popcount() }
+                }
+                flags = nf | nf_tail
+                carry = step.next
+                base += 64
+                continue
+            }
+
+            // Keep both EOF quoted branches inline in scan_core: extracting a shared generic helper
+            // exceeds the cross-shard @inline(always) op cap (256 ops), forcing an out-of-line call
+            // per 64-byte block and losing const-prop of allow_esc/track_lines/do_unesc/batch_rows.
+            // Fast branchless no-escape quoted path.
+            if eof && esc_mask == 0 && (flags & F_CESC) == 0 {
+                let d_all = real_d
+                let nl_m = nl
+                if field_start < base {
+                    let fbit = both.trailing_zeros() & 63
+                    let fstop = base + fbit
+                    let cq = (flags >> 4) & 1
+                    emit_clamped(mut sink, data, o, field_start + cq, fstop - cq, if cq != 0 { .Quoted } else { .Plain })
+                    row_fields += 1
+                    if ((nl_m >> fbit) & 1) != 0 {
+                        nl_m = nl_m.clear_lowest()
+                        if track_lines && rem_nl_q != 0 {
+                            let fmask = (1u64 << fbit) - 1
+                            line += (rem_nl_q & fmask).popcount()
+                            rem_nl_q = rem_nl_q & ~fmask
+                        }
+                        let next = fstop + 1 + ((crlf >> fbit) & 1)
+                        if track_lines { line += 1 }
+                        FieldSink.on_row(mut sink, Row { next, fields: row_fields, line })
+                        rows += 1; total_fields += row_fields
+                        if batch_full(batch_rows, rows, total_fields) {
+                            cache_block(mut plan, blk, next)
+                            return PrefixResult { consumed: next, rows, fields: total_fields, line }
+                        }
+                        field_start = next; row_fields = 0
+                    } else {
+                        d_all = d_all.clear_lowest()
+                        field_start = fstop + 1
+                    }
+                }
+                while nl_m != 0 {
+                    let ebit = nl_m.trailing_zeros() & 63
+                    nl_m = nl_m.clear_lowest()
+                    let before = (1u64 << ebit) - 1
+                    let d = d_all & before
+                    d_all = d_all & ~before
+                    row_fields += d.popcount()
+                    while d != 0 {
+                        let stop = base + (d.trailing_zeros() & 63)
+                        d = d.clear_lowest()
+                        let qbit = (q_open >> ((field_start - base) & 63)) & 1
+                        emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                        field_start = stop + 1
+                    }
+                    let stop = base + ebit
+                    if row_fields != 0 || stop != field_start {
+                        row_fields += 1
+                        let qbit = (q_open >> ((field_start - base) & 63)) & 1
+                        emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                    }
+                    if track_lines && rem_nl_q != 0 {
+                        line += (rem_nl_q & before).popcount()
+                        rem_nl_q = rem_nl_q & ~before
+                    }
+                    let next = stop + 1 + ((crlf >> ebit) & 1)
+                    if track_lines { line += 1 }
+                    FieldSink.on_row(mut sink, Row { next, fields: row_fields, line })
+                    rows += 1; total_fields += row_fields
+                    if batch_full(batch_rows, rows, total_fields) {
+                        cache_block(mut plan, blk, next)
+                        return PrefixResult { consumed: next, rows, fields: total_fields, line }
+                    }
+                    field_start = next; row_fields = 0
+                }
+                if d_all != 0 {
+                    row_fields += d_all.popcount()
+                    while d_all != 0 {
+                        let stop = base + (d_all.trailing_zeros() & 63)
+                        d_all = d_all.clear_lowest()
+                        let qbit = (q_open >> ((field_start - base) & 63)) & 1
+                        emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                        field_start = stop + 1
+                    }
+                }
+                if track_lines && rem_nl_q != 0 { line += rem_nl_q.popcount() }
+                let nf = nf_tail
+                if field_start < base + 64 {
+                    if ((q_open >> ((field_start - base) & 63)) & 1) != 0 { nf = nf | F_CQUOTED }
+                }
+                flags = nf
+                carry = step.next
+                base += 64
+                continue
+            }
+
+            if eof {
+                let d_all = real_d
+                let nl_m = nl
+                let esc_rem = esc_mask
+                if field_start < base {
+                    let fbit = both.trailing_zeros() & 63
+                    let fstop = base + fbit
+                    if (flags & F_CQUOTED) == 0 {
+                        emit_clamped(mut sink, data, o, field_start, fstop, .Plain)
+                    } else {
+                        let fmask = (1u64 << fbit) - 1
+                        let is_esc = (flags & F_CESC) != 0 || (esc_rem & fmask) != 0
+                        esc_rem = esc_rem & ~fmask
+                        if !is_esc || !do_unesc {
+                            emit_clamped(mut sink, data, o, field_start + 1, fstop - 1, if is_esc { .Escaped } else { .Quoted })
+                        } else {
+                            emit_escaped_straddle(mut sink, data, o, field_start + 1, fstop - 1, mut scratch, mut ubuf.overflow)
+                        }
+                    }
+                    row_fields += 1
+                    if ((nl_m >> fbit) & 1) != 0 {
+                        nl_m = nl_m.clear_lowest()
+                        if track_lines && rem_nl_q != 0 {
+                            let fmask = (1u64 << fbit) - 1
+                            line += (rem_nl_q & fmask).popcount()
+                            rem_nl_q = rem_nl_q & ~fmask
+                        }
+                        let next = fstop + 1 + ((crlf >> fbit) & 1)
+                        if track_lines { line += 1 }
+                        FieldSink.on_row(mut sink, Row { next, fields: row_fields, line })
+                        rows += 1; total_fields += row_fields
+                        if batch_full(batch_rows, rows, total_fields) {
+                            cache_block(mut plan, blk, next)
+                            return PrefixResult { consumed: next, rows, fields: total_fields, line }
+                        }
+                        field_start = next; row_fields = 0
+                    } else {
+                        d_all = d_all.clear_lowest()
+                        field_start = fstop + 1
+                    }
+                }
+                while nl_m != 0 {
+                    let ebit = nl_m.trailing_zeros() & 63
+                    nl_m = nl_m.clear_lowest()
+                    let before = (1u64 << ebit) - 1
+                    let d = d_all & before
+                    d_all = d_all & ~before
+                    if (esc_rem & before) == 0 {
+                        row_fields += d.popcount()
+                        while d != 0 {
+                            let stop = base + (d.trailing_zeros() & 63)
+                            d = d.clear_lowest()
+                            let qbit = (q_open >> ((field_start - base) & 63)) & 1
+                            emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                            field_start = stop + 1
+                        }
+                        let stop = base + ebit
+                        if row_fields != 0 || stop != field_start {
+                            row_fields += 1
+                            let qbit = (q_open >> ((field_start - base) & 63)) & 1
+                            emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                        }
+                    } else {
+                        let row_m = d | (1u64 << ebit)
+                        while row_m != 0 {
+                            let sbit = row_m.trailing_zeros() & 63
+                            row_m = row_m.clear_lowest()
+                            let stop = base + sbit
+                            if sbit != ebit || row_fields != 0 || stop != field_start {
+                                row_fields += 1
+                                let frel = (field_start - base) & 63
+                                let fmask = ((1u64 << sbit) - 1) ^ ((1u64 << frel) - 1)
+                                let ebits = esc_rem & fmask
+                                if ebits != 0 {
+                                    if do_unesc {
+                                        let crel = (frel + 1) & 63
+                                        emit_escaped_drop64(mut sink, data, o, field_start + 1, stop - 1, ebits >> crel, mut scratch)
+                                    } else {
+                                        emit_clamped(mut sink, data, o, field_start + 1, stop - 1, .Escaped)
+                                    }
+                                } else {
+                                    let qbit = (q_open >> frel) & 1
+                                    emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                                }
+                            }
+                            field_start = stop + 1
+                        }
+                        esc_rem = esc_rem & ~before
+                    }
+                    if track_lines && rem_nl_q != 0 {
+                        line += (rem_nl_q & before).popcount()
+                        rem_nl_q = rem_nl_q & ~before
+                    }
+                    let stop_nl = base + ebit
+                    let next = stop_nl + 1 + ((crlf >> ebit) & 1)
+                    if track_lines { line += 1 }
+                    FieldSink.on_row(mut sink, Row { next, fields: row_fields, line })
+                    rows += 1; total_fields += row_fields
+                    if batch_full(batch_rows, rows, total_fields) {
+                        cache_block(mut plan, blk, next)
+                        return PrefixResult { consumed: next, rows, fields: total_fields, line }
+                    }
+                    field_start = next; row_fields = 0
+                }
+                if d_all != 0 {
+                    row_fields += d_all.popcount()
+                    if esc_rem == 0 {
+                        while d_all != 0 {
+                            let stop = base + (d_all.trailing_zeros() & 63)
+                            d_all = d_all.clear_lowest()
+                            let qbit = (q_open >> ((field_start - base) & 63)) & 1
+                            emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                            field_start = stop + 1
+                        }
+                    } else {
+                        while d_all != 0 {
+                            let sbit = d_all.trailing_zeros() & 63
+                            d_all = d_all.clear_lowest()
+                            let stop = base + sbit
+                            let frel = (field_start - base) & 63
+                            let fmask = ((1u64 << sbit) - 1) ^ ((1u64 << frel) - 1)
+                            let ebits = esc_rem & fmask
+                            if ebits != 0 {
+                                if do_unesc {
+                                    let crel = (frel + 1) & 63
+                                    emit_escaped_drop64(mut sink, data, o, field_start + 1, stop - 1, ebits >> crel, mut scratch)
+                                } else {
+                                    emit_clamped(mut sink, data, o, field_start + 1, stop - 1, .Escaped)
+                                }
+                            } else {
+                                let qbit = (q_open >> frel) & 1
+                                emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                            }
+                            field_start = stop + 1
+                        }
+                    }
+                }
+                if track_lines && rem_nl_q != 0 { line += rem_nl_q.popcount() }
+                let nf = nf_tail
+                if field_start < base + 64 {
+                    let srel = (field_start - base) & 63
+                    let tail_mask = ALL << srel
+                    if ((q_open >> srel) & 1) != 0 { nf = nf | F_CQUOTED }
+                    if (esc_mask & tail_mask) != 0 { nf = nf | F_CESC }
+                }
+                flags = nf
+                carry = step.next
+                base += 64
+                continue
+            }
+
+            // Buffered streaming (`eof = false`) quoted path: flush only on complete row boundary.
+            let has_nl = nl != 0
+            if has_nl && Pending.len(pending) != 0 {
+                flush_buf(mut pending, mut sink, data, o, mut scratch, mut ubuf.overflow)
+            }
+            let up_to_nl: u64 = if has_nl { ALL >> (nl.leading_zeros() & 63) } else { 0 }
+            let emit_m = both & up_to_nl
+            let defer_m: u64 = both & ~up_to_nl
+            if field_start < base {
+                let fbit = both.trailing_zeros() & 63
+                let fstop = base + fbit
+                if has_nl {
+                    emit_m = emit_m.clear_lowest()
+                    let cq = (flags >> 4) & 1
+                    let fmask = (1u64 << fbit) - 1
+                    if cq != 0 && ((flags & F_CESC) != 0 || (esc_mask & fmask) != 0) {
+                        if do_unesc {
+                            emit_escaped_straddle(mut sink, data, o, field_start + 1, fstop - 1, mut scratch, mut ubuf.overflow)
+                        } else {
+                            emit_clamped(mut sink, data, o, field_start + 1, fstop - 1, .Escaped)
+                        }
+                    } else {
+                        emit_clamped(mut sink, data, o, field_start + cq, fstop - cq, if cq != 0 { .Quoted } else { .Plain })
+                    }
+                    row_fields += 1
+                    if ((nl >> fbit) & 1) != 0 {
+                        if track_lines && rem_nl_q != 0 {
+                            extra += (rem_nl_q & fmask).popcount()
+                            rem_nl_q = rem_nl_q & ~fmask
+                        }
+                        let next = fstop + 1 + ((crlf >> fbit) & 1)
+                        let next_line: u64 = if track_lines { line + 1 + extra } else { 0 }
+                        FieldSink.on_row(mut sink, Row { next, fields: row_fields, line: next_line })
+                        rows += 1; total_fields += row_fields
+                        row_start = next; field_start = next; row_fields = 0; line = next_line; extra = 0
+                    } else {
+                        field_start = fstop + 1
+                    }
+                } else {
+                    defer_m = defer_m.clear_lowest()
+                    if (flags & F_CQUOTED) == 0 {
+                        Pending.push(mut pending, FieldSpan { start: field_start, end: fstop, quoting: .Plain })
+                    } else {
+                        let fmask = (1u64 << fbit) - 1
+                        let is_esc = (flags & F_CESC) != 0 || (esc_mask & fmask) != 0
+                        Pending.push(mut pending, FieldSpan { start: field_start + 1, end: fstop - 1, quoting: if is_esc { .Escaped } else { .Quoted } })
+                    }
+                    row_fields += 1
+                    field_start = fstop + 1
+                }
+            }
+            while emit_m != 0 {
+                let sbit = emit_m.trailing_zeros() & 63
+                emit_m = emit_m.clear_lowest()
+                let stop = base + sbit
+                let is_nl = ((nl >> sbit) & 1) != 0
+                if !is_nl || row_fields != 0 || stop != field_start {
+                    let frel = (field_start - base) & 63
+                    let qbit = (q_open >> frel) & 1
+                    let fmask = ((1u64 << sbit) - 1) ^ ((1u64 << frel) - 1)
+                    let ebits = if qbit != 0 { esc_mask & fmask } else { 0 }
+                    if ebits != 0 {
+                        if do_unesc {
+                            let crel = (frel + 1) & 63
+                            emit_escaped_drop64(mut sink, data, o, field_start + 1, stop - 1, ebits >> crel, mut scratch)
+                        } else {
+                            emit_clamped(mut sink, data, o, field_start + 1, stop - 1, .Escaped)
+                        }
+                    } else {
+                        emit_clamped(mut sink, data, o, field_start + qbit, stop - qbit, if qbit != 0 { .Quoted } else { .Plain })
+                    }
+                    row_fields += 1
+                }
+                if is_nl {
+                    if track_lines && rem_nl_q != 0 {
+                        let before = (1u64 << sbit) - 1
+                        extra += (rem_nl_q & before).popcount()
+                        rem_nl_q = rem_nl_q & ~before
+                    }
+                    let next = stop + 1 + ((crlf >> sbit) & 1)
+                    let next_line: u64 = if track_lines { line + 1 + extra } else { 0 }
+                    FieldSink.on_row(mut sink, Row { next, fields: row_fields, line: next_line })
+                    rows += 1; total_fields += row_fields
+                    row_start = next; field_start = next; row_fields = 0; line = next_line; extra = 0
+                } else {
+                    field_start = stop + 1
+                }
+            }
+            while defer_m != 0 {
+                let sbit = defer_m.trailing_zeros() & 63
+                defer_m = defer_m.clear_lowest()
+                let stop = base + sbit
+                let frel = (field_start - base) & 63
+                if ((q_open >> frel) & 1) == 0 {
+                    Pending.push(mut pending, FieldSpan { start: field_start, end: stop, quoting: .Plain })
+                } else {
+                    let fmask = ((1u64 << sbit) - 1) ^ ((1u64 << frel) - 1)
+                    let qk = if (esc_mask & fmask) != 0 { Quoting.Escaped } else { Quoting.Quoted }
+                    Pending.push(mut pending, FieldSpan { start: field_start + 1, end: stop - 1, quoting: qk })
+                }
+                row_fields += 1
+                field_start = stop + 1
+            }
+
+            if track_lines && rem_nl_q != 0 { extra += rem_nl_q.popcount() }
+            let nf = nf_tail
+            if field_start < base + 64 {
+                let srel = (field_start - base) & 63
+                let tail_mask = ALL << srel
+                if ((q_open >> srel) & 1) != 0 { nf = nf | F_CQUOTED }
+                if (esc_mask & tail_mask) != 0 { nf = nf | F_CESC }
+            }
+            flags = nf
+            carry = step.next
+            base += 64
+        }
+
+        if !hit_cold { break }
+
+        let cold_rs = if eof { field_start } else { row_start }
+        let cold_line = if eof && track_lines && field_start < base {
+            line - count_newlines(data, field_start, base)
+        } else {
+            line
+        }
+        match finish_cold_step(data, cold_rs, field_start, row_fields, cold_line, track_lines, plan, o, mut pending, mut sink, mut scratch, mut ubuf.overflow)? {
+            .Some(r) => {
+                rows += 1; total_fields += r.fields
+                if batch_full(batch_rows, rows, total_fields) {
+                    plan.blk_valid = false
+                    return PrefixResult { consumed: r.next, rows, fields: total_fields, line: r.line }
+                }
+                row_start = r.next; field_start = r.next; row_fields = 0; line = r.line; extra = 0
+                flags = F_SEP
+                carry = .Closed
+                base = r.next
+            },
+            .None => return PrefixResult { consumed: row_start, rows, fields: total_fields, line },
+        }
+    }
+
+    let at = if eof { field_start } else { row_start }
+    if row_fields > 0 || field_start < data.len {
+        let tail_rs = if eof { field_start } else { row_start }
+        let tail_line = if eof && track_lines && field_start < base {
+            let b_clamped = if base <= data.len { base } else { data.len }
+            line - count_newlines(data, field_start, b_clamped)
+        } else {
+            line
+        }
+        match finish_cold_step(data, tail_rs, field_start, row_fields, tail_line, track_lines, plan, o, mut pending, mut sink, mut scratch, mut ubuf.overflow)? {
+            .Some(r) => {
+                rows += 1; total_fields += r.fields
+                if batch_full(batch_rows, rows, total_fields) {
+                    plan.blk_valid = false
+                    return PrefixResult { consumed: r.next, rows, fields: total_fields, line: r.line }
+                }
+                at = r.next; line = r.line
+            },
+            .None => return PrefixResult { consumed: row_start, rows, fields: total_fields, line },
+        }
+    }
+    while at < data.len {
+        match finish_cold_step(data, at, at, 0, line, track_lines, plan, o, mut pending, mut sink, mut scratch, mut ubuf.overflow)? {
+            .Some(r) => {
+                rows += 1; total_fields += r.fields
+                at = r.next; line = r.line
+                if batch_full(batch_rows, rows, total_fields) {
+                    plan.blk_valid = false
+                    return PrefixResult { consumed: at, rows, fields: total_fields, line }
+                }
+            },
+            .None => break,
+        }
+    }
+    PrefixResult { consumed: at, rows, fields: total_fields, line }
+}
