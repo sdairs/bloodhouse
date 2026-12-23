@@ -80,6 +80,90 @@ def utc_env() -> dict[str, str]:
     return env
 
 
+def run_process_measured(
+    cmd: list[str],
+    timeout: float,
+    stdin_path: str | None = None,
+) -> dict[str, Any]:
+    """Run *cmd*, capturing stdout/stderr and the child's peak RSS (wait4 rusage)."""
+    import tempfile
+
+    t0 = time.perf_counter()
+    stdin_fh = open(stdin_path, "rb") if stdin_path is not None else open(os.devnull, "rb")
+    try:
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=stdin_fh,
+                    stdout=out_f,
+                    stderr=err_f,
+                    env=utc_env(),
+                )
+            except OSError as exc:
+                return {
+                    "status": "error",
+                    "ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                    "detail": str(exc),
+                    "returncode": None,
+                }
+            deadline = time.monotonic() + timeout
+            status = None
+            rusage = None
+            timed_out = False
+            while True:
+                try:
+                    pid, st, ru = os.wait4(proc.pid, os.WNOHANG)
+                except ChildProcessError:
+                    pid, st, ru = proc.pid, 1, None
+                if pid == proc.pid:
+                    status = st
+                    rusage = ru
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        _, st, ru = os.wait4(proc.pid, 0)
+                        status = st
+                        rusage = ru
+                    except ChildProcessError:
+                        status = 1
+                    break
+                time.sleep(0.01)
+            proc.returncode = os.waitstatus_to_exitcode(status) if status is not None else 1
+            out_f.seek(0)
+            err_f.seek(0)
+            out_text = out_f.read().decode("utf-8", "replace")
+            err_text = err_f.read().decode("utf-8", "replace")
+            ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            if timed_out:
+                return {
+                    "status": "timeout",
+                    "ms": ms,
+                    "stdout": out_text,
+                    "stderr": err_text,
+                    "returncode": None,
+                    "peak_rss_kb": rusage.ru_maxrss if rusage is not None else 0,
+                }
+            return {
+                "status": "ok" if proc.returncode == 0 else "error",
+                "ms": ms,
+                "returncode": proc.returncode,
+                "stdout": out_text,
+                "stderr": err_text,
+                "peak_rss_kb": rusage.ru_maxrss if rusage is not None else 0,
+            }
+    finally:
+        try:
+            stdin_fh.close()
+        except OSError:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # SQL parsing helpers (enough for ClickBench + generated mutant queries)
 # ---------------------------------------------------------------------------
@@ -758,7 +842,14 @@ def compare_outputs(
 # Loading / execution
 # ---------------------------------------------------------------------------
 
-def run_load_step(cmd: list[str], timeout: float, stdin_path: str | None = None) -> dict[str, Any]:
+def run_load_step(
+    cmd: list[str],
+    timeout: float,
+    stdin_path: str | None = None,
+    measure_rss: bool = False,
+) -> dict[str, Any]:
+    if measure_rss:
+        return run_process_measured(cmd, timeout, stdin_path)
     t0 = time.perf_counter()
     try:
         if stdin_path is not None:
@@ -836,14 +927,26 @@ def load_dataset(
             "steps": {"create": create_res},
         }
 
-    # 2. Insert the dataset from stdin using the requested format.
-    insert_cmd = base + [
-        "--path",
-        state_dir,
-        "-q",
-        f"INSERT INTO hits FORMAT {format_name}",
-    ]
-    insert_res = run_load_step(insert_cmd, load_timeout, stdin_path=data_file)
+    # 2. Insert the dataset using the requested format.
+    # Parquet datasets load natively via `INSERT ... FROM INFILE ... FORMAT Parquet`
+    # (streaming row groups), which is required for the 1M-row `hits_0.parquet` gate.
+    if format_name == "Parquet":
+        escaped = data_file.replace("'", "''")
+        insert_cmd = base + [
+            "--path",
+            state_dir,
+            "-q",
+            f"INSERT INTO hits FROM INFILE '{escaped}' FORMAT Parquet",
+        ]
+        insert_res = run_load_step(insert_cmd, load_timeout, measure_rss=True)
+    else:
+        insert_cmd = base + [
+            "--path",
+            state_dir,
+            "-q",
+            f"INSERT INTO hits FORMAT {format_name}",
+        ]
+        insert_res = run_load_step(insert_cmd, load_timeout, stdin_path=data_file)
     if insert_res["status"] != "ok":
         return {
             "status": "error",
@@ -871,6 +974,8 @@ def load_dataset(
         "status": "ok" if ok else "error",
         "stage": None if ok else "count",
         "ms": round(create_res["ms"] + insert_res["ms"] + count_res["ms"], 3),
+        "ingest_ms": insert_res["ms"],
+        "ingest_peak_rss_kb": insert_res.get("peak_rss_kb", 0),
         "row_count": row_count,
         "expected_rows": expected_rows,
         "detail": None
@@ -1091,7 +1196,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ext = "tsv" if args.format == "tsv" else "parquet"
-    data_file = os.path.join(args.data_dir, f"hits_{args.scale}.{ext}")
+    if args.scale == "1m" and args.format == "parquet":
+        # The official ClickBench 1M-row Parquet partition is `hits_0.parquet`
+        # (the generated 10k/100k files are derived from it). Prefer it, with a
+        # generated `hits_1m.parquet` accepted as a fallback.
+        candidates = [
+            os.path.join(args.data_dir, "hits_0.parquet"),
+            os.path.join(args.data_dir, "hits_1m.parquet"),
+        ]
+        data_file = next(
+            (p for p in candidates if os.path.isfile(p) and os.path.getsize(p) > 0),
+            candidates[0],
+        )
+    else:
+        data_file = os.path.join(args.data_dir, f"hits_{args.scale}.{ext}")
     if not os.path.isfile(data_file) or os.path.getsize(data_file) == 0:
         print(
             f"error: dataset not found: {data_file}\n"
@@ -1142,6 +1260,12 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout,
         )
         report["load"]["oracle"] = oracle_load
+        if oracle_load["status"] == "ok":
+            print(
+                f"Oracle load ok: ingest={oracle_load.get('ingest_ms')}ms "
+                f"peak_rss={round(oracle_load.get('ingest_peak_rss_kb', 0) / 1024.0, 1)}MiB "
+                f"rows={oracle_load.get('row_count')}"
+            )
         if oracle_load["status"] != "ok":
             print(
                 f"error: oracle load failed ({oracle_load.get('stage')}): "
@@ -1177,6 +1301,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.timeout,
             )
             report["load"]["sut"] = sut_load
+            if sut_load["status"] == "ok":
+                print(
+                    f"SUT load ok: ingest={sut_load.get('ingest_ms')}ms "
+                    f"peak_rss={round(sut_load.get('ingest_peak_rss_kb', 0) / 1024.0, 1)}MiB "
+                    f"rows={sut_load.get('row_count')}"
+                )
             if sut_load["status"] != "ok":
                 print(
                     f"error: SUT load failed ({sut_load.get('stage')}): "
