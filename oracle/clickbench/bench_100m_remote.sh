@@ -12,10 +12,13 @@
 #
 # Environment overrides:
 #   BENCH_REMOTE      SSH host (default: rust-worker)
+#   BENCH_REMOTE_DIR  Remote build/work directory (default:
+#                     $HOME/builds/bloodhouse/bench100m)
 #   BENCH_TIMEOUT     per-query timeout seconds (default: 600)
 #   BENCH_SUT_ARGS    extra args for bloodhouse-local (default: empty)
 #   BENCH_OPT         Blood optimizer level for the SUT build (default: 3)
 #   BENCH_LTO         Blood LTO mode for the SUT build (default: thin)
+#   BENCH_PGO         Set to 1 to build the SUT with 2-stage PGO (default: 0)
 set -euo pipefail
 
 export TZ=UTC
@@ -30,6 +33,8 @@ TIMEOUT="${BENCH_TIMEOUT:-600}"
 SUT_ARGS="${BENCH_SUT_ARGS:-}"
 OPT_LEVEL="${BENCH_OPT:-3}"
 LTO_MODE="${BENCH_LTO:-thin}"
+PGO="${BENCH_PGO:-0}"
+REMOTE_DIR_OVERRIDE="${BENCH_REMOTE_DIR:-}"
 SUT_STATE_DIR_OVERRIDE=""
 REPORT_LOCAL_OVERRIDE=""
 FRESH=0
@@ -49,6 +54,11 @@ Options:
   --sut-state-dir PATH  Remote SUT state directory to reuse (default:
                     \$HOME/builds/bloodhouse/bench100m/sut_state_<scale>)
   --report-local PATH   Local path to copy the JSON report to
+  --remote-dir PATH     Remote build/work directory (default:
+                    \$HOME/builds/bloodhouse/bench100m; env: BENCH_REMOTE_DIR)
+  --lto MODE        Blood LTO mode: off, thin, or full (default: ${LTO_MODE};
+                    env: BENCH_LTO)
+  --pgo             Build the SUT with 2-stage PGO (env: BENCH_PGO=1)
   --fresh           Remove the remote SUT state directory before loading
   --skip-build      Skip rsync + Blood rebuild, reuse the existing remote binary
   --no-fetch        Do not copy the JSON report back to this checkout
@@ -112,6 +122,28 @@ while [[ $# -gt 0 ]]; do
             REPORT_LOCAL_OVERRIDE="${1#*=}"
             shift
             ;;
+        --remote-dir)
+            [[ $# -ge 2 ]] || { echo "error: --remote-dir requires a value" >&2; exit 2; }
+            REMOTE_DIR_OVERRIDE="$2"
+            shift 2
+            ;;
+        --remote-dir=*)
+            REMOTE_DIR_OVERRIDE="${1#*=}"
+            shift
+            ;;
+        --lto)
+            [[ $# -ge 2 ]] || { echo "error: --lto requires a value" >&2; exit 2; }
+            LTO_MODE="$2"
+            shift 2
+            ;;
+        --lto=*)
+            LTO_MODE="${1#*=}"
+            shift
+            ;;
+        --pgo)
+            PGO=1
+            shift
+            ;;
         --fresh)
             FRESH=1
             shift
@@ -144,13 +176,47 @@ case "$SCALE" in
         ;;
 esac
 
+case "$LTO_MODE" in
+    off|thin|full) ;;
+    *)
+        echo "error: --lto must be off, thin, or full (got: ${LTO_MODE})" >&2
+        exit 2
+        ;;
+esac
+
+case "$PGO" in
+    1|true|TRUE|yes|YES) PGO=1 ;;
+    0|""|false|FALSE|no|NO) PGO=0 ;;
+    *)
+        echo "error: BENCH_PGO must be 0 or 1 (got: ${PGO})" >&2
+        exit 2
+        ;;
+esac
+
 REMOTE_HOME="$(ssh "$REMOTE" 'printf %s "$HOME"')"
 if [[ -z "$REMOTE_HOME" ]]; then
     echo "error: could not determine remote HOME on ${REMOTE}" >&2
     exit 1
 fi
 
-REMOTE_ROOT="${REMOTE_HOME}/builds/bloodhouse/bench100m"
+if [[ -n "$REMOTE_DIR_OVERRIDE" ]]; then
+    case "$REMOTE_DIR_OVERRIDE" in
+        "~")
+            REMOTE_ROOT="${REMOTE_HOME}"
+            ;;
+        "~/"*)
+            REMOTE_ROOT="${REMOTE_HOME}/${REMOTE_DIR_OVERRIDE:2}"
+            ;;
+        /*)
+            REMOTE_ROOT="${REMOTE_DIR_OVERRIDE}"
+            ;;
+        *)
+            REMOTE_ROOT="${REMOTE_HOME}/${REMOTE_DIR_OVERRIDE}"
+            ;;
+    esac
+else
+    REMOTE_ROOT="${REMOTE_HOME}/builds/bloodhouse/bench100m"
+fi
 SUT_BIN="${REMOTE_ROOT}/bloodhouse-local"
 ORACLE_BIN="${REMOTE_HOME}/data/clickbench/bin/clickhouse"
 DATA_DIR="${REMOTE_HOME}/data/clickbench/hits_100m_parquet"
@@ -203,8 +269,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
             . | ssh "$REMOTE" "tar -xzf - -C '${REMOTE_ROOT}'"
     fi
 
-    echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
-    ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+    if [[ "$PGO" -eq 1 ]]; then
+        echo "==> Building bloodhouse-local (PGO) --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
+        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; bash scripts/build_pgo.sh --blood \"${REMOTE_HOME}/.blood/bin/blood\" --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+    else
+        echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
+        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+    fi
 fi
 
 if [[ "$FRESH" -eq 1 ]]; then
