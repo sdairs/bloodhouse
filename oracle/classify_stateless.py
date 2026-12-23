@@ -7,6 +7,11 @@ skips tests that require out-of-scope ClickHouse features, and writes:
 * ``in_scope_v1.txt`` - sorted relative filenames of selected in-scope tests.
 * ``classification_summary.json`` - scan/selection counts and skip breakdown.
 
+With ``--v2``, uses the expanded Phase 2 Wave 4A allowlist (time extraction /
+truncation, regex replacement, TRUNCATE, OPTIMIZE ... DEDUPLICATE, NULLS
+FIRST/LAST, CREATE OR REPLACE TABLE) and writes ``in_scope_v2.txt`` while
+leaving ``in_scope_v1.txt`` untouched.
+
 Optionally verifies the selected tests against the stock ClickHouse oracle
 (``clickhouse local``) to confirm they pass cleanly in single-node mode.
 """
@@ -146,8 +151,14 @@ MUTATION_PAT = re.compile(
     r"(?:^|;)\s*UPDATE\s+\w",
     re.I,
 )
+# V2 allows single-node TRUNCATE (TABLE optional); other mutations stay skipped.
+MUTATION_PAT_V2 = re.compile(
+    r"\bALTER\s+TABLE\b|\bDELETE\s+FROM\b|"
+    r"(?:^|;)\s*UPDATE\s+\w",
+    re.I,
+)
 
-DDL_PAT = re.compile(
+_DDL_PATTERN = (
     r"\b(VIEW|WINDOW|JOIN|UNION|EXCHANGE\s+TABLES|RENAME\s+TABLE|EXPLAIN|"
     r"GRANT|ATTACH|DETACH|QUOTA|PRIVILEGES|MATERIALIZED|EPHEMERAL)\b"
     r"|\bPARTITION\s+BY\b|\bWITH\b|\bSYSTEM\s"
@@ -155,7 +166,16 @@ DDL_PAT = re.compile(
     r"|\bDROP\s+DATABASE\b"
     r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\b[^;]*\bAS\b"
     r"|\b(USE|SET)\s+\w|\bTEMPORARY\s+TABLE\b"
-    r"|\bSHOW\s+(?!CREATE\s+(?:TABLE\b|[A-Za-z_]\w*\s*;)|TABLES\b)",
+    r"|\bSHOW\s+(?!CREATE\s+(?:TABLE\b|[A-Za-z_]\w*\s*;)|TABLES\b)"
+)
+DDL_PAT = re.compile(_DDL_PATTERN, re.I)
+# V2 allows CREATE OR REPLACE TABLE ... AS (the Phase 2 Wave 4A addition);
+# plain CREATE TABLE ... AS stays out of scope.
+DDL_PAT_V2 = re.compile(
+    _DDL_PATTERN.replace(
+        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\b[^;]*\bAS\b",
+        r"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\b[^;]*\bAS\b",
+    ),
     re.I,
 )
 
@@ -223,6 +243,21 @@ ALLOWED_FUNCS = {
 ALLOWED_FUNC_RE = re.compile(
     r"^to(uint|int|float)(8|16|32|64)(orzero|ornull|ordefault)?$"
 )
+
+# Phase 2 Wave 4A additions (used only with --v2).
+V2_EXTRA_FUNCS = {
+    x.lower()
+    for x in """
+    extract dateTrunc DATE_TRUNC date_trunc
+    toStartOfHour toStartOfMinute toStartOfSecond toStartOfInterval
+    toStartOfDay toStartOfWeek toStartOfMonth toStartOfQuarter toStartOfYear
+    toStartOfFiveMinute toStartOfTenMinutes toStartOfFifteenMinutes
+    toHour toMinute toSecond toQuarter toDayOfWeek toDayOfYear
+    replaceRegexpAll REGEXP_REPLACE replaceRegexpOne match
+    """.split()
+}
+V2_ALLOWED_FUNCS = ALLOWED_FUNCS | V2_EXTRA_FUNCS
+V2_FUNC_RE = re.compile(r"^tostartof[a-z0-9]*$")
 
 ALLOWED_SYSTABLES = {"one", "numbers", "tables", "parts"}
 
@@ -307,8 +342,18 @@ def has_top_level_cross_join(sql: str) -> bool:
     return False
 
 
-def classify_test(path: str, reference_index: set[str]) -> str | None:
-    """Return a skip reason for *path*, or None when the test is in scope."""
+def classify_test(
+    path: str, reference_index: set[str], v2: bool = False
+) -> str | None:
+    """Return a skip reason for *path*, or None when the test is in scope.
+
+    When *v2* is true, applies the expanded Phase 2 Wave 4A allowlist:
+    ``extract``, ``dateTrunc``/``DATE_TRUNC``, ``toStartOf*``, ``toHour`` /
+    ``toMinute`` / ``toSecond`` / ``toQuarter`` / ``toDayOfWeek`` /
+    ``toDayOfYear``, ``replaceRegexpAll`` / ``REGEXP_REPLACE``,
+    ``replaceRegexpOne``, ``match``, ``TRUNCATE``, ``OPTIMIZE ... DEDUPLICATE``,
+    ``NULLS FIRST`` / ``NULLS LAST``, and ``CREATE OR REPLACE TABLE``.
+    """
     name = os.path.basename(path)
     base = name[:-4]
 
@@ -343,9 +388,11 @@ def classify_test(path: str, reference_index: set[str]) -> str | None:
 
     if DIST_PAT.search(sql):
         return "distributed_env"
-    if MUTATION_PAT.search(sql):
+    mut_pat = MUTATION_PAT_V2 if v2 else MUTATION_PAT
+    if mut_pat.search(sql):
         return "mutation"
-    if DDL_PAT.search(sql):
+    ddl_pat = DDL_PAT_V2 if v2 else DDL_PAT
+    if ddl_pat.search(sql):
         return "ddl_out_of_scope"
     if TYPE_PAT.search(sql):
         return "type_out_of_scope"
@@ -395,14 +442,17 @@ def classify_test(path: str, reference_index: set[str]) -> str | None:
 
     # Function extraction after blanking schema/insert column lists.
     func_sql = remove_schema_lists(sql)
+    allowed_funcs = V2_ALLOWED_FUNCS if v2 else ALLOWED_FUNCS
     for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", func_sql):
         fn = m.group(1)
         low = fn.lower()
         if low in STRUCTURAL or low in ("mergetree", "memory", "null"):
             continue
-        if low in ALLOWED_FUNCS:
+        if low in allowed_funcs:
             continue
         if ALLOWED_FUNC_RE.match(low):
+            continue
+        if v2 and V2_FUNC_RE.match(low):
             continue
         return "unsupported_fn"
 
@@ -550,7 +600,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--out-dir",
         default=SCRIPT_DIR,
-        help="directory for in_scope_v1.txt and classification_summary.json",
+        help="directory for in_scope_v1/v2.txt and classification_summary.json",
+    )
+    p.add_argument(
+        "--v2",
+        action="store_true",
+        help=(
+            "use the expanded Phase 2 Wave 4A allowlist and write "
+            "in_scope_v2.txt (leaves in_scope_v1.txt untouched)"
+        ),
+    )
+    p.add_argument(
+        "--summary-out",
+        default=None,
+        help=(
+            "classification summary JSON path (default: classification_summary.json "
+            "for v1; no summary file for v2 unless this flag is given)"
+        ),
     )
     p.add_argument(
         "--oracle",
@@ -612,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
     counts: Counter[str] = Counter()
     candidates: list[str] = []
     for path in sql_paths:
-        reason = classify_test(path, reference_index)
+        reason = classify_test(path, reference_index, v2=args.v2)
         if reason is None:
             candidates.append(os.path.basename(path))
         else:
@@ -628,7 +694,8 @@ def main(argv: list[str] | None = None) -> int:
         dropped = len(candidates) - len(selected)
         counts["selection_cap"] += dropped
 
-    in_scope_path = os.path.join(args.out_dir, "in_scope_v1.txt")
+    in_scope_name = "in_scope_v2.txt" if args.v2 else "in_scope_v1.txt"
+    in_scope_path = os.path.join(args.out_dir, in_scope_name)
     with open(in_scope_path, "w", encoding="utf-8") as fh:
         for name in selected:
             fh.write(name + "\n")
@@ -673,10 +740,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         summary["verification"] = verification
 
-    summary_path = os.path.join(args.out_dir, "classification_summary.json")
-    with open(summary_path, "w", encoding="utf-8") as fh:
-        json.dump(summary, fh, indent=2, sort_keys=False)
-        fh.write("\n")
+    if args.summary_out is not None:
+        summary_path = args.summary_out
+    elif not args.v2:
+        summary_path = os.path.join(args.out_dir, "classification_summary.json")
+    else:
+        summary_path = None
+    if summary_path is not None:
+        summary_parent = os.path.dirname(os.path.abspath(summary_path))
+        if summary_parent:
+            os.makedirs(summary_parent, exist_ok=True)
+        with open(summary_path, "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2, sort_keys=False)
+            fh.write("\n")
 
     print(f"Scanned {summary['total_scanned']} SQL tests in {tests_dir}")
     print(
@@ -689,7 +765,8 @@ def main(argv: list[str] | None = None) -> int:
         for reason, count in summary["skip_reasons_unlisted"].items():
             print(f"  skip {reason}: {count}")
     print(f"Wrote {in_scope_path}")
-    print(f"Wrote {summary_path}")
+    if summary_path is not None:
+        print(f"Wrote {summary_path}")
     if "verification" in summary:
         v = summary["verification"]
         if "skipped" in v:
