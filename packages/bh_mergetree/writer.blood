@@ -1,31 +1,9 @@
-/// Compact MergeTree part writer (ClickHouse 27.1.1.1793 compatible).
+/// Compact/Wide MergeTree part writer (ClickHouse 27.1.1.1793 compatible).
 namespace bh_mergetree
 
 
 priv fn substreams_for_type(name: str, type_name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if type_name == "String" {
-        let size_name = name.clone()
-        size_name.push(".size")
-        out.push(size_name)
-        out.push(name.clone())
-    } else if type_name.starts_with("Nullable(") && type_name.ends_with(")") && type_name.len() > 10u64 {
-        let null_name = name.clone()
-        null_name.push(".null")
-        out.push(null_name)
-        let inner: view str = type_name[9u64..type_name.len() - 1u64]
-        if inner == "String" {
-            let size_name = name.clone()
-            size_name.push(".size")
-            out.push(size_name)
-            out.push(name.clone())
-        } else {
-            out.push(name.clone())
-        }
-    } else {
-        out.push(name.clone())
-    }
-    out
+    bh_part_format.column_substream_names(name, type_name)
 }
 
 priv fn substreams_for_cols(cols: Vec<bh_part_format.ColumnEntry>) -> Vec<bh_part_format.ColumnSubstreams> {
@@ -559,5 +537,428 @@ pub fn finish_stream_part(mut w: StreamPartWriter, tmp_dir: str) needs { std.sys
         bh_part_format.Error { msg } => fail format_err(msg),
     }
     fs_write("$tmp_dir/checksums.txt", checksums_raw.view_of())?
+    ()
+}
+
+
+// ---------------------------------------------------------------------------
+// ClickHouse 27.1 Wide MergeTree parts (one `.bin` + `.cmrk2` per stream)
+// ---------------------------------------------------------------------------
+
+/// One Wide part stream state; the raw descriptor is kept open for streaming
+/// writes and closed by `close_wide_stream_fds` on success or failure.
+pub struct WideStreamState {
+    pub name: str
+    pub raw_fd: i32
+    pub data_len: u64
+    pub unc_len: u64
+    pub comp_hash: bh_hash.HashingBuf
+    pub unc_hash: bh_hash.HashingBuf
+    pub marks: Vec<bh_part_format.Mark>
+}
+
+/// Incremental Wide part writer: each granule is split into per-substream
+/// payloads, compressed, and appended straight to `<stream>.bin` files.
+pub struct WideStreamPartWriter {
+    pub cols: Vec<bh_part_format.ColumnEntry>
+    pub key_entries: Vec<bh_part_format.ColumnEntry>
+    pub key_indices: Vec<u64>
+    pub codec: bh_codec.Codec
+    pub streams: Vec<WideStreamState>
+    pub substream_base: Vec<u64>
+    pub primary_rows: Vec<Vec<bh_types.Field>>
+    pub last_key: Vec<bh_types.Field>
+    pub total_rows: u64
+    pub closed: bool
+}
+
+priv fn close_stream_states(mut states: Vec<WideStreamState>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < states.len() {
+        let raw = states[i].raw_fd
+        if raw >= 0 {
+            fs_close_raw(raw)
+            states[i].raw_fd = -1
+        }
+        i += 1u64
+    }
+}
+
+/// Closes every open stream descriptor owned by `w`; safe to call twice.
+pub fn close_wide_stream_fds(mut w: WideStreamPartWriter) needs { std.sys.Fs } {
+    if w.closed {
+        return ()
+    }
+    close_stream_states(mut w.streams)
+    w.closed = true
+}
+
+/// Opens a Wide stream writer and creates all per-substream `.bin` files in `tmp_dir`.
+pub fn new_wide_stream_part_writer(
+    spec: bh_storage.TableSpec,
+    codec: bh_codec.Codec,
+    tmp_dir: str,
+) -> WideStreamPartWriter needs { std.sys.Fs } fails { bh_storage.Error } {
+    let cols = cols_for_spec(spec)
+    let (key_entries, key_indices) = key_entries_for_spec(spec)?
+    if !fs_exists(tmp_dir)? {
+        fs_make_dir_all(tmp_dir)?
+    }
+    let streams: Vec<WideStreamState> = []
+    let substream_base: Vec<u64> = []
+    let ci: u64 = 0
+    while ci < cols.len() {
+        substream_base.push(streams.len())
+        let subs = substreams_for_type(cols[ci].name, cols[ci].type_name)
+        let si: u64 = 0
+        while si < subs.len() {
+            let sname = subs[si]
+            let path = "$tmp_dir/${sname}.bin"
+            let fopen = try {
+                fs_open_raw(path, .Truncate)?
+            } catch {
+                err => {
+                    close_stream_states(mut streams)
+                    fail err
+                },
+            }
+            streams.push(WideStreamState {
+                name: sname.clone()
+                raw_fd: fopen
+                data_len: 0u64
+                unc_len: 0u64
+                comp_hash: bh_hash.HashingBuf.new()
+                unc_hash: bh_hash.HashingBuf.new()
+                marks: []
+            })
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    WideStreamPartWriter {
+        cols
+        key_entries
+        key_indices
+        codec
+        streams
+        substream_base
+        primary_rows: []
+        last_key: []
+        total_rows: 0u64
+        closed: false
+    }
+}
+
+priv fn wide_empty_payloads(dt: bh_types.DataType, mut out: Vec<std.bytes.Bytes>) {
+    match dt {
+        .String => {
+            out.push(std.bytes.Bytes.new())
+            out.push(std.bytes.Bytes.new())
+        },
+        .Nullable(inner_dt) => {
+            out.push(std.bytes.Bytes.new())
+            let inner_type = inner_dt.get()
+            wide_empty_payloads(inner_type, mut out)
+        },
+        _ => {
+            out.push(std.bytes.Bytes.new())
+        },
+    }
+}
+
+/// Splits one column slice into per-substream uncompressed Wide payloads in
+/// ClickHouse canonical substream order (`Nullable`: null map first, `String`:
+/// size stream before data stream). Match on the type is column-outer.
+priv fn wide_column_payloads(
+    move data: bh_types.ColumnData,
+    move dt: bh_types.DataType,
+    mut out: Vec<std.bytes.Bytes>,
+) {
+    match move dt {
+        .String => {
+            let sizes = std.bytes.Bytes.new()
+            let vals = std.bytes.Bytes.new()
+            match move data {
+                .String(c) => {
+                    let n = c.len()
+                    let i: u64 = 0
+                    while i < n {
+                        let s = c.offsets[i]
+                        let e = c.offsets[i + 1u64]
+                        sizes.push_u64_le(e - s)
+                        i += 1u64
+                    }
+                    vals.push_bytes(c.bytes.view_of())
+                },
+                _ => {},
+            }
+            out.push(sizes)
+            out.push(vals)
+        },
+        .Nullable(inner_dt) => {
+            let null_buf = std.bytes.Bytes.new()
+            let inner_type = inner_dt.get()
+            match move data {
+                .Nullable { inner, nulls } => {
+                    for n in nulls {
+                        null_buf.push_byte(n)
+                    }
+                    out.push(null_buf)
+                    let inner_cd = inner.take()
+                    wide_column_payloads(move inner_cd, move inner_type, mut out)
+                },
+                _ => {
+                    out.push(null_buf)
+                    wide_empty_payloads(inner_type, mut out)
+                },
+            }
+        },
+        _ => {
+            let buf = std.bytes.Bytes.new()
+            bh_types.write_column_data_native(data, mut buf)
+            out.push(buf)
+        },
+    }
+}
+
+/// Estimated uncompressed Wide payload bytes for one column (used for part type selection).
+pub fn estimate_column_payload_bytes(data: bh_types.ColumnData, dt: bh_types.DataType) -> u64 {
+    match dt {
+        .String => {
+            match data {
+                .String(c) => c.len() * 8u64 + c.bytes.len(),
+                _ => 0u64,
+            }
+        },
+        .Nullable(inner_dt) => {
+            let inner_type = inner_dt.get()
+            match data {
+                .Nullable { inner, nulls } => {
+                    let iv = std.Box.view(inner)
+                    nulls.len() + estimate_column_payload_bytes(iv, inner_type)
+                },
+                _ => 0u64,
+            }
+        },
+        .UInt8 | .Int8 => data.len(),
+        .UInt16 | .Int16 | .Date => data.len() * 2u64,
+        .UInt32 | .Int32 | .Float32 | .DateTime => data.len() * 4u64,
+        .UInt64 | .Int64 | .Float64 => data.len() * 8u64,
+    }
+}
+
+/// Estimated uncompressed Wide payload bytes for a whole block.
+pub fn estimate_block_wide_bytes(block: bh_types.Block) -> u64 {
+    let total: u64 = 0
+    let ci: u64 = 0
+    while ci < block.columns.len() {
+        let dt = block.columns[ci].dtype.clone()
+        total += estimate_column_payload_bytes(block.columns[ci].data, dt)
+        ci += 1u64
+    }
+    total
+}
+
+/// Appends one granule block to the open Wide stream writer.
+pub fn stream_write_wide_granule(
+    mut w: WideStreamPartWriter,
+    move block: bh_types.Block,
+) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let rows = block.rows
+    if rows == 0u64 {
+        return ()
+    }
+    if block.columns.len() != w.cols.len() {
+        fail format_err("wide granule column count mismatch")
+    }
+    if w.closed {
+        fail format_err("wide stream writer is already closed")
+    }
+    if w.key_indices.len() > 0u64 {
+        let first_key: Vec<bh_types.Field> = []
+        let last_key: Vec<bh_types.Field> = []
+        let ki: u64 = 0
+        while ki < w.key_indices.len() {
+            let idx = w.key_indices[ki]
+            first_key.push(block.columns[idx].data.get_field(0u64))
+            last_key.push(block.columns[idx].data.get_field(rows - 1u64))
+            ki += 1u64
+        }
+        w.primary_rows.push(first_key)
+        w.last_key = last_key
+    }
+    let ci: u64 = 0
+    for col in move block.columns {
+        let dt = col.dtype.clone()
+        let payloads: Vec<std.bytes.Bytes> = []
+        wide_column_payloads(move col.data, move dt, mut payloads)
+        let base = w.substream_base[ci]
+        if base + payloads.len() > w.streams.len() {
+            fail format_err("wide stream layout mismatch")
+        }
+        let pi: u64 = 0
+        while pi < payloads.len() {
+            let s = base + pi
+            let payload = payloads[pi]
+            let compressed = std.bytes.Bytes.new()
+            try {
+                bh_codec.Codecs.compress(payload.view_of(), w.codec, mut compressed)?
+            } catch {
+                bh_codec.Error { msg } => fail codec_err(msg),
+            }
+            let mark_off = w.streams[s].data_len
+            let comp_len = compressed.len()
+            let unc_len = payload.len()
+            fs_write_all_raw(w.streams[s].raw_fd, compressed.view_of())?
+            w.streams[s].data_len = mark_off + comp_len
+            w.streams[s].unc_len += unc_len
+            w.streams[s].comp_hash.update(compressed.view_of())
+            w.streams[s].unc_hash.update(payload.view_of())
+            let off = bh_part_format.MarkOffset {
+                offset_in_compressed_file: mark_off
+                offset_in_decompressed_block: 0u64
+            }
+            w.streams[s].marks.push(bh_part_format.Mark {
+                offsets: [off]
+                rows_in_granule: rows
+            })
+            pi += 1u64
+        }
+        ci += 1u64
+    }
+    w.total_rows += rows
+    ()
+}
+
+/// Closes all stream files and writes Wide part metadata, `.cmrk2` marks,
+/// `primary.cidx`, and `checksums.txt` into `tmp_dir`.
+pub fn finish_wide_stream_part(
+    mut w: WideStreamPartWriter,
+    tmp_dir: str,
+) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    close_wide_stream_fds(mut w)
+    if w.total_rows > 0u64 {
+        let si: u64 = 0
+        while si < w.streams.len() {
+            let end_off = w.streams[si].data_len
+            let off = bh_part_format.MarkOffset {
+                offset_in_compressed_file: end_off
+                offset_in_decompressed_block: 0u64
+            }
+            w.streams[si].marks.push(bh_part_format.Mark {
+                offsets: [off]
+                rows_in_granule: 0u64
+            })
+            si += 1u64
+        }
+        if w.key_entries.len() > 0u64 {
+            w.primary_rows.push(w.last_key.clone())
+        }
+    }
+    let columns_text = bh_part_format.write_columns_txt(w.cols)
+    let subs = substreams_for_cols(w.cols)
+    let subs_text = bh_part_format.write_columns_substreams_txt(subs)
+    let count_text = bh_part_format.write_count_txt(w.total_rows)
+    let codec_text = bh_part_format.write_compression_codec(w.codec)
+    let meta_version_text = bh_part_format.write_metadata_version(0i32)
+    let ser_text = bh_part_format.write_serialization_json_for_columns(w.cols, w.total_rows, true)
+
+    fs_write_text("$tmp_dir/columns.txt", columns_text)?
+    fs_write_text("$tmp_dir/columns_substreams.txt", subs_text)?
+    fs_write_text("$tmp_dir/count.txt", count_text)?
+    fs_write_text("$tmp_dir/default_compression_codec.txt", codec_text)?
+    fs_write_text("$tmp_dir/metadata_version.txt", meta_version_text)?
+    let ser_bytes = std.bytes.of_str(ser_text)
+    fs_write("$tmp_dir/serialization.json", ser_bytes.view_of())?
+
+    let cs = bh_part_format.Checksums.new()
+    cs.insert("count.txt", bh_part_format.compute_file_checksum(std.bytes.of_str(count_text)))
+    cs.insert("serialization.json", bh_part_format.compute_file_checksum(ser_bytes.view_of()))
+
+    let si2: u64 = 0
+    while si2 < w.streams.len() {
+        let sname = w.streams[si2].name.clone()
+        let marks_for_stream: Vec<bh_part_format.Mark> = []
+        for m in w.streams[si2].marks {
+            marks_for_stream.push(bh_part_format.Mark {
+                offsets: m.offsets.clone()
+                rows_in_granule: m.rows_in_granule
+            })
+        }
+        let marks_payload = try {
+            bh_part_format.write_cmrk2_payload(marks_for_stream)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        let marks_raw = try {
+            bh_part_format.write_cmrk2(marks_for_stream, .Zstd)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        fs_write("$tmp_dir/${sname}.cmrk2", marks_raw.view_of())?
+        let comp_hasher = std.mem.replace(mut w.streams[si2].comp_hash, bh_hash.HashingBuf.new())
+        let file_hash = comp_hasher.finish()
+        let unc_hasher = std.mem.replace(mut w.streams[si2].unc_hash, bh_hash.HashingBuf.new())
+        let unc_hash = unc_hasher.finish()
+        cs.insert("${sname}.bin", bh_part_format.FileChecksum {
+            file_size: w.streams[si2].data_len
+            file_hash
+            is_compressed: true
+            uncompressed_size: w.streams[si2].unc_len
+            uncompressed_hash: unc_hash
+        })
+        cs.insert("${sname}.cmrk2", bh_part_format.compute_compressed_file_checksum(marks_raw.view_of(), marks_payload.view_of()))
+        si2 += 1u64
+    }
+
+    if w.key_entries.len() > 0u64 {
+        let pri_payload = try {
+            bh_part_format.write_primary_index_payload(w.primary_rows, w.key_entries)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        let pri_raw = try {
+            bh_part_format.write_primary_cidx(w.primary_rows, w.key_entries, .Zstd)?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        fs_write("$tmp_dir/primary.cidx", pri_raw.view_of())?
+        cs.insert("primary.cidx", bh_part_format.compute_compressed_file_checksum(pri_raw.view_of(), pri_payload.view_of()))
+    }
+    let checksums_raw = try {
+        bh_part_format.write_checksums_v4(cs, .Zstd)?
+    } catch {
+        bh_part_format.Error { msg } => fail format_err(msg),
+    }
+    fs_write("$tmp_dir/checksums.txt", checksums_raw.view_of())?
+    ()
+}
+
+/// Writes a complete Wide part from an in-memory sorted block into `tmp_dir`.
+pub fn write_wide_part(
+    spec: bh_storage.TableSpec,
+    sorted_block: bh_types.Block,
+    codec: bh_codec.Codec,
+    granularity: u64,
+    tmp_dir: str,
+) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let w = new_wide_stream_part_writer(spec, codec, tmp_dir)?
+    defer close_wide_stream_fds(mut w)
+    let chunks = granule_chunks(sorted_block.rows, granularity)
+    for ch in chunks {
+        let gcols: Vec<bh_types.Column> = []
+        let ci: u64 = 0
+        while ci < sorted_block.columns.len() {
+            gcols.push(bh_types.Column {
+                name: sorted_block.columns[ci].name.clone()
+                dtype: sorted_block.columns[ci].dtype.clone()
+                data: sorted_block.columns[ci].data.slice(ch.start, ch.start + ch.rows)
+            })
+            ci += 1u64
+        }
+        let gblock = bh_types.Block { columns: gcols, rows: ch.rows }
+        stream_write_wide_granule(mut w, move gblock)?
+    }
+    finish_wide_stream_part(mut w, tmp_dir)?
     ()
 }
