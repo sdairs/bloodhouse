@@ -1,0 +1,576 @@
+/// Pure-Blood ClickHouse 27.1 `T64` codec (`0x93`), matching
+/// `CompressionCodecT64.cpp` and `CompressionCodecT64Transpose.h`:
+/// 1-byte cookie (`type_id | bit_flag<<7 | mask_flag<<5`), unaligned prefix,
+/// 16-byte min/max header (for the default Byte/Bit variants), then 64-value
+/// byte/bit transposed matrices.
+namespace bh_codec
+
+priv fn t64_valid_width(width: u8) -> bool {
+    width == 1u8 || width == 2u8 || width == 4u8 || width == 8u8
+}
+
+priv fn t64_mask(width: u8) -> u64 {
+    match width {
+        1u8 => 0xffu64
+        2u8 => 0xffffu64
+        4u8 => 0xffff_ffffu64
+        _ => 0xffff_ffff_ffff_ffffu64
+    }
+}
+
+priv fn t64_read(src: [u8], off: u64, width: u8) -> u64 {
+    match width {
+        1u8 => src[off].to_u64()
+        2u8 => std.bytes.load_u16_le(src, off).to_u64()
+        4u8 => std.bytes.load_u32_le(src, off).to_u64()
+        _ => std.bytes.load_u64_le(src, off)
+    }
+}
+
+priv fn t64_write(mut dst: [u8], off: u64, width: u8, v: u64) {
+    let k: u64 = 0u64
+    let n: u64 = width.to_u64()
+    while k < n {
+        dst[off + k] = ((v >> (k * 8u64)) & 0xffu64).to_u8()
+        k += 1u64
+    }
+}
+
+priv fn t64_sign_extend(raw: u64, width: u8) -> i64 {
+    let bits: u64 = width.to_u64() * 8u64
+    let mask: u64 = t64_mask(width)
+    let v: u64 = raw & mask
+    if bits >= 64u64 {
+        v.to_i64()
+    } else if (v & (1u64 << (bits - 1u64))) != 0u64 {
+        (v | (0xffff_ffff_ffff_ffffu64 ^ mask)).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn t64_valuable_bits_u(min: u64, max: u64) -> u64 {
+    let diff: u64 = min ^ max
+    if diff == 0u64 {
+        0u64
+    } else {
+        64u64 - std.u64.leading_zeros(diff)
+    }
+}
+
+@overflow(wrap)
+priv fn t64_valuable_bits_signed(min: i64, max: i64) -> u64 {
+    if min < 0i64 && max >= 0i64 {
+        if min + max >= 0i64 {
+            t64_valuable_bits_u(0u64, max.to_u64()) + 1u64
+        } else {
+            let inv_min: u64 = min.to_u64() ^ 0xffff_ffff_ffff_ffffu64
+            t64_valuable_bits_u(0u64, inv_min) + 1u64
+        }
+    } else {
+        t64_valuable_bits_u(min.to_u64(), max.to_u64())
+    }
+}
+
+
+@derive(Copy)
+priv struct T64Perm {
+    mask: u64,
+    moves: [u64; 6],
+    steps: u64,
+}
+
+priv struct T64MaskCoder {
+    permutation: T64Perm,
+    difference: T64Perm,
+    common: u64,
+    common_diff: u64,
+    negative_bit: u64,
+    wmask: u64,
+    total_bits: u64,
+    sign_bit: u64,
+    is_signed: bool,
+}
+
+priv fn t64_perm_new(mask_in: u64, width: u8) -> T64Perm {
+    let wmask: u64 = t64_mask(width)
+    let total: u64 = width.to_u64() * 8u64
+    let steps: u64 = match width {
+        1u8 => 3u64
+        2u8 => 4u64
+        4u8 => 5u64
+        _ => 6u64
+    }
+    let moves: [u64; 6] = [0u64; 6]
+    let remaining: u64 = mask_in & wmask
+    let zeros_to_right: u64 = (((0xffff_ffff_ffff_ffffu64 ^ remaining) & wmask) << 1u64) & wmask
+    let step: u64 = 0u64
+    while step < steps {
+        let parity: u64 = zeros_to_right
+        let shift: u64 = 1u64
+        while shift < total {
+            parity ^= (parity << shift) & wmask
+            shift <<= 1u64
+        }
+        let mv: u64 = parity & remaining
+        remaining = ((remaining ^ mv) | (mv >> (1u64 << step))) & wmask
+        moves[step] = mv
+        zeros_to_right = zeros_to_right & ((0xffff_ffff_ffff_ffffu64 ^ parity) & wmask)
+        step += 1u64
+    }
+    T64Perm { mask: mask_in & wmask, moves: moves, steps: steps }
+}
+
+priv fn t64_perm_xor(a: T64Perm, b: T64Perm, width: u8) -> T64Perm {
+    let wmask: u64 = t64_mask(width)
+    let moves: [u64; 6] = [0u64; 6]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        moves[i] = a.moves[i] ^ b.moves[i]
+        i += 1u64
+    }
+    T64Perm { mask: (a.mask ^ b.mask) & wmask, moves: moves, steps: a.steps }
+}
+
+priv fn t64_expand_step(x_in: u64, mv: u64, step: u64, wmask: u64) -> u64 {
+    let sh: u64 = 1u64 << step
+    let x: u64 = x_in & wmask
+    let moved: u64 = (x << sh) & wmask
+    let keep: u64 = (0xffff_ffff_ffff_ffffu64 ^ mv) & wmask
+    ((x & keep) | (moved & mv)) & wmask
+}
+
+priv fn t64_is_negative(x: u64, coder: T64MaskCoder) -> u64 {
+    if (x & coder.sign_bit) != 0u64 {
+        coder.wmask
+    } else {
+        0u64
+    }
+}
+
+priv fn t64_mask_expand(raw: u64, coder: T64MaskCoder) -> u64 {
+    let wmask: u64 = coder.wmask
+    let x: u64 = raw & wmask
+    if coder.is_signed && coder.negative_bit != 0u64 {
+        let perm: T64Perm = coder.permutation
+        let diff: T64Perm = coder.difference
+        let stored_bits: u64 = coder.negative_bit - 1u64
+        let tz: u64 = std.u64.trailing_zeros(coder.negative_bit)
+        let flag_shift: u64 = coder.total_bits - 1u64 - tz
+        let y: u64 = ((x & stored_bits) | ((x << flag_shift) & coder.sign_bit)) & wmask
+        let n: u64 = 0u64
+        while n < perm.steps {
+            let step: u64 = perm.steps - 1u64 - n
+            let mv: u64 = perm.moves[step]
+            let mvd: u64 = diff.moves[step]
+            if (mv | mvd) != 0u64 {
+                let neg: u64 = t64_is_negative(y, coder)
+                let use_mv: u64 = mv ^ (mvd & neg)
+                y = t64_expand_step(y, use_mv, step, wmask)
+            }
+            n += 1u64
+        }
+        let neg: u64 = t64_is_negative(y, coder)
+        let mask_use: u64 = perm.mask ^ (diff.mask & neg)
+        let common_use: u64 = coder.common ^ (coder.common_diff & neg)
+        ((y & mask_use) | common_use) & wmask
+    } else {
+        let perm: T64Perm = coder.permutation
+        let y: u64 = x
+        let n: u64 = 0u64
+        while n < perm.steps {
+            let step: u64 = perm.steps - 1u64 - n
+            let mv: u64 = perm.moves[step]
+            if mv != 0u64 {
+                y = t64_expand_step(y, mv, step, wmask)
+            }
+            n += 1u64
+        }
+        ((y & perm.mask) | coder.common) & wmask
+    }
+}
+
+priv fn t64_decode_mask_tail(
+    payload: [u8],
+    skip: u64,
+    width: u8,
+    is_signed: bool,
+    full_variant: bool,
+    uncompressed_size: u64,
+    mut dst: [u8]
+) fails { Error } {
+    let w: u64 = width.to_u64()
+    let wmask: u64 = t64_mask(width)
+    let header_size: u64 = 4u64 * w
+    let hdr_pos: u64 = 1u64 + skip
+    if hdr_pos + header_size > payload.len() {
+        fail Error { msg: "T64 mask header truncated" }
+    }
+    let mask: u64 = t64_read(payload, hdr_pos, width) & wmask
+    let neg_mask: u64 = t64_read(payload, hdr_pos + w, width) & wmask
+    let common: u64 = t64_read(payload, hdr_pos + 2u64 * w, width) & wmask
+    let neg_common: u64 = t64_read(payload, hdr_pos + 3u64 * w, width) & wmask
+    let elements: u64 = (uncompressed_size - skip) / w
+    let total_bits: u64 = w * 8u64
+    let num_bits: u64 = if std.u64.popcount(mask) > std.u64.popcount(neg_mask) {
+        std.u64.popcount(mask)
+    } else {
+        std.u64.popcount(neg_mask)
+    }
+    let negative_bit: u64 = 0u64
+    if is_signed && (neg_mask != 0u64 || neg_common != 0u64) && num_bits < total_bits {
+        negative_bit = 1u64 << num_bits
+    }
+    let bits_total: u64 = if negative_bit != 0u64 { num_bits + 1u64 } else { num_bits }
+    if bits_total == 0u64 {
+        let e: u64 = 0u64
+        while e < elements {
+            t64_write(mut dst, skip + e * w, width, common)
+            e += 1u64
+        }
+        return
+    }
+    let matrix_bytes: u64 = bits_total * 8u64
+    let data_start: u64 = hdr_pos + header_size
+    let data_len: u64 = payload.len() - data_start
+    if data_len == 0u64 || matrix_bytes == 0u64 || data_len % matrix_bytes != 0u64 {
+        fail Error { msg: "T64 mask matrix size mismatch" }
+    }
+    let total_matrices: u64 = data_len / matrix_bytes
+    let expected_matrices: u64 = (elements + 63u64) / 64u64
+    if total_matrices != expected_matrices {
+        fail Error { msg: "T64 mask matrix count mismatch" }
+    }
+    let perm: T64Perm = t64_perm_new(mask, width)
+    let neg_perm: T64Perm = t64_perm_new(neg_mask, width)
+    let diff: T64Perm = t64_perm_xor(perm, neg_perm, width)
+    let coder: T64MaskCoder = T64MaskCoder {
+        permutation: perm,
+        difference: diff,
+        common: common,
+        common_diff: (common ^ neg_common) & wmask,
+        negative_bit: negative_bit,
+        wmask: wmask,
+        total_bits: total_bits,
+        sign_bit: 1u64 << (total_bits - 1u64),
+        is_signed: is_signed,
+    }
+    let full_matrices: u64 = elements / 64u64
+    let tail: u64 = elements % 64u64
+    let elem_pos: u64 = 0u64
+    let m: u64 = 0u64
+    while m < total_matrices {
+        let base: u64 = data_start + m * matrix_bytes
+        let cnt: u64 = if m < full_matrices { 64u64 } else { tail }
+        let col: u64 = 0u64
+        while col < cnt {
+            let raw: u64 = t64_matrix_value(payload, base, bits_total, full_variant, col)
+            let value: u64 = t64_mask_expand(raw, coder)
+            t64_write(mut dst, skip + elem_pos * w, width, value)
+            elem_pos += 1u64
+            col += 1u64
+        }
+        m += 1u64
+    }
+}
+
+priv fn t64_matrix_value(
+    payload: [u8],
+    base: u64,
+    num_bits: u64,
+    full_variant: bool,
+    col: u64
+) -> u64 {
+    let value: u64 = 0u64
+    if full_variant {
+        let p: u64 = 0u64
+        while p < num_bits {
+            let word: u64 = std.bytes.load_u64_le(payload, base + p * 8u64)
+            if ((word >> col) & 1u64) != 0u64 {
+                value |= 1u64 << p
+            }
+            p += 1u64
+        }
+    } else {
+        let full_bytes: u64 = num_bits / 8u64
+        let part_bits: u64 = num_bits % 8u64
+        let b: u64 = 0u64
+        while b < full_bytes {
+            let byte: u8 = payload[base + b * 64u64 + col]
+            value |= byte.to_u64() << (b * 8u64)
+            b += 1u64
+        }
+        let pbase: u64 = base + full_bytes * 64u64
+        let p: u64 = 0u64
+        while p < part_bits {
+            let word: u64 = std.bytes.load_u64_le(payload, pbase + p * 8u64)
+            if ((word >> col) & 1u64) != 0u64 {
+                value |= 1u64 << (full_bytes * 8u64 + p)
+            }
+            p += 1u64
+        }
+    }
+    value
+}
+
+priv fn t64_magic_for(width: u8, is_signed: bool) -> u8 fails { Error } {
+    if is_signed {
+        match width {
+            1u8 => 6u8
+            2u8 => 7u8
+            4u8 => 8u8
+            8u8 => 9u8
+            _ => fail Error { msg: "invalid T64 width" }
+        }
+    } else {
+        match width {
+            1u8 => 1u8
+            2u8 => 2u8
+            4u8 => 3u8
+            8u8 => 4u8
+            _ => fail Error { msg: "invalid T64 width" }
+        }
+    }
+}
+
+priv fn t64_type_for_magic(magic: u8) -> (u8, bool) fails { Error } {
+    match magic {
+        1u8 => (1u8, false)
+        2u8 => (2u8, false)
+        3u8 => (4u8, false)
+        4u8 => (8u8, false)
+        6u8 => (1u8, true)
+        7u8 => (2u8, true)
+        8u8 => (4u8, true)
+        9u8 => (8u8, true)
+        13u8 => (2u8, false)
+        14u8 => (4u8, false)
+        15u8 => (8u8, true)
+        17u8 => (1u8, false)
+        18u8 => (2u8, false)
+        19u8 => (4u8, true)
+        20u8 => (8u8, true)
+        21u8 => (4u8, false)
+        22u8 => (4u8, true)
+        23u8 => (4u8, true)
+        24u8 => (8u8, true)
+        _ => fail Error { msg: "invalid T64 type id" }
+    }
+}
+
+priv fn encode_t64_body(src: [u8], width: u8, is_signed: bool, mut out: std.bytes.Bytes) fails { Error } {
+    if !t64_valid_width(width) {
+        fail Error { msg: "invalid T64 width" }
+    }
+    let w: u64 = width.to_u64()
+    let magic: u8 = t64_magic_for(width, is_signed)?
+    out.push_byte(magic)
+    let skip: u64 = src.len() % w
+    let k: u64 = 0u64
+    while k < skip {
+        out.push_byte(src[k])
+        k += 1u64
+    }
+    if skip == src.len() {
+        return
+    }
+    let n: u64 = (src.len() - skip) / w
+    let mask: u64 = t64_mask(width)
+    let first_raw: u64 = t64_read(src, skip, width) & mask
+    let min_u: u64 = first_raw
+    let max_u: u64 = first_raw
+    let first_i: i64 = t64_sign_extend(first_raw, width)
+    let min_i: i64 = first_i
+    let max_i: i64 = first_i
+    let i: u64 = 1u64
+    while i < n {
+        let raw: u64 = t64_read(src, skip + i * w, width) & mask
+        if is_signed {
+            let sv: i64 = t64_sign_extend(raw, width)
+            if sv < min_i {
+                min_i = sv
+            }
+            if sv > max_i {
+                max_i = sv
+            }
+        } else {
+            if raw < min_u {
+                min_u = raw
+            }
+            if raw > max_u {
+                max_u = raw
+            }
+        }
+        i += 1u64
+    }
+    let bits: u64 = 0u64
+    let min64: u64 = 0u64
+    let max64: u64 = 0u64
+    if is_signed {
+        bits = t64_valuable_bits_signed(min_i, max_i)
+        min64 = min_i.to_u64()
+        max64 = max_i.to_u64()
+    } else {
+        bits = t64_valuable_bits_u(min_u, max_u)
+        min64 = min_u
+        max64 = max_u
+    }
+    out.push_u64_le(min64)
+    out.push_u64_le(max64)
+    if bits == 0u64 {
+        return
+    }
+    let full_bytes: u64 = bits / 8u64
+    let part_bits: u64 = bits % 8u64
+    let start: u64 = 0u64
+    while start < n {
+        let cnt: u64 = if n - start < 64u64 { n - start } else { 64u64 }
+        let vals: [u64; 64] = [0u64; 64]
+        let col: u64 = 0u64
+        while col < cnt {
+            vals[col] = t64_read(src, skip + (start + col) * w, width) & mask
+            col += 1u64
+        }
+        let b: u64 = 0u64
+        while b < full_bytes {
+            let c: u64 = 0u64
+            while c < 64u64 {
+                let byte: u8 = if c < cnt { ((vals[c] >> (b * 8u64)) & 0xffu64).to_u8() } else { 0u8 }
+                out.push_byte(byte)
+                c += 1u64
+            }
+            b += 1u64
+        }
+        let p: u64 = 0u64
+        while p < part_bits {
+            let word: u64 = 0u64
+            let bitpos: u64 = full_bytes * 8u64 + p
+            let c: u64 = 0u64
+            while c < cnt {
+                if ((vals[c] >> bitpos) & 1u64) != 0u64 {
+                    word |= 1u64 << c
+                }
+                c += 1u64
+            }
+            out.push_u64_le(word)
+            p += 1u64
+        }
+        start += 64u64
+    }
+}
+
+priv fn decode_t64_body(payload: [u8], uncompressed_size: u64, mut dst: [u8]) fails { Error } {
+    if payload.len() < 1u64 {
+        fail Error { msg: "T64 cookie truncated" }
+    }
+    let cookie: u8 = payload[0u64]
+    let (width, is_signed): (u8, bool) = t64_type_for_magic(cookie & 0x3fu8)?
+    let bit_flag: u8 = cookie >> 7u8
+    let mask_flag: u8 = (cookie >> 5u8) & 2u8
+    let variant: u8 = bit_flag | mask_flag
+    let full_variant: bool = variant == 1u8 || variant == 3u8
+    let w: u64 = width.to_u64()
+    let mask: u64 = t64_mask(width)
+    let skip: u64 = uncompressed_size % w
+    let body_len: u64 = payload.len() - 1u64
+    if skip > body_len {
+        fail Error { msg: "T64 unaligned prefix truncated" }
+    }
+    let k: u64 = 0u64
+    while k < skip {
+        dst[k] = payload[1u64 + k]
+        k += 1u64
+    }
+    if uncompressed_size == skip {
+        return
+    }
+    if variant >= 2u8 {
+        t64_decode_mask_tail(payload, skip, width, is_signed, full_variant, uncompressed_size, mut dst)?
+        return
+    }
+    let hdr_pos: u64 = 1u64 + skip
+    if hdr_pos + 16u64 > payload.len() {
+        fail Error { msg: "T64 min/max header truncated" }
+    }
+    let min_bits: u64 = std.bytes.load_u64_le(payload, hdr_pos)
+    let max_bits: u64 = std.bytes.load_u64_le(payload, hdr_pos + 8u64)
+    let elements: u64 = (uncompressed_size - skip) / w
+    let num_bits: u64 = 0u64
+    let common_negative: u64 = 0u64
+    let common_positive: u64 = 0u64
+    let sign_bit: u64 = 0u64
+    if is_signed {
+        let min_i: i64 = min_bits.to_i64()
+        let max_i: i64 = max_bits.to_i64()
+        num_bits = t64_valuable_bits_signed(min_i, max_i)
+        if num_bits == 0u64 {
+            let val: u64 = min_bits & mask
+            let e: u64 = 0u64
+            while e < elements {
+                t64_write(mut dst, skip + e * w, width, val)
+                e += 1u64
+            }
+            return
+        }
+        if num_bits > w * 8u64 {
+            fail Error { msg: "T64 corrupted bit width" }
+        }
+        if num_bits < 64u64 {
+            common_negative = ((min_bits >> num_bits) << num_bits) & mask
+            if min_i < 0i64 && max_i >= 0i64 {
+                sign_bit = 1u64 << (num_bits - 1u64)
+                common_positive = ((max_bits >> num_bits) << num_bits) & mask
+            }
+        }
+    } else {
+        num_bits = t64_valuable_bits_u(min_bits, max_bits)
+        if num_bits == 0u64 {
+            let val: u64 = min_bits & mask
+            let e: u64 = 0u64
+            while e < elements {
+                t64_write(mut dst, skip + e * w, width, val)
+                e += 1u64
+            }
+            return
+        }
+        if num_bits > w * 8u64 {
+            fail Error { msg: "T64 corrupted bit width" }
+        }
+        if num_bits < 64u64 {
+            common_negative = ((min_bits >> num_bits) << num_bits) & mask
+        }
+    }
+    let matrix_bytes: u64 = num_bits * 8u64
+    let data_start: u64 = hdr_pos + 16u64
+    let data_len: u64 = payload.len() - data_start
+    if data_len == 0u64 || matrix_bytes == 0u64 || data_len % matrix_bytes != 0u64 {
+        fail Error { msg: "T64 matrix data size mismatch" }
+    }
+    let total_matrices: u64 = data_len / matrix_bytes
+    let expected_matrices: u64 = (elements + 63u64) / 64u64
+    if total_matrices != expected_matrices {
+        fail Error { msg: "T64 matrix count mismatch" }
+    }
+    let full_matrices: u64 = elements / 64u64
+    let tail: u64 = elements % 64u64
+    let elem_pos: u64 = 0u64
+    let m: u64 = 0u64
+    while m < total_matrices {
+        let base: u64 = data_start + m * matrix_bytes
+        let cnt: u64 = if m < full_matrices { 64u64 } else { tail }
+        let col: u64 = 0u64
+        while col < cnt {
+            let value: u64 = t64_matrix_value(payload, base, num_bits, full_variant, col)
+            let restored: u64 = 0u64
+            if is_signed && sign_bit != 0u64 && (value & sign_bit) == 0u64 {
+                restored = (value | common_positive) & mask
+            } else {
+                restored = (value | common_negative) & mask
+            }
+            t64_write(mut dst, skip + elem_pos * w, width, restored)
+            elem_pos += 1u64
+            col += 1u64
+        }
+        m += 1u64
+    }
+}
