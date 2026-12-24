@@ -1,9 +1,28 @@
-// High-performance exact distinct-value sets with inline small-set storage,
-// 50%-load flat U64 open addressing, SwissTable H2 control arrays with 16-way
-// SIMD probing for buckets, and 256-bucket two-level promotion.
+// High-performance exact distinct-value sets:
+//   * 50%-load flat U64 open addressing with fast_hash_u64 (wymix)
+//   * 256-bucket two-level promotion (flat per-bucket slots, no control bytes)
+//   * Worker-local keyed (gid, val) AoS table (KeyedU64Flat) with optional
+//     256 radix buckets and per-group linked entry lists
+//   * 128-bit hash-deduplicated strings (U128Key via fast_hash128_bytes),
+//     matching ClickHouse 27.1 uniqExact(String) with zero string storage.
 namespace bh_agg
 
-priv const CTRL_EMPTY: u8 = 0x00u8
+priv const KEYED_U64_PROMOTE_THRESHOLD: u64 = 262_144u64
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct U128Key {
+    pub h0: u64
+    pub h1: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SlotGidVal {
+    pub val: u64
+    pub gid_plus1: u32
+    pub pad: u32
+}
 
 /// Smallest power-of-two slot array (at least 32) that keeps `needed` live
 /// entries at or below a 50% load factor.
@@ -16,50 +35,31 @@ priv fn uniq_slot_cap(cur: u64, needed: u64) -> u64 {
     c
 }
 
-/// Smallest power-of-two control/slot capacity (at least 32) that keeps
-/// `needed` entries at or below a 75% load factor.
-priv fn uniq_swiss_cap(cur: u64, needed: u64) -> u64 {
-    let c = if cur > 32u64 { cur } else { 32u64 }
-    while needed * 4u64 > c * 3u64 {
-        c = c * 2u64
-    }
-    c
+priv fn uniq_zero_slot_gid_val() -> SlotGidVal {
+    SlotGidVal { val: 0u64, gid_plus1: 0u32, pad: 0u32 }
 }
 
-/// SwissTable 7-bit H2 fingerprint with a guaranteed non-zero high bit.
-/// Uses hash bits 48..54, independent of bucket bits (56..63) and low slot
-/// index bits.
-@inline
-priv fn h2_tag(h: u64) -> u8 {
-    (0x80u64 | ((h >> 48u64) & 0x7fu64)).to_u8()
+priv fn uniq_zero_u128() -> U128Key {
+    U128Key { h0: 0u64, h1: 0u64 }
 }
 
-/// Write one control byte and keep the 16-byte wrap-around mirror in sync.
-priv fn uniq_ctrl_set(mut ctrl: Vec<u8>, cap: u64, pos: u64, tag: u8) {
-    ctrl[pos] = tag
-    if pos < 16u64 {
-        ctrl[cap + pos] = tag
-    }
-}
-
-/// Exact u64 distinct set backed by a SwissTable-style 1-byte H2 control
-/// array (`ctrl`, length cap + 16 with the first 16 bytes mirrored) and a
-/// 75%-load `slots` array. Slot value 0 is the empty sentinel; zero keys are
-/// tracked via `has_zero` in U64UniqSet.
+/// Exact u64 distinct bucket backed by a 50%-load flat `Vec<u64>` with linear
+/// probing. Slot value 0 is the empty sentinel; zero keys are tracked via
+/// `has_zero` in U64UniqSet.
 pub struct U64FlatBucket {
     priv slots: Vec<u64>
-    priv ctrl: Vec<u8>
     priv count: u64
 }
 
 pub fn U64FlatBucket.new() -> U64FlatBucket {
-    U64FlatBucket { slots: [], ctrl: [], count: 0u64 }
+    U64FlatBucket { slots: [], count: 0u64 }
 }
 
 pub fn U64FlatBucket.len(bk: U64FlatBucket) -> u64 {
     bk.count
 }
 
+@overflow(wrap)
 priv fn uniq_u64_rehash_slots(old: [u64], cap: u64) -> Vec<u64> {
     let slots: Vec<u64> = Vec.filled(cap, 0u64)
     let mask = cap - 1u64
@@ -67,7 +67,7 @@ priv fn uniq_u64_rehash_slots(old: [u64], cap: u64) -> Vec<u64> {
     while i < old.len() {
         let v = old[i]
         if v != 0u64 {
-            let h = mix64(v)
+            let h = bh_hash.fast_hash_u64(v)
             let p0 = h & mask
             let p = p0
             loop {
@@ -83,126 +83,66 @@ priv fn uniq_u64_rehash_slots(old: [u64], cap: u64) -> Vec<u64> {
     slots
 }
 
-priv fn uniq_u64_rehash_ctrl(old: [u64], cap: u64) -> (Vec<u64>, Vec<u8>) {
-    let slots: Vec<u64> = Vec.filled(cap, 0u64)
-    let ctrl: Vec<u8> = Vec.filled(cap + 16u64, CTRL_EMPTY)
-    let mask = cap - 1u64
-    let i = 0u64
-    while i < old.len() {
-        let v = old[i]
-        if v != 0u64 {
-            let h = mix64(v)
-            let tag = h2_tag(h)
-            let p = h & mask
-            loop {
-                let g: simd<u8, 16> = std.simd.u8x16.load_slice(ctrl.view_of(), p)
-                let empty = (g == CTRL_EMPTY).bitmask()
-                if empty != 0u32 {
-                    let lane = empty.trailing_zeros().to_u64()
-                    let idx = (p + lane) & mask
-                    slots[idx] = v
-                    uniq_ctrl_set(mut ctrl, cap, idx, tag)
-                    break
-                }
-                p = (p + 16u64) & mask
-            }
-        }
-        i += 1u64
-    }
-    (slots, ctrl)
-}
-
 priv fn uniq_u64_bucket_contains(bk: U64FlatBucket, x: u64, h: u64) -> bool {
     if bk.slots.len() == 0u64 {
         return false
     }
     let cap = bk.slots.len()
     let mask = cap - 1u64
-    let tag = h2_tag(h)
-    let ctrl = bk.ctrl.view_of()
-    let slots = bk.slots.view_of()
-    let p = h & mask
+    let p0 = h & mask
+    let p = p0
     loop {
-        let g: simd<u8, 16> = std.simd.u8x16.load_slice(ctrl, p)
-        let hits = (g == tag).bitmask()
-        let m = hits
-        let found = loop {
-            if m == 0u32 {
-                break false
-            }
-            let lane = m.trailing_zeros().to_u64()
-            let idx = (p + lane) & mask
-            if slots[idx] == x {
-                break true
-            }
-            m = m & (m - 1u32)
-        }
-        if found {
-            break true
-        }
-        let empty = (g == CTRL_EMPTY).bitmask()
-        if empty != 0u32 {
+        let v = bk.slots[p]
+        if v == 0u64 {
             break false
         }
-        p = (p + 16u64) & mask
+        if v == x {
+            break true
+        }
+        p = (p + 1u64) & mask
     }
 }
 
 priv fn uniq_u64_bucket_insert_slot(mut bk: U64FlatBucket, x: u64, h: u64) -> bool {
     let cap = bk.slots.len()
     let mask = cap - 1u64
-    let tag = h2_tag(h)
-    let p = h & mask
+    let p0 = h & mask
+    let p = p0
     loop {
-        let g: simd<u8, 16> = std.simd.u8x16.load_slice(bk.ctrl.view_of(), p)
-        let hits = (g == tag).bitmask()
-        let m = hits
-        let found = loop {
-            if m == 0u32 {
-                break false
-            }
-            let lane = m.trailing_zeros().to_u64()
-            let idx = (p + lane) & mask
-            if bk.slots[idx] == x {
-                break true
-            }
-            m = m & (m - 1u32)
-        }
-        if found {
-            break false
-        }
-        let empty = (g == CTRL_EMPTY).bitmask()
-        if empty != 0u32 {
-            let lane = empty.trailing_zeros().to_u64()
-            let idx = (p + lane) & mask
-            bk.slots[idx] = x
-            uniq_ctrl_set(mut bk.ctrl, cap, idx, tag)
+        let v = bk.slots[p]
+        if v == 0u64 {
+            bk.slots[p] = x
             bk.count = bk.count + 1u64
             break true
         }
-        p = (p + 16u64) & mask
+        if v == x {
+            break false
+        }
+        p = (p + 1u64) & mask
     }
 }
 
+@overflow(wrap)
 priv fn uniq_u64_bucket_insert_h(mut bk: U64FlatBucket, x: u64, h: u64) -> bool {
     let n = bk.count
     let cap0 = bk.slots.len()
-    if cap0 == 0u64 || (n + 1u64) * 4u64 > cap0 * 3u64 {
-        // Only probe for a duplicate when a resize is actually needed, so warm
-        // duplicate inserts at the load limit never grow the table.
+    if cap0 == 0u64 {
+        bk.slots = Vec.filled(32u64, 0u64)
+        return uniq_u64_bucket_insert_slot(mut bk, x, h)
+    }
+    if (n + 1u64) * 2u64 > cap0 {
         if uniq_u64_bucket_contains(bk, x, h) {
             return false
         }
-        let cap = uniq_swiss_cap(cap0, n + 1u64)
-        let (ns, nc) = uniq_u64_rehash_ctrl(bk.slots.view_of(), cap)
+        let cap = uniq_slot_cap(cap0, n + 1u64)
+        let ns = uniq_u64_rehash_slots(bk.slots.view_of(), cap)
         let _ = std.mem.replace(mut bk.slots, ns)
-        let _ = std.mem.replace(mut bk.ctrl, nc)
     }
     uniq_u64_bucket_insert_slot(mut bk, x, h)
 }
 
 priv fn uniq_u64_bucket_insert(mut bk: U64FlatBucket, x: u64) -> bool {
-    uniq_u64_bucket_insert_h(mut bk, x, mix64(x))
+    uniq_u64_bucket_insert_h(mut bk, x, bh_hash.fast_hash_u64(x))
 }
 
 priv fn uniq_u64_bucket_collect(bk: U64FlatBucket, mut out: Vec<u64>) {
@@ -222,25 +162,484 @@ pub fn U64FlatBucket.merge_from(mut dst: U64FlatBucket, src: U64FlatBucket) {
     }
     let needed = dst.count + src.count
     let cap0 = dst.slots.len()
-    if cap0 == 0u64 || needed * 4u64 > cap0 * 3u64 {
-        let cap = uniq_swiss_cap(cap0, needed)
-        let (ns, nc) = uniq_u64_rehash_ctrl(dst.slots.view_of(), cap)
+    if cap0 == 0u64 || needed * 2u64 > cap0 {
+        let cap = uniq_slot_cap(cap0, needed)
+        let ns = uniq_u64_rehash_slots(dst.slots.view_of(), cap)
         let _ = std.mem.replace(mut dst.slots, ns)
-        let _ = std.mem.replace(mut dst.ctrl, nc)
     }
     let i = 0u64
     while i < src.slots.len() {
         let v = src.slots[i]
         if v != 0u64 {
-            let h = mix64(v)
-            let _ = uniq_u64_bucket_insert_h(mut dst, v, h)
+            let h = bh_hash.fast_hash_u64(v)
+            let _ = uniq_u64_bucket_insert_slot(mut dst, v, h)
         }
         i += 1u64
     }
 }
 
+/// Worker-local keyed (gid, val) distinct table. Stores a 16-byte AoS entry
+/// per live pair (gid_plus1 == 0 is empty), plus per-group distinct counts and
+/// per-group linked slot lists for O(group entries) gather/expand.
+pub struct KeyedU64Flat {
+    priv slots: Vec<SlotGidVal>
+    priv buckets: Vec<Vec<SlotGidVal>>
+    priv bucket_counts: Vec<u32>
+    priv heads: Vec<u32>
+    priv counts: Vec<u64>
+    priv count: u64
+}
+
+pub fn KeyedU64Flat.new() -> KeyedU64Flat {
+    KeyedU64Flat {
+        slots: []
+        buckets: []
+        bucket_counts: []
+        heads: []
+        counts: []
+        count: 0u64
+    }
+}
+
+pub fn KeyedU64Flat.len(t: KeyedU64Flat) -> u64 {
+    t.count
+}
+
+pub fn KeyedU64Flat.num_groups(t: KeyedU64Flat) -> u64 {
+    t.heads.len()
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.append_groups(mut t: KeyedU64Flat, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    t.heads.reserve(n)
+    t.counts.reserve(n)
+    let i = 0u64
+    while i < n {
+        t.heads.push(0u32)
+        t.counts.push(0u64)
+        i += 1u64
+    }
+}
+
+pub fn KeyedU64Flat.ensure_groups(mut t: KeyedU64Flat, total: u64) {
+    let cur = t.heads.len()
+    if total > cur {
+        KeyedU64Flat.append_groups(mut t, total - cur)
+    }
+}
+
+pub fn KeyedU64Flat.group_count(t: KeyedU64Flat, gid: u64) -> u64 {
+    if gid < t.counts.len() {
+        t.counts[gid]
+    } else {
+        0u64
+    }
+}
+
+@overflow(wrap)
+priv fn keyed_rehash_flat(mut t: KeyedU64Flat, cap: u64) {
+    let old = std.mem.replace(
+        mut t.slots,
+        Vec.filled(cap, uniq_zero_slot_gid_val())
+    )
+    let ng = t.heads.len()
+    let hi = 0u64
+    while hi < ng {
+        t.heads[hi] = 0u32
+        hi += 1u64
+    }
+    let mask = cap - 1u64
+    let i = 0u64
+    while i < old.len() {
+        let sl = old[i]
+        if sl.gid_plus1 != 0u32 {
+            let gid = (sl.gid_plus1 - 1u32).to_u64()
+            let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
+            let p0 = h & mask
+            let p = p0
+            loop {
+                if t.slots[p].gid_plus1 == 0u32 {
+                    let head = t.heads[gid]
+                    t.slots[p] = SlotGidVal {
+                        val: sl.val
+                        gid_plus1: sl.gid_plus1
+                        pad: head
+                    }
+                    t.heads[gid] = (p + 1u64).to_u32()
+                    break
+                }
+                p = (p + 1u64) & mask
+            }
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn keyed_rehash_bucket(mut t: KeyedU64Flat, b: u64, cap: u64) {
+    let old = std.mem.replace(
+        mut t.buckets[b],
+        Vec.filled(cap, uniq_zero_slot_gid_val())
+    )
+    let oi = 0u64
+    while oi < old.len() {
+        let sl = old[oi]
+        if sl.gid_plus1 != 0u32 {
+            let gid = (sl.gid_plus1 - 1u32).to_u64()
+            t.heads[gid] = 0u32
+        }
+        oi += 1u64
+    }
+    let mask = cap - 1u64
+    let i = 0u64
+    while i < old.len() {
+        let sl = old[i]
+        if sl.gid_plus1 != 0u32 {
+            let gid = (sl.gid_plus1 - 1u32).to_u64()
+            let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
+            let p0 = h & mask
+            let p = p0
+            loop {
+                if t.buckets[b][p].gid_plus1 == 0u32 {
+                    let head = t.heads[gid]
+                    t.buckets[b][p] = SlotGidVal {
+                        val: sl.val
+                        gid_plus1: sl.gid_plus1
+                        pad: head
+                    }
+                    t.heads[gid] = (p + 1u64).to_u32()
+                    break
+                }
+                p = (p + 1u64) & mask
+            }
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn keyed_promote(mut t: KeyedU64Flat) {
+    let old = std.mem.take(mut t.slots)
+    let ng = t.heads.len()
+    let hi = 0u64
+    while hi < ng {
+        t.heads[hi] = 0u32
+        hi += 1u64
+    }
+    let need: Vec<u64> = Vec.filled(NUM_BUCKETS, 0u64)
+    let i = 0u64
+    while i < old.len() {
+        let sl = old[i]
+        if sl.gid_plus1 != 0u32 {
+            let gid = (sl.gid_plus1 - 1u32).to_u64()
+            need[gid & 255u64] = need[gid & 255u64] + 1u64
+        }
+        i += 1u64
+    }
+    let buckets: Vec<Vec<SlotGidVal>> = Vec.with_capacity(NUM_BUCKETS)
+    let bc: Vec<u32> = Vec.with_capacity(NUM_BUCKETS)
+    let b0 = 0u64
+    while b0 < NUM_BUCKETS {
+        let cap = uniq_slot_cap(0u64, need[b0])
+        buckets.push(Vec.filled(cap, uniq_zero_slot_gid_val()))
+        bc.push(need[b0].to_u32())
+        b0 += 1u64
+    }
+    let j = 0u64
+    while j < old.len() {
+        let sl = old[j]
+        if sl.gid_plus1 != 0u32 {
+            let gid = (sl.gid_plus1 - 1u32).to_u64()
+            let b = gid & 255u64
+            let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
+            let mask = buckets[b].len() - 1u64
+            let p0 = h & mask
+            let p = p0
+            loop {
+                if buckets[b][p].gid_plus1 == 0u32 {
+                    let head = t.heads[gid]
+                    buckets[b][p] = SlotGidVal {
+                        val: sl.val
+                        gid_plus1: sl.gid_plus1
+                        pad: head
+                    }
+                    t.heads[gid] = (p + 1u64).to_u32()
+                    break
+                }
+                p = (p + 1u64) & mask
+            }
+        }
+        j += 1u64
+    }
+    t.buckets = buckets
+    t.bucket_counts = bc
+}
+
+@inline
+@overflow(wrap)
+pub fn KeyedU64Flat.insert(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
+    if gid >= t.heads.len() {
+        KeyedU64Flat.append_groups(mut t, gid + 1u64 - t.heads.len())
+    }
+    if t.buckets.len() == 0u64 && t.count >= KEYED_U64_PROMOTE_THRESHOLD {
+        keyed_promote(mut t)
+    }
+    let gidp1 = (gid + 1u64).to_u32()
+    let h = bh_hash.fast_hash_u64_pair(gid, val)
+    if t.buckets.len() > 0u64 {
+        let b = gid & 255u64
+        if t.buckets[b].len() == 0u64 {
+            t.buckets[b] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+        }
+        let mask = t.buckets[b].len() - 1u64
+        let p0 = h & mask
+        let p = p0
+        let dup = loop {
+            let sl = t.buckets[b][p]
+            if sl.gid_plus1 == 0u32 {
+                break false
+            }
+            if sl.gid_plus1 == gidp1 && sl.val == val {
+                break true
+            }
+            p = (p + 1u64) & mask
+        }
+        if dup {
+            return false
+        }
+        if (t.bucket_counts[b].to_u64() + 1u64) * 2u64 > t.buckets[b].len() {
+            keyed_rehash_bucket(mut t, b, t.buckets[b].len() * 2u64)
+            let mask2 = t.buckets[b].len() - 1u64
+            let p2 = h & mask2
+            let q = p2
+            loop {
+                if t.buckets[b][q].gid_plus1 == 0u32 {
+                    break
+                }
+                q = (q + 1u64) & mask2
+            }
+            let head = t.heads[gid]
+            t.buckets[b][q] = SlotGidVal {
+                val: val
+                gid_plus1: gidp1
+                pad: head
+            }
+            t.heads[gid] = (q + 1u64).to_u32()
+        } else {
+            let head = t.heads[gid]
+            t.buckets[b][p] = SlotGidVal {
+                val: val
+                gid_plus1: gidp1
+                pad: head
+            }
+            t.heads[gid] = (p + 1u64).to_u32()
+        }
+        t.counts[gid] = t.counts[gid] + 1u64
+        t.bucket_counts[b] = t.bucket_counts[b] + 1u32
+        t.count = t.count + 1u64
+        return true
+    }
+    if t.slots.len() == 0u64 {
+        t.slots = Vec.filled(32u64, uniq_zero_slot_gid_val())
+    }
+    let mask = t.slots.len() - 1u64
+    let p0 = h & mask
+    let p = p0
+    let dup = loop {
+        let sl = t.slots[p]
+        if sl.gid_plus1 == 0u32 {
+            break false
+        }
+        if sl.gid_plus1 == gidp1 && sl.val == val {
+            break true
+        }
+        p = (p + 1u64) & mask
+    }
+    if dup {
+        return false
+    }
+    if (t.count + 1u64) * 2u64 > t.slots.len() {
+        let cap = uniq_slot_cap(t.slots.len(), t.count + 1u64)
+        keyed_rehash_flat(mut t, cap)
+        let mask2 = t.slots.len() - 1u64
+        let p2 = h & mask2
+        let q = p2
+        loop {
+            if t.slots[q].gid_plus1 == 0u32 {
+                break
+            }
+            q = (q + 1u64) & mask2
+        }
+        let head = t.heads[gid]
+        t.slots[q] = SlotGidVal {
+            val: val
+            gid_plus1: gidp1
+            pad: head
+        }
+        t.heads[gid] = (q + 1u64).to_u32()
+    } else {
+        let head = t.heads[gid]
+        t.slots[p] = SlotGidVal {
+            val: val
+            gid_plus1: gidp1
+            pad: head
+        }
+        t.heads[gid] = (p + 1u64).to_u32()
+    }
+    t.counts[gid] = t.counts[gid] + 1u64
+    t.count = t.count + 1u64
+    true
+}
+
+pub fn KeyedU64Flat.for_each_entry(t: KeyedU64Flat, f: (u64, u64) -> ()) {
+    if t.buckets.len() > 0u64 {
+        let b = 0u64
+        while b < t.buckets.len() {
+            let arr = t.buckets[b].view_of()
+            let i = 0u64
+            while i < arr.len() {
+                let sl = arr[i]
+                if sl.gid_plus1 != 0u32 {
+                    f((sl.gid_plus1 - 1u32).to_u64(), sl.val)
+                }
+                i += 1u64
+            }
+            b += 1u64
+        }
+    } else {
+        let arr = t.slots.view_of()
+        let i = 0u64
+        while i < arr.len() {
+            let sl = arr[i]
+            if sl.gid_plus1 != 0u32 {
+                f((sl.gid_plus1 - 1u32).to_u64(), sl.val)
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Gathers selected groups into a fresh keyed table with local group ids
+/// equal to their position in `idxs`.
+pub fn KeyedU64Flat.gather_groups(t: KeyedU64Flat, idxs: [u64]) -> KeyedU64Flat {
+    let out = KeyedU64Flat.new()
+    let ng = idxs.len()
+    KeyedU64Flat.append_groups(mut out, ng)
+    let k = 0u64
+    while k < ng {
+        let oldg = idxs[k]
+        let link0 = if oldg < t.heads.len() { t.heads[oldg] } else { 0u32 }
+        let link = link0
+        if t.buckets.len() > 0u64 {
+            let b = oldg & 255u64
+            let arr = t.buckets[b].view_of()
+            while link != 0u32 {
+                let sl = arr[(link - 1u32).to_u64()]
+                let _ = KeyedU64Flat.insert(mut out, k, sl.val)
+                link = sl.pad
+            }
+        } else {
+            let arr = t.slots.view_of()
+            while link != 0u32 {
+                let sl = arr[(link - 1u32).to_u64()]
+                let _ = KeyedU64Flat.insert(mut out, k, sl.val)
+                link = sl.pad
+            }
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn keyed_single_group_set(t: KeyedU64Flat, gid: u64) -> U64UniqSet {
+    let s = U64UniqSet.new()
+    let link0 = if gid < t.heads.len() { t.heads[gid] } else { 0u32 }
+    let link = link0
+    if t.buckets.len() > 0u64 {
+        let b = gid & 255u64
+        let arr = t.buckets[b].view_of()
+        while link != 0u32 {
+            let sl = arr[(link - 1u32).to_u64()]
+            let _ = s.insert(sl.val)
+            link = sl.pad
+        }
+    } else {
+        let arr = t.slots.view_of()
+        while link != 0u32 {
+            let sl = arr[(link - 1u32).to_u64()]
+            let _ = s.insert(sl.val)
+            link = sl.pad
+        }
+    }
+    s
+}
+
+/// Scatters remapped `(dst_gid, val)` entries into 256 radix buckets keyed by
+/// `fast_hash_u64_pair(dst_gid, val) >> 56`.
+@overflow(wrap)
+pub fn KeyedU64Flat.scatter_remap(t: KeyedU64Flat, remap: [u64]) -> Vec<Vec<SlotGidVal>> {
+    let buckets: Vec<Vec<SlotGidVal>> = Vec.with_capacity(NUM_BUCKETS)
+    let est = t.count / NUM_BUCKETS + 16u64
+    let b0 = 0u64
+    while b0 < NUM_BUCKETS {
+        buckets.push(Vec.with_capacity(est))
+        b0 += 1u64
+    }
+    if t.buckets.len() > 0u64 {
+        let sb = 0u64
+        while sb < t.buckets.len() {
+            let arr = t.buckets[sb].view_of()
+            let i = 0u64
+            while i < arr.len() {
+                let sl = arr[i]
+                if sl.gid_plus1 != 0u32 {
+                    let sgid = (sl.gid_plus1 - 1u32).to_u64()
+                    if sgid < remap.len() {
+                        let dg = remap[sgid]
+                        let h = bh_hash.fast_hash_u64_pair(dg, sl.val)
+                        let b = bucket_of_hash(h)
+                        buckets[b].push(SlotGidVal {
+                            val: sl.val
+                            gid_plus1: (dg + 1u64).to_u32()
+                            pad: 0u32
+                        })
+                    }
+                }
+                i += 1u64
+            }
+            sb += 1u64
+        }
+    } else {
+        let arr = t.slots.view_of()
+        let i = 0u64
+        while i < arr.len() {
+            let sl = arr[i]
+            if sl.gid_plus1 != 0u32 {
+                let sgid = (sl.gid_plus1 - 1u32).to_u64()
+                if sgid < remap.len() {
+                    let dg = remap[sgid]
+                    let h = bh_hash.fast_hash_u64_pair(dg, sl.val)
+                    let b = bucket_of_hash(h)
+                    buckets[b].push(SlotGidVal {
+                        val: sl.val
+                        gid_plus1: (dg + 1u64).to_u32()
+                        pad: 0u32
+                    })
+                }
+            }
+            i += 1u64
+        }
+    }
+    buckets
+}
+
 /// Exact u64 distinct set with inline <=8 storage, single-level flat storage
 /// up to 4096 non-zero keys, and a 256-bucket two-level representation above.
+/// Also carries keyed worker tables (`Keyed`) and finalized per-group count
+/// vectors (`Counts`) for keyed COUNT(DISTINCT).
 pub enum U64UniqSet {
     Inline {
         vals: [u64; 8]
@@ -257,10 +656,69 @@ pub enum U64UniqSet {
         count: u64
         has_zero: bool
     }
+    Keyed {
+        table: KeyedU64Flat
+    }
+    Counts {
+        counts: Vec<u64>
+    }
 }
 
 pub fn U64UniqSet.new() -> U64UniqSet {
     .Inline { vals: [0u64; 8], len: 0u8, has_zero: false }
+}
+
+pub fn U64UniqSet.is_keyed(s: U64UniqSet) -> bool {
+    match s {
+        .Keyed { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn U64UniqSet.is_counts(s: U64UniqSet) -> bool {
+    match s {
+        .Counts { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn U64UniqSet.keyed_total(s: U64UniqSet) -> u64 {
+    match s {
+        .Keyed { table } => table.count,
+        _ => 0u64,
+    }
+}
+
+pub fn U64UniqSet.keyed_groups(s: U64UniqSet) -> u64 {
+    match s {
+        .Keyed { table } => KeyedU64Flat.num_groups(table),
+        _ => 0u64,
+    }
+}
+
+pub fn U64UniqSet.keyed_estimated_bytes(s: U64UniqSet) -> u64 {
+    match s {
+        .Keyed { table } => {
+            let total = table.slots.cap() * 16u64
+            let b = 0u64
+            while b < table.buckets.len() {
+                total += table.buckets[b].cap() * 16u64
+                b += 1u64
+            }
+            total
+                + table.bucket_counts.cap() * 4u64
+                + table.heads.cap() * 4u64
+                + table.counts.cap() * 8u64
+        }
+        _ => 0u64,
+    }
+}
+
+pub fn U64UniqSet.counts_bytes(s: U64UniqSet) -> u64 {
+    match s {
+        .Counts { counts } => counts.cap() * 8u64,
+        _ => 0u64,
+    }
 }
 
 pub fn U64UniqSet.len(s: U64UniqSet) -> u64 {
@@ -268,6 +726,8 @@ pub fn U64UniqSet.len(s: U64UniqSet) -> u64 {
         .Inline { len, has_zero, .. } => len.to_u64() + (if has_zero { 1u64 } else { 0u64 }),
         .Flat { count, has_zero, .. } => count + (if has_zero { 1u64 } else { 0u64 }),
         .TwoLevel { count, has_zero, .. } => count + (if has_zero { 1u64 } else { 0u64 }),
+        .Keyed { table } => table.count,
+        .Counts { counts } => counts.len(),
     }
 }
 
@@ -283,6 +743,7 @@ pub fn U64UniqSet.has_zero_val(s: U64UniqSet) -> bool {
         .Inline { has_zero, .. } => has_zero,
         .Flat { has_zero, .. } => has_zero,
         .TwoLevel { has_zero, .. } => has_zero,
+        _ => false,
     }
 }
 
@@ -310,7 +771,7 @@ pub fn U64UniqSet.contains(s: U64UniqSet, x: u64) -> bool {
             if slots.len() == 0u64 {
                 return false
             }
-            let h = mix64(x)
+            let h = bh_hash.fast_hash_u64(x)
             let mask = slots.len() - 1u64
             let p0 = h & mask
             let p = p0
@@ -329,10 +790,21 @@ pub fn U64UniqSet.contains(s: U64UniqSet, x: u64) -> bool {
             if x == 0u64 {
                 return has_zero
             }
-            let h = mix64(x)
+            let h = bh_hash.fast_hash_u64(x)
             let b = bucket_of_hash(h)
             uniq_u64_bucket_contains(buckets[b], x, h)
         }
+        .Keyed { table } => {
+            let found = false
+            KeyedU64Flat.for_each_entry(table, { gid, v => {
+                let _ = gid
+                if v == x {
+                    found = true
+                }
+            } })
+            found
+        }
+        .Counts { .. } => false,
     }
 }
 
@@ -342,7 +814,7 @@ priv fn uniq_u64_slots_from_inline(vals: [u64; 8], len: u64) -> Vec<u64> {
     let i = 0u64
     while i < len {
         let v = vals[i]
-        let h = mix64(v)
+        let h = bh_hash.fast_hash_u64(v)
         let p0 = h & mask
         let p = p0
         loop {
@@ -368,32 +840,13 @@ priv fn uniq_u64_promote_buckets(slots: Vec<u64>, count: u64) -> (Vec<U64FlatBuc
     while i < slots.len() {
         let v = slots[i]
         if v != 0u64 {
-            let h = mix64(v)
+            let h = bh_hash.fast_hash_u64(v)
             let idx = bucket_of_hash(h)
             let _ = uniq_u64_bucket_insert_h(mut buckets[idx], v, h)
         }
         i += 1u64
     }
     (buckets, count)
-}
-
-priv fn uniq_u64_flat_insert_new(mut slots: Vec<u64>, count: u64, x: u64) {
-    if slots.len() == 0u64 || (count + 1u64) * 2u64 > slots.len() {
-        let cap = uniq_slot_cap(slots.len(), count + 1u64)
-        let ns = uniq_u64_rehash_slots(slots.view_of(), cap)
-        let _ = std.mem.replace(mut slots, ns)
-    }
-    let mask = slots.len() - 1u64
-    let h = mix64(x)
-    let p0 = h & mask
-    let p = p0
-    loop {
-        if slots[p] == 0u64 {
-            slots[p] = x
-            break
-        }
-        p = (p + 1u64) & mask
-    }
 }
 
 priv fn uniq_u64_flat_insert_h(mut slots: Vec<u64>, x: u64, h: u64) -> bool {
@@ -445,7 +898,8 @@ pub fn U64UniqSet.insert(mut s: U64UniqSet, x: u64) -> bool {
                 return true
             }
             let slots = uniq_u64_slots_from_inline(vals, len.to_u64())
-            uniq_u64_flat_insert_new(mut slots, len.to_u64(), x)
+            let h = bh_hash.fast_hash_u64(x)
+            uniq_u64_flat_insert_h(mut slots, x, h)
             s = .Flat {
                 slots: slots
                 count: len.to_u64() + 1u64
@@ -462,36 +916,71 @@ pub fn U64UniqSet.insert(mut s: U64UniqSet, x: u64) -> bool {
                 s = .Flat { slots: slots, count: count, has_zero: true }
                 return true
             }
-            if slots.len() > 0u64 {
-                let h0 = mix64(x)
-                let mask = slots.len() - 1u64
-                let p0 = h0 & mask
-                let p = p0
-                let dup = loop {
-                    let v = slots[p]
-                    if v == 0u64 {
-                        break false
-                    }
-                    if v == x {
-                        break true
-                    }
-                    p = (p + 1u64) & mask
-                }
-                if dup {
-                    s = .Flat { slots: slots, count: count, has_zero: has_zero }
-                    return false
-                }
-            }
+            let h = bh_hash.fast_hash_u64(x)
             if count + 1u64 > 4096u64 {
+                if slots.len() > 0u64 {
+                    let mask = slots.len() - 1u64
+                    let p0 = h & mask
+                    let p = p0
+                    let dup = loop {
+                        let v = slots[p]
+                        if v == 0u64 {
+                            break false
+                        }
+                        if v == x {
+                            break true
+                        }
+                        p = (p + 1u64) & mask
+                    }
+                    if dup {
+                        s = .Flat { slots: slots, count: count, has_zero: has_zero }
+                        return false
+                    }
+                }
                 let (buckets, nc) = uniq_u64_promote_buckets(slots, count)
-                let h = mix64(x)
                 let idx = bucket_of_hash(h)
                 let ins = uniq_u64_bucket_insert_h(mut buckets[idx], x, h)
                 let fc = nc + (if ins { 1u64 } else { 0u64 })
                 s = .TwoLevel { buckets: buckets, count: fc, has_zero: has_zero }
                 return ins
             }
-            uniq_u64_flat_insert_new(mut slots, count, x)
+            if slots.len() == 0u64 {
+                slots = Vec.filled(32u64, 0u64)
+            }
+            let mask = slots.len() - 1u64
+            let p0 = h & mask
+            let p = p0
+            let dup = loop {
+                let v = slots[p]
+                if v == 0u64 {
+                    break false
+                }
+                if v == x {
+                    break true
+                }
+                p = (p + 1u64) & mask
+            }
+            if dup {
+                s = .Flat { slots: slots, count: count, has_zero: has_zero }
+                return false
+            }
+            if (count + 1u64) * 2u64 > slots.len() {
+                let cap = uniq_slot_cap(slots.len(), count + 1u64)
+                let ns = uniq_u64_rehash_slots(slots.view_of(), cap)
+                let _ = std.mem.replace(mut slots, ns)
+                let mask2 = slots.len() - 1u64
+                let p2 = h & mask2
+                let q = p2
+                loop {
+                    if slots[q] == 0u64 {
+                        slots[q] = x
+                        break
+                    }
+                    q = (q + 1u64) & mask2
+                }
+            } else {
+                slots[p] = x
+            }
             s = .Flat { slots: slots, count: count + 1u64, has_zero: has_zero }
             true
         }
@@ -504,12 +993,44 @@ pub fn U64UniqSet.insert(mut s: U64UniqSet, x: u64) -> bool {
                 s = .TwoLevel { buckets: buckets, count: count, has_zero: true }
                 return true
             }
-            let h = mix64(x)
+            let h = bh_hash.fast_hash_u64(x)
             let idx = bucket_of_hash(h)
             let ins = uniq_u64_bucket_insert_h(mut buckets[idx], x, h)
             let fc = count + (if ins { 1u64 } else { 0u64 })
             s = .TwoLevel { buckets: buckets, count: fc, has_zero: has_zero }
             ins
+        }
+        .Keyed { table } => {
+            let ins = KeyedU64Flat.insert(mut table, 0u64, x)
+            s = .Keyed { table: table }
+            ins
+        }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
+            false
+        }
+    }
+}
+
+pub fn U64UniqSet.append_groups(mut s: U64UniqSet, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    match move s {
+        .Keyed { table } => {
+            KeyedU64Flat.append_groups(mut table, n)
+            s = .Keyed { table: table }
+        }
+        .Counts { counts } => {
+            let i = 0u64
+            while i < n {
+                counts.push(0u64)
+                i += 1u64
+            }
+            s = .Counts { counts: counts }
+        }
+        other => {
+            s = other
         }
     }
 }
@@ -527,6 +1048,12 @@ pub fn U64UniqSet.promote_to_two_level(mut s: U64UniqSet) {
             let slots = uniq_u64_slots_from_inline(vals, len.to_u64())
             let (buckets, nc) = uniq_u64_promote_buckets(slots, len.to_u64())
             s = .TwoLevel { buckets: buckets, count: nc, has_zero: has_zero }
+        }
+        .Keyed { table } => {
+            s = .Keyed { table: table }
+        }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
         }
     }
 }
@@ -562,6 +1089,14 @@ pub fn U64UniqSet.extract_bucket(mut s: U64UniqSet, b: u64) -> U64FlatBucket {
                 has_zero: has_zero
             }
             old
+        }
+        .Keyed { table } => {
+            s = .Keyed { table: table }
+            U64FlatBucket.new()
+        }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
+            U64FlatBucket.new()
         }
     }
 }
@@ -600,7 +1135,7 @@ priv fn uniq_u64_absorb_slots(
     while i < sslots.len() {
         let v = sslots[i]
         if v != 0u64 {
-            let h = mix64(v)
+            let h = bh_hash.fast_hash_u64(v)
             if uniq_u64_flat_insert_h(mut dslots, v, h) {
                 total += 1u64
             }
@@ -620,7 +1155,7 @@ priv fn uniq_u64_absorb_slots_into_buckets(
     while i < sslots.len() {
         let v = sslots[i]
         if v != 0u64 {
-            let h = mix64(v)
+            let h = bh_hash.fast_hash_u64(v)
             let idx = bucket_of_hash(h)
             if uniq_u64_bucket_insert_h(mut dbuckets[idx], v, h) {
                 total += 1u64
@@ -652,6 +1187,79 @@ priv fn uniq_u64_merge_bucket_vecs(
             }
         }
         i += 1u64
+    }
+    total
+}
+
+pub fn U64UniqSet.add_all_to_keyed(
+    mut table: KeyedU64Flat,
+    gid: u64,
+    move s: U64UniqSet
+) -> u64 {
+    let total = 0u64
+    match move s {
+        .Inline { vals, len, has_zero } => {
+            if has_zero {
+                if KeyedU64Flat.insert(mut table, gid, 0u64) {
+                    total += 1u64
+                }
+            }
+            let i = 0u64
+            while i < len.to_u64() {
+                if KeyedU64Flat.insert(mut table, gid, vals[i]) {
+                    total += 1u64
+                }
+                i += 1u64
+            }
+        }
+        .Flat { slots, has_zero, .. } => {
+            if has_zero {
+                if KeyedU64Flat.insert(mut table, gid, 0u64) {
+                    total += 1u64
+                }
+            }
+            let i = 0u64
+            while i < slots.len() {
+                let v = slots[i]
+                if v != 0u64 {
+                    if KeyedU64Flat.insert(mut table, gid, v) {
+                        total += 1u64
+                    }
+                }
+                i += 1u64
+            }
+        }
+        .TwoLevel { buckets, has_zero, .. } => {
+            if has_zero {
+                if KeyedU64Flat.insert(mut table, gid, 0u64) {
+                    total += 1u64
+                }
+            }
+            let b = 0u64
+            while b < buckets.len() {
+                let arr = buckets[b].slots.view_of()
+                let i = 0u64
+                while i < arr.len() {
+                    let v = arr[i]
+                    if v != 0u64 {
+                        if KeyedU64Flat.insert(mut table, gid, v) {
+                            total += 1u64
+                        }
+                    }
+                    i += 1u64
+                }
+                b += 1u64
+            }
+        }
+        .Keyed { table: srct } => {
+            KeyedU64Flat.for_each_entry(srct, { sgid, val => {
+                let _ = sgid
+                if KeyedU64Flat.insert(mut table, gid, val) {
+                    total += 1u64
+                }
+            } })
+        }
+        .Counts { .. } => {}
     }
     total
 }
@@ -727,6 +1335,23 @@ pub fn U64UniqSet.absorb(mut s: U64UniqSet, move src: U64UniqSet) {
                         has_zero: has_zero || shz
                     }
                 }
+                .Keyed { table } => {
+                    let i = 0u64
+                    while i < sslots.len() {
+                        let v = sslots[i]
+                        if v != 0u64 {
+                            let _ = KeyedU64Flat.insert(mut table, 0u64, v)
+                        }
+                        i += 1u64
+                    }
+                    if shz {
+                        let _ = KeyedU64Flat.insert(mut table, 0u64, 0u64)
+                    }
+                    s = .Keyed { table: table }
+                }
+                .Counts { counts } => {
+                    s = .Counts { counts: counts }
+                }
             }
         }
         .TwoLevel { buckets: sbuckets, count: scount, has_zero: shz } => {
@@ -792,7 +1417,50 @@ pub fn U64UniqSet.absorb(mut s: U64UniqSet, move src: U64UniqSet) {
                         has_zero: has_zero || shz
                     }
                 }
+                .Keyed { table } => {
+                    let bi = 0u64
+                    while bi < sbuckets.len() {
+                        let arr = sbuckets[bi].slots.view_of()
+                        let i = 0u64
+                        while i < arr.len() {
+                            let v = arr[i]
+                            if v != 0u64 {
+                                let _ = KeyedU64Flat.insert(mut table, 0u64, v)
+                            }
+                            i += 1u64
+                        }
+                        bi += 1u64
+                    }
+                    if shz {
+                        let _ = KeyedU64Flat.insert(mut table, 0u64, 0u64)
+                    }
+                    s = .Keyed { table: table }
+                }
+                .Counts { counts } => {
+                    s = .Counts { counts: counts }
+                }
             }
+        }
+        .Keyed { table: srct } => {
+            match move s {
+                .Keyed { table } => {
+                    KeyedU64Flat.for_each_entry(srct, { sgid, val => {
+                        let _ = sgid
+                        let _ = KeyedU64Flat.insert(mut table, 0u64, val)
+                    } })
+                    s = .Keyed { table: table }
+                }
+                other => {
+                    s = other
+                    KeyedU64Flat.for_each_entry(srct, { sgid, val => {
+                        let _ = sgid
+                        let _ = s.insert(val)
+                    } })
+                }
+            }
+        }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
         }
     }
 }
@@ -831,6 +1499,19 @@ pub fn U64UniqSet.to_vec(s: U64UniqSet) -> Vec<u64> {
             while b < buckets.len() {
                 uniq_u64_bucket_collect(buckets[b], mut out)
                 b += 1u64
+            }
+        }
+        .Keyed { table } => {
+            KeyedU64Flat.for_each_entry(table, { gid, v => {
+                let _ = gid
+                out.push(v)
+            } })
+        }
+        .Counts { counts } => {
+            let i = 0u64
+            while i < counts.len() {
+                out.push(counts[i])
+                i += 1u64
             }
         }
     }
@@ -890,261 +1571,471 @@ pub fn U64UniqSet.for_each_key(s: U64UniqSet, f: (u64) -> ()) {
                 b += 1u64
             }
         }
+        .Keyed { table } => {
+            KeyedU64Flat.for_each_entry(table, { gid, v => {
+                let _ = gid
+                f(v)
+            } })
+        }
+        .Counts { .. } => {}
     }
 }
 
-/// Arena-backed exact string/binary distinct set bucket with a SwissTable-style
-/// 1-byte H2 control array (`ctrl`, length cap + 16 with the first 16 bytes
-/// mirrored) and 16-way SIMD probing.
-/// Entry `id` bytes are `arena[offsets[id]..offsets[id + 1]]`; `hashes[id]` is
-/// checked before exact byte comparison, so collisions never affect correctness.
+pub fn U64UniqSet.for_each_keyed_entry(s: U64UniqSet, f: (u64, u64) -> ()) {
+    match s {
+        .Keyed { table } => {
+            KeyedU64Flat.for_each_entry(table, f)
+        }
+        _ => {}
+    }
+}
+
+pub fn U64UniqSet.keyed_gather_groups(s: U64UniqSet, idxs: [u64]) -> KeyedU64Flat {
+    match s {
+        .Keyed { table } => KeyedU64Flat.gather_groups(table, idxs),
+        _ => KeyedU64Flat.new(),
+    }
+}
+
+/// Consumes a keyed/classic U64 uniq state's sets and returns per-group distinct
+/// counts (length = groups).
+pub fn u64_uniq_counts(move sets: Vec<U64UniqSet>) -> Vec<u64> {
+    if sets.len() == 1u64 {
+        if U64UniqSet.is_keyed(sets[0u64]) || U64UniqSet.is_counts(sets[0u64]) {
+            let only = std.mem.replace(mut sets[0u64], U64UniqSet.new())
+            let out: Vec<u64> = match move only {
+                .Keyed { table } => {
+                    let cs = table.counts
+                    let res: Vec<u64> = Vec.with_capacity(cs.len())
+                    let ng = table.heads.len()
+                    let i = 0u64
+                    while i < ng {
+                        if i < cs.len() {
+                            res.push(cs[i])
+                        } else {
+                            res.push(0u64)
+                        }
+                        i += 1u64
+                    }
+                    res
+                }
+                .Counts { counts } => counts,
+                other => {
+                    let res: Vec<u64> = Vec.with_capacity(1u64)
+                    res.push(U64UniqSet.len(other))
+                    res
+                }
+            }
+            return out
+        }
+    }
+    let counts: Vec<u64> = Vec.with_capacity(sets.len())
+    let i = 0u64
+    while i < sets.len() {
+        counts.push(U64UniqSet.len(sets[i]))
+        i += 1u64
+    }
+    counts
+}
+
+pub fn str_uniq_counts(move sets: Vec<StringUniqSet>) -> Vec<u64> {
+    if sets.len() == 1u64 && StringUniqSet.is_counts(sets[0u64]) {
+        return StringUniqSet.counts_vec(sets[0u64])
+    }
+    let counts: Vec<u64> = Vec.with_capacity(sets.len())
+    let i = 0u64
+    while i < sets.len() {
+        counts.push(StringUniqSet.len(sets[i]))
+        i += 1u64
+    }
+    counts
+}
+
+/// Expands a singleton keyed table into classic per-group U64UniqSet values.
+pub fn keyed_sets_expand(mut sets: Vec<U64UniqSet>, groups: u64) -> Vec<U64UniqSet> {
+    if sets.len() == 1u64 && U64UniqSet.is_keyed(sets[0u64]) {
+        let only = std.mem.replace(mut sets[0u64], U64UniqSet.new())
+        match move only {
+            .Keyed { table } => {
+                let out: Vec<U64UniqSet> = Vec.with_capacity(groups)
+                let g = 0u64
+                while g < groups {
+                    out.push(keyed_single_group_set(table, g))
+                    g += 1u64
+                }
+                out
+            }
+            .Counts { counts } => {
+                let out: Vec<U64UniqSet> = Vec.with_capacity(groups)
+                let g = 0u64
+                while g < groups {
+                    let c = if g < counts.len() { counts[g] } else { 0u64 }
+                    out.push(U64UniqSet.Counts { counts: [c] })
+                    g += 1u64
+                }
+                out
+            }
+            other => {
+                let out: Vec<U64UniqSet> = Vec.with_capacity(1u64)
+                out.push(other)
+                out
+            }
+        }
+    } else {
+        sets
+    }
+}
+
+/// 50%-load flat bucket of 128-bit string hashes. `(0, 0)` is the empty sentinel;
+/// the zero hash is tracked via `has_zero`.
 pub struct StrFlatBucket {
-    priv arena: Vec<u8>
-    priv offsets: Vec<u64>
-    priv hashes: Vec<u64>
-    priv slots: Vec<u32>
-    priv ctrl: Vec<u8>
+    priv slots: Vec<U128Key>
+    priv count: u64
+    priv has_zero: bool
 }
 
 pub fn StrFlatBucket.new() -> StrFlatBucket {
-    StrFlatBucket { arena: [], offsets: [], hashes: [], slots: [], ctrl: [] }
+    StrFlatBucket { slots: [], count: 0u64, has_zero: false }
 }
 
 pub fn StrFlatBucket.len(bk: StrFlatBucket) -> u64 {
-    bk.hashes.len()
+    bk.count + (if bk.has_zero { 1u64 } else { 0u64 })
 }
 
-priv fn uniq_str_rehash_ctrl(hashes: [u64], cap: u64) -> (Vec<u32>, Vec<u8>) {
-    let slots: Vec<u32> = Vec.filled(cap, 0u32)
-    let ctrl: Vec<u8> = Vec.filled(cap + 16u64, CTRL_EMPTY)
-    let mask = cap - 1u64
-    let i = 0u64
-    while i < hashes.len() {
-        let h = hashes[i]
-        let tag = h2_tag(h)
-        let p = h & mask
-        loop {
-            let g: simd<u8, 16> = std.simd.u8x16.load_slice(ctrl.view_of(), p)
-            let empty = (g == CTRL_EMPTY).bitmask()
-            if empty != 0u32 {
-                let lane = empty.trailing_zeros().to_u64()
-                let idx = (p + lane) & mask
-                slots[idx] = (i + 1u64).to_u32()
-                uniq_ctrl_set(mut ctrl, cap, idx, tag)
-                break
-            }
-            p = (p + 16u64) & mask
-        }
-        i += 1u64
+priv fn uniq_str_is_empty_slot(k: U128Key) -> bool {
+    k.h0 == 0u64 && k.h1 == 0u64
+}
+
+priv fn uniq_str_bucket_contains_key(bk: StrFlatBucket, key: U128Key) -> bool {
+    if uniq_str_is_empty_slot(key) {
+        return bk.has_zero
     }
-    (slots, ctrl)
-}
-
-priv fn uniq_str_bucket_contains(bk: StrFlatBucket, key: [u8], h: u64) -> bool {
     if bk.slots.len() == 0u64 {
         return false
     }
-    let (found, _) = uniq_str_bucket_find(bk, key, h)
-    found
-}
-
-priv fn uniq_str_bucket_find(bk: StrFlatBucket, key: [u8], h: u64) -> (bool, u64) {
-    let cap = bk.slots.len()
-    let mask = cap - 1u64
-    let tag = h2_tag(h)
-    let ctrl = bk.ctrl.view_of()
-    let bits = bk.slots.view_of()
-    let ar = bk.arena.view_of()
-    let offsets = bk.offsets.view_of()
-    let hashes = bk.hashes.view_of()
-    let p = h & mask
+    let mask = bk.slots.len() - 1u64
+    let p0 = key.h0 & mask
+    let p = p0
     loop {
-        let g: simd<u8, 16> = std.simd.u8x16.load_slice(ctrl, p)
-        let hits = (g == tag).bitmask()
-        let m = hits
-        let found = loop {
-            if m == 0u32 {
-                break false
-            }
-            let lane = m.trailing_zeros().to_u64()
-            let idx = (p + lane) & mask
-            let id = bits[idx].to_u64() - 1u64
-            if hashes[id] == h {
-                let start = offsets[id]
-                let end = offsets[id + 1u64]
-                if end - start == key.len() {
-                    if std.bytes.eq(ar[start..end], key) {
-                        break true
-                    }
-                }
-            }
-            m = m & (m - 1u32)
+        let v = bk.slots[p]
+        if uniq_str_is_empty_slot(v) {
+            break false
         }
-        if found {
-            break (true, 0u64)
+        if v.h0 == key.h0 && v.h1 == key.h1 {
+            break true
         }
-        let empty = (g == CTRL_EMPTY).bitmask()
-        if empty != 0u32 {
-            let lane = empty.trailing_zeros().to_u64()
-            let idx = (p + lane) & mask
-            break (false, idx)
-        }
-        p = (p + 16u64) & mask
+        p = (p + 1u64) & mask
     }
 }
 
-priv fn uniq_str_bucket_insert(mut bk: StrFlatBucket, key: [u8], h: u64) -> bool {
-    let n = bk.hashes.len()
-    let cap0 = bk.slots.len()
-    if cap0 == 0u64 || (n + 1u64) * 4u64 > cap0 * 3u64 {
-        // Only probe for a duplicate when a resize is actually needed, so warm
-        // duplicate inserts at the load limit never grow the table.
-        if uniq_str_bucket_contains(bk, key, h) {
+priv fn uniq_str_rehash_slots(old: [U128Key], cap: u64) -> Vec<U128Key> {
+    let slots: Vec<U128Key> = Vec.filled(cap, uniq_zero_u128())
+    let mask = cap - 1u64
+    let i = 0u64
+    while i < old.len() {
+        let k = old[i]
+        if !uniq_str_is_empty_slot(k) {
+            let p0 = k.h0 & mask
+            let p = p0
+            loop {
+                if uniq_str_is_empty_slot(slots[p]) {
+                    slots[p] = k
+                    break
+                }
+                p = (p + 1u64) & mask
+            }
+        }
+        i += 1u64
+    }
+    slots
+}
+
+priv fn uniq_str_bucket_insert_slot_exact(mut bk: StrFlatBucket, key: U128Key) -> bool {
+    let mask = bk.slots.len() - 1u64
+    let p0 = key.h0 & mask
+    let p = p0
+    loop {
+        let v = bk.slots[p]
+        if uniq_str_is_empty_slot(v) {
+            bk.slots[p] = key
+            break true
+        }
+        if v.h0 == key.h0 && v.h1 == key.h1 {
+            break false
+        }
+        p = (p + 1u64) & mask
+    }
+}
+
+pub fn StrFlatBucket.contains_key(bk: StrFlatBucket, key: U128Key) -> bool {
+    uniq_str_bucket_contains_key(bk, key)
+}
+
+@overflow(wrap)
+pub fn StrFlatBucket.insert_key(mut bk: StrFlatBucket, key: U128Key) -> bool {
+    if uniq_str_is_empty_slot(key) {
+        if bk.has_zero {
             return false
         }
-        let cap = uniq_swiss_cap(cap0, n + 1u64)
-        let (ns, nc) = uniq_str_rehash_ctrl(bk.hashes.view_of(), cap)
-        let _ = std.mem.replace(mut bk.slots, ns)
-        let _ = std.mem.replace(mut bk.ctrl, nc)
+        bk.has_zero = true
+        return true
     }
-    let (found, slot) = uniq_str_bucket_find(bk, key, h)
-    if found {
+    if bk.slots.len() == 0u64 {
+        bk.slots = Vec.filled(32u64, uniq_zero_u128())
+        let ins = uniq_str_bucket_insert_slot_exact(mut bk, key)
+        if ins {
+            bk.count = bk.count + 1u64
+        }
+        return ins
+    }
+    let mask = bk.slots.len() - 1u64
+    let p0 = key.h0 & mask
+    let p = p0
+    let dup = loop {
+        let v = bk.slots[p]
+        if uniq_str_is_empty_slot(v) {
+            break false
+        }
+        if v.h0 == key.h0 && v.h1 == key.h1 {
+            break true
+        }
+        p = (p + 1u64) & mask
+    }
+    if dup {
         return false
     }
-    let id = n
-    if bk.offsets.len() == 0u64 {
-        bk.offsets.push(0u64)
+    if (bk.count + 1u64) * 2u64 > bk.slots.len() {
+        let cap = uniq_slot_cap(bk.slots.len(), bk.count + 1u64)
+        let ns = uniq_str_rehash_slots(bk.slots.view_of(), cap)
+        let _ = std.mem.replace(mut bk.slots, ns)
+        let mask2 = bk.slots.len() - 1u64
+        let p2 = key.h0 & mask2
+        let q = p2
+        loop {
+            if uniq_str_is_empty_slot(bk.slots[q]) {
+                bk.slots[q] = key
+                break
+            }
+            q = (q + 1u64) & mask2
+        }
+    } else {
+        bk.slots[p] = key
     }
-    if key.len() > 0u64 {
-        bk.arena.push_bytes(key)
-    }
-    bk.offsets.push(bk.arena.len())
-    bk.hashes.push(h)
-    bk.slots[slot] = (id + 1u64).to_u32()
-    let cap = bk.slots.len()
-    uniq_ctrl_set(mut bk.ctrl, cap, slot, h2_tag(h))
+    bk.count = bk.count + 1u64
     true
 }
 
 pub fn StrFlatBucket.merge_from(mut dst: StrFlatBucket, src: StrFlatBucket) {
-    let src_n = src.hashes.len()
-    if src_n == 0u64 {
+    if src.has_zero {
+        dst.has_zero = true
+    }
+    if src.count == 0u64 {
         return
     }
-    let dst_n = dst.hashes.len()
-    let needed = dst_n + src_n
+    let needed = dst.count + src.count
     let cap0 = dst.slots.len()
-    if cap0 == 0u64 || needed * 4u64 > cap0 * 3u64 {
-        let cap = uniq_swiss_cap(cap0, needed)
-        let (ns, nc) = uniq_str_rehash_ctrl(dst.hashes.view_of(), cap)
+    if cap0 == 0u64 || needed * 2u64 > cap0 {
+        let cap = uniq_slot_cap(cap0, needed)
+        let ns = uniq_str_rehash_slots(dst.slots.view_of(), cap)
         let _ = std.mem.replace(mut dst.slots, ns)
-        let _ = std.mem.replace(mut dst.ctrl, nc)
     }
-    if dst.offsets.len() == 0u64 {
-        dst.offsets.reserve(src_n + 1u64)
-    } else {
-        dst.offsets.reserve(src_n)
-    }
-    dst.hashes.reserve(src_n)
-    dst.arena.reserve(src.arena.len())
-    let ar = src.arena.view_of()
+    let arr = src.slots.view_of()
     let i = 0u64
-    while i < src_n {
-        let h = src.hashes[i]
-        let start = src.offsets[i]
-        let end = src.offsets[i + 1u64]
-        let _ = uniq_str_bucket_insert(mut dst, ar[start..end], h)
+    while i < arr.len() {
+        let k = arr[i]
+        if !uniq_str_is_empty_slot(k) {
+            if uniq_str_bucket_insert_slot_exact(mut dst, k) {
+                dst.count = dst.count + 1u64
+            }
+        }
         i += 1u64
     }
 }
 
-/// Exact string/binary distinct set with single-level flat storage and
-/// 256-bucket two-level promotion above 4096 entries.
+priv fn uniq_str_key_of(key: [u8]) -> U128Key {
+    let d = bh_hash.fast_hash128_bytes(key)
+    U128Key { h0: d.lo, h1: d.hi }
+}
+
+priv fn uniq_str_bucket_of(key: U128Key) -> u64 {
+    (key.h0 >> 56u64) & 255u64
+}
+
+/// Exact string/binary distinct set using 128-bit hashes. Inline <= 4 keys,
+/// flat 50%-load open addressing up to 4096 entries, then 256 buckets.
 pub enum StringUniqSet {
+    Inline {
+        keys: [U128Key; 4]
+        len: u8
+        has_zero: bool
+    }
     Flat(StrFlatBucket)
     TwoLevel {
         buckets: Vec<StrFlatBucket>
         count: u64
     }
+    Counts {
+        counts: Vec<u64>
+    }
 }
 
 pub fn StringUniqSet.new() -> StringUniqSet {
-    .Flat(StrFlatBucket.new())
+    .Inline {
+        keys: [U128Key { h0: 0u64, h1: 0u64 }; 4]
+        len: 0u8
+        has_zero: false
+    }
 }
 
 pub fn StringUniqSet.len(s: StringUniqSet) -> u64 {
     match s {
+        .Inline { len, has_zero, .. } => len.to_u64() + (if has_zero { 1u64 } else { 0u64 }),
         .Flat(bk) => StrFlatBucket.len(bk),
         .TwoLevel { count, .. } => count,
+        .Counts { counts } => counts.len(),
+    }
+}
+
+pub fn StringUniqSet.is_counts(s: StringUniqSet) -> bool {
+    match s {
+        .Counts { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn StringUniqSet.counts_bytes(s: StringUniqSet) -> u64 {
+    match s {
+        .Counts { counts } => counts.cap() * 8u64,
+        _ => 0u64,
+    }
+}
+
+pub fn StringUniqSet.counts_vec(s: StringUniqSet) -> Vec<u64> {
+    match s {
+        .Counts { counts } => counts.clone(),
+        _ => [],
+    }
+}
+
+pub fn StringUniqSet.append_groups(mut s: StringUniqSet, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    match move s {
+        .Counts { counts } => {
+            let i = 0u64
+            while i < n {
+                counts.push(0u64)
+                i += 1u64
+            }
+            s = .Counts { counts: counts }
+        }
+        other => {
+            s = other
+        }
     }
 }
 
 pub fn StringUniqSet.is_two_level(s: StringUniqSet) -> bool {
     match s {
         .TwoLevel { .. } => true,
-        .Flat(_) => false,
+        _ => false,
     }
 }
 
 pub fn StringUniqSet.hash_bytes(key: [u8]) -> u64 {
-    mix64(bh_hash.cityhash64(key))
+    let d = bh_hash.fast_hash128_bytes(key)
+    d.lo
+}
+
+pub fn StringUniqSet.contains_key(s: StringUniqSet, key: U128Key) -> bool {
+    match s {
+        .Inline { keys, len, has_zero } => {
+            if uniq_str_is_empty_slot(key) {
+                return has_zero
+            }
+            let i = 0u64
+            let found = false
+            while i < len.to_u64() {
+                if keys[i].h0 == key.h0 && keys[i].h1 == key.h1 {
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            found
+        }
+        .Flat(bk) => uniq_str_bucket_contains_key(bk, key),
+        .TwoLevel { buckets, .. } => {
+            let idx = uniq_str_bucket_of(key)
+            if idx < buckets.len() {
+                uniq_str_bucket_contains_key(buckets[idx], key)
+            } else {
+                false
+            }
+        }
+        .Counts { .. } => false,
+    }
 }
 
 pub fn StringUniqSet.contains_bytes(s: StringUniqSet, key: [u8]) -> bool {
-    let h = mix64(bh_hash.cityhash64(key))
-    match s {
-        .Flat(bk) => uniq_str_bucket_contains(bk, key, h),
-        .TwoLevel { buckets, .. } => {
-            let idx = bucket_of_hash(h)
-            uniq_str_bucket_contains(buckets[idx], key, h)
+    let k = uniq_str_key_of(key)
+    if StringUniqSet.contains_key(s, k) {
+        return true
+    }
+    if key.len() == 16u64 {
+        let h0 = std.bytes.load_u64_le(key, 0u64)
+        let h1 = std.bytes.load_u64_le(key, 8u64)
+        let raw = U128Key { h0: h0, h1: h1 }
+        if StringUniqSet.contains_key(s, raw) {
+            return true
         }
     }
+    false
 }
 
-priv fn uniq_str_promote_buckets(bk: StrFlatBucket) -> (Vec<StrFlatBucket>, u64) {
-    let n = StrFlatBucket.len(bk)
-    let buckets: Vec<StrFlatBucket> = Vec.with_capacity(NUM_BUCKETS)
-    let b = 0u64
-    while b < NUM_BUCKETS {
-        buckets.push(StrFlatBucket.new())
-        b += 1u64
-    }
-    let ar = bk.arena.view_of()
-    let i = 0u64
-    while i < n {
-        let h = bk.hashes[i]
-        let start = bk.offsets[i]
-        let end = bk.offsets[i + 1u64]
-        let idx = bucket_of_hash(h)
-        let _ = uniq_str_bucket_insert(mut buckets[idx], ar[start..end], h)
-        i += 1u64
-    }
-    (buckets, n)
-}
-
-pub fn StringUniqSet.insert_bytes(mut s: StringUniqSet, key: [u8]) -> bool {
-    let h = mix64(bh_hash.cityhash64(key))
-    s.insert_bytes_hashed(key, h)
-}
-
-pub fn StringUniqSet.insert_bytes_hashed(
-    mut s: StringUniqSet,
-    key: [u8],
-    h: u64
-) -> bool {
+@overflow(wrap)
+pub fn StringUniqSet.insert_key(mut s: StringUniqSet, key: U128Key) -> bool {
     match move s {
-        .Flat(bk) => {
-            if StrFlatBucket.len(bk) >= 4096u64
-                && !uniq_str_bucket_contains(bk, key, h)
-            {
-                let (buckets, count) = uniq_str_promote_buckets(bk)
-                let idx = bucket_of_hash(h)
-                let ins = uniq_str_bucket_insert(mut buckets[idx], key, h)
-                let fc = count + (if ins { 1u64 } else { 0u64 })
-                s = .TwoLevel { buckets: buckets, count: fc }
-                return ins
+        .Inline { keys, len, has_zero } => {
+            if uniq_str_is_empty_slot(key) {
+                if has_zero {
+                    s = .Inline { keys: keys, len: len, has_zero: has_zero }
+                    return false
+                }
+                s = .Inline { keys: keys, len: len, has_zero: true }
+                return true
             }
-            let ins = uniq_str_bucket_insert(mut bk, key, h)
+            let n = len.to_u64()
+            let i = 0u64
+            while i < n {
+                if keys[i].h0 == key.h0 && keys[i].h1 == key.h1 {
+                    s = .Inline { keys: keys, len: len, has_zero: has_zero }
+                    return false
+                }
+                i += 1u64
+            }
+            if n < 4u64 {
+                keys[n] = key
+                let nlen = (n + 1u64).to_u8()
+                s = .Inline { keys: keys, len: nlen, has_zero: has_zero }
+                return true
+            }
+            let bk = StrFlatBucket.new()
+            if has_zero {
+                let _ = StrFlatBucket.insert_key(mut bk, uniq_zero_u128())
+            }
+            let j = 0u64
+            while j < n {
+                let _ = StrFlatBucket.insert_key(mut bk, keys[j])
+                j += 1u64
+            }
+            let _ = StrFlatBucket.insert_key(mut bk, key)
+            s = .Flat(bk)
+            true
+        }
+        .Flat(bk) => {
+            let ins = StrFlatBucket.insert_key(mut bk, key)
             if ins && StrFlatBucket.len(bk) > 4096u64 {
                 let (buckets, count) = uniq_str_promote_buckets(bk)
                 s = .TwoLevel { buckets: buckets, count: count }
@@ -1154,13 +2045,56 @@ pub fn StringUniqSet.insert_bytes_hashed(
             ins
         }
         .TwoLevel { buckets, count } => {
-            let idx = bucket_of_hash(h)
-            let ins = uniq_str_bucket_insert(mut buckets[idx], key, h)
+            let idx = uniq_str_bucket_of(key)
+            let ins = StrFlatBucket.insert_key(mut buckets[idx], key)
             let fc = count + (if ins { 1u64 } else { 0u64 })
             s = .TwoLevel { buckets: buckets, count: fc }
             ins
         }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
+            false
+        }
     }
+}
+
+pub fn StringUniqSet.insert_bytes(mut s: StringUniqSet, key: [u8]) -> bool {
+    let k = uniq_str_key_of(key)
+    StringUniqSet.insert_key(mut s, k)
+}
+
+pub fn StringUniqSet.insert_bytes_hashed(
+    mut s: StringUniqSet,
+    key: [u8],
+    h: u64
+) -> bool {
+    let _ = h
+    StringUniqSet.insert_bytes(mut s, key)
+}
+
+@overflow(wrap)
+priv fn uniq_str_promote_buckets(bk: StrFlatBucket) -> (Vec<StrFlatBucket>, u64) {
+    let n = StrFlatBucket.len(bk)
+    let buckets: Vec<StrFlatBucket> = Vec.with_capacity(NUM_BUCKETS)
+    let b = 0u64
+    while b < NUM_BUCKETS {
+        buckets.push(StrFlatBucket.new())
+        b += 1u64
+    }
+    let arr = bk.slots.view_of()
+    let i = 0u64
+    while i < arr.len() {
+        let k = arr[i]
+        if !uniq_str_is_empty_slot(k) {
+            let idx = uniq_str_bucket_of(k)
+            let _ = StrFlatBucket.insert_key(mut buckets[idx], k)
+        }
+        i += 1u64
+    }
+    if bk.has_zero {
+        let _ = StrFlatBucket.insert_key(mut buckets[0u64], uniq_zero_u128())
+    }
+    (buckets, n)
 }
 
 pub fn StringUniqSet.promote_to_two_level(mut s: StringUniqSet) {
@@ -1171,6 +2105,31 @@ pub fn StringUniqSet.promote_to_two_level(mut s: StringUniqSet) {
         .Flat(bk) => {
             let (buckets, count) = uniq_str_promote_buckets(bk)
             s = .TwoLevel { buckets: buckets, count: count }
+        }
+        .Inline { keys, len, has_zero } => {
+            let buckets: Vec<StrFlatBucket> = Vec.with_capacity(NUM_BUCKETS)
+            let b = 0u64
+            while b < NUM_BUCKETS {
+                buckets.push(StrFlatBucket.new())
+                b += 1u64
+            }
+            let i = 0u64
+            while i < len.to_u64() {
+                let k = keys[i]
+                let idx = uniq_str_bucket_of(k)
+                let _ = StrFlatBucket.insert_key(mut buckets[idx], k)
+                i += 1u64
+            }
+            if has_zero {
+                let _ = StrFlatBucket.insert_key(mut buckets[0u64], uniq_zero_u128())
+            }
+            s = .TwoLevel {
+                buckets: buckets
+                count: len.to_u64() + (if has_zero { 1u64 } else { 0u64 })
+            }
+        }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
         }
     }
 }
@@ -1189,6 +2148,33 @@ pub fn StringUniqSet.extract_bucket(mut s: StringUniqSet, b: u64) -> StrFlatBuck
             let removed = StrFlatBucket.len(old)
             s = .TwoLevel { buckets: buckets, count: count - removed }
             old
+        }
+        .Inline { keys, len, has_zero } => {
+            let buckets: Vec<StrFlatBucket> = Vec.with_capacity(NUM_BUCKETS)
+            let bi = 0u64
+            while bi < NUM_BUCKETS {
+                buckets.push(StrFlatBucket.new())
+                bi += 1u64
+            }
+            let i = 0u64
+            while i < len.to_u64() {
+                let k = keys[i]
+                let idx = uniq_str_bucket_of(k)
+                let _ = StrFlatBucket.insert_key(mut buckets[idx], k)
+                i += 1u64
+            }
+            if has_zero {
+                let _ = StrFlatBucket.insert_key(mut buckets[0u64], uniq_zero_u128())
+            }
+            let count = len.to_u64() + (if has_zero { 1u64 } else { 0u64 })
+            let old = std.mem.replace(mut buckets[b], StrFlatBucket.new())
+            let removed = StrFlatBucket.len(old)
+            s = .TwoLevel { buckets: buckets, count: count - removed }
+            old
+        }
+        .Counts { counts } => {
+            s = .Counts { counts: counts }
+            StrFlatBucket.new()
         }
     }
 }
@@ -1209,24 +2195,45 @@ pub fn StringUniqSet.from_merged_buckets(
     .TwoLevel { buckets: bs, count: count }
 }
 
+priv fn uniq_str_inline_to_bucket(
+    keys: [U128Key; 4],
+    len: u64,
+    has_zero: bool
+) -> StrFlatBucket {
+    let bk = StrFlatBucket.new()
+    if has_zero {
+        let _ = StrFlatBucket.insert_key(mut bk, uniq_zero_u128())
+    }
+    let i = 0u64
+    while i < len {
+        let _ = StrFlatBucket.insert_key(mut bk, keys[i])
+        i += 1u64
+    }
+    bk
+}
+
 priv fn uniq_str_absorb_flat_into_buckets(
     mut dbuckets: Vec<StrFlatBucket>,
     sbk: StrFlatBucket,
     dcount: u64
 ) -> u64 {
     let total = dcount
-    let n = StrFlatBucket.len(sbk)
-    let ar = sbk.arena.view_of()
+    let arr = sbk.slots.view_of()
     let i = 0u64
-    while i < n {
-        let h = sbk.hashes[i]
-        let start = sbk.offsets[i]
-        let end = sbk.offsets[i + 1u64]
-        let idx = bucket_of_hash(h)
-        if uniq_str_bucket_insert(mut dbuckets[idx], ar[start..end], h) {
-            total += 1u64
+    while i < arr.len() {
+        let k = arr[i]
+        if !uniq_str_is_empty_slot(k) {
+            let idx = uniq_str_bucket_of(k)
+            if StrFlatBucket.insert_key(mut dbuckets[idx], k) {
+                total += 1u64
+            }
         }
         i += 1u64
+    }
+    if sbk.has_zero {
+        if StrFlatBucket.insert_key(mut dbuckets[0u64], uniq_zero_u128()) {
+            total += 1u64
+        }
     }
     total
 }
@@ -1260,16 +2267,35 @@ priv fn uniq_str_merge_bucket_vecs(
 
 pub fn StringUniqSet.absorb(mut s: StringUniqSet, move src: StringUniqSet) {
     match move src {
+        .Inline { keys, len, has_zero } => {
+            if len == 0u8 && !has_zero {
+                return
+            }
+            if has_zero {
+                let _ = StringUniqSet.insert_key(mut s, uniq_zero_u128())
+            }
+            let i = 0u64
+            while i < len.to_u64() {
+                let _ = StringUniqSet.insert_key(mut s, keys[i])
+                i += 1u64
+            }
+        }
         .Flat(sbk) => {
             if StrFlatBucket.len(sbk) == 0u64 {
                 return
             }
             match move s {
-                .Flat(dbk) => {
-                    if StrFlatBucket.len(dbk) == 0u64 {
-                        s = .Flat(sbk)
-                        return
+                .Inline { keys, len, has_zero } => {
+                    let dbk = uniq_str_inline_to_bucket(keys, len.to_u64(), has_zero)
+                    dbk.merge_from(sbk)
+                    if StrFlatBucket.len(dbk) > 4096u64 {
+                        let (buckets, count) = uniq_str_promote_buckets(dbk)
+                        s = .TwoLevel { buckets: buckets, count: count }
+                    } else {
+                        s = .Flat(dbk)
                     }
+                }
+                .Flat(dbk) => {
                     dbk.merge_from(sbk)
                     if StrFlatBucket.len(dbk) > 4096u64 {
                         let (buckets, count) = uniq_str_promote_buckets(dbk)
@@ -1286,6 +2312,9 @@ pub fn StringUniqSet.absorb(mut s: StringUniqSet, move src: StringUniqSet) {
                     )
                     s = .TwoLevel { buckets: buckets, count: fc }
                 }
+                .Counts { counts } => {
+                    s = .Counts { counts: counts }
+                }
             }
         }
         .TwoLevel { buckets: sbuckets, count: scount } => {
@@ -1293,11 +2322,17 @@ pub fn StringUniqSet.absorb(mut s: StringUniqSet, move src: StringUniqSet) {
                 return
             }
             match move s {
+                .Inline { keys, len, has_zero } => {
+                    let dbk = uniq_str_inline_to_bucket(keys, len.to_u64(), has_zero)
+                    let (dbuckets, dcount) = uniq_str_promote_buckets(dbk)
+                    let fc = uniq_str_merge_bucket_vecs(
+                        mut dbuckets,
+                        dcount,
+                        move sbuckets
+                    )
+                    s = .TwoLevel { buckets: dbuckets, count: fc }
+                }
                 .Flat(dbk) => {
-                    if StrFlatBucket.len(dbk) == 0u64 {
-                        s = .TwoLevel { buckets: sbuckets, count: scount }
-                        return
-                    }
                     let (dbuckets, dcount) = uniq_str_promote_buckets(dbk)
                     let fc = uniq_str_merge_bucket_vecs(
                         mut dbuckets,
@@ -1314,88 +2349,118 @@ pub fn StringUniqSet.absorb(mut s: StringUniqSet, move src: StringUniqSet) {
                     )
                     s = .TwoLevel { buckets: dbuckets, count: fc }
                 }
+                .Counts { counts } => {
+                    s = .Counts { counts: counts }
+                }
             }
         }
+        .Counts { .. } => {}
     }
 }
 
-priv fn uniq_str_bucket_collect_vecs(bk: StrFlatBucket, mut out: Vec<Vec<u8>>) {
-    let ar = bk.arena.view_of()
-    let n = bk.hashes.len()
+priv fn uniq_str_bucket_collect_keys(bk: StrFlatBucket, mut out: Vec<U128Key>) {
+    let arr = bk.slots.view_of()
     let i = 0u64
-    while i < n {
-        let start = bk.offsets[i]
-        let end = bk.offsets[i + 1u64]
-        let v: Vec<u8> = Vec.with_capacity(end - start)
-        if end > start {
-            v.push_bytes(ar[start..end])
+    while i < arr.len() {
+        let k = arr[i]
+        if !uniq_str_is_empty_slot(k) {
+            out.push(k)
         }
-        out.push(v)
         i += 1u64
     }
+    if bk.has_zero {
+        out.push(uniq_zero_u128())
+    }
 }
 
-pub fn StringUniqSet.to_byte_vecs(s: StringUniqSet) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = Vec.with_capacity(StringUniqSet.len(s))
+pub fn StringUniqSet.for_each_key(s: StringUniqSet, f: (U128Key) -> ()) {
     match s {
+        .Inline { keys, len, has_zero } => {
+            if has_zero {
+                f(uniq_zero_u128())
+            }
+            let i = 0u64
+            while i < len.to_u64() {
+                f(keys[i])
+                i += 1u64
+            }
+        }
         .Flat(bk) => {
-            uniq_str_bucket_collect_vecs(bk, mut out)
+            uniq_str_bucket_for_each_key(bk, f)
         }
         .TwoLevel { buckets, .. } => {
             let b = 0u64
             while b < buckets.len() {
-                uniq_str_bucket_collect_vecs(buckets[b], mut out)
+                uniq_str_bucket_for_each_key(buckets[b], f)
                 b += 1u64
             }
         }
+        .Counts { .. } => {}
     }
+}
+
+priv fn uniq_str_bucket_for_each_key(bk: StrFlatBucket, f: (U128Key) -> ()) {
+    let arr = bk.slots.view_of()
+    let i = 0u64
+    while i < arr.len() {
+        let k = arr[i]
+        if !uniq_str_is_empty_slot(k) {
+            f(k)
+        }
+        i += 1u64
+    }
+    if bk.has_zero {
+        f(uniq_zero_u128())
+    }
+}
+
+priv fn uniq_str_key_token(k: U128Key) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(16u64)
+    buf.push_u64_le(k.h0)
+    buf.push_u64_le(k.h1)
+    buf
+}
+
+pub fn StringUniqSet.to_byte_vecs(s: StringUniqSet) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(StringUniqSet.len(s))
+    StringUniqSet.for_each_key(s, { k => {
+        out.push(uniq_str_key_token(k))
+    } })
     out
 }
 
-pub fn StringUniqSet.from_byte_vecs(xs: Vec<Vec<u8>>) -> StringUniqSet {
+pub fn StringUniqSet.from_byte_vecs(move xs: Vec<Vec<u8>>) -> StringUniqSet {
     let s = StringUniqSet.new()
     let i = 0u64
     while i < xs.len() {
-        let _ = s.insert_bytes(xs[i].view_of())
+        let v = xs[i].view_of()
+        if v.len() == 16u64 {
+            let h0 = std.bytes.load_u64_le(v, 0u64)
+            let h1 = std.bytes.load_u64_le(v, 8u64)
+            let _ = StringUniqSet.insert_key(mut s, U128Key { h0: h0, h1: h1 })
+        } else {
+            let _ = StringUniqSet.insert_bytes(mut s, v)
+        }
         i += 1u64
     }
     s
 }
 
 pub fn StringUniqSet.to_strings(s: StringUniqSet) -> Vec<str> {
-    let bins = StringUniqSet.to_byte_vecs(s)
-    let out: Vec<str> = Vec.with_capacity(bins.len())
-    let i = 0u64
-    while i < bins.len() {
-        out.push(std.text.from_utf8_lossy(bins[i].view_of()))
-        i += 1u64
-    }
+    let out: Vec<str> = Vec.with_capacity(StringUniqSet.len(s))
+    StringUniqSet.for_each_key(s, { k => {
+        let t = ""
+        std.text.push_u64(mut t, k.h0)
+        std.text.push(mut t, "_")
+        std.text.push_u64(mut t, k.h1)
+        out.push(t)
+    } })
     out
 }
 
-priv fn uniq_str_bucket_for_each_bytes(bk: StrFlatBucket, f: ([u8]) -> ()) {
-    let ar = bk.arena.view_of()
-    let n = bk.hashes.len()
-    let i = 0u64
-    while i < n {
-        let start = bk.offsets[i]
-        let end = bk.offsets[i + 1u64]
-        f(ar[start..end])
-        i += 1u64
-    }
-}
-
 pub fn StringUniqSet.for_each_bytes(s: StringUniqSet, f: ([u8]) -> ()) {
-    match s {
-        .Flat(bk) => {
-            uniq_str_bucket_for_each_bytes(bk, f)
-        }
-        .TwoLevel { buckets, .. } => {
-            let b = 0u64
-            while b < buckets.len() {
-                uniq_str_bucket_for_each_bytes(buckets[b], f)
-                b += 1u64
-            }
-        }
-    }
+    StringUniqSet.for_each_key(s, { k => {
+        let tok = uniq_str_key_token(k)
+        f(tok.view_of())
+    } })
 }
