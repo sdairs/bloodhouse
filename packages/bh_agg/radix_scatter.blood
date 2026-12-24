@@ -1,0 +1,1550 @@
+// Adaptive partial-aggregation bypass: direct 256-bucket radix scatter.
+//
+// When a single-level AoS pre-aggregation table crosses the two-level
+// threshold with a high cardinality ratio (distinct / probed >= 0.65), further
+// rows bypass per-worker hash-table insertion entirely and are appended as
+// compact dense arrays into 256 radix partitions. The final bucket merge then
+// builds each bucket's hash table exactly once.
+namespace bh_agg
+
+priv enum ScatterKind {
+    U64Count
+    I64Count
+    PairCount {
+        fixed128: bool
+    }
+    Fixed256Count
+    StrCount
+    IntStrCount {
+        has_hi: bool
+    }
+    FixedRow {
+        key_kind: FixedRowKeyKind
+        plans: Vec<FixedAggPlan>
+    }
+}
+
+priv enum ScatterBucket {
+    U64Count {
+        vals: Vec<u64>
+    }
+    I64Count {
+        vals: Vec<i64>
+    }
+    PairCount {
+        fixed128: bool
+        k0: Vec<u64>
+        k1: Vec<u64>
+    }
+    Fixed256Count {
+        k0: Vec<u64>
+        k1: Vec<u64>
+        k2: Vec<u64>
+        k3: Vec<u64>
+    }
+    StrCount {
+        arena: Vec<u8>
+        lens: Vec<u32>
+        hashes: Vec<u64>
+    }
+    IntStrCount {
+        int_lo: Vec<u64>
+        int_hi: Vec<u64>
+        has_hi: bool
+        arena: Vec<u8>
+        lens: Vec<u32>
+        hashes: Vec<u64>
+    }
+    FixedRow {
+        key_kind: FixedRowKeyKind
+        plans: Vec<FixedAggPlan>
+        k0: Vec<u64>
+        k1: Vec<u64>
+        a0: Vec<u64>
+        a1: Vec<u64>
+        a2: Vec<u64>
+        a3: Vec<u64>
+        arg_count: u64
+        hashes: Vec<u64>
+    }
+}
+
+priv fn scatter_fixed_arg_count(plans: Vec<FixedAggPlan>) -> u64 {
+    let n = 0u64
+    for p in plans {
+        match p.kind {
+            .Count => {}
+            _ => { n += 1u64 }
+        }
+    }
+    n
+}
+
+priv fn scatter_kind_clone(kind: ScatterKind) -> ScatterKind {
+    match kind {
+        .U64Count => ScatterKind.U64Count,
+        .I64Count => ScatterKind.I64Count,
+        .PairCount { fixed128 } => ScatterKind.PairCount { fixed128: fixed128 },
+        .Fixed256Count => ScatterKind.Fixed256Count,
+        .StrCount => ScatterKind.StrCount,
+        .IntStrCount { has_hi } => ScatterKind.IntStrCount { has_hi: has_hi },
+        .FixedRow { key_kind, plans } => ScatterKind.FixedRow {
+            key_kind: key_kind
+            plans: plans.clone()
+        },
+    }
+}
+
+priv fn scatter_kind_from_aos(table: AosTable) -> Option<ScatterKind> {
+    match table {
+        .SlotU64Count(_) => Option.Some(ScatterKind.U64Count),
+        .SlotI64Count(_) => Option.Some(ScatterKind.I64Count),
+        .SlotPairCount(t) => Option.Some(ScatterKind.PairCount { fixed128: t.fixed128 }),
+        .SlotFixed256Count(_) => Option.Some(ScatterKind.Fixed256Count),
+        .StrCount(_) => Option.Some(ScatterKind.StrCount),
+        .IntStrCount(t) => Option.Some(ScatterKind.IntStrCount { has_hi: t.has_hi }),
+        .FixedRows(t) => Option.Some(ScatterKind.FixedRow {
+            key_kind: t.key_kind
+            plans: t.plans.clone()
+        }),
+        _ => Option.None,
+    }
+}
+
+priv fn scatter_new(move kind: ScatterKind) -> ScatterBucket {
+    match move kind {
+        .U64Count => ScatterBucket.U64Count { vals: [] },
+        .I64Count => ScatterBucket.I64Count { vals: [] },
+        .PairCount { fixed128 } => ScatterBucket.PairCount {
+            fixed128: fixed128
+            k0: []
+            k1: []
+        },
+        .Fixed256Count => ScatterBucket.Fixed256Count {
+            k0: []
+            k1: []
+            k2: []
+            k3: []
+        },
+        .StrCount => ScatterBucket.StrCount { arena: [], lens: [], hashes: [] },
+        .IntStrCount { has_hi } => ScatterBucket.IntStrCount {
+            int_lo: []
+            int_hi: []
+            has_hi: has_hi
+            arena: []
+            lens: []
+            hashes: []
+        },
+        .FixedRow { key_kind, plans } => {
+            let argc = scatter_fixed_arg_count(plans)
+            ScatterBucket.FixedRow {
+                key_kind: key_kind
+                plans: plans
+                k0: []
+                k1: []
+                a0: []
+                a1: []
+                a2: []
+                a3: []
+                arg_count: argc
+                hashes: []
+            }
+        },
+    }
+}
+
+priv fn scatter_rows(b: ScatterBucket) -> u64 {
+    match b {
+        .U64Count { vals } => vals.len(),
+        .I64Count { vals } => vals.len(),
+        .PairCount { k0, .. } => k0.len(),
+        .Fixed256Count { k0, .. } => k0.len(),
+        .StrCount { lens, .. } => lens.len(),
+        .IntStrCount { lens, .. } => lens.len(),
+        .FixedRow { k0, .. } => k0.len(),
+    }
+}
+
+priv fn scatter_estimated_bytes(b: ScatterBucket) -> u64 {
+    match b {
+        .U64Count { vals } => vals.cap() * 8u64,
+        .I64Count { vals } => vals.cap() * 8u64,
+        .PairCount { k0, k1, .. } => k0.cap() * 8u64 + k1.cap() * 8u64,
+        .Fixed256Count { k0, k1, k2, k3 } => {
+            k0.cap() * 8u64 + k1.cap() * 8u64 + k2.cap() * 8u64 + k3.cap() * 8u64
+        }
+        .StrCount { arena, lens, hashes } => {
+            arena.cap() + lens.cap() * 4u64 + hashes.cap() * 8u64
+        }
+        .IntStrCount { int_lo, int_hi, arena, lens, hashes, .. } => {
+            int_lo.cap() * 8u64
+                + int_hi.cap() * 8u64
+                + arena.cap()
+                + lens.cap() * 4u64
+                + hashes.cap() * 8u64
+        }
+        .FixedRow { k0, k1, a0, a1, a2, a3, hashes, .. } => {
+            k0.cap() * 8u64
+                + k1.cap() * 8u64
+                + a0.cap() * 8u64
+                + a1.cap() * 8u64
+                + a2.cap() * 8u64
+                + a3.cap() * 8u64
+                + hashes.cap() * 8u64
+        }
+    }
+}
+
+priv fn scatter_hash_at(
+    hashes: [u64],
+    base: u64,
+    r: u64
+) -> u64 {
+    if r >= base && r - base < hashes.len() {
+        hashes[r - base]
+    } else {
+        0u64
+    }
+}
+
+@overflow(wrap)
+priv fn scatter_hash_slice(
+    kind: ScatterKind,
+    key_cols: Vec<bh_types.ColumnData>,
+    start: u64,
+    cnt: u64,
+    mut hashes: Vec<u64>
+) {
+    hashes.clear()
+    if cnt == 0u64 {
+        return
+    }
+    match kind {
+        .U64Count => {
+            if key_cols.len() == 0u64 {
+                return
+            }
+            let col = key_cols[0u64]
+            let tmp: [u64; 256] = [0u64; 256]
+            let done = 0u64
+            while done < cnt {
+                let left = cnt - done
+                let sub = if left > 256u64 { 256u64 } else { left }
+                aos_extract_u64_bits(col, start + done, sub, mut tmp)
+                let j = 0u64
+                while j < sub {
+                    hashes.push(key_hash_u64(tmp[j]))
+                    j += 1u64
+                }
+                done += sub
+            }
+        }
+        .I64Count => {
+            if key_cols.len() == 0u64 {
+                return
+            }
+            let col = key_cols[0u64]
+            let tmp: [u64; 256] = [0u64; 256]
+            let done = 0u64
+            while done < cnt {
+                let left = cnt - done
+                let sub = if left > 256u64 { 256u64 } else { left }
+                aos_extract_u64_bits(col, start + done, sub, mut tmp)
+                let j = 0u64
+                while j < sub {
+                    hashes.push(key_hash_i64(tmp[j].to_i64()))
+                    j += 1u64
+                }
+                done += sub
+            }
+        }
+        .PairCount { fixed128 } => {
+            let a: [u64; 256] = [0u64; 256]
+            let b: [u64; 256] = [0u64; 256]
+            let done = 0u64
+            if fixed128 {
+                while done < cnt {
+                    let left = cnt - done
+                    let sub = if left > 256u64 { 256u64 } else { left }
+                    aos_pack_cols_128_c(key_cols, start + done, sub, mut a, mut b)
+                    let j = 0u64
+                    while j < sub {
+                        hashes.push(key_hash_fixed128(a[j], b[j]))
+                        j += 1u64
+                    }
+                    done += sub
+                }
+            } else if key_cols.len() >= 2u64 {
+                let c0 = key_cols[0u64]
+                let c1 = key_cols[1u64]
+                while done < cnt {
+                    let left = cnt - done
+                    let sub = if left > 256u64 { 256u64 } else { left }
+                    aos_extract_u64_bits(c0, start + done, sub, mut a)
+                    aos_extract_u64_bits(c1, start + done, sub, mut b)
+                    let j = 0u64
+                    while j < sub {
+                        hashes.push(key_hash_pair_i64(a[j], b[j]))
+                        j += 1u64
+                    }
+                    done += sub
+                }
+            }
+        }
+        .Fixed256Count => {
+            let a: [u64; 256] = [0u64; 256]
+            let b: [u64; 256] = [0u64; 256]
+            let c: [u64; 256] = [0u64; 256]
+            let d: [u64; 256] = [0u64; 256]
+            let done = 0u64
+            while done < cnt {
+                let left = cnt - done
+                let sub = if left > 256u64 { 256u64 } else { left }
+                aos_pack_cols_256_c(key_cols, start + done, sub, mut a, mut b, mut c, mut d)
+                let j = 0u64
+                while j < sub {
+                    hashes.push(key_hash_fixed256(a[j], b[j], c[j], d[j]))
+                    j += 1u64
+                }
+                done += sub
+            }
+        }
+        .StrCount => {
+            if key_cols.len() == 0u64 {
+                return
+            }
+            match key_cols[0u64] {
+                .String(sc) => {
+                    let j = 0u64
+                    while j < cnt {
+                        let view = sc.get_view(start + j)
+                        hashes.push(key_hash_bytes(view))
+                        j += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .IntStrCount { has_hi } => {
+            let scol = find_string_col_index(key_cols)
+            if scol == u64.MAX {
+                return
+            }
+            match key_cols[scol] {
+                .String(sc) => {
+                    let j = 0u64
+                    while j < cnt {
+                        let row = start + j
+                        let view = sc.get_view(row)
+                        let (lo, hi) = pack_int_cols_at(key_cols, row, has_hi)
+                        hashes.push(key_hash_int_string(lo, hi, has_hi, view))
+                        j += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .FixedRow { key_kind, .. } => {
+            let k0: [u64; 256] = [0u64; 256]
+            let k1: [u64; 256] = [0u64; 256]
+            let hs: [u64; 256] = [0u64; 256]
+            let done = 0u64
+            while done < cnt {
+                let left = cnt - done
+                let sub = if left > 256u64 { 256u64 } else { left }
+                fixed_row_fill_keys_c(
+                    key_kind, key_cols, start + done, sub, mut k0, mut k1, mut hs
+                )
+                let j = 0u64
+                while j < sub {
+                    hashes.push(hs[j])
+                    j += 1u64
+                }
+                done += sub
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn scatter_append_selected(
+    move sb: ScatterBucket,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    idxs: [u64],
+    slice_hashes: [u64],
+    hash_base: u64,
+    empty_arg_mode: bool
+) -> ScatterBucket {
+    let n = idxs.len()
+    match move sb {
+        .U64Count { vals } => {
+            if key_cols.len() > 0u64 && n > 0u64 {
+                vals.reserve(n)
+                let col = key_cols[0u64]
+                let buf: [u64; 256] = [0u64; 256]
+                let start = 0u64
+                while start < n {
+                    let left = n - start
+                    let cnt = if left > 256u64 { 256u64 } else { left }
+                    aos_extract_u64_bits_sel(col, idxs, start, cnt, mut buf)
+                    let j = 0u64
+                    while j < cnt {
+                        vals.push(buf[j])
+                        j += 1u64
+                    }
+                    start += cnt
+                }
+            }
+            ScatterBucket.U64Count { vals: vals }
+        }
+        .I64Count { vals } => {
+            if key_cols.len() > 0u64 && n > 0u64 {
+                vals.reserve(n)
+                let col = key_cols[0u64]
+                let buf: [u64; 256] = [0u64; 256]
+                let start = 0u64
+                while start < n {
+                    let left = n - start
+                    let cnt = if left > 256u64 { 256u64 } else { left }
+                    aos_extract_u64_bits_sel(col, idxs, start, cnt, mut buf)
+                    let j = 0u64
+                    while j < cnt {
+                        vals.push(buf[j].to_i64())
+                        j += 1u64
+                    }
+                    start += cnt
+                }
+            }
+            ScatterBucket.I64Count { vals: vals }
+        }
+        .PairCount { fixed128, k0, k1 } => {
+            if n > 0u64 {
+                k0.reserve(n)
+                k1.reserve(n)
+                let a: [u64; 256] = [0u64; 256]
+                let b: [u64; 256] = [0u64; 256]
+                let start = 0u64
+                if fixed128 {
+                    while start < n {
+                        let left = n - start
+                        let cnt = if left > 256u64 { 256u64 } else { left }
+                        aos_pack_cols_128_s(key_cols, idxs, start, cnt, mut a, mut b)
+                        let j = 0u64
+                        while j < cnt {
+                            k0.push(a[j])
+                            k1.push(b[j])
+                            j += 1u64
+                        }
+                        start += cnt
+                    }
+                } else if key_cols.len() >= 2u64 {
+                    let c0 = key_cols[0u64]
+                    let c1 = key_cols[1u64]
+                    while start < n {
+                        let left = n - start
+                        let cnt = if left > 256u64 { 256u64 } else { left }
+                        aos_extract_u64_bits_sel(c0, idxs, start, cnt, mut a)
+                        aos_extract_u64_bits_sel(c1, idxs, start, cnt, mut b)
+                        let j = 0u64
+                        while j < cnt {
+                            k0.push(a[j])
+                            k1.push(b[j])
+                            j += 1u64
+                        }
+                        start += cnt
+                    }
+                }
+            }
+            ScatterBucket.PairCount { fixed128: fixed128, k0: k0, k1: k1 }
+        }
+        .Fixed256Count { k0, k1, k2, k3 } => {
+            if n > 0u64 {
+                k0.reserve(n)
+                k1.reserve(n)
+                k2.reserve(n)
+                k3.reserve(n)
+                let a: [u64; 256] = [0u64; 256]
+                let b: [u64; 256] = [0u64; 256]
+                let c: [u64; 256] = [0u64; 256]
+                let d: [u64; 256] = [0u64; 256]
+                let start = 0u64
+                while start < n {
+                    let left = n - start
+                    let cnt = if left > 256u64 { 256u64 } else { left }
+                    aos_pack_cols_256_s(key_cols, idxs, start, cnt, mut a, mut b, mut c, mut d)
+                    let j = 0u64
+                    while j < cnt {
+                        k0.push(a[j])
+                        k1.push(b[j])
+                        k2.push(c[j])
+                        k3.push(d[j])
+                        j += 1u64
+                    }
+                    start += cnt
+                }
+            }
+            ScatterBucket.Fixed256Count { k0: k0, k1: k1, k2: k2, k3: k3 }
+        }
+        .StrCount { arena, lens, hashes } => {
+            if n > 0u64 && key_cols.len() > 0u64 {
+                lens.reserve(n)
+                hashes.reserve(n)
+                match key_cols[0u64] {
+                    .String(sc) => {
+                        let i = 0u64
+                        while i < n {
+                            let r = idxs[i]
+                            let view = sc.get_view(r)
+                            arena.push_bytes(view)
+                            lens.push(view.len().to_u32())
+                            let h0 = scatter_hash_at(slice_hashes, hash_base, r)
+                            if h0 == 0u64 && view.len() > 0u64 {
+                                hashes.push(key_hash_bytes(view))
+                            } else {
+                                hashes.push(h0)
+                            }
+                            i += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ScatterBucket.StrCount { arena: arena, lens: lens, hashes: hashes }
+        }
+        .IntStrCount { int_lo, int_hi, has_hi, arena, lens, hashes } => {
+            if n > 0u64 {
+                let scol = find_string_col_index(key_cols)
+                if scol != u64.MAX {
+                    match key_cols[scol] {
+                        .String(sc) => {
+                            int_lo.reserve(n)
+                            if has_hi {
+                                int_hi.reserve(n)
+                            }
+                            lens.reserve(n)
+                            hashes.reserve(n)
+                            let i = 0u64
+                            while i < n {
+                                let r = idxs[i]
+                                let view = sc.get_view(r)
+                                let (lo, hi) = pack_int_cols_at(key_cols, r, has_hi)
+                                int_lo.push(lo)
+                                if has_hi {
+                                    int_hi.push(hi)
+                                }
+                                arena.push_bytes(view)
+                                lens.push(view.len().to_u32())
+                                let h0 = scatter_hash_at(slice_hashes, hash_base, r)
+                                if h0 == 0u64 {
+                                    hashes.push(key_hash_int_string(lo, hi, has_hi, view))
+                                } else {
+                                    hashes.push(h0)
+                                }
+                                i += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ScatterBucket.IntStrCount {
+                int_lo: int_lo
+                int_hi: int_hi
+                has_hi: has_hi
+                arena: arena
+                lens: lens
+                hashes: hashes
+            }
+        }
+        .FixedRow { key_kind, plans, k0, k1, a0, a1, a2, a3, arg_count, hashes } => {
+            if n > 0u64 {
+                k0.reserve(n)
+                k1.reserve(n)
+                hashes.reserve(n)
+                let kb0: [u64; 256] = [0u64; 256]
+                let kb1: [u64; 256] = [0u64; 256]
+                let start = 0u64
+                match key_kind {
+                    .U64 | .I64 => {
+                        if key_cols.len() > 0u64 {
+                            let kc = key_cols[0u64]
+                            while start < n {
+                                let left = n - start
+                                let cnt = if left > 256u64 { 256u64 } else { left }
+                                aos_extract_u64_bits_sel(kc, idxs, start, cnt, mut kb0)
+                                let j = 0u64
+                                while j < cnt {
+                                    let r = idxs[start + j]
+                                    k0.push(kb0[j])
+                                    k1.push(0u64)
+                                    hashes.push(scatter_hash_at(slice_hashes, hash_base, r))
+                                    j += 1u64
+                                }
+                                start += cnt
+                            }
+                        }
+                    }
+                    .Pair => {
+                        if key_cols.len() >= 2u64 {
+                            let c0 = key_cols[0u64]
+                            let c1 = key_cols[1u64]
+                            while start < n {
+                                let left = n - start
+                                let cnt = if left > 256u64 { 256u64 } else { left }
+                                aos_extract_u64_bits_sel(c0, idxs, start, cnt, mut kb0)
+                                aos_extract_u64_bits_sel(c1, idxs, start, cnt, mut kb1)
+                                let j = 0u64
+                                while j < cnt {
+                                    let r = idxs[start + j]
+                                    k0.push(kb0[j])
+                                    k1.push(kb1[j])
+                                    hashes.push(scatter_hash_at(slice_hashes, hash_base, r))
+                                    j += 1u64
+                                }
+                                start += cnt
+                            }
+                        }
+                    }
+                    .Fixed128 => {
+                        while start < n {
+                            let left = n - start
+                            let cnt = if left > 256u64 { 256u64 } else { left }
+                            aos_pack_cols_128_s(key_cols, idxs, start, cnt, mut kb0, mut kb1)
+                            let j = 0u64
+                            while j < cnt {
+                                let r = idxs[start + j]
+                                k0.push(kb0[j])
+                                k1.push(kb1[j])
+                                hashes.push(scatter_hash_at(slice_hashes, hash_base, r))
+                                j += 1u64
+                            }
+                            start += cnt
+                        }
+                    }
+                }
+                let arg_i = 0u64
+                let pi = 0u64
+                while pi < plans.len() {
+                    let p = plans[pi]
+                    match p.kind {
+                        .Count => {}
+                        .SumI | .SumU | .AvgI | .AvgU => {
+                            if !empty_arg_mode
+                                && pi < arg_cols.len()
+                                && arg_cols[pi].len() > 0u64
+                            {
+                                let col = arg_cols[pi][0u64]
+                                let buf: [u64; 256] = [0u64; 256]
+                                let s0 = 0u64
+                                while s0 < n {
+                                    let left = n - s0
+                                    let cnt = if left > 256u64 { 256u64 } else { left }
+                                    aos_extract_u64_bits_sel(col, idxs, s0, cnt, mut buf)
+                                    let j = 0u64
+                                    while j < cnt {
+                                        match arg_i {
+                                            0u64 => a0.push(buf[j]),
+                                            1u64 => a1.push(buf[j]),
+                                            2u64 => a2.push(buf[j]),
+                                            _ => a3.push(buf[j]),
+                                        }
+                                        j += 1u64
+                                    }
+                                    s0 += cnt
+                                }
+                            } else {
+                                let q = 0u64
+                                while q < n {
+                                    match arg_i {
+                                        0u64 => a0.push(0u64),
+                                        1u64 => a1.push(0u64),
+                                        2u64 => a2.push(0u64),
+                                        _ => a3.push(0u64),
+                                    }
+                                    q += 1u64
+                                }
+                            }
+                            arg_i += 1u64
+                        }
+                        .SumF | .AvgF => {
+                            if !empty_arg_mode
+                                && pi < arg_cols.len()
+                                && arg_cols[pi].len() > 0u64
+                            {
+                                let col = arg_cols[pi][0u64]
+                                let buf: [u64; 256] = [0u64; 256]
+                                let s0 = 0u64
+                                while s0 < n {
+                                    let left = n - s0
+                                    let cnt = if left > 256u64 { 256u64 } else { left }
+                                    aos_extract_f64_bits_sel(col, idxs, s0, cnt, mut buf)
+                                    let j = 0u64
+                                    while j < cnt {
+                                        match arg_i {
+                                            0u64 => a0.push(buf[j]),
+                                            1u64 => a1.push(buf[j]),
+                                            2u64 => a2.push(buf[j]),
+                                            _ => a3.push(buf[j]),
+                                        }
+                                        j += 1u64
+                                    }
+                                    s0 += cnt
+                                }
+                            } else {
+                                let q = 0u64
+                                while q < n {
+                                    match arg_i {
+                                        0u64 => a0.push(0u64),
+                                        1u64 => a1.push(0u64),
+                                        2u64 => a2.push(0u64),
+                                        _ => a3.push(0u64),
+                                    }
+                                    q += 1u64
+                                }
+                            }
+                            arg_i += 1u64
+                        }
+                    }
+                    pi += 1u64
+                }
+            }
+            ScatterBucket.FixedRow {
+                key_kind: key_kind
+                plans: plans
+                k0: k0
+                k1: k1
+                a0: a0
+                a1: a1
+                a2: a2
+                a3: a3
+                arg_count: arg_count
+                hashes: hashes
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn scatter_update_block(
+    mut agg: Aggregator,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    rows: u64,
+    empty_arg_mode: bool
+) fails { Error } {
+    let kind = match std.mem.replace(mut agg.scatter_kind, Option<ScatterKind>.None) {
+        .Some(k) => k,
+        .None => fail Error { msg: "scatter mode missing kind" },
+    }
+    let hashes = std.mem.take(mut agg.scratch_hashes)
+    let bucket_rows = std.mem.take(mut agg.scratch_bucket_rows)
+    if bucket_rows.len() != NUM_BUCKETS {
+        bucket_rows = new_bucket_lists()
+    }
+    let slice_rows = 4_096u64
+    let start = 0u64
+    while start < rows {
+        let left = rows - start
+        let cnt = if left > slice_rows { slice_rows } else { left }
+        scatter_hash_slice(kind, key_cols, start, cnt, mut hashes)
+        let bi = 0u64
+        while bi < NUM_BUCKETS {
+            bucket_rows[bi].clear()
+            bi += 1u64
+        }
+        let j = 0u64
+        while j < cnt {
+            let b = bucket_of_hash(hashes[j])
+            bucket_rows[b].push(start + j)
+            j += 1u64
+        }
+        let b = 0u64
+        while b < NUM_BUCKETS {
+            let idxs = bucket_rows[b].view_of()
+            if idxs.len() > 0u64 {
+                let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+                let sb_opt: Option<ScatterBucket> = Option.None
+                if chain.len() > 0u64 {
+                    let last_idx = chain.len() - 1u64
+                    let last = std.mem.replace(mut chain[last_idx], BucketLayer.Spill(""))
+                    match last {
+                        .Scatter(sb) => { sb_opt = Option.Some(sb) }
+                        .Mem(bk) => { chain[last_idx] = .Mem(bk) }
+                        .Aos(t) => { chain[last_idx] = .Aos(t) }
+                        .Spill(p) => { chain[last_idx] = .Spill(p) }
+                        .SpillSlice { path, offset, len } => {
+                            chain[last_idx] = .SpillSlice {
+                                path: path
+                                offset: offset
+                                len: len
+                            }
+                        }
+                        .ScatterSpillSlice { path, offset, len } => {
+                            chain[last_idx] = .ScatterSpillSlice {
+                                path: path
+                                offset: offset
+                                len: len
+                            }
+                        }
+                    }
+                }
+                if sb_opt is .Some(_) {
+                    chain.truncate(chain.len() - 1u64)
+                }
+                let sb = match sb_opt {
+                    .Some(x) => x,
+                    .None => scatter_new(scatter_kind_clone(kind)),
+                }
+                let nsb = scatter_append_selected(
+                    move sb, key_cols, arg_cols, idxs, hashes.view_of(), start,
+                    empty_arg_mode
+                )
+                chain.push(.Scatter(nsb))
+                agg.buckets[b] = chain
+            }
+            b += 1u64
+        }
+        start += cnt
+    }
+    agg.groups += rows
+    agg.scratch_hashes = hashes
+    agg.scratch_bucket_rows = bucket_rows
+    agg.scatter_kind = Option.Some(kind)
+}
+
+// --- Converting the initial AoS probe table into scatter buckets ----------
+
+priv fn scatter_seed_u64_count(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    key: u64,
+    add: u64
+) {
+    let vals = match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(ScatterBucket.U64Count { vals }) => vals,
+        _ => [],
+    }
+    let i = 0u64
+    while i < add {
+        vals.push(key)
+        i += 1u64
+    }
+    out[b] = Option.Some(ScatterBucket.U64Count { vals: vals })
+}
+
+priv fn scatter_seed_i64_count(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    key: i64,
+    add: u64
+) {
+    let vals = match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(ScatterBucket.I64Count { vals }) => vals,
+        _ => [],
+    }
+    let i = 0u64
+    while i < add {
+        vals.push(key)
+        i += 1u64
+    }
+    out[b] = Option.Some(ScatterBucket.I64Count { vals: vals })
+}
+
+priv fn scatter_seed_pair_count(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    fixed128: bool,
+    k0v: u64,
+    k1v: u64,
+    add: u64
+) {
+    let k0s: Vec<u64> = []
+    let k1s: Vec<u64> = []
+    match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(ScatterBucket.PairCount { k0, k1, .. }) => {
+            k0s = k0
+            k1s = k1
+        }
+        _ => {}
+    }
+    let i = 0u64
+    while i < add {
+        k0s.push(k0v)
+        k1s.push(k1v)
+        i += 1u64
+    }
+    out[b] = Option.Some(ScatterBucket.PairCount {
+        fixed128: fixed128
+        k0: k0s
+        k1: k1s
+    })
+}
+
+priv fn scatter_seed_fixed256_count(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    k0v: u64,
+    k1v: u64,
+    k2v: u64,
+    k3v: u64,
+    add: u64
+) {
+    let k0s: Vec<u64> = []
+    let k1s: Vec<u64> = []
+    let k2s: Vec<u64> = []
+    let k3s: Vec<u64> = []
+    match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(ScatterBucket.Fixed256Count { k0, k1, k2, k3 }) => {
+            k0s = k0
+            k1s = k1
+            k2s = k2
+            k3s = k3
+        }
+        _ => {}
+    }
+    let i = 0u64
+    while i < add {
+        k0s.push(k0v)
+        k1s.push(k1v)
+        k2s.push(k2v)
+        k3s.push(k3v)
+        i += 1u64
+    }
+    out[b] = Option.Some(ScatterBucket.Fixed256Count {
+        k0: k0s
+        k1: k1s
+        k2: k2s
+        k3: k3s
+    })
+}
+
+priv fn scatter_seed_str_count(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    key: [u8],
+    h: u64,
+    add: u64
+) {
+    let arena: Vec<u8> = []
+    let lens: Vec<u32> = []
+    let hashes: Vec<u64> = []
+    match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(ScatterBucket.StrCount { arena: ar, lens: ln, hashes: hs }) => {
+            arena = ar
+            lens = ln
+            hashes = hs
+        }
+        _ => {}
+    }
+    let klen = key.len().to_u32()
+    let i = 0u64
+    while i < add {
+        arena.push_bytes(key)
+        lens.push(klen)
+        hashes.push(h)
+        i += 1u64
+    }
+    out[b] = Option.Some(ScatterBucket.StrCount {
+        arena: arena
+        lens: lens
+        hashes: hashes
+    })
+}
+
+priv fn scatter_seed_intstr_count(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    lo: u64,
+    hi: u64,
+    has_hi: bool,
+    key: [u8],
+    h: u64,
+    add: u64
+) {
+    let int_lo: Vec<u64> = []
+    let int_hi: Vec<u64> = []
+    let arena: Vec<u8> = []
+    let lens: Vec<u32> = []
+    let hashes: Vec<u64> = []
+    match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(ScatterBucket.IntStrCount { int_lo: il, int_hi: ih, arena: ar, lens: ln, hashes: hs, .. }) => {
+            int_lo = il
+            int_hi = ih
+            arena = ar
+            lens = ln
+            hashes = hs
+        }
+        _ => {}
+    }
+    let klen = key.len().to_u32()
+    let i = 0u64
+    while i < add {
+        int_lo.push(lo)
+        if has_hi {
+            int_hi.push(hi)
+        }
+        arena.push_bytes(key)
+        lens.push(klen)
+        hashes.push(h)
+        i += 1u64
+    }
+    out[b] = Option.Some(ScatterBucket.IntStrCount {
+        int_lo: int_lo
+        int_hi: int_hi
+        has_hi: has_hi
+        arena: arena
+        lens: lens
+        hashes: hashes
+    })
+}
+
+priv fn scatter_seed_fixed_rows(
+    mut out: Vec<Option<ScatterBucket>>,
+    b: u64,
+    key_kind: FixedRowKeyKind,
+    plans: Vec<FixedAggPlan>,
+    k0v: u64,
+    k1v: u64,
+    h: u64,
+    rows: u64,
+    g0: u64,
+    g1: u64,
+    g2: u64,
+    g3: u64,
+    f0: bool,
+    f1: bool,
+    f2: bool,
+    f3: bool
+) {
+    let sb = match std.mem.replace(mut out[b], Option<ScatterBucket>.None) {
+        .Some(x) => x,
+        .None => scatter_new(ScatterKind.FixedRow {
+            key_kind: key_kind
+            plans: plans.clone()
+        }),
+    }
+    match move sb {
+        .FixedRow {
+            key_kind: kk,
+            plans: ps,
+            k0,
+            k1,
+            a0,
+            a1,
+            a2,
+            a3,
+            arg_count,
+            hashes
+        } => {
+            let nf0 = 0x8000_0000_0000_0000u64
+            let z0 = if f0 { nf0 } else { 0u64 }
+            let z1 = if f1 { nf0 } else { 0u64 }
+            let z2 = if f2 { nf0 } else { 0u64 }
+            let z3 = if f3 { nf0 } else { 0u64 }
+            let r = 0u64
+            while r < rows {
+                k0.push(k0v)
+                k1.push(k1v)
+                hashes.push(h)
+                let first = r == 0u64
+                if arg_count > 0u64 {
+                    a0.push(if first { g0 } else { z0 })
+                }
+                if arg_count > 1u64 {
+                    a1.push(if first { g1 } else { z1 })
+                }
+                if arg_count > 2u64 {
+                    a2.push(if first { g2 } else { z2 })
+                }
+                if arg_count > 3u64 {
+                    a3.push(if first { g3 } else { z3 })
+                }
+                r += 1u64
+            }
+            out[b] = Option.Some(ScatterBucket.FixedRow {
+                key_kind: kk
+                plans: ps
+                k0: k0
+                k1: k1
+                a0: a0
+                a1: a1
+                a2: a2
+                a3: a3
+                arg_count: arg_count
+                hashes: hashes
+            })
+        }
+        other => {
+            out[b] = Option.Some(other)
+        }
+    }
+}
+
+priv fn scatter_seed_empty_slots() -> Vec<Option<ScatterBucket>> {
+    let out: Vec<Option<ScatterBucket>> = Vec.with_capacity(NUM_BUCKETS)
+    let i = 0u64
+    while i < NUM_BUCKETS {
+        out.push(Option.None)
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn scatter_seed_from_aos_table(
+    move table: AosTable,
+    move kind: ScatterKind
+) -> Vec<Option<ScatterBucket>> {
+    let out = scatter_seed_empty_slots()
+    let bk = aos_to_bucket(table)
+    let groups = bk.groups
+    let keys = std.mem.replace(mut bk.keys, KeyTable.WithoutKey { has_rows: false })
+    let states = std.mem.take(mut bk.states)
+    match move kind {
+        .U64Count => {
+            if states.len() > 0u64 {
+                let st = std.mem.replace(
+                    mut states[0u64],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let counts = match st {
+                    .Count { counts, .. } => counts,
+                    _ => [],
+                }
+                match keys {
+                    .U64 { keys: ks, .. } => {
+                        let g = 0u64
+                        while g < groups {
+                            let c = counts[g]
+                            if c > 0u64 {
+                                let key = ks[g]
+                                let h = key_hash_u64(key)
+                                scatter_seed_u64_count(
+                                    mut out, bucket_of_hash(h), key, c
+                                )
+                            }
+                            g += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .I64Count => {
+            if states.len() > 0u64 {
+                let st = std.mem.replace(
+                    mut states[0u64],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let counts = match st {
+                    .Count { counts, .. } => counts,
+                    _ => [],
+                }
+                match keys {
+                    .I64 { keys: ks, .. } => {
+                        let g = 0u64
+                        while g < groups {
+                            let c = counts[g]
+                            if c > 0u64 {
+                                let key = ks[g]
+                                let h = key_hash_i64(key)
+                                scatter_seed_i64_count(
+                                    mut out, bucket_of_hash(h), key, c
+                                )
+                            }
+                            g += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .PairCount { fixed128 } => {
+            if states.len() > 0u64 {
+                let st = std.mem.replace(
+                    mut states[0u64],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let counts = match st {
+                    .Count { counts, .. } => counts,
+                    _ => [],
+                }
+                if fixed128 {
+                    match keys {
+                        .Fixed128 { keys_lo, keys_hi, .. } => {
+                            let g = 0u64
+                            while g < groups {
+                                let c = counts[g]
+                                if c > 0u64 {
+                                    let k0v = keys_lo[g]
+                                    let k1v = keys_hi[g]
+                                    let h = key_hash_fixed128(k0v, k1v)
+                                    scatter_seed_pair_count(
+                                        mut out, bucket_of_hash(h), true,
+                                        k0v, k1v, c
+                                    )
+                                }
+                                g += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match keys {
+                        .PairI64 { keys0, keys1, .. } => {
+                            let g = 0u64
+                            while g < groups {
+                                let c = counts[g]
+                                if c > 0u64 {
+                                    let k0v = keys0[g]
+                                    let k1v = keys1[g]
+                                    let h = key_hash_pair_i64(k0v, k1v)
+                                    scatter_seed_pair_count(
+                                        mut out, bucket_of_hash(h), false,
+                                        k0v, k1v, c
+                                    )
+                                }
+                                g += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        .Fixed256Count => {
+            if states.len() > 0u64 {
+                let st = std.mem.replace(
+                    mut states[0u64],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let counts = match st {
+                    .Count { counts, .. } => counts,
+                    _ => [],
+                }
+                match keys {
+                    .Fixed256 { k0, k1, k2, k3, .. } => {
+                        let g = 0u64
+                        while g < groups {
+                            let c = counts[g]
+                            if c > 0u64 {
+                                let k0v = k0[g]
+                                let k1v = k1[g]
+                                let k2v = k2[g]
+                                let k3v = k3[g]
+                                let h = key_hash_fixed256(k0v, k1v, k2v, k3v)
+                                scatter_seed_fixed256_count(
+                                    mut out, bucket_of_hash(h),
+                                    k0v, k1v, k2v, k3v, c
+                                )
+                            }
+                            g += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .StrCount => {
+            if states.len() > 0u64 {
+                let st = std.mem.replace(
+                    mut states[0u64],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let counts = match st {
+                    .Count { counts, .. } => counts,
+                    _ => [],
+                }
+                match keys {
+                    .String { arena, offsets, lens, hashes, .. } => {
+                        let ar = arena.view_of()
+                        let g = 0u64
+                        while g < groups {
+                            let c = counts[g]
+                            if c > 0u64 {
+                                let start = offsets[g]
+                                let len = lens[g]
+                                let key = ar[start..start + len]
+                                let h = hashes[g]
+                                scatter_seed_str_count(
+                                    mut out, bucket_of_hash(h), key, h, c
+                                )
+                            }
+                            g += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .IntStrCount { has_hi } => {
+            if states.len() > 0u64 {
+                let st = std.mem.replace(
+                    mut states[0u64],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let counts = match st {
+                    .Count { counts, .. } => counts,
+                    _ => [],
+                }
+                match keys {
+                    .IntString { int_lo, int_hi, arena, offsets, lens, hashes, .. } => {
+                        let ar = arena.view_of()
+                        let g = 0u64
+                        while g < groups {
+                            let c = counts[g]
+                            if c > 0u64 {
+                                let start = offsets[g]
+                                let len = lens[g]
+                                let key = ar[start..start + len]
+                                let lo = int_lo[g]
+                                let hi = if has_hi && g < int_hi.len() {
+                                    int_hi[g]
+                                } else {
+                                    0u64
+                                }
+                                let h = hashes[g]
+                                scatter_seed_intstr_count(
+                                    mut out, bucket_of_hash(h), lo, hi,
+                                    has_hi, key, h, c
+                                )
+                            }
+                            g += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .FixedRow { key_kind, plans } => {
+            let nplans = plans.len()
+            match key_kind {
+                .U64 | .I64 => {
+                    let is_signed = match key_kind { .I64 => true, _ => false }
+                    match keys {
+                        .U64 { keys: ks, .. } => {
+                            let g = 0u64
+                            while g < groups {
+                                let k0v = if is_signed { ks[g].to_i64().to_u64() } else { ks[g] }
+                                let k1v = 0u64
+                                fixed_scatter_seed_group(
+                                    mut out, key_kind, plans, states, nplans,
+                                    g, k0v, k1v
+                                )
+                                g += 1u64
+                            }
+                        }
+                        .I64 { keys: ks, .. } => {
+                            let g = 0u64
+                            while g < groups {
+                                let k0v = ks[g].to_u64()
+                                let k1v = 0u64
+                                fixed_scatter_seed_group(
+                                    mut out, key_kind, plans, states, nplans,
+                                    g, k0v, k1v
+                                )
+                                g += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Pair => {
+                    match keys {
+                        .PairI64 { keys0, keys1, .. } => {
+                            let g = 0u64
+                            while g < groups {
+                                fixed_scatter_seed_group(
+                                    mut out, key_kind, plans, states, nplans,
+                                    g, keys0[g], keys1[g]
+                                )
+                                g += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Fixed128 => {
+                    match keys {
+                        .Fixed128 { keys_lo, keys_hi, .. } => {
+                            let g = 0u64
+                            while g < groups {
+                                fixed_scatter_seed_group(
+                                    mut out, key_kind, plans, states, nplans,
+                                    g, keys_lo[g], keys_hi[g]
+                                )
+                                g += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fixed_scatter_seed_group(
+    mut out: Vec<Option<ScatterBucket>>,
+    key_kind: FixedRowKeyKind,
+    plans: Vec<FixedAggPlan>,
+    states: Vec<AggState>,
+    nplans: u64,
+    g: u64,
+    k0v: u64,
+    k1v: u64
+) {
+    let rows = 1u64
+    let pi0 = 0u64
+    while pi0 < nplans {
+        let p = plans[pi0]
+        match p.kind {
+            .Count => match states[pi0] {
+                .Count { counts, .. } => {
+                    if g < counts.len() && counts[g] > rows {
+                        rows = counts[g]
+                    }
+                }
+                _ => {}
+            },
+            .AvgI => match states[pi0] {
+                .AvgI { cnt, .. } => {
+                    if g < cnt.len() && cnt[g] > rows {
+                        rows = cnt[g]
+                    }
+                }
+                _ => {}
+            },
+            .AvgU => match states[pi0] {
+                .AvgU { cnt, .. } => {
+                    if g < cnt.len() && cnt[g] > rows {
+                        rows = cnt[g]
+                    }
+                }
+                _ => {}
+            },
+            .AvgF => match states[pi0] {
+                .AvgF { cnt, .. } => {
+                    if g < cnt.len() && cnt[g] > rows {
+                        rows = cnt[g]
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        pi0 += 1u64
+    }
+    let g0 = 0u64
+    let g1 = 0u64
+    let g2 = 0u64
+    let g3 = 0u64
+    let f0 = false
+    let f1 = false
+    let f2 = false
+    let f3 = false
+    let ai = 0u64
+    let pi = 0u64
+    while pi < nplans {
+        let p = plans[pi]
+        let val = 0u64
+        let is_float = false
+        match p.kind {
+            .Count => {}
+            .SumI => {
+                match states[pi] {
+                    .SumI { sums, .. } => { val = if g < sums.len() { sums[g].to_u64() } else { 0u64 } }
+                    _ => {}
+                }
+            }
+            .SumU => {
+                match states[pi] {
+                    .SumU { sums, .. } => { val = if g < sums.len() { sums[g] } else { 0u64 } }
+                    _ => {}
+                }
+            }
+            .SumF => {
+                is_float = true
+                match states[pi] {
+                    .SumF { sums, .. } => {
+                        val = if g < sums.len() {
+                            std.f64.to_bits(sums[g])
+                        } else {
+                            0u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .AvgI => {
+                match states[pi] {
+                    .AvgI { sums, .. } => { val = if g < sums.len() { sums[g].to_u64() } else { 0u64 } }
+                    _ => {}
+                }
+            }
+            .AvgU => {
+                match states[pi] {
+                    .AvgU { sums, .. } => { val = if g < sums.len() { sums[g] } else { 0u64 } }
+                    _ => {}
+                }
+            }
+            .AvgF => {
+                is_float = true
+                match states[pi] {
+                    .AvgF { sums, .. } => {
+                        val = if g < sums.len() {
+                            std.f64.to_bits(sums[g])
+                        } else {
+                            0u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match p.kind {
+            .Count => {}
+            _ => {
+                match ai {
+                    0u64 => { g0 = val; f0 = is_float }
+                    1u64 => { g1 = val; f1 = is_float }
+                    2u64 => { g2 = val; f2 = is_float }
+                    _ => { g3 = val; f3 = is_float }
+                }
+                ai += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    let h = fixed_row_hash(key_kind, k0v, k1v)
+    scatter_seed_fixed_rows(
+        mut out, bucket_of_hash(h), key_kind, plans,
+        k0v, k1v, h, rows, g0, g1, g2, g3, f0, f1, f2, f3
+    )
+}
+
+priv fn scatter_seed_to_buckets(
+    move table: AosTable,
+    move kind: ScatterKind
+) -> Vec<Vec<BucketLayer>> {
+    let seeded = scatter_seed_from_aos_table(table, kind)
+    let buckets: Vec<Vec<BucketLayer>> = Vec.with_capacity(NUM_BUCKETS)
+    let b = 0u64
+    while b < NUM_BUCKETS {
+        let chain = empty_chain()
+        match std.mem.replace(mut seeded[b], Option<ScatterBucket>.None) {
+            .Some(sb) => {
+                if scatter_rows(sb) > 0u64 {
+                    chain.push(.Scatter(sb))
+                }
+            }
+            .None => {}
+        }
+        buckets.push(chain)
+        b += 1u64
+    }
+    buckets
+}
