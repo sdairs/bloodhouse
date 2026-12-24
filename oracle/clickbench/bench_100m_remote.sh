@@ -4,7 +4,7 @@
 #
 # The script:
 #   1. rsyncs this repository to rust-worker (excluding local build/data dirs),
-#   2. builds `bloodhouse-local` natively on rust-worker with Blood 0.0.19,
+#   2. builds `bloodhouse-local` natively on rust-worker with Blood 0.0.22,
 #   3. runs run_clickbench.py against the preloaded Parquet dataset and the
 #      precomputed ClickHouse 27.1 oracle cache, capturing per-query timings,
 #      peak RSS (MiB), and --trace waterfals,
