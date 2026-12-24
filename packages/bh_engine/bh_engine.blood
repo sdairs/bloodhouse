@@ -8,6 +8,9 @@ pub struct EngineConfig {
     pub threads: u64 = 0
     pub max_bytes_before_external_group_by: u64 = 4_294_967_296
     pub spill_dir: Option<str> = .None
+    pub merge_threads: u64 = 0
+    pub background_merges: bool = false
+    pub wait_for_merges: bool = false
 }
 
 /// Executes a SQL script against the configured local BloodHouse layers.
@@ -20,6 +23,9 @@ pub fn run_script(cfg: EngineConfig, sql: str, input: [u8]) -> bh_exec.QueryOutp
             threads: cfg.threads
             max_bytes_before_external_group_by: cfg.max_bytes_before_external_group_by
             spill_dir: cfg.spill_dir.clone()
+            merge_threads: cfg.merge_threads
+            background_merges: cfg.background_merges
+            wait_for_merges: cfg.wait_for_merges
         },
         sql,
         input,
@@ -78,7 +84,174 @@ priv fn run_script_with_options(
         FsExternalFiles
         bh_exec.ExecRunnerWithOptions(opts)
     } {
-        bh_exec.QueryRunner.execute(sql, input, fmt)?
+        run_query_with_merges(cfg, sql, input, fmt)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background merge scheduler helpers
+// ---------------------------------------------------------------------------
+
+priv struct MergeJob {
+    db: str
+    table: str
+}
+
+pub fn merge_step_once(db: str, table: str) -> bool needs { bh_storage.TableStore } {
+    try {
+        bh_storage.TableStore.merge_step(db, table)?
+    } catch {
+        bh_storage.Error { .. } => false,
+    }
+}
+
+pub fn gc_outdated_once(db: str, table: str) -> u64 needs { bh_storage.TableStore } {
+    try {
+        bh_storage.TableStore.gc_outdated(db, table)?
+    } catch {
+        bh_storage.Error { .. } => 0u64,
+    }
+}
+
+priv fn list_merge_jobs() -> Vec<MergeJob> needs { bh_storage.TableStore } {
+    let jobs: Vec<MergeJob> = []
+    let res: std.Result<Vec<bh_storage.TableSpec>, bh_storage.Error> = try {
+        std.Result<Vec<bh_storage.TableSpec>, bh_storage.Error>.Ok(bh_storage.TableStore.list_tables("default")?)
+    } catch {
+        bh_storage.Error { code, msg } => std.Result<Vec<bh_storage.TableSpec>, bh_storage.Error>.Err(bh_storage.Error { code: code, msg: msg }),
+    }
+    match res {
+        .Ok(tables) => {
+            for t in tables {
+                jobs.push(MergeJob { db: t.database.clone(), table: t.name.clone() })
+            }
+        }
+        .Err(e) => {
+            let _ = e.code + e.msg.len().to_u32()
+        }
+    }
+    jobs
+}
+
+priv fn dispatch_merge_round(merge_threads: u64) -> u64 needs { bh_storage.TableStore, std.tasks.Tasks } {
+    let jobs = list_merge_jobs()
+    let n = jobs.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let workers = if merge_threads == 0u64 {
+        1u64
+    } else if merge_threads > n {
+        n
+    } else {
+        merge_threads
+    }
+    let jobs_copy = jobs.clone()
+    let results: Vec<u64> = std.tasks.for_n_bounded<u64>(
+        n,
+        workers,
+        |ji: u64| -> u64 {
+            let job = jobs_copy[ji].clone()
+            let merged = merge_step_once(job.db, job.table)
+            let _ = gc_outdated_once(job.db, job.table)
+            if merged { 1u64 } else { 0u64 }
+        }
+    )
+    let total = 0u64
+    for r in results {
+        total += r
+    }
+    total
+}
+
+/// Runs background merge steps on all tables until `stop` is set. Owns one `stop` handle.
+pub fn run_merge_loop(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    merge_threads: u64,
+    poll_ms: i64
+) -> () needs { bh_storage.TableStore, std.sys.Clock, std.tasks.Tasks } {
+    if merge_threads == 0u64 {
+        return
+    }
+    let step_ms = if poll_ms > 0i64 { poll_ms } else { 1i64 }
+    while !merge_stop_requested(stop) {
+        let _ = dispatch_merge_round(merge_threads)
+        let slice_ms = if step_ms > 25i64 { 25i64 } else { step_ms }
+        let waited = 0i64
+        while waited < step_ms && !merge_stop_requested(stop) {
+            std.sys.Clock.sleep(std.time.millis(slice_ms))
+            waited += slice_ms
+        }
+    }
+}
+
+pub fn merge_stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stop.with(|flag: std.sync.Atomic<bool>| -> bool { flag.load(std.sync.Ordering.Acquire) })
+}
+
+/// Runs merge rounds until no more merges are reported, bounded to 1024 rounds.
+pub fn drain_merges(merge_threads: u64) -> u64 needs { bh_storage.TableStore, std.tasks.Tasks } {
+    let total = 0u64
+    let rounds = 0u64
+    while rounds < 1024u64 {
+        let step = dispatch_merge_round(merge_threads)
+        total += step
+        rounds += 1u64
+        if step == 0u64 {
+            break
+        }
+    }
+    total
+}
+
+/// Runs one GC pass over all tables in the default database.
+pub fn gc_all_tables() -> u64 needs { bh_storage.TableStore } {
+    let jobs = list_merge_jobs()
+    let total = 0u64
+    for j in jobs {
+        total += gc_outdated_once(j.db, j.table)
+    }
+    total
+}
+
+priv fn run_query_with_merges(
+    cfg: EngineConfig,
+    sql: str,
+    input: [u8],
+    fmt: bh_formats.Format
+) -> bh_exec.QueryOutput needs { bh_storage.TableStore, bh_exec.QueryRunner, std.sys.Clock, std.tasks.Tasks } fails { bh_exec.Error } {
+    let merge_threads = cfg.merge_threads
+    if !(cfg.background_merges && merge_threads > 0u64) {
+        return bh_exec.QueryRunner.execute(sql, input, fmt)?
+    }
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let result: std.Result<bh_exec.QueryOutput, bh_exec.Error> = scope {
+        let coordinator: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let stop_child = stop.share()
+            defer std.sync.Shared.release_atomic<bool>(move stop_child)
+            run_merge_loop(stop_child, merge_threads, 25i64)
+        }
+        let exec_res: std.Result<bh_exec.QueryOutput, bh_exec.Error> = try {
+            std.Result<bh_exec.QueryOutput, bh_exec.Error>.Ok(bh_exec.QueryRunner.execute(sql, input, fmt)?)
+        } catch {
+            bh_exec.Error { code, msg } => std.Result<bh_exec.QueryOutput, bh_exec.Error>.Err(bh_exec.Error { code: code, msg: msg }),
+        }
+        stop.with(|flag: std.sync.Atomic<bool>| -> () { flag.store(true, std.sync.Ordering.Release) })
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move coordinator)
+        match exec_res {
+            .Ok(out) => .Ok(out)
+            .Err(e) => .Err(e),
+        }
+    }
+    if cfg.wait_for_merges {
+        let _ = drain_merges(merge_threads)
+    } else {
+        let _ = gc_all_tables()
+    }
+    std.sync.Shared.release_atomic<bool>(move stop)
+    match result {
+        .Ok(out) => out
+        .Err(e) => fail e,
     }
 }
 
@@ -141,6 +314,9 @@ pub layer EngineRunner(cfg: EngineConfig): bh_exec.QueryRunner needs { std.sys.F
                     threads: cfg.threads
                     max_bytes_before_external_group_by: cfg.max_bytes_before_external_group_by
                     spill_dir: cfg.spill_dir.clone()
+                    merge_threads: cfg.merge_threads
+                    background_merges: cfg.background_merges
+                    wait_for_merges: cfg.wait_for_merges
                 },
                 sql,
                 input,
