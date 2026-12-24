@@ -139,8 +139,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if command -v rsync >/dev/null 2>&1; then
         rsync -az --delete \
             --exclude='.git/' \
-            --exclude='.blood/cache/' \
-            --exclude='.blood/store-main/k2-cache/' \
+            --exclude='.blood/' \
             --exclude='dist/' \
             --exclude='target/' \
             --exclude='oracle/bin/' \
@@ -162,8 +161,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     else
         tar -czf - -C "${REPO_ROOT}" \
             --exclude='./.git' \
-            --exclude='./.blood/cache' \
-            --exclude='./.blood/store-main/k2-cache' \
+            --exclude='./.blood' \
             --exclude='./dist' \
             --exclude='./target' \
             --exclude='./oracle/bin' \

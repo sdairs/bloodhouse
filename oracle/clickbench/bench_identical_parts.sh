@@ -46,10 +46,8 @@ Options:
   -h, --help          Show this help
 
 Modes:
-  inmem: --threads 18 --max-bytes-before-external-group-by 25769803776 \\
-         --max-bytes-before-external-sort 25769803776
-  spill: --threads 18 --max-bytes-before-external-group-by 3221225472 \\
-         --max-bytes-before-external-sort 3221225472
+  inmem: --threads 18 --max-bytes-before-external-group-by 25769803776
+  spill: --threads 18 --max-bytes-before-external-group-by 3221225472
 EOF
 }
 
@@ -190,8 +188,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if command -v rsync >/dev/null 2>&1; then
         rsync -az --delete \
             --exclude='.git/' \
-            --exclude='.blood/cache/' \
-            --exclude='.blood/store-main/k2-cache/' \
+            --exclude='.blood/' \
             --exclude='dist/' \
             --exclude='target/' \
             --exclude='oracle/bin/' \
@@ -212,8 +209,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     else
         tar -czf - -C "${REPO_ROOT}" \
             --exclude='./.git' \
-            --exclude='./.blood/cache' \
-            --exclude='./.blood/store-main/k2-cache' \
+            --exclude='./.blood' \
             --exclude='./dist' \
             --exclude='./target' \
             --exclude='./oracle/bin' \
@@ -831,9 +827,9 @@ esac
 FAIL=0
 for mode in "${MODES[@]}"; do
     if [[ "$mode" == "inmem" ]]; then
-        MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 25769803776 --max-bytes-before-external-sort 25769803776"
+        MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 25769803776"
     else
-        MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 3221225472 --max-bytes-before-external-sort 3221225472"
+        MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 3221225472"
     fi
     EFFECTIVE_SUT_ARGS="$MODE_ARGS"
     if [[ -n "$SUT_ARGS" ]]; then
