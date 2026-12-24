@@ -1,13 +1,13 @@
-# BloodHouse Master Roadmap (Post-Phase 4)
+# BloodHouse Master Roadmap (Post-Phase 5)
 
-> **Baseline:** `main` @ `f06c151` (Phase 4 Complete — Blood `0.0.22`, 100% Pure Blood, 43/43 ClickBench 100M passing, `11.05 s` vs ClickHouse 27.1's `10.78 s` on compacted 35 vs 39 parts, `3.36 GiB` Peak RSS under 3 GiB external spill).
+> **Baseline:** `main` @ `1b3d1e8` (Phase 5 Complete — Blood `0.0.22`, 100% Pure Blood, 43/43 ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts, `12.57 s` In-Mem / `1.05×` GeoMean vs CH 27.1, `3.31 GiB` Peak RSS under 3 GiB external spill, background merges + `PARTITION BY` complete).
 
-With single-table query execution already competitive with stock ClickHouse 27.1, the next milestone sequence shifts from micro-optimization to **storage lifecycle, core ClickHouse parity, and modern opinionated connectivity** — executed as **three separate plans and autonomous swarms**.
+With single-table query execution and MergeTree storage lifecycle complete, the remaining roadmap covers **core ClickHouse SQL/type parity** and **modern opinionated connectivity**.
 
 ---
 
-## Roadmap Item 1 — Phase 5: Storage Lifecycle, Multi-Codec Interop, Background Merges & Partitions
-**Plan:** [phase5_storage_plan.md](phase5_storage_plan.md) *(standalone plan & swarm)*
+## Roadmap Item 1 — Phase 5: Storage Lifecycle, Multi-Codec Interop, Background Merges & Partitions *(Complete)*
+**Plan:** [phase5_storage_plan.md](phase5_storage_plan.md) · **100M Report:** [report_100m_p5.md](../oracle/clickbench/report_100m_p5.md)
 
 - **5A — Multi-Codec Interop & Identical-Bits Benchmarking:**
   - Pure-Blood `0x91` (`Multiple`), `0x92` (`Delta`), `0x93` (`T64`), `0x94` (`DoubleDelta`), and `0x95` (`Gorilla`) codecs + write-side `ZSTD`/`CODEC(...)`.
@@ -23,26 +23,25 @@ With single-table query execution already competitive with stock ClickHouse 27.1
 
 ---
 
-## Roadmap Item 2 — Phase 6: Core Data Types, Analytical SQL & Functions Parity
-**Plan:** `docs/phase6_sql_types_plan.md` *(follow-up plan & swarm on top of Phase 5)*
+## Roadmap Item 2 — Phase 6: Core Data Types, Analytical SQL & Functions Parity *(Scoped — Ready for Wave Planning)*
+**Plan:** [phase6_sql_types_plan.md](phase6_sql_types_plan.md)
 
-Strict build order **6B → 6A → 6C** so every new SQL operator and function is built once on top of the complete type system:
+Strict build order **6B → 6A → 6C** so every new SQL operator and function is built once on top of the complete type system, with **full bidirectional ClickHouse 27.1 MergeTree binary interop** across all new types:
 
 1. **6B — Essential Data Types (First):**
-   - `LowCardinality(T)` (dictionary-encoded storage & vectorized execution).
-   - `DateTime64(precision, tz)` & `Date32` + proper timezone handling.
-   - `Decimal(P, S)`, `Int128`/`UInt128`, `UUID`, `IPv4`/`IPv6`, `Bool`, `Enum8`/`Enum16`, `FixedString(N)`.
-   - Composite types: `Array(T)`, `Tuple(...)`, `Map(K, V)`.
+   - Tier 1 (fixed-width/single-stream): `Bool`, `Date32`, `DateTime64(P, tz)`, `Decimal(P, S)` (`Decimal32`/`64`/`128`), `Int128`/`UInt128`, `UUID`, `IPv4`/`IPv6`, `Enum8`/`Enum16`, `FixedString(N)`.
+   - Tier 2 (multi-stream composites): `Array(T)`, `Tuple(...)`, `Map(K, V)` (including nested combinations).
+   - Tier 3 (dictionary-encoded): `LowCardinality(T)` (dictionary-encoded on-disk interop & vectorized execution).
 2. **6A — Core Analytical SQL (Second):**
-   - `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI` — parallel hash join).
+   - `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `LEFT/RIGHT SEMI`, `LEFT/RIGHT ANTI`, `ANY`/`ALL`, `ON`/`USING`, `join_use_nulls` — parallel in-memory hash join).
    - `WITH` CTEs (named subquery CTEs + ClickHouse scalar `WITH expr AS alias`).
    - `UNION ALL` / `UNION DISTINCT`.
-   - Window functions (`OVER (PARTITION BY ... ORDER BY ...)`, `row_number`, `rank`, `dense_rank`, `lag`/`lead`, frame aggregates).
-   - `LIMIT BY`, `ARRAY JOIN`, `CREATE DATABASE` / `USE`.
+   - Window functions (`OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])`, `WINDOW`, `row_number`, `rank`, `dense_rank`, `ntile`, `lag`/`lead`/`lagInFrame`/`leadInFrame`, `first_value`/`last_value`, frame aggregates).
+   - `LIMIT BY`, `[LEFT] ARRAY JOIN`, `CREATE/DROP/SHOW DATABASE` / `USE`, and minimal honest query-level `SETTINGS` (`join_use_nulls`, `max_threads`, `max_bytes_before_external_group_by`, `union_default_mode`).
 3. **6C — Everyday Functions, Combinators & Parity Gate (Third):**
-   - Aggregate combinators (`-If`: `countIf`, `sumIf`, `uniqIf`, `avgIf`), `argMin`/`argMax`, `quantile`/`quantiles`.
-   - `INTERVAL` arithmetic (`toInterval*`, `dateAdd`, `dateDiff`), `JSONExtract*`, core array functions.
-   - Expand ClickHouse `0_stateless` parity gate from ~215 in-scope tests to **500–1,000+ passing tests**.
+   - General `-If` combinators, `argMin`/`argMax`, `quantile`/`quantiles`/`quantileExact`, `groupArray`/`groupUniqArray`.
+   - `INTERVAL` arithmetic (`toInterval*`, `dateAdd`/`dateSub`/`dateDiff`, `add*`/`subtract*`, `now`, `today`, `toTimeZone`), `JSONExtract*`, non-lambda `Array`/`Tuple`/`Map` functions, and high-leverage helpers (`toTypeName`, `materialize`, `hex`/`unhex`, `round`/`floor`/`ceil`, `currentDatabase`).
+   - Expand ClickHouse `0_stateless` parity gate from 215 (`v2`) to **500–1,000+ passing tests** (`in_scope_v3.txt`).
 
 ---
 
@@ -66,5 +65,9 @@ Deliberately avoids ClickHouse's ~80 legacy text formats and sprawling TCP proto
 
 ## Deferred Backlog (Post-Phase 7 / As Needed)
 
+- **Deferred from Phase 6 (SQL, Types & Functions):**
+  - Higher-order array lambdas (`->`, `arrayMap`, `arrayFilter`, `arrayExists`, `arrayAll`, `arrayReduce`).
+  - Additional SQL clauses: `QUALIFY`, `CREATE TABLE ... AS SELECT`, `INTERSECT` / `EXCEPT`, `WITH ROLLUP` / `CUBE` / `GROUPING SETS`, `WITH TOTALS`, `GROUPS` window frames / `EXCLUDE` / `RESPECT NULLS`, `CREATE VIEW` / `MATERIALIZED VIEW`, `ASOF JOIN` / `PASTE JOIN`, broader query-level `SETTINGS` coverage.
+  - Additional types & combinators: `Int256`/`UInt256`, `Decimal256`, `Float16`/`BFloat16`, `JSON`/`Variant`/`Dynamic`, `Nested`, `AggregateFunction`/`SimpleAggregateFunction`, `Geo`/`Point`/`Ring`; `-State`/`-Merge`/`-Array`/`-ForEach` combinators, `uniq` HLL exact-sketch parity, `topK`, `stddev*`.
 - **Specialized MergeTree Engines & Mutations:** `ReplacingMergeTree` (+ `FINAL`), `SummingMergeTree`, `AggregatingMergeTree`, `ALTER TABLE ADD / DROP / MODIFY COLUMN`, lightweight `DELETE` / `UPDATE` mutations.
-- **Phase 8 — Return to Performance:** Revisit the remaining 8 high-cardinality/wide-string queries once Blood stdlib adds `prfm` software prefetch, hardware ARM64 `crc32c`, and `u64x2` SIMD, plus optimize `JOIN` and `LowCardinality` hot paths.
+- **Phase 8 — Return to Performance:** Revisit the remaining 8 high-cardinality/wide-string queries once Blood stdlib adds `prfm` software prefetch, hardware ARM64 `crc32c`, and `u64x2` SIMD, plus optimize `JOIN` (including disk-spilling hash join) and `LowCardinality` hot paths.
