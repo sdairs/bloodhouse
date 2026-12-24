@@ -3,39 +3,29 @@
 ![BloodHouse](docs/assets/hero.png)
 
 <p>
-  <strong>An experimental ClickHouse-compatible analytical engine written in 100% pure <a href="https://github.com/anomalyco/blood">Blood</a>.</strong><br/>
-  Built from scratch in less than a day by autonomous agent swarms (<a href="https://antigravity.google">Antigravity</a> + Neon &amp; OpenCode Go + DeepSeek).
+  <strong>BloodHouse is an experiment to let an agent swarm port ClickHouse to pure <a href="https://github.com/anomalyco/blood">Blood</a>.</strong><br/>
+  It is not a production database.
 </p>
 
 <p>
-  <sub>All visuals in this README were rendered in 100% pure Blood (<code>tools/media/</code>) using Blood's built-in <code>pkg/image</code>, <code>pkg/color</code>, and <code>pkg/noise</code> packages.</sub>
+  <sub>All visuals in this README were rendered in pure Blood.</sub>
 </p>
 
 </div>
 
 ---
 
-> [!NOTE]
-> **This is a fun experiment, not a serious database.**
-> BloodHouse is **not** trying to replace ClickHouse, claim superiority over ClickHouse, or run in production. ClickHouse is a massive, battle-tested database with over a decade of production engineering, distributed clusters, replication, 1,000+ functions, and dozens of table engines.
->
-> BloodHouse started with a simple question: **how much of ClickHouse's core columnar engine—including real on-disk MergeTree binary compatibility—can a swarm of coding agents port to pure [Blood](https://github.com/anomalyco/blood) and optimize in under a day?**
+## How It Was Built
 
----
+This project was built entirely by AI agents—**Neon** as the orchestrator in [Antigravity](https://antigravity.google), dispatching **DeepSeek** subagents via **OpenCode Go**.
 
-## The 1-Day Agent Swarm Experiment
-
-Everything in this repository—lexer, SQL parser, MergeTree Compact/Wide on-disk reader & writer, ClickHouse 25-byte CityHash128-framed LZ4/ZSTD block codecs, Parquet ingest, vectorized expression engine, adaptive hash aggregation, external disk spilling, HTTP/1.1 `:8123` server, CLI, differential fuzzers, and 521 tests—was built end-to-end by autonomous AI agents in **less than 1 day** of active sprints:
-
-- **Architect, Profiler & Reviewer:** **Antigravity + Gemini Neon** (system design, `SIGPROF` / static-codegen profiling, optimization planning, commit-by-commit review, release gates)
-- **Implementation & Verification Swarms:** Parallel **OpenCode Go + DeepSeek** workers operating in isolated git worktrees
-- **By the Numbers:** **218 commits** · **~135,500 lines of pure Blood (`0.0.22`)** · **16 packages + 2 binaries** · **0 C FFI shims** · **~4.6 MiB** PGO release binary
+The goal is simple: have fun with [Blood](https://github.com/anomalyco/blood), and see what's possible with smaller models without spending thousands on tokens (**$100/mo** Google AI Ultra + **$10/mo** OpenCode Go).
 
 ---
 
 ## 100M-Row ClickBench Results
 
-To keep the experiment grounded in reality (and prevent any benchmark gaming), we evaluated BloodHouse on the full **100,000,000-row ClickBench dataset** (`99,997,497` rows × 105 columns, 14.74 GB Parquet) against **Stock ClickHouse 27.1.1.1793** on the exact same machine (**18-core Apple M5 Max Linux VM**, 47 GiB RAM, warm cache, `verify_checksum = true` on every ClickHouse block read).
+Evaluated on the full **100,000,000-row ClickBench dataset** (`99,997,497` rows × 105 columns, 14.74 GB Parquet) against **Stock ClickHouse 27.1.1.1793** on the exact same machine (**18-core Apple M5 Max Linux VM**, 47 GiB RAM, warm cache, `verify_checksum = true` on every ClickHouse block read).
 
 <div align="center">
 
@@ -55,8 +45,7 @@ To keep the experiment grounded in reality (and prevent any benchmark gaming), w
 | **Latest — 24 GiB In-Memory (35 compacted parts)** | **43/43** | **11.05** | **165.8** | **1,215.8** | **8.76 GiB** | **1.03×** | **0.92×** | **29 / 43** |
 | Stock ClickHouse 27.1.1.1793 (18 cores, 39 merged parts) | 43/43 | 10.78 | 179.6 | 789.0 | — | 1.00× | 1.00× | — |
 
-> **Why show both 909 parts and 35 compacted parts?**
-> BloodHouse doesn't run a background merge daemon, so ingesting 100M rows directly left **909 small L0 parts** (~131k rows each), whereas ClickHouse automatically compacted its table into **39 merged parts**. We kept the 909-part table as our primary untouched scoreboard (`13.22 s`), and also ran a non-destructive `OPTIMIZE TABLE hits FINAL` study down to **35 merged parts** for an apples-to-apples part-count comparison (`11.05 s` total—within **0.27 s** of ClickHouse 27.1, with a **165.8 ms** median vs ClickHouse's **179.6 ms**, and **29/43** queries faster!). On the 1M-row ClickBench run locally, BloodHouse completes in **0.79 s** vs ClickHouse's **2.02 s** (**40/43** faster).
+BloodHouse doesn't run a background merge daemon, so ingesting 100M rows left 909 small L0 parts while ClickHouse auto-merged into 39 parts. We report both the untouched 909-part table and a manually compacted 35-part table (`OPTIMIZE TABLE hits FINAL`) for an apples-to-apples comparison.
 
 ### All 43 Queries at 100M Rows
 
@@ -66,9 +55,9 @@ To keep the experiment grounded in reality (and prevent any benchmark gaming), w
 
 </div>
 
-### What Drove the ~10× Speedup (Pure Blood, Zero Shortcuts)
+### Key Engine Optimizations
 
-Every optimization is a general relational, storage, or execution technique—no query/table/column hardcoding, verified against **200 randomized anti-cheating mutant queries**:
+These general relational, storage, and execution optimizations brought the 100M-row ClickBench runtime down from 115.24 s (initial prototype) to 13.22 s uncompacted and 11.05 s compacted. None of them hardcode queries, tables, or columns—see the [verification & zero-cheating gates](#verification--zero-cheating-gates) below.
 
 - **Dynamic Atomic TopK Filter Pushdown (`Q23`: 444 ms → 108 ms · `Q24`/`Q26`: ~3× faster):** Lock-free shared TopK bounds push `ORDER BY` cutoffs directly into granule pruning and *ahead* of expensive `LIKE` filters, paired with 8-byte string-prefix rejection.
 - **General Functional-Dependency `GROUP BY` Pruning (`Q35`: 484 ms → 190 ms):** Detects deterministic derived keys like `GROUP BY x, f(x)` and groups only on base keys, computing `f(x)` once per output group while preserving exact ClickHouse types (`Int64`).
@@ -78,57 +67,6 @@ Every optimization is a general relational, storage, or execution technique—no
 - **64 KiB Volnitsky Bigram `LIKE` + Selection-Vector `PREWHERE` (`Q22`: 680 ms → 471 ms):** Bigram skip-table substring matching, early PREWHERE compaction, and variable-width selective mark reads.
 - **Tight 3 GiB External Spill Engine (`6.56 GiB → 3.36 GiB` Peak RSS):** Incremental 1-layer streaming spill merges, adaptive raw-vs-LZ4 spill frames, bounded spilled-bucket merge concurrency, and `std.mem.trim_heap()` page returns.
 - **Where ClickHouse 27.1 Is Still Ahead:** High-cardinality wide-string URLs (`Q33`/`Q34`), massive multi-column `(UserID, SearchPhrase)` groups (`Q16`–`Q18`; BloodHouse also keeps strictly deterministic key-ordered output on `Q17` rather than non-deterministic early-exit `LIMIT 10`), 81M-row regex extraction (`Q28`), and 100M-unique-key `Q32`—areas where ClickHouse benefits from hardware CRC32C, software prefetch (`prfm`), and decades of C++ tuning.
-
-<details>
-<summary><strong>Click to expand the full 43-query 100M ClickBench table</strong> (full report in <a href="oracle/clickbench/report_100m_p4.md"><code>oracle/clickbench/report_100m_p4.md</code></a>)</summary>
-
-| Query | Verdict | BH 909p (ms) | BH 35p Compact (ms) | BH 3G Spill (ms) | CH 27.1 (ms) | 35p / CH | RSS In-Mem / Spill (MiB) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Q0 | pass (exact) | 28.7 | **2.3** | 31.9 | 98.9 | **0.02×** | 23.1 / 28.9 |
-| Q1 | pass (exact) | 121.7 | **44.4** | 132.9 | 89.6 | **0.50×** | 67.7 / 66.2 |
-| Q2 | pass (exact) | 94.6 | **51.4** | 111.3 | 101.2 | **0.51×** | 104.5 / 103.4 |
-| Q3 | pass (exact) | 85.7 | **43.6** | 100.9 | 90.1 | **0.48×** | 133.6 / 132.7 |
-| Q4 | pass (exact) | 246.3 | 215.8 | 254.7 | 157.7 | 1.37× | 574.1 / 580.1 |
-| Q5 | pass (exact) | 246.8 | **179.3** | 235.2 | 228.0 | **0.79×** | 610.2 / 632.2 |
-| Q6 | pass (exact) | 73.3 | **30.4** | 71.0 | 79.5 | **0.38×** | 91.9 / 93.3 |
-| Q7 | pass (exact) | 74.9 | **44.5** | 83.8 | 101.3 | **0.44×** | 76.3 / 75.2 |
-| Q8 | pass (exact) | 374.4 | 330.1 | 371.1 | 290.8 | 1.14× | 1,197.3 / 1,170.1 |
-| Q9 | pass (exact) | 410.8 | 373.8 | 404.0 | 313.6 | 1.19× | 1,205.8 / 1,195.1 |
-| Q10 | pass (exact) | 203.1 | **107.9** | 200.1 | 168.6 | **0.64×** | 179.6 / 171.2 |
-| Q11 | pass (exact) | 197.0 | **119.1** | 181.8 | 179.9 | **0.66×** | 177.9 / 173.1 |
-| Q12 | pass (exact) | 262.5 | **230.8** | 259.6 | 242.9 | **0.95×** | 1,375.5 / 1,389.8 |
-| Q13 | pass (exact) | 403.7 | 355.9 | 633.2 | 326.6 | 1.09× | 1,772.6 / 1,703.9 |
-| Q14 | pass (exact) | 318.8 | **266.8** | 417.8 | 285.9 | **0.93×** | 1,641.2 / 1,608.5 |
-| Q15 | pass (exact) | 236.7 | 215.5 | 229.1 | 180.8 | 1.19× | 838.3 / 837.5 |
-| Q16 | pass (exact) | 500.7 | 466.2 | 798.4 | 314.0 | 1.48× | 3,043.5 / 1,758.8 |
-| Q17 | pass (exact) | 562.8 | 457.9 | 865.2 | 133.0 | 3.44× | 2,990.8 / 1,818.0 |
-| Q18 | pass (exact) | 829.5 | 781.9 | 1,637.2 | 393.9 | 1.99× | 4,484.2 / 1,768.9 |
-| Q19 | pass (exact) | 65.8 | **24.8** | 60.3 | 135.0 | **0.18×** | 82.4 / 79.2 |
-| Q20 | pass (exact) | 434.6 | **352.0** | 423.5 | 430.0 | **0.82×** | 1,678.6 / 1,647.0 |
-| Q21 | pass (exact) | 376.7 | **351.8** | 361.5 | 498.8 | **0.71×** | 1,352.5 / 1,372.5 |
-| Q22 | pass (exact) | 596.6 | **471.4** | 550.4 | 534.2 | **0.88×** | 952.6 / 944.5 |
-| Q23 | pass (exact) | 135.7 | **107.9** | 128.5 | 287.1 | **0.38×** | 603.5 / 569.8 |
-| Q24 | pass (verified) | 99.1 | **60.3** | 93.0 | 145.3 | **0.41×** | 130.3 / 143.1 |
-| Q25 | pass (exact) | 219.0 | **100.0** | 185.6 | 194.7 | **0.51×** | 328.2 / 326.7 |
-| Q26 | pass (exact) | 141.5 | **64.6** | 149.9 | 154.1 | **0.42×** | 145.6 / 145.9 |
-| Q27 | pass (exact) | 216.8 | **119.7** | 256.4 | 179.6 | **0.67×** | 212.0 / 214.6 |
-| Q28 | pass (exact) | 1,183.7 | 1,125.5 | 1,474.2 | 789.0 | 1.43× | 3,243.4 / 2,550.9 |
-| Q29 | pass (exact) | 82.2 | **37.8** | 88.2 | 101.6 | **0.37×** | 91.8 / 92.4 |
-| Q30 | pass (tie-eq) | 280.2 | **165.8** | 295.1 | 205.8 | **0.81×** | 668.1 / 618.7 |
-| Q31 | pass (tie-eq) | 262.9 | **180.7** | 274.7 | 225.0 | **0.80×** | 646.2 / 625.8 |
-| Q32 | pass (tie-eq) | 657.9 | 635.7 | 1,643.2 | 440.9 | 1.44× | 4,276.6 / 2,417.5 |
-| Q33 | pass (exact) | 1,152.5 | 1,215.8 | 2,444.4 | 774.3 | 1.57× | 8,320.3 / 3,437.9 |
-| Q34 | pass (exact) | 1,112.3 | 1,140.8 | 2,405.6 | 788.2 | 1.45× | 8,199.8 / 3,337.6 |
-| Q35 | pass (exact) | 214.8 | 190.0 | 207.2 | 159.9 | 1.19× | 784.7 / 808.2 |
-| Q36 | pass (exact) | 119.4 | **77.9** | 118.8 | 138.7 | **0.56×** | 458.1 / 473.5 |
-| Q37 | pass (exact) | 69.1 | **24.2** | 59.8 | 134.0 | **0.18×** | 155.2 / 159.6 |
-| Q38 | pass (tie-eq) | 60.9 | **18.9** | 57.2 | 138.8 | **0.14×** | 106.3 / 110.8 |
-| Q39 | pass (tie-eq) | 251.5 | 206.5 | 250.0 | 178.8 | 1.16× | 957.4 / 946.7 |
-| Q40 | pass (verified) | 86.0 | **18.9** | 60.3 | 136.8 | **0.14×** | 60.5 / 60.6 |
-| Q41 | pass (tie-eq) | 68.3 | **26.3** | 68.8 | 106.3 | **0.25×** | 65.3 / 67.1 |
-| Q42 | pass (exact) | 56.7 | **15.0** | 52.6 | 125.9 | **0.12×** | 53.7 / 54.1 |
-
-</details>
 
 ---
 
@@ -164,18 +102,7 @@ BloodHouse is organized as a workspace of **16 pure-Blood library packages** and
 
 ## Verification & Zero-Cheating Gates
 
-To keep the benchmark honest while iterating quickly with autonomous workers, every milestone had to pass a 10-gate verification suite:
-
-| Gate | Result |
-|---|---|
-| `blood check` & `blood lint packages apps` | **PASS** (`0` warnings / findings) |
-| Unit & integration test suite (`blood test`) | **521 / 521 passed** (`0` failed, `0` skipped) |
-| 100M ClickBench differential vs ClickHouse 27.1 (In-Mem & 3 GiB Spill) | **43 / 43 passed** (`0` leftover spill files, `CHECK TABLE hits = 1`) |
-| 1M ClickBench differential vs ClickHouse 27.1 | **43 / 43 passed** (`0.79 s` vs CH `2.02 s`, **40/43** faster) |
-| Anti-cheating mutant fuzzer (`oracle/clickbench/fuzz_clickbench_mutants.py`) | **200 / 200 passed** (randomized tables, columns, filters, literals) |
-| Differential SQL fuzzer (`oracle/fuzz_diff.py`) | **1,000 / 1,000 seeds**, `0` regressions |
-| In-scope ClickHouse `0_stateless` tests (`oracle/run_stateless.py`) | **171 / 207** (v1 subset) · **176 / 215** (v2 subset), `0` timeouts |
-| Bidirectional ClickHouse 27.1 Layer-1 MergeTree interop | **PASS** (`ATTACH PART` + `CHECK TABLE = 1` + `SELECT` parity on Compact, Wide & sparse Wide parts) |
+Because it's easy for autonomous agents to accidentally overfit to a fixed benchmark, we guard against ClickBench-specific shortcuts with differential testing and fuzzing against stock ClickHouse 27.1. Beyond matching all 43 ClickBench queries at both 1M and 100M rows (in-memory and 3 GiB spill, with `CHECK TABLE hits = 1` and no leftover spill files), changes are checked against an anti-cheating mutant fuzzer (`oracle/clickbench/fuzz_clickbench_mutants.py`, 200/200 passing across randomized tables, columns, filters, and literals), a differential SQL fuzzer (`oracle/fuzz_diff.py`, 1,000/1,000 seeds with 0 regressions), ClickHouse's in-scope `0_stateless` suite (`oracle/run_stateless.py`, 171/207 v1 and 176/215 v2 with 0 timeouts), and bidirectional MergeTree part interop (`ATTACH PART`, `CHECK TABLE = 1`, and `SELECT` parity across Compact, Wide, and sparse Wide parts).
 
 ---
 
@@ -229,18 +156,8 @@ curl http://127.0.0.1:8123/ping
 curl "http://127.0.0.1:8123/?query=SELECT+1+%2B+1"
 ```
 
-### Regenerate the README Visuals (Pure Blood)
-
-All visuals in [`docs/assets/`](docs/assets/) are generated by a standalone pure-Blood retro VGA renderer in [`tools/media/`](tools/media/):
-
-```bash
-cd tools/media
-blood build --release --opt 3 -o out/bh-media
-./out/bh-media readme --out ../../docs/assets
-```
-
 ---
 
-<div align="center">
-  <sub>Built for fun in under a day with Blood 0.0.22, Antigravity + Neon, and OpenCode Go + DeepSeek.</sub>
-</div>
+## Disclaimer
+
+ClickHouse® is a registered trademark of ClickHouse, Inc. BloodHouse is an independent project and is not affiliated with, endorsed by, or sponsored by ClickHouse, Inc. All product names, trademarks, and registered trademarks are the property of their respective owners.
