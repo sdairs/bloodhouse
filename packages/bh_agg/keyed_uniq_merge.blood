@@ -1,0 +1,900 @@
+// Parallel keyed UniqExact merge primitives.
+//
+// Splits a keyed multi-worker merge into:
+//   * 256 independent heavy-hitter bucket jobs per skewed (agg, group) whose
+//     worker sets are large / already two-level, and
+//   * up to 64 round-robin small-group shard jobs for everything else.
+//
+// The caller drives the jobs through `std.tasks.for_n_bounded` and feeds all
+// results back into `KeyedUniqMergeState.finish`.
+namespace bh_agg
+
+priv const KEYED_UNIQ_HEAVY_THRESHOLD: u64 = 4096u64
+priv const KEYED_UNIQ_SMALL_SHARDS: u64 = 64u64
+
+priv enum HeavyUniqSources {
+    U64(Vec<U64FlatBucket>)
+    Str(Vec<StrFlatBucket>)
+}
+
+pub struct HeavyUniqBucketJob {
+    priv agg_idx: u64
+    priv dst_gid: u64
+    priv bucket: u64
+    priv has_zero: bool
+    priv sources: HeavyUniqSources
+}
+
+pub enum HeavyUniqBucketResult {
+    None
+    U64 {
+        agg_idx: u64
+        dst_gid: u64
+        bucket: u64
+        has_zero: bool
+        bk: U64FlatBucket
+    }
+    Str {
+        agg_idx: u64
+        dst_gid: u64
+        bucket: u64
+        bk: StrFlatBucket
+    }
+}
+
+priv enum SmallUniqGroupWork {
+    None
+    U64 {
+        agg_idx: u64
+        dst_gid: u64
+        sets: Vec<U64UniqSet>
+    }
+    Str {
+        agg_idx: u64
+        dst_gid: u64
+        sets: Vec<StringUniqSet>
+    }
+}
+
+priv enum SmallUniqGroupResult {
+    None
+    U64 {
+        agg_idx: u64
+        dst_gid: u64
+        set: U64UniqSet
+    }
+    Str {
+        agg_idx: u64
+        dst_gid: u64
+        set: StringUniqSet
+    }
+}
+
+pub struct SmallUniqShardJob {
+    priv items: Vec<SmallUniqGroupWork>
+}
+
+pub struct SmallUniqShardResult {
+    priv items: Vec<SmallUniqGroupResult>
+}
+
+pub struct KeyedUniqMergeState {
+    priv dst: Aggregator
+    priv heavy_jobs: Vec<HeavyUniqBucketJob>
+    priv small_jobs: Vec<SmallUniqShardJob>
+}
+
+priv fn keyed_uniq_state_kind(st: AggState) -> u8 {
+    match st {
+        .UniqI { .. } => 1u8,
+        .UniqU { .. } => 2u8,
+        .UniqF { .. } => 3u8,
+        .UniqS { .. } => 4u8,
+        _ => 0u8,
+    }
+}
+
+priv fn keyed_uniq_empty_u64_groups(n: u64) -> Vec<Vec<U64UniqSet>> {
+    let out: Vec<Vec<U64UniqSet>> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push([])
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_empty_str_groups(n: u64) -> Vec<Vec<StringUniqSet>> {
+    let out: Vec<Vec<StringUniqSet>> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push([])
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_new_u64_sets(n: u64) -> Vec<U64UniqSet> {
+    let out: Vec<U64UniqSet> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(U64UniqSet.new())
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_new_str_sets(n: u64) -> Vec<StringUniqSet> {
+    let out: Vec<StringUniqSet> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(StringUniqSet.new())
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_empty_u64_buckets(n: u64) -> Vec<Vec<U64FlatBucket>> {
+    let out: Vec<Vec<U64FlatBucket>> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push([])
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_empty_str_buckets(n: u64) -> Vec<Vec<StrFlatBucket>> {
+    let out: Vec<Vec<StrFlatBucket>> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push([])
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_flat_u64_buckets() -> Vec<U64FlatBucket> {
+    let out: Vec<U64FlatBucket> = Vec.with_capacity(NUM_BUCKETS)
+    let i = 0u64
+    while i < NUM_BUCKETS {
+        out.push(U64FlatBucket.new())
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_flat_str_buckets() -> Vec<StrFlatBucket> {
+    let out: Vec<StrFlatBucket> = Vec.with_capacity(NUM_BUCKETS)
+    let i = 0u64
+    while i < NUM_BUCKETS {
+        out.push(StrFlatBucket.new())
+        i += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_empty_heavy_job() -> HeavyUniqBucketJob {
+    HeavyUniqBucketJob {
+        agg_idx: 0u64
+        dst_gid: 0u64
+        bucket: 0u64
+        has_zero: false
+        sources: HeavyUniqSources.U64([])
+    }
+}
+
+/// Whether this keyed single-level aggregator has UniqExact state that can be
+/// merged in parallel through `prepare_keyed_uniq_merge`.
+pub fn Aggregator.has_parallel_keyed_uniq_merge(agg: Aggregator) -> bool {
+    if agg.two_level || agg.key_mode == .WithoutKey || agg.groups == 0u64 {
+        return false
+    }
+    for st in agg.states {
+        if keyed_uniq_state_kind(st) != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn keyed_uniq_merge_u64_flat_buckets(
+    move sources: Vec<U64FlatBucket>
+) -> U64FlatBucket {
+    let n = sources.len()
+    if n == 0u64 {
+        return U64FlatBucket.new()
+    }
+    let best = 0u64
+    let best_len = U64FlatBucket.len(sources[0u64])
+    let i = 1u64
+    while i < n {
+        let l = U64FlatBucket.len(sources[i])
+        if l > best_len {
+            best_len = l
+            best = i
+        }
+        i += 1u64
+    }
+    if best != 0u64 {
+        sources.swap(0u64, best)
+    }
+    let out = std.mem.replace(mut sources[0u64], U64FlatBucket.new())
+    let j = 1u64
+    while j < n {
+        let s = std.mem.replace(mut sources[j], U64FlatBucket.new())
+        out.merge_from(s)
+        j += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_merge_str_flat_buckets(
+    move sources: Vec<StrFlatBucket>
+) -> StrFlatBucket {
+    let n = sources.len()
+    if n == 0u64 {
+        return StrFlatBucket.new()
+    }
+    let best = 0u64
+    let best_len = StrFlatBucket.len(sources[0u64])
+    let i = 1u64
+    while i < n {
+        let l = StrFlatBucket.len(sources[i])
+        if l > best_len {
+            best_len = l
+            best = i
+        }
+        i += 1u64
+    }
+    if best != 0u64 {
+        sources.swap(0u64, best)
+    }
+    let out = std.mem.replace(mut sources[0u64], StrFlatBucket.new())
+    let j = 1u64
+    while j < n {
+        let s = std.mem.replace(mut sources[j], StrFlatBucket.new())
+        out.merge_from(s)
+        j += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_merge_u64_sets(move sets: Vec<U64UniqSet>) -> U64UniqSet {
+    let n = sets.len()
+    if n == 0u64 {
+        return U64UniqSet.new()
+    }
+    let best = 0u64
+    let best_len = U64UniqSet.len(sets[0u64])
+    let i = 1u64
+    while i < n {
+        let l = U64UniqSet.len(sets[i])
+        if l > best_len {
+            best_len = l
+            best = i
+        }
+        i += 1u64
+    }
+    if best != 0u64 {
+        sets.swap(0u64, best)
+    }
+    let out = std.mem.replace(mut sets[0u64], U64UniqSet.new())
+    let j = 1u64
+    while j < n {
+        let s = std.mem.replace(mut sets[j], U64UniqSet.new())
+        out.absorb(move s)
+        j += 1u64
+    }
+    out
+}
+
+priv fn keyed_uniq_merge_str_sets(move sets: Vec<StringUniqSet>) -> StringUniqSet {
+    let n = sets.len()
+    if n == 0u64 {
+        return StringUniqSet.new()
+    }
+    let best = 0u64
+    let best_len = StringUniqSet.len(sets[0u64])
+    let i = 1u64
+    while i < n {
+        let l = StringUniqSet.len(sets[i])
+        if l > best_len {
+            best_len = l
+            best = i
+        }
+        i += 1u64
+    }
+    if best != 0u64 {
+        sets.swap(0u64, best)
+    }
+    let out = std.mem.replace(mut sets[0u64], StringUniqSet.new())
+    let j = 1u64
+    while j < n {
+        let s = std.mem.replace(mut sets[j], StringUniqSet.new())
+        out.absorb(move s)
+        j += 1u64
+    }
+    out
+}
+
+/// Merges keys, non-Uniq states, and extracts all Uniq sets into parallel jobs.
+pub fn prepare_keyed_uniq_merge(
+    move aggs: Vec<Aggregator>
+) -> KeyedUniqMergeState fails { Error } {
+    let nworkers = aggs.len()
+    if nworkers == 0u64 {
+        fail Error { msg: "parallel keyed uniq merge requires at least one aggregator" }
+    }
+    let mode = aggs[0u64].key_mode
+    if mode == .WithoutKey {
+        fail Error { msg: "parallel keyed uniq merge requires keyed aggregators" }
+    }
+    let dst = Aggregator.new_with_config(
+        aggs[0u64].key_types.clone(),
+        aggs[0u64].aggs.clone(),
+        AggConfig {
+            two_level_threshold: aggs[0u64].cfg.two_level_threshold
+            max_bytes_before_external_group_by: aggs[0u64].cfg.max_bytes_before_external_group_by
+            spill_dir: aggs[0u64].cfg.spill_dir.clone()
+            spill_prefix: aggs[0u64].cfg.spill_prefix.clone()
+        }
+    )?
+    let wi = 0u64
+    while wi < nworkers {
+        if aggs[wi].two_level {
+            fail Error { msg: "parallel keyed uniq merge requires single-level aggregators" }
+        }
+        if aggs[wi].key_mode != mode
+            || aggs[wi].key_types.len() != dst.key_types.len()
+            || aggs[wi].aggs.len() != dst.aggs.len()
+        {
+            fail Error { msg: "cannot merge incompatible keyed aggregators" }
+        }
+        wi += 1u64
+    }
+
+    let dst_keys = std.mem.replace(mut dst.keys, KeyTable.WithoutKey { has_rows: false })
+    let remaps: Vec<Vec<u64>> = Vec.with_capacity(nworkers)
+    let wk = 0u64
+    while wk < nworkers {
+        let sg = aggs[wk].groups
+        if sg == 0u64 {
+            remaps.push([])
+        } else {
+            let s_keys = std.mem.replace(
+                mut aggs[wk].keys,
+                KeyTable.WithoutKey { has_rows: false }
+            )
+            let s_arena = key_table_merge_arena_bytes(s_keys)
+            dst_keys = key_table_reserve_merge(dst_keys, sg, s_arena)
+            let (new_keys, gids) = key_table_merge_source(
+                dst_keys,
+                s_keys,
+                dst.key_types.clone(),
+                sg
+            )?
+            dst_keys = new_keys
+            remaps.push(gids)
+        }
+        wk += 1u64
+    }
+    dst.keys = dst_keys
+    let total_groups = key_table_groups_count(dst.keys)
+    dst.groups = total_groups
+
+    let raw_states = std.mem.take(mut dst.states)
+    let grown_states: Vec<AggState> = Vec.with_capacity(raw_states.len())
+    let si = 0u64
+    while si < raw_states.len() {
+        let st = std.mem.replace(
+            mut raw_states[si],
+            AggState.Count { counts: [], skip_null: false }
+        )
+        if keyed_uniq_state_kind(st) != 0u8 {
+            grown_states.push(st)
+        } else {
+            grown_states.push(agg_state_append_defaults(st, total_groups))
+        }
+        si += 1u64
+    }
+    dst.states = grown_states
+
+    let heavy_jobs: Vec<HeavyUniqBucketJob> = []
+    let shard_slots: Vec<Vec<SmallUniqGroupWork>> = Vec.with_capacity(KEYED_UNIQ_SMALL_SHARDS)
+    let sh = 0u64
+    while sh < KEYED_UNIQ_SMALL_SHARDS {
+        shard_slots.push([])
+        sh += 1u64
+    }
+    let rr = 0u64
+
+    let ai = 0u64
+    while ai < dst.states.len() {
+        let kind = keyed_uniq_state_kind(dst.states[ai])
+        if kind == 1u8 || kind == 2u8 || kind == 3u8 {
+            let group_sets = keyed_uniq_empty_u64_groups(total_groups)
+            let wi2 = 0u64
+            while wi2 < nworkers {
+                let sg = aggs[wi2].groups
+                if sg > 0u64 {
+                    let st = std.mem.replace(
+                        mut aggs[wi2].states[ai],
+                        AggState.Count { counts: [], skip_null: false }
+                    )
+                    let src_sets = match move st {
+                        .UniqI { sets } => sets
+                        .UniqU { sets } => sets
+                        .UniqF { sets } => sets
+                        _ => fail Error { msg: "aggregate state variant mismatch in keyed uniq merge" }
+                    }
+                    if src_sets.len() != sg {
+                        fail Error { msg: "aggregate state group count mismatch in keyed uniq merge" }
+                    }
+                    let k = 0u64
+                    while k < sg {
+                        let dg = remaps[wi2][k]
+                        let s = std.mem.replace(mut src_sets[k], U64UniqSet.new())
+                        group_sets[dg].push(s)
+                        k += 1u64
+                    }
+                }
+                wi2 += 1u64
+            }
+            let gid = 0u64
+            while gid < total_groups {
+                let sets = std.mem.take(mut group_sets[gid])
+                if sets.len() > 0u64 {
+                    let hz = false
+                    let heavy = false
+                    let j = 0u64
+                    while j < sets.len() {
+                        if U64UniqSet.has_zero_val(sets[j]) {
+                            hz = true
+                        }
+                        if U64UniqSet.len(sets[j]) >= KEYED_UNIQ_HEAVY_THRESHOLD
+                            || U64UniqSet.is_two_level(sets[j])
+                        {
+                            heavy = true
+                        }
+                        j += 1u64
+                    }
+                    if heavy {
+                        let per_bucket = keyed_uniq_empty_u64_buckets(NUM_BUCKETS)
+                        let sj = 0u64
+                        while sj < sets.len() {
+                            let s = std.mem.replace(mut sets[sj], U64UniqSet.new())
+                            s.promote_to_two_level()
+                            let b = 0u64
+                            while b < NUM_BUCKETS {
+                                let bk = s.extract_bucket(b)
+                                if U64FlatBucket.len(bk) > 0u64 {
+                                    per_bucket[b].push(bk)
+                                }
+                                b += 1u64
+                            }
+                            sj += 1u64
+                        }
+                        let b2 = 0u64
+                        while b2 < NUM_BUCKETS {
+                            let srcs = std.mem.take(mut per_bucket[b2])
+                            heavy_jobs.push(HeavyUniqBucketJob {
+                                agg_idx: ai
+                                dst_gid: gid
+                                bucket: b2
+                                has_zero: hz
+                                sources: HeavyUniqSources.U64(srcs)
+                            })
+                            b2 += 1u64
+                        }
+                    } else {
+                        let work = SmallUniqGroupWork.U64 {
+                            agg_idx: ai
+                            dst_gid: gid
+                            sets: sets
+                        }
+                        shard_slots[rr % KEYED_UNIQ_SMALL_SHARDS].push(work)
+                        rr += 1u64
+                    }
+                }
+                gid += 1u64
+            }
+        } else if kind == 4u8 {
+            let group_sets = keyed_uniq_empty_str_groups(total_groups)
+            let wi2 = 0u64
+            while wi2 < nworkers {
+                let sg = aggs[wi2].groups
+                if sg > 0u64 {
+                    let st = std.mem.replace(
+                        mut aggs[wi2].states[ai],
+                        AggState.Count { counts: [], skip_null: false }
+                    )
+                    let src_sets = match move st {
+                        .UniqS { sets } => sets
+                        _ => fail Error { msg: "aggregate state variant mismatch in keyed uniq merge" }
+                    }
+                    if src_sets.len() != sg {
+                        fail Error { msg: "aggregate state group count mismatch in keyed uniq merge" }
+                    }
+                    let k = 0u64
+                    while k < sg {
+                        let dg = remaps[wi2][k]
+                        let s = std.mem.replace(mut src_sets[k], StringUniqSet.new())
+                        group_sets[dg].push(s)
+                        k += 1u64
+                    }
+                }
+                wi2 += 1u64
+            }
+            let gid = 0u64
+            while gid < total_groups {
+                let sets = std.mem.take(mut group_sets[gid])
+                if sets.len() > 0u64 {
+                    let heavy = false
+                    let j = 0u64
+                    while j < sets.len() {
+                        if StringUniqSet.len(sets[j]) >= KEYED_UNIQ_HEAVY_THRESHOLD
+                            || StringUniqSet.is_two_level(sets[j])
+                        {
+                            heavy = true
+                        }
+                        j += 1u64
+                    }
+                    if heavy {
+                        let per_bucket = keyed_uniq_empty_str_buckets(NUM_BUCKETS)
+                        let sj = 0u64
+                        while sj < sets.len() {
+                            let s = std.mem.replace(mut sets[sj], StringUniqSet.new())
+                            s.promote_to_two_level()
+                            let b = 0u64
+                            while b < NUM_BUCKETS {
+                                let bk = s.extract_bucket(b)
+                                if StrFlatBucket.len(bk) > 0u64 {
+                                    per_bucket[b].push(bk)
+                                }
+                                b += 1u64
+                            }
+                            sj += 1u64
+                        }
+                        let b2 = 0u64
+                        while b2 < NUM_BUCKETS {
+                            let srcs = std.mem.take(mut per_bucket[b2])
+                            heavy_jobs.push(HeavyUniqBucketJob {
+                                agg_idx: ai
+                                dst_gid: gid
+                                bucket: b2
+                                has_zero: false
+                                sources: HeavyUniqSources.Str(srcs)
+                            })
+                            b2 += 1u64
+                        }
+                    } else {
+                        let work = SmallUniqGroupWork.Str {
+                            agg_idx: ai
+                            dst_gid: gid
+                            sets: sets
+                        }
+                        shard_slots[rr % KEYED_UNIQ_SMALL_SHARDS].push(work)
+                        rr += 1u64
+                    }
+                }
+                gid += 1u64
+            }
+        } else {
+            let wi2 = 0u64
+            while wi2 < nworkers {
+                let sg = aggs[wi2].groups
+                if sg > 0u64 {
+                    let src_st = std.mem.replace(
+                        mut aggs[wi2].states[ai],
+                        AggState.Count { counts: [], skip_null: false }
+                    )
+                    let dst_st = std.mem.replace(
+                        mut dst.states[ai],
+                        AggState.Count { counts: [], skip_null: false }
+                    )
+                    let merged = agg_state_merge(dst_st, move src_st, remaps[wi2], sg)?
+                    dst.states[ai] = merged
+                }
+                wi2 += 1u64
+            }
+        }
+        ai += 1u64
+    }
+
+    let small_jobs: Vec<SmallUniqShardJob> = Vec.with_capacity(KEYED_UNIQ_SMALL_SHARDS)
+    let sb = 0u64
+    while sb < KEYED_UNIQ_SMALL_SHARDS {
+        let items = std.mem.take(mut shard_slots[sb])
+        if items.len() > 0u64 {
+            small_jobs.push(SmallUniqShardJob { items: items })
+        }
+        sb += 1u64
+    }
+    KeyedUniqMergeState {
+        dst: dst
+        heavy_jobs: heavy_jobs
+        small_jobs: small_jobs
+    }
+}
+
+pub fn KeyedUniqMergeState.num_heavy_jobs(st: KeyedUniqMergeState) -> u64 {
+    st.heavy_jobs.len()
+}
+
+pub fn KeyedUniqMergeState.num_small_jobs(st: KeyedUniqMergeState) -> u64 {
+    st.small_jobs.len()
+}
+
+pub fn KeyedUniqMergeState.take_heavy_job(
+    mut st: KeyedUniqMergeState,
+    idx: u64
+) -> HeavyUniqBucketJob {
+    std.mem.replace(mut st.heavy_jobs[idx], keyed_uniq_empty_heavy_job())
+}
+
+pub fn KeyedUniqMergeState.take_small_job(
+    mut st: KeyedUniqMergeState,
+    idx: u64
+) -> SmallUniqShardJob {
+    std.mem.replace(mut st.small_jobs[idx], SmallUniqShardJob { items: [] })
+}
+
+pub fn run_heavy_uniq_job(
+    move job: HeavyUniqBucketJob
+) -> HeavyUniqBucketResult {
+    let HeavyUniqBucketJob { agg_idx, dst_gid, bucket, has_zero, sources } = move job
+    match move sources {
+        .U64(srcs) => {
+            let bk = keyed_uniq_merge_u64_flat_buckets(move srcs)
+            HeavyUniqBucketResult.U64 {
+                agg_idx: agg_idx
+                dst_gid: dst_gid
+                bucket: bucket
+                has_zero: has_zero
+                bk: bk
+            }
+        }
+        .Str(srcs) => {
+            let bk = keyed_uniq_merge_str_flat_buckets(move srcs)
+            HeavyUniqBucketResult.Str {
+                agg_idx: agg_idx
+                dst_gid: dst_gid
+                bucket: bucket
+                bk: bk
+            }
+        }
+    }
+}
+
+pub fn run_small_uniq_job(
+    move job: SmallUniqShardJob
+) -> SmallUniqShardResult {
+    let SmallUniqShardJob { items } = move job
+    let results: Vec<SmallUniqGroupResult> = Vec.with_capacity(items.len())
+    let i = 0u64
+    while i < items.len() {
+        let work = std.mem.replace(mut items[i], SmallUniqGroupWork.None)
+        match move work {
+            .None => {}
+            .U64 { agg_idx, dst_gid, sets } => {
+                let merged = keyed_uniq_merge_u64_sets(sets)
+                results.push(SmallUniqGroupResult.U64 {
+                    agg_idx: agg_idx
+                    dst_gid: dst_gid
+                    set: merged
+                })
+            }
+            .Str { agg_idx, dst_gid, sets } => {
+                let merged = keyed_uniq_merge_str_sets(sets)
+                results.push(SmallUniqGroupResult.Str {
+                    agg_idx: agg_idx
+                    dst_gid: dst_gid
+                    set: merged
+                })
+            }
+        }
+        i += 1u64
+    }
+    SmallUniqShardResult { items: results }
+}
+
+priv enum KeyedUniqAccum {
+    None
+    U64 {
+        sets: Vec<U64UniqSet>
+        heavy_buckets: Vec<Vec<U64FlatBucket>>
+        heavy_hz: Vec<u8>
+    }
+    Str {
+        sets: Vec<StringUniqSet>
+        heavy_buckets: Vec<Vec<StrFlatBucket>>
+    }
+}
+
+/// Reassembles all heavy bucket results and small group results into `dst`.
+pub fn KeyedUniqMergeState.finish(
+    move st: KeyedUniqMergeState,
+    move heavy_res: Vec<HeavyUniqBucketResult>,
+    move small_res: Vec<SmallUniqShardResult>
+) -> Aggregator {
+    let KeyedUniqMergeState { dst, .. } = move st
+    let groups = dst.groups
+    let nstates = dst.states.len()
+    let accums: Vec<KeyedUniqAccum> = Vec.with_capacity(nstates)
+    let ai = 0u64
+    while ai < nstates {
+        let kind = keyed_uniq_state_kind(dst.states[ai])
+        if kind == 4u8 {
+            accums.push(KeyedUniqAccum.Str {
+                sets: keyed_uniq_new_str_sets(groups)
+                heavy_buckets: keyed_uniq_empty_str_buckets(groups)
+            })
+        } else if kind != 0u8 {
+            accums.push(KeyedUniqAccum.U64 {
+                sets: keyed_uniq_new_u64_sets(groups)
+                heavy_buckets: keyed_uniq_empty_u64_buckets(groups)
+                heavy_hz: Vec.filled(groups, 0u8)
+            })
+        } else {
+            accums.push(KeyedUniqAccum.None)
+        }
+        ai += 1u64
+    }
+
+    let hi = 0u64
+    while hi < heavy_res.len() {
+        let res = std.mem.replace(
+            mut heavy_res[hi],
+            HeavyUniqBucketResult.None
+        )
+        match move res {
+            .None => {}
+            .U64 { agg_idx, dst_gid, bucket, has_zero, bk } => {
+                let acc = std.mem.replace(mut accums[agg_idx], KeyedUniqAccum.None)
+                let updated = match move acc {
+                    .U64 { sets, heavy_buckets, heavy_hz } => {
+                        if heavy_buckets[dst_gid].len() == 0u64 {
+                            heavy_buckets[dst_gid] = keyed_uniq_flat_u64_buckets()
+                        }
+                        let row = std.mem.take(mut heavy_buckets[dst_gid])
+                        let _ = std.mem.replace(mut row[bucket], bk)
+                        heavy_buckets[dst_gid] = row
+                        if has_zero {
+                            heavy_hz[dst_gid] = 1u8
+                        }
+                        KeyedUniqAccum.U64 {
+                            sets: sets
+                            heavy_buckets: heavy_buckets
+                            heavy_hz: heavy_hz
+                        }
+                    }
+                    other => other
+                }
+                accums[agg_idx] = updated
+            }
+            .Str { agg_idx, dst_gid, bucket, bk } => {
+                let acc = std.mem.replace(mut accums[agg_idx], KeyedUniqAccum.None)
+                let updated = match move acc {
+                    .Str { sets, heavy_buckets } => {
+                        if heavy_buckets[dst_gid].len() == 0u64 {
+                            heavy_buckets[dst_gid] = keyed_uniq_flat_str_buckets()
+                        }
+                        let row = std.mem.take(mut heavy_buckets[dst_gid])
+                        let _ = std.mem.replace(mut row[bucket], bk)
+                        heavy_buckets[dst_gid] = row
+                        KeyedUniqAccum.Str {
+                            sets: sets
+                            heavy_buckets: heavy_buckets
+                        }
+                    }
+                    other => other
+                }
+                accums[agg_idx] = updated
+            }
+        }
+        hi += 1u64
+    }
+
+    let si = 0u64
+    while si < small_res.len() {
+        let shard = std.mem.replace(
+            mut small_res[si],
+            SmallUniqShardResult { items: [] }
+        )
+        let SmallUniqShardResult { items } = move shard
+        let ii = 0u64
+        while ii < items.len() {
+            let item = std.mem.replace(mut items[ii], SmallUniqGroupResult.None)
+            match move item {
+                .None => {}
+                .U64 { agg_idx, dst_gid, set } => {
+                    let acc = std.mem.replace(mut accums[agg_idx], KeyedUniqAccum.None)
+                    let updated = match move acc {
+                        .U64 { sets, heavy_buckets, heavy_hz } => {
+                            let _ = std.mem.replace(mut sets[dst_gid], set)
+                            KeyedUniqAccum.U64 {
+                                sets: sets
+                                heavy_buckets: heavy_buckets
+                                heavy_hz: heavy_hz
+                            }
+                        }
+                        other => other
+                    }
+                    accums[agg_idx] = updated
+                }
+                .Str { agg_idx, dst_gid, set } => {
+                    let acc = std.mem.replace(mut accums[agg_idx], KeyedUniqAccum.None)
+                    let updated = match move acc {
+                        .Str { sets, heavy_buckets } => {
+                            let _ = std.mem.replace(mut sets[dst_gid], set)
+                            KeyedUniqAccum.Str {
+                                sets: sets
+                                heavy_buckets: heavy_buckets
+                            }
+                        }
+                        other => other
+                    }
+                    accums[agg_idx] = updated
+                }
+            }
+            ii += 1u64
+        }
+        si += 1u64
+    }
+
+    let ak = 0u64
+    while ak < accums.len() {
+        let acc = std.mem.replace(mut accums[ak], KeyedUniqAccum.None)
+        match move acc {
+            .None => {}
+            .U64 { sets, heavy_buckets, heavy_hz } => {
+                let gid = 0u64
+                while gid < groups {
+                    if heavy_buckets[gid].len() > 0u64 {
+                        let bs = std.mem.take(mut heavy_buckets[gid])
+                        let new_set = U64UniqSet.from_merged_buckets(
+                            heavy_hz[gid] != 0u8,
+                            move bs
+                        )
+                        let _ = std.mem.replace(mut sets[gid], new_set)
+                    }
+                    gid += 1u64
+                }
+                let old_st = std.mem.replace(
+                    mut dst.states[ak],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let new_st = match move old_st {
+                    .UniqI { .. } => AggState.UniqI { sets: sets }
+                    .UniqU { .. } => AggState.UniqU { sets: sets }
+                    .UniqF { .. } => AggState.UniqF { sets: sets }
+                    other => other
+                }
+                dst.states[ak] = new_st
+            }
+            .Str { sets, heavy_buckets } => {
+                let gid = 0u64
+                while gid < groups {
+                    if heavy_buckets[gid].len() > 0u64 {
+                        let bs = std.mem.take(mut heavy_buckets[gid])
+                        let new_set = StringUniqSet.from_merged_buckets(move bs)
+                        let _ = std.mem.replace(mut sets[gid], new_set)
+                    }
+                    gid += 1u64
+                }
+                let old_st = std.mem.replace(
+                    mut dst.states[ak],
+                    AggState.Count { counts: [], skip_null: false }
+                )
+                let new_st = match move old_st {
+                    .UniqS { .. } => AggState.UniqS { sets: sets }
+                    other => other
+                }
+                dst.states[ak] = new_st
+            }
+        }
+        ak += 1u64
+    }
+    dst
+}
