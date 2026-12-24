@@ -786,7 +786,10 @@ def check_tie_equivalent(
         return None
     order_items = parse_order_by(query)
     limit, offset = parse_limit(query)
-    if not order_items or limit is None:
+    if not order_items or limit is None or offset != 0:
+        # LIMIT/OFFSET slices start in the middle of the result where both the
+        # start and end boundaries can tie; only full-result verification can
+        # prove such a slice valid. Keep offset == 0 behavior unchanged.
         return None
     if len(sut_rows) != limit:
         return None
@@ -851,6 +854,297 @@ def _multiset_subset_tolerant(sub_rows: list[list[str]], full_rows: list[list[st
             return False
         remaining.pop(matched)
     return True
+
+
+AGGREGATE_CALL_RE = re.compile(
+    r"\b(?:count|sum|avg|min|max|uniq\w*|argmin|argmax|any\w*|groupArray\w*|"
+    r"quantile\w*|median\w*|stddev\w*|var\w*)\s*\(",
+    re.I,
+)
+
+
+def format_order_literal(value: str) -> str | None:
+    """Format an oracle cell value as a SQL literal usable by both engines."""
+    if value == "" or value == "\\N":
+        return None
+    stripped = value.strip()
+    if NUMERIC_RE.match(stripped):
+        return stripped
+    escaped = value.replace("\\", "\\\\").replace("'", "''")
+    return "'" + escaped + "'"
+
+
+def build_bounded_order_window_plan(
+    query: str, schema_cols: list[str]
+) -> dict[str, Any] | None:
+    """Parse a simple non-grouped single-key ORDER BY ... LIMIT N query.
+
+    Returns a plan describing the boundary probe and bounded window queries, or
+    None when the query is not eligible (the caller then uses the legacy full
+    result fallback).
+    """
+    positions = clause_positions(query)
+    if not positions.get("select") or not positions.get("from"):
+        return None
+    if not positions.get("order_by"):
+        return None
+    if any(key in positions for key in ("group_by", "having", "format", "settings")):
+        return None
+    order_items = parse_order_by(query)
+    if len(order_items) != 1:
+        return None
+    limit, offset = parse_limit(query)
+    if limit is None or limit <= 0 or offset != 0:
+        return None
+
+    select_start = positions["select"][1]
+    select_end = next_clause_start(
+        positions,
+        select_start,
+        ["from", "where", "group_by", "having", "order_by", "limit", "offset", "format", "settings"],
+    )
+    if select_end is None:
+        return None
+    select_text = query[select_start:select_end].strip().rstrip(";").strip()
+    if not select_text:
+        return None
+    if re.match(r"^DISTINCT\b", select_text, re.I):
+        return None
+    if AGGREGATE_CALL_RE.search(select_text):
+        return None
+
+    order_start = positions["order_by"][0]
+    limit_start = positions["limit"][0]
+    where_pos = positions.get("where")
+    if where_pos is not None and where_pos[0] > order_start:
+        return None
+    if limit_start <= order_start:
+        return None
+
+    from_start = positions["from"][1]
+    if where_pos is not None:
+        from_end = where_pos[0]
+        where_pred = query[where_pos[1] : order_start].strip().rstrip(";").strip()
+        if not where_pred:
+            return None
+    else:
+        from_end = order_start
+        where_pred = ""
+    from_tail = query[from_start:from_end].strip().rstrip(";").strip()
+    if not from_tail:
+        return None
+    from_clause = "FROM " + from_tail
+
+    order_expr = order_items[0]["expr"].strip()
+    if not order_expr or re.fullmatch(r"\d+", order_expr):
+        return None
+    # Resolve a SELECT alias in ORDER BY to its underlying expression so it can
+    # be referenced inside WHERE on the base table columns.
+    select_items = parse_select_items(query, schema_cols)
+    alias_to_expr = {
+        item["alias"].lower(): item["expr"].strip()
+        for item in select_items
+        if item.get("alias")
+    }
+    bare_order = order_expr.strip("`").lower()
+    if bare_order in alias_to_expr:
+        order_expr = alias_to_expr[bare_order]
+    if not order_expr or AGGREGATE_CALL_RE.search(order_expr):
+        return None
+    desc = bool(order_items[0]["desc"])
+    direction = "DESC" if desc else "ASC"
+    boundary_parts = [
+        f"SELECT {order_expr}",
+        from_clause,
+    ]
+    if where_pred:
+        boundary_parts.append(f"WHERE {where_pred}")
+    boundary_parts.append(f"ORDER BY {order_expr} {direction} LIMIT 1 OFFSET {limit - 1}")
+    boundary_sql = " ".join(boundary_parts)
+    return {
+        "order_expr": order_expr,
+        "desc": desc,
+        "limit": limit,
+        "select_text": select_text,
+        "from_clause": from_clause,
+        "where_pred": where_pred,
+        "boundary_sql": boundary_sql,
+    }
+
+
+def build_bounded_window_query(plan: dict[str, Any], k_lit: str) -> str:
+    order_expr = plan["order_expr"]
+    cmp_op = ">=" if plan["desc"] else "<="
+    tightened = f"({order_expr} {cmp_op} {k_lit})"
+    if plan["where_pred"]:
+        where_clause = f"WHERE ({plan['where_pred']}) AND {tightened}"
+    else:
+        where_clause = f"WHERE {tightened}"
+    return (
+        f"SELECT ({order_expr}), {plan['select_text']} "
+        f"{plan['from_clause']} {where_clause}"
+    ).strip()
+
+
+def verify_bounded_window_outputs(
+    plan: dict[str, Any],
+    sut_limited_text: str,
+    oracle_limited_text: str,
+    k_val: str,
+    sut_window_text: str,
+    oracle_window_text: str,
+) -> str | None:
+    """Verify limited outputs against a bounded boundary tie window.
+
+    The window contains every row with ORDER BY key at least as good as the
+    LIMIT boundary value, plus the boundary tie group. Passing this check proves
+    (a) SUT and oracle agree on the entire bounded window as a multiset, and
+    (b) both limited outputs contain *every* strictly-better row plus a valid
+    multiset subset of the boundary tie group.
+    """
+    limit = plan["limit"]
+    desc = bool(plan["desc"])
+    sut_lim = parse_output(sut_limited_text)
+    orc_lim = parse_output(oracle_limited_text)
+    if len(sut_lim) != limit or len(orc_lim) != limit:
+        return None
+    sut_win = parse_output(sut_window_text)
+    orc_win = parse_output(oracle_window_text)
+    if not sut_win or not orc_win:
+        return None
+    win_widths = {len(r) for r in sut_win} | {len(r) for r in orc_win}
+    if len(win_widths) != 1:
+        return None
+    ncols = next(iter(win_widths))
+    if ncols < 2:
+        return None
+    lim_widths = {len(r) for r in sut_lim} | {len(r) for r in orc_lim}
+    if lim_widths != {ncols - 1}:
+        return None
+    if compare_unordered(sut_win, orc_win) is None:
+        return None
+
+    strict_rows: list[tuple[str, ...]] = []
+    tie_rows: list[tuple[str, ...]] = []
+    for row in orc_win:
+        cmp = compare_key_cell(row[0], k_val)
+        if cmp == 0:
+            tie_rows.append(tuple(row[1:]))
+        elif (cmp > 0 and desc) or (cmp < 0 and not desc):
+            strict_rows.append(tuple(row[1:]))
+        else:
+            # Window contains a row strictly worse than the boundary; the SQL
+            # predicate did not bound the query as expected.
+            return None
+    if len(strict_rows) > limit or len(strict_rows) + len(tie_rows) < limit:
+        return None
+
+    def consumed_ok(limited: list[list[str]]) -> bool:
+        strict_pool = [list(r) for r in strict_rows]
+        tie_pool = [list(r) for r in tie_rows]
+
+        def take(pool: list[list[str]], row: list[str]) -> bool:
+            for i, cand in enumerate(pool):
+                if len(cand) == len(row) and all(
+                    cell_equal(a, b) for a, b in zip(cand, row)
+                ):
+                    pool.pop(i)
+                    return True
+            return False
+
+        for row in limited:
+            # Allocate to strict rows first: identical projected tuples can
+            # occur in both groups (order key is not part of the projection),
+            # and strict rows must all be present in the LIMIT window.
+            if not take(strict_pool, row):
+                if not take(tie_pool, row):
+                    return False
+        return not strict_pool
+
+    if not consumed_ok(sut_lim) or not consumed_ok(orc_lim):
+        return None
+    return "bounded_tie_verified"
+
+
+def _read_window_rows_file(path: str, max_rows: int) -> list[list[str]] | None:
+    rows: list[list[str]] = []
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        for line in fh:
+            if line.endswith("\n"):
+                line = line[:-1]
+            if line.endswith("\r"):
+                line = line[:-1]
+            rows.append(line.split("\t"))
+            if len(rows) > max_rows:
+                return None
+    return rows
+
+
+def verify_with_bounded_order_window(
+    query: str,
+    sut_limited_text: str,
+    oracle_limited_text: str,
+    schema_cols: list[str],
+    *,
+    oracle_bin: str,
+    sut_bin: str,
+    oracle_state: str,
+    sut_state: str,
+    ensure_oracle_state: Any,
+    timeout: float,
+    sut_args: list[str] | None = None,
+    max_window_rows: int = 100_000,
+) -> dict[str, Any] | None:
+    """Fast bounded tie-window verification for simple ORDER BY ... LIMIT N.
+
+    Returns a matched comparison dict with verdict ``bounded_tie_verified`` on
+    success, or None so the caller can fall back to the full-result path.
+    """
+    plan = build_bounded_order_window_plan(query, schema_cols)
+    if plan is None:
+        return None
+    ostatus = ensure_oracle_state()
+    if not isinstance(ostatus, dict) or ostatus.get("status") != "ok":
+        return None
+    boundary_res = execute_query(oracle_bin, oracle_state, plan["boundary_sql"], timeout)
+    if boundary_res.get("status") != "ok":
+        return None
+    boundary_rows = parse_output(boundary_res.get("stdout", ""))
+    if len(boundary_rows) != 1 or len(boundary_rows[0]) != 1:
+        return None
+    k_val = boundary_rows[0][0]
+    k_lit = format_order_literal(k_val)
+    if k_lit is None:
+        return None
+    window_sql = build_bounded_window_query(plan, k_lit)
+    with tempfile.TemporaryDirectory(prefix="clickbench_window_") as win_dir:
+        sut_win_path = os.path.join(win_dir, "sut_win.tsv")
+        orc_win_path = os.path.join(win_dir, "orc_win.tsv")
+        orc_res = execute_query_to_file(
+            oracle_bin, oracle_state, window_sql, timeout, orc_win_path
+        )
+        if orc_res.get("status") != "ok":
+            return None
+        sut_res = execute_query_to_file(
+            sut_bin, sut_state, window_sql, timeout, sut_win_path, extra_args=sut_args
+        )
+        if sut_res.get("status") != "ok":
+            return None
+        orc_win = _read_window_rows_file(orc_win_path, max_window_rows)
+        sut_win = _read_window_rows_file(sut_win_path, max_window_rows)
+        if orc_win is None or sut_win is None:
+            return None
+        verdict = verify_bounded_window_outputs(
+            plan,
+            sut_limited_text,
+            oracle_limited_text,
+            k_val,
+            "\n".join("\t".join(r) for r in sut_win),
+            "\n".join("\t".join(r) for r in orc_win),
+        )
+    if verdict is None:
+        return None
+    return {"matched": True, "verdict": verdict, "diff": None}
 
 
 def strip_limit_offset(sql: str) -> str | None:
@@ -1956,6 +2250,22 @@ def main(argv: list[str] | None = None) -> int:
                     oracle_res.get("stdout", ""),
                     schema_cols,
                 )
+                if not cmp_res["matched"]:
+                    bounded = verify_with_bounded_order_window(
+                        sql,
+                        sut_res.get("stdout", ""),
+                        oracle_res.get("stdout", ""),
+                        schema_cols,
+                        oracle_bin=args.oracle,
+                        sut_bin=args.sut,
+                        oracle_state=oracle_state,
+                        sut_state=sut_state,
+                        ensure_oracle_state=ensure_oracle_state,
+                        timeout=args.timeout,
+                        sut_args=sut_args,
+                    )
+                    if bounded is not None:
+                        cmp_res = bounded
                 if not cmp_res["matched"]:
                     full_sql = strip_limit_offset(sql)
                     if full_sql is not None and full_sql != sql:
