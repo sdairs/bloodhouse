@@ -1,0 +1,293 @@
+// Planner helpers for streaming aggregation: functional-dependency GROUP BY
+// pruning and primary-key prefix detection for in-order aggregation.
+namespace bh_exec
+
+/// Base grouping-key types whose equality relation is exact bit/value equality
+/// (no NaN or NULL semantics) so any pure deterministic function is constant
+/// within an equivalence class.
+priv fn fd_base_key_type_ok(dt: bh_types.DataType) -> bool {
+    match dt {
+        bh_types.DataType.UInt8 => true
+        bh_types.DataType.UInt16 => true
+        bh_types.DataType.UInt32 => true
+        bh_types.DataType.UInt64 => true
+        bh_types.DataType.Int8 => true
+        bh_types.DataType.Int16 => true
+        bh_types.DataType.Int32 => true
+        bh_types.DataType.Int64 => true
+        bh_types.DataType.Date => true
+        bh_types.DataType.DateTime => true
+        bh_types.DataType.String => true
+        _ => false
+    }
+}
+
+priv fn fd_call_is_pure_deterministic(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low == "toyear" || low == "tomonth" || low == "todayofmonth" { return true }
+    if low == "tohour" || low == "tominute" || low == "tosecond" { return true }
+    if low == "toquarter" || low == "todayofweek" || low == "todayofyear" { return true }
+    if std.text.starts_with(low, "tostartof") { return true }
+    if low == "datetrunc" || low == "date_trunc" { return true }
+    if low == "length" || low == "lower" || low == "upper" || low == "substring" { return true }
+    if low == "intdiv" || low == "modulo" || low == "mod" || low == "abs" { return true }
+    if low == "bitand" || low == "bitor" || low == "bitxor" || low == "bitnot" { return true }
+    if low == "bitshiftleft" || low == "bitshiftright" { return true }
+    if low == "plus" || low == "minus" || low == "multiply" || low == "divide" || low == "negate" { return true }
+    if low == "equals" || low == "notequals" || low == "less" || low == "lessorequals" { return true }
+    if low == "greater" || low == "greaterorequals" { return true }
+    if low == "and" || low == "or" || low == "not" { return true }
+    if low == "isnull" || low == "isnotnull" { return true }
+    if low == "if" || low == "multiif" { return true }
+    false
+}
+
+/// True when `e` is built strictly from pure, deterministic operations over
+/// literals and column identifiers (no aggregates, subqueries, or volatile /
+/// runtime-dependent functions).
+priv fn fd_expr_is_pure_deterministic(e: bh_ast.Expr) -> bool needs { bh_funcs.Functions } {
+    match e {
+        bh_ast.Expr.Lit(_) => true,
+        bh_ast.Expr.Ident(_) => true,
+        bh_ast.Expr.Star => false,
+        bh_ast.Expr.Subquery(_) => false,
+        bh_ast.Expr.Unary { op: _, expr: inner } => fd_expr_is_pure_deterministic(inner.get()),
+        bh_ast.Expr.Binary { op: _, left, right } => {
+            fd_expr_is_pure_deterministic(left.get())
+                && fd_expr_is_pure_deterministic(right.get())
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            if distinct || func_is_aggregate(name) || call_is_nondeterministic(name) {
+                return false
+            }
+            if !fd_call_is_pure_deterministic(name) {
+                return false
+            }
+            for arg in args {
+                if !fd_expr_is_pure_deterministic(arg) {
+                    return false
+                }
+            }
+            true
+        }
+        bh_ast.Expr.Alias { expr: inner, name: _ } => fd_expr_is_pure_deterministic(inner.get()),
+        bh_ast.Expr.Cast { expr: inner, target_type: _ } => fd_expr_is_pure_deterministic(inner.get()),
+        bh_ast.Expr.Tuple(items) => {
+            for item in items {
+                if !fd_expr_is_pure_deterministic(item) {
+                    return false
+                }
+            }
+            true
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, negated: _ } => {
+            fd_expr_is_pure_deterministic(x.get())
+                && fd_expr_is_pure_deterministic(lo.get())
+                && fd_expr_is_pure_deterministic(hi.get())
+        }
+    }
+}
+
+/// Rewrites every column identifier in `e` to the `__gk<orig_idx>` column of
+/// the matching bare base GROUP BY key. Returns None if any identifier is not
+/// covered by a base key.
+priv fn fd_rewrite_expr(
+    e: bh_ast.Expr,
+    base_names: Vec<str>,
+    base_idxs: Vec<u64>
+) -> Option<bh_ast.Expr> {
+    match e.clone() {
+        bh_ast.Expr.Lit(lit) => Option.Some(bh_ast.Expr.Lit(lit.clone())),
+        bh_ast.Expr.Ident(name) => {
+            let stripped = strip_qualifier(name)
+            let i = 0u64
+            while i < base_names.len() {
+                if base_names[i] == stripped {
+                    let orig_idx = base_idxs[i]
+                    return Option.Some(bh_ast.Expr.Ident("__gk$orig_idx"))
+                }
+                i += 1u64
+            }
+            Option.None
+        }
+        bh_ast.Expr.Star | bh_ast.Expr.Subquery(_) => Option.None,
+        bh_ast.Expr.Unary { op, expr: inner } => {
+            match fd_rewrite_expr(inner.get().clone(), base_names, base_idxs) {
+                .Some(r) => Option.Some(bh_ast.Expr.Unary { op: op, expr: std.Box.new(r.clone()) }),
+                .None => Option.None,
+            }
+        }
+        bh_ast.Expr.Binary { op, left, right } => {
+            match fd_rewrite_expr(left.get().clone(), base_names, base_idxs) {
+                .Some(l) => {
+                    match fd_rewrite_expr(right.get().clone(), base_names, base_idxs) {
+                        .Some(r) => Option.Some(bh_ast.Expr.Binary {
+                            op: op
+                            left: std.Box.new(l.clone())
+                            right: std.Box.new(r.clone())
+                        }),
+                        .None => Option.None,
+                    }
+                }
+                .None => Option.None,
+            }
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            let new_args: Vec<bh_ast.Expr> = []
+            let args2 = args.clone()
+            for arg in args2 {
+                match fd_rewrite_expr(arg, base_names, base_idxs) {
+                    .Some(r) => new_args.push(r.clone()),
+                    .None => return Option.None,
+                }
+            }
+            Option.Some(bh_ast.Expr.Call { name: own_str(name), args: new_args, distinct: distinct })
+        }
+        bh_ast.Expr.Alias { expr: inner, name } => {
+            match fd_rewrite_expr(inner.get().clone(), base_names, base_idxs) {
+                .Some(r) => Option.Some(bh_ast.Expr.Alias {
+                    expr: std.Box.new(r.clone())
+                    name: own_str(name)
+                }),
+                .None => Option.None,
+            }
+        }
+        bh_ast.Expr.Cast { expr: inner, target_type } => {
+            match fd_rewrite_expr(inner.get().clone(), base_names, base_idxs) {
+                .Some(r) => Option.Some(bh_ast.Expr.Cast {
+                    expr: std.Box.new(r.clone())
+                    target_type: own_str(target_type)
+                }),
+                .None => Option.None,
+            }
+        }
+        bh_ast.Expr.Tuple(items) => {
+            let new_items: Vec<bh_ast.Expr> = []
+            for item in items.clone() {
+                match fd_rewrite_expr(item, base_names, base_idxs) {
+                    .Some(r) => new_items.push(r.clone()),
+                    .None => return Option.None,
+                }
+            }
+            Option.Some(bh_ast.Expr.Tuple(new_items))
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, negated } => {
+            match fd_rewrite_expr(x.get().clone(), base_names, base_idxs) {
+                .Some(rx) => {
+                    match fd_rewrite_expr(lo.get().clone(), base_names, base_idxs) {
+                        .Some(rlo) => {
+                            match fd_rewrite_expr(hi.get().clone(), base_names, base_idxs) {
+                                .Some(rhi) => Option.Some(bh_ast.Expr.Between {
+                                    expr: std.Box.new(rx.clone())
+                                    low: std.Box.new(rlo.clone())
+                                    high: std.Box.new(rhi.clone())
+                                    negated: negated
+                                }),
+                                .None => Option.None,
+                            }
+                        }
+                        .None => Option.None,
+                    }
+                }
+                .None => Option.None,
+            }
+        }
+    }
+}
+
+/// Returns the stripped bare column name when `e` is a column reference
+/// (possibly wrapped in an alias), otherwise None.
+priv fn fd_bare_ident_name(e: bh_ast.Expr) -> Option<str> {
+    match e {
+        bh_ast.Expr.Ident(name) => Option.Some(strip_qualifier(name)),
+        bh_ast.Expr.Alias { expr: inner, name: _ } => fd_bare_ident_name(inner.get().clone()),
+        _ => Option.None,
+    }
+}
+
+/// Attempts to express `e` as a deterministic derived key over previously
+/// emitted bare GROUP BY columns. Returns the rewritten expression on success.
+priv fn fd_try_rewrite_derived_key(
+    e: bh_ast.Expr,
+    base_names: Vec<str>,
+    base_idxs: Vec<u64>,
+    key_types: Vec<bh_types.DataType>
+) -> Option<bh_ast.Expr> needs { bh_funcs.Functions } {
+    if base_names.len() == 0u64 || base_idxs.len() == 0u64 {
+        return Option.None
+    }
+    if !fd_expr_is_pure_deterministic(e) {
+        return Option.None
+    }
+    let rw = match fd_rewrite_expr(e, base_names, base_idxs) {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    // Every referenced base key must have an exact-equality non-Float,
+    // non-Nullable type so the derived value is a function of the group key.
+    let i = 0u64
+    while i < base_idxs.len() {
+        let idx = base_idxs[i]
+        if idx >= key_types.len() || !fd_base_key_type_ok(key_types[idx]) {
+            return Option.None
+        }
+        i += 1u64
+    }
+    Option.Some(rw)
+}
+
+/// Returns the length of the non-empty prefix of `order_by_cols` that matches
+/// the leading bare-column GROUP BY keys, provided all aggregates are simple
+/// associative/order-preserving kinds (no complex `uniqExact`). Zero otherwise.
+priv fn detect_in_order_prefix_len(
+    plan: StreamAggPlan,
+    order_by_cols: Vec<str>
+) -> u64 {
+    if !plan.had_group_by || plan.key_exprs.len() == 0u64 || order_by_cols.len() == 0u64 {
+        return 0u64
+    }
+    for d in plan.defs.clone() {
+        match d.spec.kind {
+            bh_agg.AggKind.Count => ()
+            bh_agg.AggKind.CountCol => ()
+            bh_agg.AggKind.Sum => ()
+            bh_agg.AggKind.Avg => ()
+            bh_agg.AggKind.Min => ()
+            bh_agg.AggKind.Max => ()
+            _ => return 0u64,
+        }
+    }
+    let n = if plan.key_exprs.len() < order_by_cols.len() {
+        plan.key_exprs.len()
+    } else {
+        order_by_cols.len()
+    }
+    let matched = 0u64
+    let i = 0u64
+    while i < n {
+        match plan.key_slots[i].clone() {
+            GroupKeySlot.Dynamic(_) => (),
+            _ => break,
+        }
+        let key_name = match fd_bare_ident_name(plan.key_exprs[i].clone()) {
+            .Some(s) => s,
+            .None => break,
+        }
+        let ord_name = strip_qualifier(order_by_cols[i])
+        if !std.text.eq_ignore_ascii_case(key_name, ord_name) {
+            break
+        }
+        matched += 1u64
+        i += 1u64
+    }
+    matched
+}
+
+priv fn stream_agg_plan_with_order_prefix(
+    move plan: StreamAggPlan,
+    order_by_cols: Vec<str>
+) -> StreamAggPlan {
+    let p = plan
+    p.in_order_prefix_len = detect_in_order_prefix_len(p, order_by_cols)
+    p
+}
