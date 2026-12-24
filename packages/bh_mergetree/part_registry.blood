@@ -1,0 +1,552 @@
+/// Reader-safe part lifecycle registry for MergeTree layers.
+namespace bh_mergetree
+
+/// Tracked lifecycle state for a single part on disk.
+@derive(Copy, Eq, Show)
+pub struct PartEntry {
+    pub active: bool
+    pub retired_at_ms: u64
+    pub refcount: u64
+    pub created_at_ms: u64
+}
+
+/// Per-table part registry state.
+pub struct TablePartsState {
+    pub recovered: bool
+    pub parts: Map<str, PartEntry>
+    pub merging_parts: Set<str>
+    pub next_snapshot_id: u64
+    pub snapshots: Map<u64, Vec<str>>
+    pub cancelled_merges: Set<u64>
+}
+
+/// In-flight merge record visible to the scheduler and diagnostics.
+@derive(Eq, Show)
+pub struct ActiveMergeRecord {
+    pub merge_id: u64
+    pub database: str
+    pub table: str
+    pub partition_id: str
+    pub source_part_names: Vec<str>
+    pub result_part_name: str
+    pub started_ms: u64
+    pub total_size_bytes_compressed: u64
+    pub rows_read: u64
+    pub rows_written: u64
+    pub cancelled: bool
+}
+
+/// Global registry state protected by one mutex.
+pub struct PartRegistryState {
+    pub tables: Map<str, TablePartsState>
+    pub next_merge_id: u64
+    pub active_merges: Map<u64, ActiveMergeRecord>
+}
+
+/// Thread-safe registry tracking active/outdated parts, reader snapshots and merges.
+pub struct PartRegistry {
+    pub state: std.sync.Shared<std.sync.Mutex<PartRegistryState>>
+}
+
+priv fn new_table_state() -> TablePartsState {
+    TablePartsState {
+        recovered: false
+        parts: Map.new<str, PartEntry>()
+        merging_parts: Set.new<str>()
+        next_snapshot_id: 0u64
+        snapshots: Map.new<u64, Vec<str>>()
+        cancelled_merges: Set.new<u64>()
+    }
+}
+
+pub fn PartRegistry.new() -> PartRegistry {
+    PartRegistry {
+        state: std.sync.Shared.new_mutex<PartRegistryState>(PartRegistryState {
+            tables: Map.new<str, TablePartsState>()
+            next_merge_id: 0u64
+            active_merges: Map.new<u64, ActiveMergeRecord>()
+        })
+    }
+}
+
+pub fn PartRegistry.release(move reg: PartRegistry) {
+    let PartRegistry { state } = reg
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn sync_table_parts(mut t: TablePartsState, active_names: Vec<str>, now_ms: u64) {
+    let wanted: Set<str> = Set.new<str>()
+    for name in active_names {
+        wanted.insert(name.clone())
+        match t.parts.remove(name.clone()) {
+            .Some(found) => {
+                let entry = found
+                entry.active = true
+                if entry.retired_at_ms != 0u64 {
+                    entry.retired_at_ms = 0u64
+                }
+                t.parts.insert(name.clone(), entry)
+            },
+            .None => {
+                t.parts.insert(name.clone(), PartEntry {
+                    active: true
+                    retired_at_ms: 0u64
+                    refcount: 0u64
+                    created_at_ms: now_ms
+                })
+            },
+        }
+    }
+    let existing = t.parts.keys()
+    for name in existing {
+        if !wanted.contains_str(name) {
+            match t.parts.remove(name.clone()) {
+                .Some(found) => {
+                    let entry = found
+                    if entry.active {
+                        entry.active = false
+                        entry.retired_at_ms = now_ms
+                    }
+                    t.parts.insert(name.clone(), entry)
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+/// Syncs the tracked active set for a table with the parts currently active on disk.
+pub fn PartRegistry.sync_active_parts(
+    reg: PartRegistry,
+    table_key: str,
+    active_names: Vec<str>,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        let t = match st.tables.remove(table_key.clone()) {
+            .Some(v) => v,
+            .None => new_table_state(),
+        }
+        sync_table_parts(mut t, active_names, now_ms)
+        st.tables.insert(table_key.clone(), t)
+    })
+}
+
+/// Pins the current active part set for a reader snapshot.
+pub fn PartRegistry.acquire_snapshot(
+    reg: PartRegistry,
+    table_key: str,
+    active_names: Vec<str>,
+    now_ms: u64,
+) -> u64 {
+    std.sync.Shared.with_mutex<PartRegistryState, u64>(reg.state, |mut st: PartRegistryState| -> u64 {
+        let t = match st.tables.remove(table_key.clone()) {
+            .Some(v) => v,
+            .None => new_table_state(),
+        }
+        sync_table_parts(mut t, active_names.clone(), now_ms)
+        for name in active_names.clone() {
+            match t.parts.remove(name.clone()) {
+                .Some(found) => {
+                    let entry = found
+                    entry.refcount += 1u64
+                    t.parts.insert(name.clone(), entry)
+                },
+                .None => (),
+            }
+        }
+        t.next_snapshot_id += 1u64
+        let snapshot_id = t.next_snapshot_id
+        t.snapshots.insert(snapshot_id, active_names.clone())
+        st.tables.insert(table_key.clone(), t)
+        snapshot_id
+    })
+}
+
+/// Releases a reader snapshot and decrements the pin counts of its parts.
+pub fn PartRegistry.release_snapshot(reg: PartRegistry, table_key: str, snapshot_id: u64) {
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        let t = match st.tables.remove(table_key.clone()) {
+            .Some(v) => v,
+            .None => return (),
+        }
+        match t.snapshots.remove(snapshot_id) {
+            .Some(names) => {
+                for name in names {
+                    match t.parts.remove(name.clone()) {
+                        .Some(found) => {
+                            let entry = found
+                            if entry.refcount > 0u64 {
+                                entry.refcount -= 1u64
+                            }
+                            t.parts.insert(name.clone(), entry)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        st.tables.insert(table_key.clone(), t)
+    })
+}
+
+/// Atomically reserves a disjoint set of active source parts for a merge.
+pub fn PartRegistry.reserve_merge(
+    reg: PartRegistry,
+    db: str,
+    table: str,
+    partition_id: str,
+    source_names: Vec<str>,
+    result_name: str,
+    total_bytes: u64,
+    now_ms: u64,
+) -> Option<u64> {
+    let table_key = "$db/$table"
+    std.sync.Shared.with_mutex<PartRegistryState, Option<u64>>(
+        reg.state,
+        |mut st: PartRegistryState| -> Option<u64> {
+            let t = match st.tables.remove(table_key.clone()) {
+                .Some(v) => v,
+                .None => new_table_state(),
+            }
+            let ok = source_names.len() > 0u64
+            for name in source_names {
+                if t.merging_parts.contains_str(name) {
+                    ok = false
+                }
+                match t.parts.get_view_str(name) {
+                    .Some(entry) => {
+                        if !entry.active {
+                            ok = false
+                        }
+                    },
+                    .None => {
+                        ok = false
+                    },
+                }
+            }
+            if !ok {
+                st.tables.insert(table_key.clone(), t)
+                return .None
+            }
+            st.next_merge_id += 1u64
+            let merge_id = st.next_merge_id
+            for name in source_names {
+                t.merging_parts.insert(name.clone())
+            }
+            st.active_merges.insert(merge_id, ActiveMergeRecord {
+                merge_id
+                database: db.clone()
+                table: table.clone()
+                partition_id: partition_id.clone()
+                source_part_names: source_names.clone()
+                result_part_name: result_name.clone()
+                started_ms: now_ms
+                total_size_bytes_compressed: total_bytes
+                rows_read: 0u64
+                rows_written: 0u64
+                cancelled: false
+            })
+            st.tables.insert(table_key.clone(), t)
+            .Some(merge_id)
+        },
+    )
+}
+
+/// Updates progress counters for an active merge and reports whether it was cancelled.
+pub fn PartRegistry.update_merge_progress(
+    reg: PartRegistry,
+    merge_id: u64,
+    rows_read: u64,
+    rows_written: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<PartRegistryState, bool>(
+        reg.state,
+        |mut st: PartRegistryState| -> bool {
+            match st.active_merges.remove(merge_id) {
+                .Some(rec) => {
+                    let table_key = "${rec.database}/${rec.table}"
+                    let cancelled_now = match st.tables.get_view_str(table_key) {
+                        .Some(t) => t.cancelled_merges.contains(merge_id),
+                        .None => false,
+                    }
+                    let is_cancelled = rec.cancelled || cancelled_now
+                    let updated = ActiveMergeRecord {
+                        rows_read
+                        rows_written
+                        cancelled: is_cancelled
+                        ..rec
+                    }
+                    st.active_merges.insert(merge_id, updated)
+                    is_cancelled
+                },
+                .None => false,
+            }
+        },
+    )
+}
+
+/// Commits a completed merge: activates the result and retires the source parts.
+pub fn PartRegistry.commit_merge(
+    reg: PartRegistry,
+    db: str,
+    table: str,
+    merge_id: u64,
+    source_names: Vec<str>,
+    new_name: str,
+    now_ms: u64,
+) {
+    let table_key = "$db/$table"
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        let has_record = st.active_merges.contains(merge_id)
+        let has_table = st.tables.contains_str(table_key)
+        if !has_record && !has_table {
+            return ()
+        }
+        let t = match st.tables.remove(table_key.clone()) {
+            .Some(v) => v,
+            .None => new_table_state(),
+        }
+        match t.parts.remove(new_name.clone()) {
+            .Some(found) => {
+                let entry = found
+                entry.active = true
+                entry.retired_at_ms = 0u64
+                t.parts.insert(new_name.clone(), entry)
+            },
+            .None => {
+                t.parts.insert(new_name.clone(), PartEntry {
+                    active: true
+                    retired_at_ms: 0u64
+                    refcount: 0u64
+                    created_at_ms: now_ms
+                })
+            },
+        }
+        for name in source_names {
+            match t.parts.remove(name.clone()) {
+                .Some(found) => {
+                    let entry = found
+                    entry.active = false
+                    entry.retired_at_ms = now_ms
+                    t.parts.insert(name.clone(), entry)
+                },
+                .None => (),
+            }
+            let _ = t.merging_parts.remove(name.clone())
+        }
+        let _ = t.cancelled_merges.remove(merge_id)
+        st.tables.insert(table_key.clone(), t)
+        let _ = st.active_merges.remove(merge_id)
+    })
+}
+
+/// Aborts an in-flight merge and releases its source part reservations.
+pub fn PartRegistry.abort_merge(
+    reg: PartRegistry,
+    db: str,
+    table: str,
+    merge_id: u64,
+    source_names: Vec<str>,
+) {
+    let table_key = "$db/$table"
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        match st.tables.remove(table_key.clone()) {
+            .Some(t) => {
+                for name in source_names {
+                    let _ = t.merging_parts.remove(name.clone())
+                }
+                let _ = t.cancelled_merges.remove(merge_id)
+                st.tables.insert(table_key.clone(), t)
+            },
+            .None => (),
+        }
+        let _ = st.active_merges.remove(merge_id)
+    })
+}
+
+/// Retires parts (for example on TRUNCATE or DROP PARTITION).
+pub fn PartRegistry.retire_parts(
+    reg: PartRegistry,
+    table_key: str,
+    names: Vec<str>,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        let t = match st.tables.remove(table_key.clone()) {
+            .Some(v) => v,
+            .None => return (),
+        }
+        for name in names {
+            match t.parts.remove(name.clone()) {
+                .Some(found) => {
+                    let entry = found
+                    if entry.active {
+                        entry.active = false
+                        entry.retired_at_ms = now_ms
+                    }
+                    t.parts.insert(name.clone(), entry)
+                },
+                .None => (),
+            }
+        }
+        st.tables.insert(table_key.clone(), t)
+    })
+}
+
+/// Removes and returns all outdated, unpinned, non-merging parts past the grace period.
+pub fn PartRegistry.take_gc_candidates(
+    reg: PartRegistry,
+    table_key: str,
+    now_ms: u64,
+    grace_ms: u64,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<PartRegistryState, Vec<str>>(
+        reg.state,
+        |mut st: PartRegistryState| -> Vec<str> {
+            let t = match st.tables.remove(table_key.clone()) {
+                .Some(v) => v,
+                .None => return [],
+            }
+            let candidates: Vec<str> = []
+            let names = t.parts.keys()
+            for name in names {
+                let eligible = match t.parts.get_view_str(name) {
+                    .Some(entry) => {
+                        !entry.active
+                            && entry.refcount == 0u64
+                            && !t.merging_parts.contains_str(name)
+                            && now_ms >= entry.retired_at_ms
+                            && now_ms - entry.retired_at_ms >= grace_ms
+                    },
+                    .None => false,
+                }
+                if eligible {
+                    let _ = t.parts.remove(name.clone())
+                    candidates.push(name.clone())
+                }
+            }
+            st.tables.insert(table_key.clone(), t)
+            candidates.sort()
+            candidates
+        },
+    )
+}
+
+/// Lists all currently tracked in-flight merges across tables.
+pub fn PartRegistry.list_active_merges(reg: PartRegistry) -> Vec<ActiveMergeRecord> {
+    std.sync.Shared.with_mutex<PartRegistryState, Vec<ActiveMergeRecord>>(
+        reg.state,
+        |mut st: PartRegistryState| -> Vec<ActiveMergeRecord> {
+            let out: Vec<ActiveMergeRecord> = []
+            for id in st.active_merges.keys() {
+                match st.active_merges.get_cloned(id) {
+                    .Some(rec) => out.push(rec),
+                    .None => (),
+                }
+            }
+            out
+        },
+    )
+}
+
+/// Lists all outdated tracked part names for a table.
+pub fn PartRegistry.list_outdated_parts(reg: PartRegistry, table_key: str) -> Vec<str> {
+    std.sync.Shared.with_mutex<PartRegistryState, Vec<str>>(
+        reg.state,
+        |mut st: PartRegistryState| -> Vec<str> {
+            match st.tables.get_view_str(table_key) {
+                .Some(t) => {
+                    let out: Vec<str> = []
+                    for name in t.parts.keys() {
+                        match t.parts.get_view_str(name) {
+                            .Some(entry) => if !entry.active { out.push(name.clone()) },
+                            .None => (),
+                        }
+                    }
+                    out.sort()
+                    out
+                },
+                .None => [],
+            }
+        },
+    )
+}
+
+/// Returns whether `part_name` is currently reserved by an in-flight merge.
+pub fn PartRegistry.is_merging(reg: PartRegistry, table_key: str, part_name: str) -> bool {
+    std.sync.Shared.with_mutex<PartRegistryState, bool>(
+        reg.state,
+        |mut st: PartRegistryState| -> bool {
+            match st.tables.get_view_str(table_key) {
+                .Some(t) => t.merging_parts.contains_str(part_name),
+                .None => false,
+            }
+        },
+    )
+}
+
+/// Requests cancellation of every in-flight merge belonging to `db.table`.
+pub fn PartRegistry.cancel_table_merges(reg: PartRegistry, db: str, table: str) {
+    let table_key = "$db/$table"
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        let ids = st.active_merges.keys()
+        for id in ids {
+            match st.active_merges.get_cloned(id) {
+                .Some(rec) => {
+                    if rec.database == db && rec.table == table {
+                        let updated = ActiveMergeRecord { cancelled: true, ..rec }
+                        st.active_merges.insert(id, updated)
+                        match st.tables.remove(table_key.clone()) {
+                            .Some(t) => {
+                                t.cancelled_merges.insert(id)
+                                st.tables.insert(table_key.clone(), t)
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    })
+}
+
+/// Marks a table as recovered; returns true only on the first call for that table.
+pub fn PartRegistry.mark_recovered(reg: PartRegistry, table_key: str) -> bool {
+    std.sync.Shared.with_mutex<PartRegistryState, bool>(
+        reg.state,
+        |mut st: PartRegistryState| -> bool {
+            let t = match st.tables.remove(table_key.clone()) {
+                .Some(v) => v,
+                .None => new_table_state(),
+            }
+            let first = !t.recovered
+            if first {
+                t.recovered = true
+            }
+            st.tables.insert(table_key.clone(), t)
+            first
+        },
+    )
+}
+
+/// Clears all registry state for `db.table` (used by DROP TABLE).
+pub fn PartRegistry.clear_table(reg: PartRegistry, db: str, table: str) {
+    let table_key = "$db/$table"
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        let _ = st.tables.remove(table_key.clone())
+        let ids = st.active_merges.keys()
+        for id in ids {
+            match st.active_merges.get_view(id) {
+                .Some(rec) => {
+                    if rec.database == db && rec.table == table {
+                        let _ = st.active_merges.remove(id)
+                    }
+                },
+                .None => (),
+            }
+        }
+    })
+}
