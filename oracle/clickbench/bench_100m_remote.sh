@@ -241,6 +241,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if command -v rsync >/dev/null 2>&1; then
         rsync -az --delete \
             --exclude='.git/' \
+            --exclude='.blood/cache/' \
+            --exclude='.blood/store-main/k2-cache/' \
             --exclude='dist/' \
             --exclude='target/' \
             --exclude='oracle/bin/' \
@@ -256,6 +258,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
         # Fallback for hosts without a local rsync binary: stream a tarball.
         tar -czf - -C "${REPO_ROOT}" \
             --exclude='./.git' \
+            --exclude='./.blood/cache' \
+            --exclude='./.blood/store-main/k2-cache' \
             --exclude='./dist' \
             --exclude='./target' \
             --exclude='./oracle/bin' \
@@ -271,7 +275,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 
     if [[ "$PGO" -eq 1 ]]; then
         echo "==> Building bloodhouse-local (PGO) --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
-        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; bash scripts/build_pgo.sh --blood \"${REMOTE_HOME}/.blood/bin/blood\" --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; bash scripts/build_pgo.sh --blood \"${REMOTE_HOME}/.blood/bin/blood\" --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
     else
         echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
         ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
