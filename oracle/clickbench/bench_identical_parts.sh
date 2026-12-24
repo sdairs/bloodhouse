@@ -1079,7 +1079,7 @@ if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
             FAIL=1
             CH_SUMMARY_OK=0
         fi
-        if [[ "$CH_SUMMARY_OK" -eq 1 ]]; then
+        if [[ "$CH_SUMMARY_OK" -eq 1 && "$QUERIES" == "all" ]]; then
             mkdir -p "$SHARED_BASELINES_DIR"
             cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
             echo "==> Saved ClickHouse 27.1 baseline to ${CH_BASELINE}"
@@ -1162,9 +1162,9 @@ if ch_report is not None:
     )
 
 query_indices = set()
-for report in list(bh_reports.values()) + ([ch_report] if ch_report else []):
-    if report is None:
-        continue
+bh_present = [r for r in bh_reports.values() if r is not None]
+index_sources = bh_present if bh_present else ([ch_report] if ch_report else [])
+for report in index_sources:
     for r in report.get("results", []):
         if isinstance(r.get("query_index"), int):
             query_indices.add(r["query_index"])
