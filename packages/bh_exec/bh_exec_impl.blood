@@ -8775,6 +8775,518 @@ priv fn parallel_parquet_ingest_worker(
     ParquetIngestWorkerResult { stats: stats, trace: trace }
 }
 
+// ---------------------------------------------------------------------------
+// ReadInOrder: early termination for primary-key-prefix ORDER BY LIMIT
+// ---------------------------------------------------------------------------
+
+priv fn rio_col_name(e: bh_ast.Expr) -> Option<str> {
+    match e {
+        bh_ast.Expr.Ident(name) => Option.Some(strip_qualifier(name)),
+        bh_ast.Expr.Alias { expr: inner, .. } => rio_col_name(inner.get().clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn rio_literal_field(e: bh_ast.Expr) -> Option<bh_types.Field> {
+    match e {
+        bh_ast.Expr.Lit(lit) => literal_to_field(lit),
+        bh_ast.Expr.Alias { expr: inner, .. } => rio_literal_field(inner.get().clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn rio_eq_constraint_for_col(
+    where_opt: Option<bh_ast.Expr>,
+    aliases: Vec<AliasDef>,
+    col: str
+) -> Option<bh_types.Field> {
+    match where_opt {
+        .None => Option.None,
+        .Some(w) => {
+            let sub = substitute_aliases(w, aliases, 0u64)
+            let conjs: Vec<bh_ast.Expr> = []
+            flatten_and_conjuncts(sub, mut conjs)
+            let found = false
+            let conflict = false
+            let value: bh_types.Field = .Null
+            for c in conjs {
+                match c {
+                    bh_ast.Expr.Binary { op: .Eq, left, right } => {
+                        let lcol = rio_col_name(left.get().clone())
+                        let rcol = rio_col_name(right.get().clone())
+                        let lval = rio_literal_field(left.get().clone())
+                        let rval = rio_literal_field(right.get().clone())
+                        let candidate: Option<bh_types.Field> = match lcol {
+                            .Some(lc) => if lc == col { rval } else { Option.None },
+                            .None => Option.None,
+                        }
+                        let candidate2: Option<bh_types.Field> = match candidate {
+                            .Some(v) => Option.Some(v),
+                            .None => match rcol {
+                                .Some(rc) => if rc == col { lval } else { Option.None },
+                                .None => Option.None,
+                            },
+                        }
+                        match candidate2 {
+                            .Some(v) => {
+                                if !found {
+                                    found = true
+                                    value = v
+                                } else if value != v {
+                                    conflict = true
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            if found && !conflict {
+                Option.Some(value)
+            } else {
+                Option.None
+            }
+        }
+    }
+}
+
+priv fn rio_dtype_order_safe(dt: bh_types.DataType, desc: bool, nulls_first: bool) -> bool {
+    match dt {
+        .Nullable(inner) => {
+            match inner.get() {
+                .Float32 | .Float64 => false,
+                _ => nulls_first == !desc,
+            }
+        }
+        .Float32 | .Float64 => nulls_first == desc,
+        _ => true,
+    }
+}
+
+priv fn rio_is_monotonic_transform(e: bh_ast.Expr, col: str, dt: bh_types.DataType) -> bool {
+    let date_like = match dt {
+        .Date | .DateTime => true,
+        _ => false,
+    }
+    if !date_like {
+        return false
+    }
+    match e {
+        bh_ast.Expr.Call { name, args, distinct } => {
+            if distinct {
+                return false
+            }
+            let low = std.text.ascii_lower_str(name)
+            if low == "datetrunc" || low == "date_trunc" {
+                if args.len() != 2u64 {
+                    return false
+                }
+                let unit_ok = match args[0] {
+                    bh_ast.Expr.Lit(bh_ast.Literal.String(_)) => true,
+                    _ => false,
+                }
+                if !unit_ok {
+                    return false
+                }
+                return match rio_col_name(args[1].clone()) {
+                    .Some(n) => n == col,
+                    .None => false,
+                }
+            }
+            if args.len() != 1u64 {
+                return false
+            }
+            let arg_ok = match rio_col_name(args[0].clone()) {
+                .Some(n) => n == col,
+                .None => false,
+            }
+            if !arg_ok {
+                return false
+            }
+            low == "toyear"
+                || low == "tomonth"
+                || low == "todate"
+                || low == "todatetime"
+                || low == "tostartofsecond"
+                || low == "tostartofminute"
+                || low == "tostartoffiveminute"
+                || low == "tostartoffiveminutes"
+                || low == "tostartoftenminutes"
+                || low == "tostartoffifteenminutes"
+                || low == "tostartofhour"
+                || low == "tostartofday"
+                || low == "tostartofweek"
+                || low == "tostartofmonth"
+                || low == "tostartofquarter"
+                || low == "tostartofyear"
+        }
+        _ => false,
+    }
+}
+
+priv fn read_in_order_match(
+    q: bh_ast.SelectQuery,
+    spec: bh_storage.TableSpec,
+    aliases: Vec<AliasDef>,
+    is_agg: bool
+) -> Option<bool> {
+    if is_agg || q.distinct || q.order_by.len() == 0u64 {
+        return Option.None
+    }
+    if !(spec.engine is .MergeTree) || spec.order_by.len() == 0u64 {
+        return Option.None
+    }
+    if q.limit is .None {
+        return Option.None
+    }
+    let cap = match limit_cap(q.limit, q.offset) {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    if cap == 0u64 || cap > 100_000u64 {
+        return Option.None
+    }
+    let mut_eq_len = 0u64
+    let eq_stop = false
+    while mut_eq_len < spec.order_by.len() && !eq_stop {
+        match rio_eq_constraint_for_col(
+            q.where_clause, aliases, spec.order_by[mut_eq_len]
+        ) {
+            .Some(_) => mut_eq_len += 1u64,
+            .None => eq_stop = true,
+        }
+    }
+    let m = q.order_by.len()
+    if mut_eq_len + m > spec.order_by.len() {
+        return Option.None
+    }
+    let desc = q.order_by[0u64].desc
+    let j = 0u64
+    while j < m {
+        let item = q.order_by[j]
+        if item.desc != desc {
+            return Option.None
+        }
+        let col = spec.order_by[mut_eq_len + j].clone()
+        let dt = match spec_column_dtype(spec, col) {
+            .Some(d) => d,
+            .None => return Option.None,
+        }
+        let nf = match item.nulls_first {
+            .Some(v) => v,
+            .None => false,
+        }
+        match item.expr {
+            bh_ast.Expr.Ident(name) => {
+                if strip_qualifier(name) != col {
+                    return Option.None
+                }
+                if !rio_dtype_order_safe(dt, desc, nf) {
+                    return Option.None
+                }
+            }
+            _ => {
+                if j != m - 1u64 {
+                    return Option.None
+                }
+                if !rio_is_monotonic_transform(item.expr, col, dt) {
+                    return Option.None
+                }
+            }
+        }
+        j += 1u64
+    }
+    Option.Some(desc)
+}
+
+priv struct RioPart {
+    pub part_name: str
+    pub chunks: Vec<bh_storage.ScanChunkRef>
+    pub chunk_idx: u64
+    pub mark_cur: u64
+    pub done: bool
+    pub block: bh_types.Block
+    pub keys: Vec<Vec<bh_types.Field>>
+    pub row: u64
+}
+
+priv fn rio_reverse_block(block: bh_types.Block) -> bh_types.Block {
+    if block.rows <= 1u64 {
+        return block.clone_block()
+    }
+    let idxs: Vec<u64> = []
+    let r = block.rows
+    while r > 0u64 {
+        r -= 1u64
+        idxs.push(r)
+    }
+    take_block(block, idxs)
+}
+
+priv fn rio_load_next(
+    db: str,
+    table: str,
+    q: bh_ast.SelectQuery,
+    expanded_proj: Vec<ProjItem>,
+    aliases: Vec<AliasDef>,
+    projected: Vec<str>,
+    where_cols: Vec<str>,
+    extra_cols: Vec<str>,
+    stages: Vec<PrewhereStage>,
+    desc: bool,
+    mut parts: Vec<RioPart>,
+    pi: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    mut cols_seen: Vec<str>
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    loop {
+        if parts[pi].done {
+            return ()
+        }
+        let mark_opt: Option<u64> = .None
+        if !desc {
+            let searching = true
+            while searching && !parts[pi].done {
+                let chunk_idx = parts[pi].chunk_idx
+                if chunk_idx >= parts[pi].chunks.len() {
+                    parts[pi].done = true
+                } else {
+                    let ch = parts[pi].chunks[chunk_idx].clone()
+                    if parts[pi].mark_cur >= ch.mark_start && parts[pi].mark_cur < ch.mark_end {
+                        mark_opt = .Some(parts[pi].mark_cur)
+                        parts[pi].mark_cur += 1u64
+                        searching = false
+                    } else {
+                        parts[pi].chunk_idx += 1u64
+                        if parts[pi].chunk_idx < parts[pi].chunks.len() {
+                            parts[pi].mark_cur = parts[pi].chunks[parts[pi].chunk_idx].mark_start
+                        }
+                    }
+                }
+            }
+        } else {
+            let searching = true
+            while searching && !parts[pi].done {
+                let chunk_idx = parts[pi].chunk_idx
+                if chunk_idx >= parts[pi].chunks.len() {
+                    parts[pi].done = true
+                } else {
+                    let ch = parts[pi].chunks[chunk_idx].clone()
+                    if parts[pi].mark_cur > ch.mark_start && parts[pi].mark_cur <= ch.mark_end {
+                        parts[pi].mark_cur -= 1u64
+                        mark_opt = .Some(parts[pi].mark_cur)
+                        searching = false
+                    } else if parts[pi].chunk_idx == 0u64 {
+                        parts[pi].done = true
+                    } else {
+                        parts[pi].chunk_idx -= 1u64
+                        parts[pi].mark_cur = parts[pi].chunks[parts[pi].chunk_idx].mark_end
+                    }
+                }
+            }
+        }
+        match mark_opt {
+            .None => return (),
+            .Some(m) => {
+                let ck = bh_storage.ScanChunkRef {
+                    part_name: parts[pi].part_name.clone()
+                    mark_start: m
+                    mark_end: m + 1u64
+                }
+                let sc = scan_chunk_filtered(
+                    db, table, ck, projected, where_cols,
+                    extra_cols, q.where_clause, aliases,
+                    stages, mut stats, mut trace
+                )?
+                add_unique_cols(mut cols_seen, sc.read_cols)
+                trace.rows_filtered += sc.rows
+                if sc.rows == 0u64 {
+                    continue
+                }
+                let raw = concat_scan_blocks(sc.blocks, bh_types.Block.empty())
+                let ordered_raw = if desc { rio_reverse_block(raw) } else { raw }
+                let work2 = apply_having_nonagg(ordered_raw, q, aliases, mut stats, mut trace)?
+                if work2.rows == 0u64 {
+                    continue
+                }
+                let cols = project_nonagg_columns(
+                    work2.clone_block(), expanded_proj, aliases,
+                    mut stats, mut trace
+                )?
+                let result = bh_types.Block { columns: cols, rows: work2.rows }
+                let eval_res = eval_order_keys_nonagg(
+                    q, result.clone_block(), work2.clone_block(),
+                    aliases, mut stats, mut trace
+                )?
+                parts[pi].block = result
+                parts[pi].keys = eval_res.0
+                parts[pi].row = 0u64
+                return ()
+            }
+        }
+    }
+}
+
+priv fn read_in_order_exec(
+    q: bh_ast.SelectQuery,
+    spec: bh_storage.TableSpec,
+    expanded_proj: Vec<ProjItem>,
+    aliases: Vec<AliasDef>,
+    projected: Vec<str>,
+    where_cols: Vec<str>,
+    extra_cols: Vec<str>,
+    stages: Vec<PrewhereStage>,
+    plan: bh_storage.ScanPlan,
+    desc: bool,
+    db: str,
+    table: str,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    mut cols_seen: Vec<str>
+) -> Option<bh_types.Block> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let part_names: Vec<str> = []
+    let part_chunks: Vec<Vec<bh_storage.ScanChunkRef>> = []
+    let ci = 0u64
+    let raw_chunks = plan.chunks.clone()
+    while ci < raw_chunks.len() {
+        let ch = raw_chunks[ci].clone()
+        match find_name_index(part_names, ch.part_name) {
+            .Some(pidx) => {
+                part_chunks[pidx].push(ch.clone())
+            }
+            .None => {
+                part_names.push(ch.part_name.clone())
+                let list: Vec<bh_storage.ScanChunkRef> = []
+                list.push(ch.clone())
+                part_chunks.push(list)
+            }
+        }
+        ci += 1u64
+    }
+    if part_names.len() == 0u64 || part_names.len() > 64u64 {
+        return Option.None
+    }
+    let parts: Vec<RioPart> = []
+    let pi = 0u64
+    while pi < part_names.len() {
+        part_chunks[pi].sort_by { a, b => if a.mark_start < b.mark_start { .Less } else if a.mark_start > b.mark_start { .Greater } else { .Equal } }
+        let chunks = part_chunks[pi].clone()
+        let chunk_idx = 0u64
+        let mark_cur = 0u64
+        let done = chunks.len() == 0u64
+        if chunks.len() > 0u64 {
+            if desc {
+                chunk_idx = chunks.len() - 1u64
+                mark_cur = chunks[chunk_idx].mark_end
+            } else {
+                chunk_idx = 0u64
+                mark_cur = chunks[0u64].mark_start
+            }
+        }
+        parts.push(RioPart {
+            part_name: part_names[pi].clone()
+            chunks: chunks
+            chunk_idx: chunk_idx
+            mark_cur: mark_cur
+            done: done
+            block: bh_types.Block.empty()
+            keys: []
+            row: 0u64
+        })
+        pi += 1u64
+    }
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    for item in q.order_by.clone() {
+        descs.push(item.desc)
+        match item.nulls_first {
+            .Some(v) => nulls_firsts.push(v),
+            .None => nulls_firsts.push(false),
+        }
+    }
+    let cap = match limit_cap(q.limit, q.offset) {
+        .Some(c) => c,
+        .None => 0u64,
+    }
+    let off = match q.offset {
+        .Some(o) => o,
+        .None => 0u64,
+    }
+    let schema_cols = project_nonagg_columns(
+        empty_block_from_spec(spec), expanded_proj, aliases,
+        mut stats, mut trace
+    )?
+    let out_data: Vec<bh_types.ColumnData> = []
+    for sc in schema_cols.clone() {
+        out_data.push(bh_types.ColumnData.new_empty(sc.dtype))
+    }
+    let emitted = 0u64
+    let out_rows_val = 0u64
+    while emitted < cap {
+        let p = 0u64
+        while p < parts.len() {
+            if parts[p].row >= parts[p].block.rows && !parts[p].done {
+                rio_load_next(
+                    db, table, q, expanded_proj, aliases,
+                    projected, where_cols, extra_cols,
+                    stages, desc, mut parts, p, mut stats, mut trace,
+                    mut cols_seen
+                )?
+            }
+            p += 1u64
+        }
+        let best: Option<u64> = .None
+        let p2 = 0u64
+        while p2 < parts.len() {
+            if parts[p2].row < parts[p2].block.rows {
+                match best {
+                    .None => best = .Some(p2),
+                    .Some(bi) => {
+                        let k_new = parts[p2].keys[parts[p2].row].clone()
+                        let k_best = parts[bi].keys[parts[bi].row].clone()
+                        if compare_sort_keys(k_new, k_best, descs, nulls_firsts) == .Less {
+                            best = .Some(p2)
+                        }
+                    }
+                }
+            }
+            p2 += 1u64
+        }
+        match best {
+            .None => break,
+            .Some(bi) => {
+                let row = parts[bi].row
+                if emitted >= off {
+                    let oi = 0u64
+                    while oi < out_data.len() {
+                        let f = parts[bi].block.columns[oi].data.get_field(row)
+                        out_data[oi].push_field(f)
+                        oi += 1u64
+                    }
+                    out_rows_val += 1u64
+                }
+                parts[bi].row += 1u64
+                emitted += 1u64
+            }
+        }
+    }
+    let out_cols: Vec<bh_types.Column> = []
+    let coi = 0u64
+    while coi < schema_cols.len() {
+        let dt = schema_cols[coi].dtype.clone()
+        let cd = std.mem.replace(mut out_data[coi], bh_types.ColumnData.new_empty(dt))
+        out_cols.push(bh_types.Column {
+            name: schema_cols[coi].name.clone()
+            dtype: dt
+            data: cd
+        })
+        coi += 1u64
+    }
+    Option.Some(bh_types.Block { columns: out_cols, rows: out_rows_val })
+}
+
 priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut stats: bh_storage.ScanStats, mut trace: bh_trace.TraceMetrics) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let spec_raw = require_table_spec(db, table)?
     let rewritten = rewrite_size_subcolumns(q_in, spec_raw)
@@ -8952,6 +9464,24 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
             }
             .None => (),
         }
+    }
+
+    match read_in_order_match(q, spec, aliases, is_agg) {
+        .Some(rio_desc) => {
+            match read_in_order_exec(
+                q.clone(), spec.clone(), expanded_proj.clone(), aliases.clone(),
+                projected.clone(), where_cols.clone(), extra_cols.clone(),
+                prewhere_stages.clone(), plan.clone(), rio_desc, db, table,
+                mut stats, mut trace, mut cols_seen
+            )? {
+                .Some(blk) => {
+                    trace.cols_read += cols_seen.len()
+                    return blk
+                }
+                .None => (),
+            }
+        }
+        .None => (),
     }
 
     let has_order = q.order_by.len() > 0u64
