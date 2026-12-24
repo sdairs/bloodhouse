@@ -42,9 +42,143 @@ pub fn kway_merge_rows(parts: Vec<Vec<Vec<bh_types.Field>>>, key_indices: Vec<u6
     out
 }
 
-/// Streaming columnar K-way merge of sorted parts into a Compact part directory.
-/// Each input part keeps at most one active granule block in RAM; completed output
-/// granules are compressed and appended straight to `tmp_dir/data.bin`.
+/// Live progress and cooperative cancellation state for an in-flight merge.
+@derive(Copy)
+pub struct MergeProgress {
+    pub cancelled: bool = false
+    pub rows_read: u64 = 0u64
+    pub rows_written: u64 = 0u64
+}
+
+priv fn merge_progress_cancelled(
+    progress: Option<std.sync.Shared<std.sync.Mutex<MergeProgress>>>,
+) -> bool {
+    match progress {
+        .Some(sh) => {
+            std.sync.Shared.with_mutex<MergeProgress, bool>(sh, |mut p: MergeProgress| -> bool {
+                p.cancelled
+            })
+        },
+        .None => false,
+    }
+}
+
+priv fn merge_progress_add(
+    progress: Option<std.sync.Shared<std.sync.Mutex<MergeProgress>>>,
+    read_delta: u64,
+    written_delta: u64,
+) {
+    if read_delta == 0u64 && written_delta == 0u64 {
+        return ()
+    }
+    match progress {
+        .Some(sh) => {
+            std.sync.Shared.with_mutex<MergeProgress, ()>(sh, |mut p: MergeProgress| -> () {
+                p.rows_read += read_delta
+                p.rows_written += written_delta
+            })
+        },
+        .None => (),
+    }
+}
+
+/// Compare two active part heads by current key rows, breaking ties stably by
+/// ascending part index so equal keys preserve input order.
+priv fn merge_heap_less(
+    blocks: Vec<bh_types.Block>,
+    row_pos: Vec<u64>,
+    kidx: Vec<u64>,
+    a: u64,
+    b: u64,
+) -> bool {
+    let ord = compare_block_key_rows(blocks[a], row_pos[a], blocks[b], row_pos[b], kidx)
+    if ord == .Less {
+        return true
+    }
+    if ord == .Greater {
+        return false
+    }
+    a < b
+}
+
+priv fn merge_heap_sift_up(
+    mut heap: Vec<u64>,
+    idx: u64,
+    blocks: Vec<bh_types.Block>,
+    row_pos: Vec<u64>,
+    kidx: Vec<u64>,
+) {
+    let i = idx
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        let ci = heap[i]
+        let pi = heap[parent]
+        if merge_heap_less(blocks, row_pos, kidx, ci, pi) {
+            std.Vec.swap(mut heap, i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn merge_heap_sift_down(
+    mut heap: Vec<u64>,
+    idx: u64,
+    blocks: Vec<bh_types.Block>,
+    row_pos: Vec<u64>,
+    kidx: Vec<u64>,
+) {
+    let i = idx
+    let n = heap.len()
+    loop {
+        let left = i * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right = left + 1u64
+        let smallest = i
+        let lv = heap[left]
+        let iv = heap[smallest]
+        if merge_heap_less(blocks, row_pos, kidx, lv, iv) {
+            smallest = left
+        }
+        if right < n {
+            let rv = heap[right]
+            let sv = heap[smallest]
+            if merge_heap_less(blocks, row_pos, kidx, rv, sv) {
+                smallest = right
+            }
+        }
+        if smallest == i {
+            break
+        }
+        std.Vec.swap(mut heap, i, smallest)
+        i = smallest
+    }
+}
+
+priv fn merge_heap_pop_root(
+    mut heap: Vec<u64>,
+    blocks: Vec<bh_types.Block>,
+    row_pos: Vec<u64>,
+    kidx: Vec<u64>,
+) {
+    let last = heap.len() - 1u64
+    if last > 0u64 {
+        std.Vec.swap(mut heap, 0u64, last)
+    }
+    let _popped = heap.pop() ?? 0u64
+    if heap.len() > 0u64 {
+        merge_heap_sift_down(mut heap, 0u64, blocks, row_pos, kidx)
+    }
+}
+
+/// Streaming columnar K-way merge of sorted parts into a Compact or Wide part
+/// directory. Each input part keeps at most one active granule block in RAM;
+/// completed output granules are compressed and streamed straight to disk.
+/// The inline binary min-heap yields O(log K) per row with zero per-row heap
+/// allocations.
 pub fn stream_merge_parts_to_dir(
     dir: str,
     names: Vec<str>,
@@ -54,12 +188,43 @@ pub fn stream_merge_parts_to_dir(
     granularity: u64,
     dedup: bool,
 ) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let no_progress: Option<std.sync.Shared<std.sync.Mutex<MergeProgress>>> = .None
+    defer {
+        match move no_progress {
+            .None => (),
+            .Some(sh) => std.sync.Shared.release_mutex(move sh),
+        }
+    }
+    stream_merge_parts_to_dir_tracked(
+        dir,
+        names,
+        tmp_dir,
+        spec,
+        codec,
+        granularity,
+        dedup,
+        no_progress,
+    )?
+}
+
+/// Tracked variant of [[stream_merge_parts_to_dir]] with cooperative
+/// cancellation and live rows-read/rows-written progress reporting.
+pub fn stream_merge_parts_to_dir_tracked(
+    dir: str,
+    names: Vec<str>,
+    tmp_dir: str,
+    spec: bh_storage.TableSpec,
+    codec: bh_codec.Codec,
+    granularity: u64,
+    dedup: bool,
+    progress: Option<std.sync.Shared<std.sync.Mutex<MergeProgress>>>,
+) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
     let input_bytes: u64 = 0
     for name in names {
         input_bytes += dir_size_bytes("$dir/$name")?
     }
     if input_bytes >= spec.min_bytes_for_wide_part {
-        stream_merge_parts_to_dir_wide(dir, names, tmp_dir, spec, codec, granularity, dedup)?
+        stream_merge_parts_to_dir_wide(dir, names, tmp_dir, spec, codec, granularity, dedup, progress)?
         return ()
     }
     let metas = metas_from_spec(spec)
@@ -96,33 +261,34 @@ pub fn stream_merge_parts_to_dir(
     let has_last = false
     let np = parts.len()
 
+    let heap: Vec<u64> = Vec.with_capacity(np)
+    let pi: u64 = 0
+    while pi < np {
+        if blocks[pi].rows > 0u64 && row_pos[pi] < blocks[pi].rows {
+            heap.push(pi)
+            merge_heap_sift_up(mut heap, heap.len() - 1u64, blocks, row_pos, kidx)
+        }
+        pi += 1u64
+    }
+
+    if merge_progress_cancelled(progress) {
+        fail table_err("merge cancelled")
+    }
+
+    let rows_seen: u64 = 0u64
+    let pending_read: u64 = 0u64
+    let pending_written: u64 = 0u64
+
     loop {
-        let best: Option<u64> = .None
-        let pi: u64 = 0
-        while pi < np {
-            if blocks[pi].rows > 0u64 && row_pos[pi] < blocks[pi].rows {
-                match best {
-                    .None => best = .Some(pi),
-                    .Some(b) => {
-                        let ord = compare_block_key_rows(
-                            blocks[pi],
-                            row_pos[pi],
-                            blocks[b],
-                            row_pos[b],
-                            kidx,
-                        )
-                        if ord == .Less {
-                            best = .Some(pi)
-                        }
-                    },
-                }
+        if heap.len() == 0u64 {
+            break
+        }
+        if rows_seen % 1024u64 == 0u64 {
+            if merge_progress_cancelled(progress) {
+                fail table_err("merge cancelled")
             }
-            pi += 1u64
         }
-        let bi = match best {
-            .None => break,
-            .Some(x) => x,
-        }
+        let bi = heap[0]
 
         let is_dup = false
         if dedup {
@@ -137,8 +303,11 @@ pub fn stream_merge_parts_to_dir(
             }
         }
 
+        pending_read += 1u64
+        rows_seen += 1u64
         if !is_dup {
             append_row_from_block(mut builder, blocks[bi], row_pos[bi])?
+            pending_written += 1u64
             if builder.rows >= granularity {
                 if dedup {
                     let lb = empty_block_for_metas(metas)
@@ -148,6 +317,9 @@ pub fn stream_merge_parts_to_dir(
                 }
                 let full = std.mem.replace(mut builder, empty_block_for_metas(metas))
                 stream_write_granule(mut w, fd, move full)?
+                merge_progress_add(progress, pending_read, pending_written)
+                pending_read = 0u64
+                pending_written = 0u64
             }
         }
 
@@ -160,12 +332,22 @@ pub fn stream_merge_parts_to_dir(
                 .Some(nb) => {
                     let old_block = std.mem.replace(mut blocks[bi], move nb)
                     let _ = old_block.rows
+                    merge_heap_sift_down(mut heap, 0u64, blocks, row_pos, kidx)
                 },
                 .None => {
                     let old_block = std.mem.replace(mut blocks[bi], bh_types.Block.empty())
                     let _ = old_block.rows
+                    merge_heap_pop_root(mut heap, blocks, row_pos, kidx)
                 },
             }
+        } else {
+            merge_heap_sift_down(mut heap, 0u64, blocks, row_pos, kidx)
+        }
+
+        if rows_seen % 4096u64 == 0u64 {
+            merge_progress_add(progress, pending_read, pending_written)
+            pending_read = 0u64
+            pending_written = 0u64
         }
     }
 
@@ -173,6 +355,7 @@ pub fn stream_merge_parts_to_dir(
         let full = std.mem.replace(mut builder, empty_block_for_metas(metas))
         stream_write_granule(mut w, fd, move full)?
     }
+    merge_progress_add(progress, pending_read, pending_written)
     finish_stream_part(mut w, tmp_dir)?
     ()
 }
@@ -186,6 +369,7 @@ priv fn stream_merge_parts_to_dir_wide(
     codec: bh_codec.Codec,
     granularity: u64,
     dedup: bool,
+    progress: Option<std.sync.Shared<std.sync.Mutex<MergeProgress>>>,
 ) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
     let metas = metas_from_spec(spec)
     let kidx = order_key_indices(metas, spec.order_by)?
@@ -219,33 +403,34 @@ priv fn stream_merge_parts_to_dir_wide(
     let has_last = false
     let np = parts.len()
 
+    let heap: Vec<u64> = Vec.with_capacity(np)
+    let pi: u64 = 0
+    while pi < np {
+        if blocks[pi].rows > 0u64 && row_pos[pi] < blocks[pi].rows {
+            heap.push(pi)
+            merge_heap_sift_up(mut heap, heap.len() - 1u64, blocks, row_pos, kidx)
+        }
+        pi += 1u64
+    }
+
+    if merge_progress_cancelled(progress) {
+        fail table_err("merge cancelled")
+    }
+
+    let rows_seen: u64 = 0u64
+    let pending_read: u64 = 0u64
+    let pending_written: u64 = 0u64
+
     loop {
-        let best: Option<u64> = .None
-        let pi: u64 = 0
-        while pi < np {
-            if blocks[pi].rows > 0u64 && row_pos[pi] < blocks[pi].rows {
-                match best {
-                    .None => best = .Some(pi),
-                    .Some(b) => {
-                        let ord = compare_block_key_rows(
-                            blocks[pi],
-                            row_pos[pi],
-                            blocks[b],
-                            row_pos[b],
-                            kidx,
-                        )
-                        if ord == .Less {
-                            best = .Some(pi)
-                        }
-                    },
-                }
+        if heap.len() == 0u64 {
+            break
+        }
+        if rows_seen % 1024u64 == 0u64 {
+            if merge_progress_cancelled(progress) {
+                fail table_err("merge cancelled")
             }
-            pi += 1u64
         }
-        let bi = match best {
-            .None => break,
-            .Some(x) => x,
-        }
+        let bi = heap[0]
 
         let is_dup = false
         if dedup {
@@ -260,8 +445,11 @@ priv fn stream_merge_parts_to_dir_wide(
             }
         }
 
+        pending_read += 1u64
+        rows_seen += 1u64
         if !is_dup {
             append_row_from_block(mut builder, blocks[bi], row_pos[bi])?
+            pending_written += 1u64
             if builder.rows >= granularity {
                 if dedup {
                     let lb = empty_block_for_metas(metas)
@@ -271,6 +459,9 @@ priv fn stream_merge_parts_to_dir_wide(
                 }
                 let full = std.mem.replace(mut builder, empty_block_for_metas(metas))
                 stream_write_wide_granule(mut w, move full)?
+                merge_progress_add(progress, pending_read, pending_written)
+                pending_read = 0u64
+                pending_written = 0u64
             }
         }
 
@@ -283,12 +474,22 @@ priv fn stream_merge_parts_to_dir_wide(
                 .Some(nb) => {
                     let old_block = std.mem.replace(mut blocks[bi], move nb)
                     let _ = old_block.rows
+                    merge_heap_sift_down(mut heap, 0u64, blocks, row_pos, kidx)
                 },
                 .None => {
                     let old_block = std.mem.replace(mut blocks[bi], bh_types.Block.empty())
                     let _ = old_block.rows
+                    merge_heap_pop_root(mut heap, blocks, row_pos, kidx)
                 },
             }
+        } else {
+            merge_heap_sift_down(mut heap, 0u64, blocks, row_pos, kidx)
+        }
+
+        if rows_seen % 4096u64 == 0u64 {
+            merge_progress_add(progress, pending_read, pending_written)
+            pending_read = 0u64
+            pending_written = 0u64
         }
     }
 
@@ -296,6 +497,7 @@ priv fn stream_merge_parts_to_dir_wide(
         let full = std.mem.replace(mut builder, empty_block_for_metas(metas))
         stream_write_wide_granule(mut w, move full)?
     }
+    merge_progress_add(progress, pending_read, pending_written)
     finish_wide_stream_part(mut w, tmp_dir)?
     ()
 }

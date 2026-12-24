@@ -1,0 +1,432 @@
+/// Tiered LSM merge selection, closely following ClickHouse's `SimpleMergeSelector`.
+namespace bh_mergetree
+
+/// One active data part considered by the merge selector.
+pub struct PartCandidate {
+    pub name: str
+    pub partition_id: str
+    pub min_block: u64
+    pub max_block: u64
+    pub level: u32
+    pub bytes_on_disk: u64
+    pub rows: u64
+    pub age_secs: u64
+    pub is_merging: bool
+}
+
+/// Tunable knobs for the tiered `SimpleMergeSelector`.
+@derive(Copy, Eq, Show)
+pub struct MergeSelectorSettings {
+    pub base: f64 = 5.0
+    pub min_parts_to_merge: u64 = 2u64
+    pub max_parts_to_merge_at_once: u64 = 10u64
+    pub max_total_bytes_to_merge: u64 = 150_000_000_000u64
+    pub size_fixed_cost_to_add: u64 = 5_242_880u64
+    pub min_age_to_lower_base_at_min_size: u64 = 10u64
+    pub max_age_to_lower_base_at_max_size: u64 = 3600u64
+    pub min_size_to_lower_base: u64 = 1_048_576u64
+    pub max_size_to_lower_base: u64 = 104_857_600u64
+}
+
+/// A selected contiguous range of parts within one partition.
+pub struct MergeSelection {
+    pub partition_id: str
+    pub part_names: Vec<str>
+    pub min_block: u64
+    pub max_block: u64
+    pub result_level: u32
+    pub total_bytes: u64
+    pub total_rows: u64
+}
+
+priv fn selector_map_unit(value: f64, min_value: f64, max_value: f64) -> f64 {
+    if value <= min_value {
+        return 0.0
+    }
+    if value >= max_value {
+        return 1.0
+    }
+    if max_value <= min_value {
+        return 1.0
+    }
+    (value - min_value) / (max_value - min_value)
+}
+
+priv fn selector_interpolate(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// ClickHouse `SimpleMergeSelector::allow()` rule.
+/// Base is lowered smoothly from `settings.base` towards 2.0 as parts age and
+/// as the partition accumulates parts; larger parts require more age because
+/// the age thresholds are interpolated on a logarithmic size scale.
+priv fn selector_allow(
+    settings: MergeSelectorSettings,
+    sum_size: u64,
+    max_size: u64,
+    min_age: u64,
+    len: u64,
+    partition_parts_count: u64,
+) -> bool {
+    if len < settings.min_parts_to_merge {
+        return false
+    }
+
+    let sum_f = sum_size.to_f64()
+    let max_f = max_size.to_f64()
+    let fixed_f = settings.size_fixed_cost_to_add.to_f64()
+
+    let min_log = std.f64.ln(1.0 + settings.min_size_to_lower_base.to_f64())
+    let max_log = std.f64.ln(1.0 + settings.max_size_to_lower_base.to_f64())
+    let size_norm = if max_log <= min_log {
+        1.0
+    } else {
+        selector_map_unit(std.f64.ln(1.0 + sum_f), min_log, max_log)
+    }
+
+    let min_age_lb = settings.min_age_to_lower_base_at_min_size.to_f64()
+    let max_age_lb = selector_interpolate(
+        min_age_lb,
+        settings.max_age_to_lower_base_at_max_size.to_f64(),
+        size_norm,
+    )
+    let age_norm = selector_map_unit(min_age.to_f64(), min_age_lb, max_age_lb)
+    let num_parts_norm = selector_map_unit(partition_parts_count.to_f64(), 10.0, 50.0)
+    let combined_ratio = std.f64.min(1.0, age_norm + num_parts_norm)
+    let lowered_base = selector_interpolate(settings.base, 2.0, combined_ratio)
+
+    let denom = max_f + fixed_f
+    if denom <= 0.0 {
+        return false
+    }
+    let ratio = (sum_f + len.to_f64() * fixed_f) / denom
+    ratio >= lowered_base
+}
+
+priv fn selector_score(len: u64, sum_size: u64, fixed_cost: u64) -> f64 {
+    let len_f = len.to_f64()
+    (sum_size.to_f64() + fixed_cost.to_f64() * len_f) / (len_f - 1.0)
+}
+
+/// Evaluates all allowed contiguous ranges inside `sorted[run_start..run_end]`.
+/// Returns `(score, selection)` for the best range in this run.
+priv fn selector_best_in_run(
+    sorted: Vec<PartCandidate>,
+    run_start: u64,
+    run_end: u64,
+    settings: MergeSelectorSettings,
+    partition_parts_count: u64,
+) -> Option<(f64, MergeSelection)> {
+    let found = false
+    let best_score = 0.0
+    let best_begin = 0u64
+    let best_end = 0u64
+
+    let begin = run_start
+    while begin < run_end {
+        let first = sorted[begin]
+        let sum_size_init = first.bytes_on_disk
+        if sum_size_init <= settings.max_total_bytes_to_merge && run_end > begin + 1u64 {
+            let sum_size = sum_size_init
+            let max_size = sum_size_init
+            let sum_rows = first.rows
+            let min_age = first.age_secs
+
+            let end = begin + 2u64
+            while end <= run_end {
+                let len = end - begin
+                if settings.max_parts_to_merge_at_once > 0u64 && len > settings.max_parts_to_merge_at_once {
+                    break
+                }
+                let p = sorted[end - 1u64]
+                if p.bytes_on_disk > settings.max_total_bytes_to_merge - sum_size {
+                    break
+                }
+                sum_size += p.bytes_on_disk
+                sum_rows += p.rows
+                if p.bytes_on_disk > max_size {
+                    max_size = p.bytes_on_disk
+                }
+                if p.age_secs < min_age {
+                    min_age = p.age_secs
+                }
+
+                if len >= settings.min_parts_to_merge
+                    && selector_allow(settings, sum_size, max_size, min_age, len, partition_parts_count)
+                {
+                    let score = selector_score(len, sum_size, settings.size_fixed_cost_to_add)
+                    let better = !found
+                        || score < best_score
+                        || (score == best_score
+                            && (begin > best_begin || (begin == best_begin && end < best_end)))
+                    if better {
+                        found = true
+                        best_score = score
+                        best_begin = begin
+                        best_end = end
+                    }
+                }
+                end += 1u64
+            }
+        }
+        begin += 1u64
+    }
+
+    if !found {
+        return .None
+    }
+
+    let part_names: Vec<str> = Vec.with_capacity(best_end - best_begin)
+    let min_block = sorted[best_begin].min_block
+    let max_block = sorted[best_begin].max_block
+    let max_level = sorted[best_begin].level
+    let total_bytes = 0u64
+    let total_rows = 0u64
+    let me: u64 = best_end - best_begin
+    let i = best_begin
+    let k: u64 = 0u64
+    while k < me {
+        let p = sorted[i + k]
+        part_names.push(p.name.clone())
+        if p.min_block < min_block {
+            min_block = p.min_block
+        }
+        if p.max_block > max_block {
+            max_block = p.max_block
+        }
+        if p.level > max_level {
+            max_level = p.level
+        }
+        total_bytes += p.bytes_on_disk
+        total_rows += p.rows
+        k += 1u64
+    }
+
+    let selection = MergeSelection {
+        partition_id: sorted[best_begin].partition_id.clone()
+        part_names
+        min_block
+        max_block
+        result_level: max_level + 1u32
+        total_bytes
+        total_rows
+    }
+    return .Some((best_score, selection))
+}
+
+/// Selects the best contiguous range of non-merging parts to merge.
+/// Candidates are grouped by `partition_id` and sorted by `min_block`;
+/// currently merging parts act as hard barriers so concurrent merges stay
+/// strictly disjoint in block range.
+pub fn select_parts_to_merge(
+    candidates: Vec<PartCandidate>,
+    settings: MergeSelectorSettings,
+) -> Option<MergeSelection> {
+    if candidates.len() < 2u64 {
+        return .None
+    }
+
+    let sorted: Vec<PartCandidate> = candidates.clone()
+    sorted.sort_by(|a: PartCandidate, b: PartCandidate| -> Ordering {
+        let o = a.partition_id.cmp(b.partition_id)
+        if o != .Equal {
+            return o
+        }
+        let o2 = a.min_block.cmp(b.min_block)
+        if o2 != .Equal {
+            return o2
+        }
+        let o3 = a.max_block.cmp(b.max_block)
+        if o3 != .Equal {
+            return o3
+        }
+        a.name.cmp(b.name)
+    })
+
+    let found = false
+    let best_score = 0.0
+    let best_sel = MergeSelection {
+        partition_id: ""
+        part_names: []
+        min_block: 0u64
+        max_block: 0u64
+        result_level: 0u32
+        total_bytes: 0u64
+        total_rows: 0u64
+    }
+
+    let group_start = 0u64
+    while group_start < sorted.len() {
+        let pid = sorted[group_start].partition_id.clone()
+        let group_end = group_start + 1u64
+        while group_end < sorted.len() && sorted[group_end].partition_id == pid {
+            group_end += 1u64
+        }
+        let partition_parts_count = group_end - group_start
+
+        let i = group_start
+        while i < group_end {
+            if sorted[i].is_merging {
+                i += 1u64
+                continue
+            }
+            let run_start = i
+            while i < group_end && !sorted[i].is_merging {
+                i += 1u64
+            }
+            let run_end = i
+            if run_end - run_start >= 2u64 {
+                match selector_best_in_run(sorted, run_start, run_end, settings, partition_parts_count) {
+                    .Some((score, sel)) => {
+                        if !found || score < best_score {
+                            found = true
+                            best_score = score
+                            best_sel = sel
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        group_start = group_end
+    }
+
+    if found {
+        .Some(best_sel)
+    } else {
+        .None
+    }
+}
+
+priv fn selector_final_inner(
+    candidates: Vec<PartCandidate>,
+    filter_partition: bool,
+    filter_partition_id: str,
+    max_batch: u64,
+) -> Option<MergeSelection> {
+    if max_batch < 2u64 || candidates.len() < 2u64 {
+        return .None
+    }
+
+    let sorted: Vec<PartCandidate> = candidates.clone()
+    sorted.sort_by(|a: PartCandidate, b: PartCandidate| -> Ordering {
+        let o = a.partition_id.cmp(b.partition_id)
+        if o != .Equal {
+            return o
+        }
+        let o2 = a.min_block.cmp(b.min_block)
+        if o2 != .Equal {
+            return o2
+        }
+        let o3 = a.max_block.cmp(b.max_block)
+        if o3 != .Equal {
+            return o3
+        }
+        a.name.cmp(b.name)
+    })
+
+    let found = false
+    let best_bytes = 0u64
+    let best_start = 0u64
+    let best_len = 0u64
+
+    let group_start = 0u64
+    while group_start < sorted.len() {
+        let pid = sorted[group_start].partition_id.clone()
+        let group_end = group_start + 1u64
+        while group_end < sorted.len() && sorted[group_end].partition_id == pid {
+            group_end += 1u64
+        }
+        let skip = filter_partition && pid != filter_partition_id
+        if !skip {
+            let i = group_start
+            while i < group_end {
+                if sorted[i].is_merging {
+                    i += 1u64
+                    continue
+                }
+                let run_start = i
+                while i < group_end && !sorted[i].is_merging {
+                    i += 1u64
+                }
+                let run_end = i
+                let run_len = run_end - run_start
+                if run_len >= 2u64 {
+                    let w = if run_len < max_batch { run_len } else { max_batch }
+                    let s = run_start
+                    while s + w <= run_end {
+                        let bytes = 0u64
+                        let j = 0u64
+                        while j < w {
+                            bytes += sorted[s + j].bytes_on_disk
+                            j += 1u64
+                        }
+                        if !found || bytes < best_bytes {
+                            found = true
+                            best_bytes = bytes
+                            best_start = s
+                            best_len = w
+                        }
+                        s += 1u64
+                    }
+                }
+            }
+        }
+        group_start = group_end
+    }
+
+    if !found {
+        return .None
+    }
+
+    let part_names: Vec<str> = Vec.with_capacity(best_len)
+    let min_block = sorted[best_start].min_block
+    let max_block = sorted[best_start].max_block
+    let max_level = sorted[best_start].level
+    let total_bytes = 0u64
+    let total_rows = 0u64
+    let k = 0u64
+    while k < best_len {
+        let p = sorted[best_start + k]
+        part_names.push(p.name.clone())
+        if p.min_block < min_block {
+            min_block = p.min_block
+        }
+        if p.max_block > max_block {
+            max_block = p.max_block
+        }
+        if p.level > max_level {
+            max_level = p.level
+        }
+        total_bytes += p.bytes_on_disk
+        total_rows += p.rows
+        k += 1u64
+    }
+    return .Some(MergeSelection {
+        partition_id: sorted[best_start].partition_id.clone()
+        part_names
+        min_block
+        max_block
+        result_level: max_level + 1u32
+        total_bytes
+        total_rows
+    })
+}
+
+/// Picks the smallest-bytes contiguous non-merging batch of up to `max_batch`
+/// parts across every partition, for bounded-FD `OPTIMIZE TABLE ... FINAL`.
+pub fn select_parts_for_final(
+    candidates: Vec<PartCandidate>,
+    max_batch: u64,
+) -> Option<MergeSelection> {
+    selector_final_inner(candidates, false, "", max_batch)
+}
+
+/// Same as [[select_parts_for_final]], restricted to one partition.
+pub fn select_parts_for_final_partition(
+    candidates: Vec<PartCandidate>,
+    partition_id: str,
+    max_batch: u64,
+) -> Option<MergeSelection> {
+    selector_final_inner(candidates, true, partition_id, max_batch)
+}
