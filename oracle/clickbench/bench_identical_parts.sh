@@ -846,6 +846,7 @@ for mode in "${MODES[@]}"; do
             --timeout "$TIMEOUT"
             --reuse-sut-dir "$BH_DB"
             --oracle-cache-dir "$ORACLE_REF"
+            --oracle-state-dir "$CH_DB"
             --create-sql oracle/clickbench/create.sql
             --queries-sql oracle/clickbench/queries.sql
             --out "$bh_out"
