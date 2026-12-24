@@ -180,8 +180,10 @@ echo "    entry=${ENTRY} opt=${OPT_LEVEL} lto=${LTO_MODE} out=${OUT}"
 echo "    work-dir=${WORK_DIR}"
 
 # ---------------------------------------------------------------------------
-# Synthetic data: 50,000 rows with integer, date, datetime, float, and string
+# Synthetic data: 120,000 rows with integer, date, datetime, float, and string
 # columns. Deterministic and completely general (no ClickBench names).
+# `s` and `uid` have ~100,000 and ~110,000 distinct values so two-level
+# aggregation tables and adaptive radix scatter are profiled too.
 # ---------------------------------------------------------------------------
 python3 - "$TSV_FILE" <<'PY'
 import datetime
@@ -189,7 +191,7 @@ import random
 import sys
 
 out_path = sys.argv[1]
-n = 50000
+n = 120000
 rng = random.Random(20241223)
 base_date = datetime.date(2020, 1, 1)
 base_dt = datetime.datetime(2020, 1, 1, 0, 0, 0)
@@ -200,19 +202,19 @@ with open(out_path, "w", encoding="utf-8") as f:
         grp = i % 16
         sub = (i // 16) % 8
         cat = (i * 37 + 11) % 1000
-        uid = (i * 2654435761) % 1000000007
+        uid = i % 110000
         flag = 1 if (i % 7 in (0, 1)) else 0
         n1 = rng.randint(-2000, 5000)
         n2 = rng.randint(-500, 1500)
         score = round(rng.uniform(-100.0, 1000.0), 3)
         d = base_date + datetime.timedelta(days=(i * 13) % 1500)
         dt = base_dt + datetime.timedelta(seconds=(i * 97) % 40000000)
-        if i % 11 == 0:
+        if i % 20 < 3:
             s = ""
-        elif i % 3 == 0:
-            s = f"http://host-{i % 37}.example.org/page/{i % 113}?token-{i % 211}"
+        elif i % 17 == 0:
+            s = f"m{i % 100000}-short-{i}"
         else:
-            s = f"item-{i % 257}-{tags[i % len(tags)]}-category-{i % 23}-token-{i % 211}"
+            s = f"http://host-{i % 100000}.example.org/page/{i}?token-{i % 211}"
         tag = tags[i % len(tags)]
         fields = [
             str(i), str(grp), str(sub), str(cat), str(uid), str(flag),
@@ -257,6 +259,16 @@ SELECT grp, COUNT(*) FROM pgo_bench GROUP BY grp HAVING COUNT(*) > 100 ORDER BY 
 SELECT cat, SUM(n1), COUNT(*) FROM pgo_bench WHERE grp >= 4 AND score > 10 GROUP BY cat ORDER BY COUNT(*) DESC LIMIT 20
 SELECT length(s), COUNT(*) FROM pgo_bench GROUP BY length(s) ORDER BY COUNT(*) DESC LIMIT 20
 SELECT s, MIN(d), MAX(dt), COUNT(*) FROM pgo_bench WHERE s LIKE 'http%' GROUP BY s ORDER BY COUNT(*) DESC LIMIT 20
+SELECT s, COUNT(*) AS c FROM pgo_bench GROUP BY s LIMIT 10
+SELECT grp, s, COUNT(*) AS c FROM pgo_bench GROUP BY grp, s LIMIT 10
+SELECT id, cat, COUNT(*) AS c, SUM(flag), AVG(n1) FROM pgo_bench GROUP BY id, cat LIMIT 10
+SELECT id, id - 1, id - 2, COUNT(*) AS c FROM pgo_bench GROUP BY id, id - 1, id - 2 ORDER BY id LIMIT 10
+SELECT CASE WHEN n1 < -1500 THEN 'c0' WHEN n1 < -500 THEN 'c1' WHEN n1 < 0 THEN 'c2' WHEN n1 < 1000 THEN 'c3' WHEN n1 < 2000 THEN 'c4' WHEN n1 < 3500 THEN 'c5' ELSE 'c6' END AS band, COUNT(*) AS c, SUM(n2) FROM pgo_bench GROUP BY band ORDER BY band LIMIT 20
+SELECT * FROM pgo_bench WHERE s LIKE '%example%' ORDER BY dt LIMIT 10
+SELECT s FROM pgo_bench WHERE s <> '' ORDER BY s LIMIT 10
+SELECT grp, COUNT(DISTINCT uid) AS u FROM pgo_bench GROUP BY grp ORDER BY grp
+SELECT COUNT(DISTINCT s) FROM pgo_bench
+SELECT s, COUNT(*) AS c, SUM(n1) AS total FROM pgo_bench GROUP BY s ORDER BY c DESC LIMIT 20 -- spill
 SQL
 
 cd "$REPO_ROOT"
@@ -287,14 +299,23 @@ export LLVM_PROFILE_FILE="${WORK_DIR}/prof_%p.profraw"
 "$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "INSERT INTO pgo_bench FORMAT TabSeparated" < "$TSV_FILE" >/dev/null
 
 query_count=0
+spill_query_count=0
 while IFS= read -r query; do
     if [[ -z "$query" || "$query" == \#* ]]; then
         continue
     fi
     query_count=$((query_count + 1))
-    "$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "$query" >/dev/null
+    if [[ "$query" == *"-- spill" ]]; then
+        spill_query="${query% -- spill}"
+        spill_query_count=$((spill_query_count + 1))
+        "$INSTRUMENTED_BIN" --path "$DATA_DIR" \
+            --max-bytes-before-external-group-by 8388608 \
+            -q "$spill_query" >/dev/null
+    else
+        "$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "$query" >/dev/null
+    fi
 done < "$QUERIES_FILE"
-echo "    executed ${query_count} synthetic analytical training queries"
+echo "    executed ${query_count} synthetic analytical training queries (${spill_query_count} under 8 MiB spill budget)"
 
 PROFDATA_CMD=()
 if [[ -n "${LLVM_PROFDATA:-}" ]]; then

@@ -2835,6 +2835,13 @@ priv fn primary_row_can_enter(
     }
 }
 
+priv struct TopKPushdown {
+    pub bound: SharedTopKBound
+    pub order_col: str
+    pub desc: bool
+    pub prefilter_capable: bool
+}
+
 pub fn TopKHeap.push(mut heap: TopKHeap, move key: Vec<bh_types.Field>, move row: Vec<bh_types.Field>, seq: u64) {
     if heap.cap == 0u64 {
         return
@@ -4373,6 +4380,61 @@ priv struct ChunkScan {
     pub read_cols: Vec<str>
 }
 
+priv fn prewhere_stage_reads_col(stage: PrewhereStage, col: str) -> bool {
+    for rc in stage.read_cols.clone() {
+        if ident_matches_col(rc, col) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expr_has_string_lit(e: bh_ast.Expr) -> bool {
+    match e {
+        bh_ast.Expr.Lit(bh_ast.Literal.String(_)) => true,
+        bh_ast.Expr.Lit(_) | bh_ast.Expr.Ident(_) | bh_ast.Expr.Star => false,
+        bh_ast.Expr.Unary { op: _, expr: inner } => expr_has_string_lit(inner.get().clone()),
+        bh_ast.Expr.Binary { op: _, left, right } => {
+            expr_has_string_lit(left.get().clone()) || expr_has_string_lit(right.get().clone())
+        }
+        bh_ast.Expr.Call { name: _, args, distinct: _ } => {
+            for arg in args {
+                if expr_has_string_lit(arg) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Alias { expr: inner, name: _ } => expr_has_string_lit(inner.get().clone()),
+        bh_ast.Expr.Cast { expr: inner, target_type: _ } => expr_has_string_lit(inner.get().clone()),
+        bh_ast.Expr.Tuple(items) => {
+            for item in items {
+                if expr_has_string_lit(item) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Between { expr: x, low, high, negated: _ } => {
+            expr_has_string_lit(x.get().clone())
+                || expr_has_string_lit(low.get().clone())
+                || expr_has_string_lit(high.get().clone())
+        }
+        bh_ast.Expr.Subquery(_) => false,
+    }
+}
+
+priv fn prewhere_stages_have_expensive(stages: Vec<PrewhereStage>) -> bool {
+    for st in stages.clone() {
+        for conj in st.conjuncts.clone() {
+            if expr_has_pattern_pred(conj) || expr_has_string_lit(conj) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn scan_chunk_filtered(
     db: str,
     table: str,
@@ -4386,6 +4448,52 @@ priv fn scan_chunk_filtered(
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> ChunkScan needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    scan_chunk_filtered_impl(
+        db, table, chunk, output_cols, filter_cols, deferred_cols,
+        q_where, aliases, stages, mut stats, mut trace,
+        TopKBoundSnapshot.inactive(TOPK_BOUND_NONE, false), "", false, false
+    )?
+}
+
+priv fn scan_chunk_filtered_topk(
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    output_cols: Vec<str>,
+    filter_cols: Vec<str>,
+    deferred_cols: Vec<str>,
+    q_where: Option<bh_ast.Expr>,
+    aliases: Vec<AliasDef>,
+    stages: Vec<PrewhereStage>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    topk: TopKPushdown
+) -> ChunkScan needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    scan_chunk_filtered_impl(
+        db, table, chunk, output_cols, filter_cols, deferred_cols,
+        q_where, aliases, stages, mut stats, mut trace,
+        topk.bound.snapshot(), topk.order_col, topk.desc, topk.prefilter_capable
+    )?
+}
+
+priv fn scan_chunk_filtered_impl(
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    output_cols: Vec<str>,
+    filter_cols: Vec<str>,
+    deferred_cols: Vec<str>,
+    q_where: Option<bh_ast.Expr>,
+    aliases: Vec<AliasDef>,
+    stages: Vec<PrewhereStage>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    topk_snap: TopKBoundSnapshot,
+    topk_order_col: str,
+    topk_desc: bool,
+    topk_prefilter_capable: bool
+) -> ChunkScan needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let topk_filter_col = topk_order_col.clone()
     let has_where = match q_where {
         .Some(_) => true,
         .None => false,
@@ -4403,17 +4511,124 @@ priv fn scan_chunk_filtered(
         let active_mask: Vec<u8> = []
         let active_count = 0u64
         let orig_sel: Vec<u32> = []
+        let prefilter_happened = false
+        let effective_deferred: Vec<str> = []
+        if topk_snap.active && topk_prefilter_capable && stages.len() > 0u64 {
+            if !prewhere_stage_reads_col(stages[0u64], topk_filter_col)
+                && prewhere_stages_have_expensive(stages)
+            {
+                prefilter_happened = true
+                for dc in deferred_cols.clone() {
+                    if !ident_matches_col(dc, topk_filter_col) {
+                        effective_deferred.push(dc.clone())
+                    }
+                }
+                let ck_pre = bh_storage.ScanChunkRef {
+                    part_name: chunk.part_name.clone()
+                    mark_start: chunk.mark_start
+                    mark_end: chunk.mark_end
+                }
+                let pre_cols: Vec<str> = [topk_filter_col.clone()]
+                let io_pre = bh_trace.now_ns()
+                let pre_res = ts_read_chunk(db, table, ck_pre, pre_cols)?
+                trace.io_read_ns += bh_trace.elapsed_since(io_pre)
+                scan_handle_chunk_stats(pre_res.stats, mut stats, mut trace)
+                any_read = true
+                add_unique_cols(mut read_cols_seen, pre_cols)
+                let pre_blocks = pre_res.blocks
+                if pre_blocks.len() == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ChunkScan {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                let pre_block = std.mem.replace(mut pre_blocks[0], bh_types.Block.empty())
+                let pre_rows = pre_block.rows
+                if pre_rows == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ChunkScan {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                let col_idx = 0u64
+                let col_found = false
+                while col_idx < pre_block.columns.len() && !col_found {
+                    if ident_matches_col(pre_block.columns[col_idx].name, topk_filter_col) {
+                        col_found = true
+                    } else {
+                        col_idx += 1u64
+                    }
+                }
+                if !col_found {
+                    fail Error { code: 43u32, msg: "topk filter column '$topk_filter_col' missing from scan chunk" }
+                }
+                let pre_mask: Vec<u8> = Vec.with_capacity(pre_rows)
+                let kept = topk_filter_column_mask(
+                    pre_block.columns[col_idx].data, topk_snap, topk_desc, false, mut pre_mask
+                )
+                if kept == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ChunkScan {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                if kept < pre_rows {
+                    let keep_idxs: Vec<u64> = Vec.with_capacity(kept)
+                    let new_orig: Vec<u32> = Vec.with_capacity(kept)
+                    let rr = 0u64
+                    while rr < pre_rows {
+                        if rr < pre_mask.len() && pre_mask[rr] != 0u8 {
+                            keep_idxs.push(rr)
+                            new_orig.push(rr.to_u32())
+                        }
+                        rr += 1u64
+                    }
+                    mut_block = take_block(pre_block, keep_idxs)
+                    orig_sel = new_orig
+                    active_mask.clear()
+                    active_count = kept
+                    have_block = true
+                } else {
+                    mut_block = pre_block
+                    active_mask.clear()
+                    orig_sel.clear()
+                    active_count = pre_rows
+                    have_block = true
+                }
+            }
+        }
         let si = 0u64
         while si < stages.len() {
             let stage = stages[si].clone()
-            if stage.read_cols.len() > 0u64 {
+            let read_cols_now: Vec<str> = []
+            for rc in stage.read_cols.clone() {
+                if !(prefilter_happened && ident_matches_col(rc, topk_filter_col)) {
+                    read_cols_now.push(rc.clone())
+                }
+            }
+            if read_cols_now.len() > 0u64 {
                 let ck = bh_storage.ScanChunkRef {
                     part_name: chunk.part_name.clone()
                     mark_start: chunk.mark_start
                     mark_end: chunk.mark_end
                 }
                 let io_start = bh_trace.now_ns()
-                let res = ts_read_chunk(db, table, ck, stage.read_cols)?
+                let res = ts_read_chunk(db, table, ck, read_cols_now)?
                 trace.io_read_ns += bh_trace.elapsed_since(io_start)
                 if !any_read {
                     scan_handle_chunk_stats(res.stats, mut stats, mut trace)
@@ -4421,7 +4636,7 @@ priv fn scan_chunk_filtered(
                 } else {
                     scan_handle_chunk_stats_addon(res.stats, mut stats, mut trace)
                 }
-                add_unique_cols(mut read_cols_seen, stage.read_cols)
+                add_unique_cols(mut read_cols_seen, read_cols_now)
                 let rblocks = res.blocks
                 if rblocks.len() == 0u64 {
                     trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
@@ -4569,21 +4784,34 @@ priv fn scan_chunk_filtered(
         }
         let rows_survive = active_count
         let deferred_block = bh_types.Block.empty()
-        if deferred_cols.len() > 0u64 {
+        let deferred_has = if prefilter_happened {
+            effective_deferred.len() > 0u64
+        } else {
+            deferred_cols.len() > 0u64
+        }
+        if deferred_has {
             let ck2 = bh_storage.ScanChunkRef {
                 part_name: chunk.part_name.clone()
                 mark_start: chunk.mark_start
                 mark_end: chunk.mark_end
             }
             let io_start2 = bh_trace.now_ns()
-            let res2 = ts_read_chunk(db, table, ck2, deferred_cols)?
+            let res2: bh_storage.ScanResult = if prefilter_happened {
+                ts_read_chunk(db, table, ck2, effective_deferred)?
+            } else {
+                ts_read_chunk(db, table, ck2, deferred_cols)?
+            }
             trace.io_read_ns += bh_trace.elapsed_since(io_start2)
             if !any_read {
                 scan_handle_chunk_stats(res2.stats, mut stats, mut trace)
             } else {
                 scan_handle_chunk_stats_addon(res2.stats, mut stats, mut trace)
             }
-            add_unique_cols(mut read_cols_seen, deferred_cols)
+            if prefilter_happened {
+                add_unique_cols(mut read_cols_seen, effective_deferred)
+            } else {
+                add_unique_cols(mut read_cols_seen, deferred_cols)
+            }
             let rblocks2 = res2.blocks
             if rblocks2.len() == 0u64 {
                 trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
@@ -4674,7 +4902,7 @@ priv fn scan_chunk_filtered(
             row_idxs: out_idxs
             base_rows: out_bases
             rows: rows_survive
-            extra_read: deferred_cols.len() > 0u64
+            extra_read: if prefilter_happened { effective_deferred.len() > 0u64 } else { deferred_cols.len() > 0u64 }
             read_cols: read_cols_seen
         }
     }
@@ -7204,6 +7432,89 @@ priv fn order_key_primary_can_enter(
     }
 }
 
+priv fn topk_snapshot(topk: TopKPushdown) -> TopKBoundSnapshot {
+    topk.bound.snapshot()
+}
+
+priv fn topk_publish_shared_root(topk: TopKPushdown, heap: TopKHeap) {
+    if topk.bound.kind != TOPK_BOUND_NONE && heap.cap > 0u64 && heap.keys.len() == heap.cap && heap.keys[0u64].len() > 0u64 {
+        topk.bound.note_full_heap_root(heap.keys.len(), heap.cap, heap.keys[0u64][0u64])
+    }
+}
+
+priv fn primary_string_prefix_snapshot(bound: view PrimaryTopKBound, desc: bool) -> TopKBoundSnapshot {
+    match bound {
+        .Bytes(b) => {
+            TopKBoundSnapshot {
+                active: true
+                kind: TOPK_BOUND_STRING
+                desc: desc
+                numeric_key: 0i64
+                numeric_u64: 0u64
+                numeric_i64: 0i64
+                numeric_f64: 0.0f64
+                string_prefix: str_prefix_be8(b.view_of())
+            }
+        }
+        _ => TopKBoundSnapshot.inactive(TOPK_BOUND_STRING, desc),
+    }
+}
+
+priv fn column_view_is_string(col: view bh_types.ColumnData) -> bool {
+    match col {
+        .String(_) => true,
+        _ => false,
+    }
+}
+
+priv fn order_key_is_string(src: view OrderKeySource, primary: bh_types.Block, alt: bh_types.Block) -> bool {
+    match src {
+        OrderKeySource.BlockCol(ci) => column_view_is_string(primary.columns[ci].data),
+        OrderKeySource.SourceCol(ci) => column_view_is_string(alt.columns[ci].data),
+        OrderKeySource.Owned(col) => column_view_is_string(col.data),
+    }
+}
+
+priv fn order_key_string_prefix_can_enter(
+    src: view OrderKeySource,
+    primary: bh_types.Block,
+    alt: bh_types.Block,
+    r: u64,
+    shared_snap: TopKBoundSnapshot,
+    local_snap: TopKBoundSnapshot,
+    desc: bool
+) -> bool {
+    match src {
+        OrderKeySource.BlockCol(ci) => {
+            match primary.columns[ci].data {
+                .String(sc) => {
+                    topk_string_row_may_enter(sc, r, shared_snap, desc)
+                        && topk_string_row_may_enter(sc, r, local_snap, desc)
+                }
+                _ => true,
+            }
+        }
+        OrderKeySource.SourceCol(ci) => {
+            match alt.columns[ci].data {
+                .String(sc) => {
+                    topk_string_row_may_enter(sc, r, shared_snap, desc)
+                        && topk_string_row_may_enter(sc, r, local_snap, desc)
+                }
+                _ => true,
+            }
+        }
+        OrderKeySource.Owned(col) => {
+            match col.data {
+                .String(sc) => {
+                    topk_string_row_may_enter(sc, r, shared_snap, desc)
+                        && topk_string_row_may_enter(sc, r, local_snap, desc)
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
 priv fn eval_order_key_source(
     e: bh_ast.Expr,
     block: bh_types.Block,
@@ -7745,6 +8056,102 @@ priv fn spec_column_dtype(spec: bh_storage.TableSpec, name: str) -> Option<bh_ty
 // ---------------------------------------------------------------------------
 // Parallel execution helpers (`std.tasks.Tasks` work-stealing chunk pool)
 // ---------------------------------------------------------------------------
+
+priv fn topk_none() -> TopKPushdown {
+    TopKPushdown {
+        bound: SharedTopKBound.new_kind(TOPK_BOUND_NONE, false)
+        order_col: ""
+        desc: false
+        prefilter_capable: false
+    }
+}
+
+priv fn topk_pushdown_for_query(
+    q: bh_ast.SelectQuery,
+    aliases: Vec<AliasDef>,
+    spec: bh_storage.TableSpec
+) -> TopKPushdown {
+    if q.order_by.len() == 0u64 {
+        return topk_none()
+    }
+    let item = q.order_by[0u64]
+    let desc = item.desc
+    let colname = match item.expr {
+        bh_ast.Expr.Ident(name) => strip_qualifier(name),
+        _ => return topk_none(),
+    }
+    match find_alias(aliases, colname) {
+        .Some(i) => {
+            match aliases[i].expr.clone() {
+                bh_ast.Expr.Ident(n2) => if strip_qualifier(n2) != colname {
+                    return topk_none()
+                },
+                _ => return topk_none(),
+            }
+        }
+        .None => ()
+    }
+    let dt = match spec_column_dtype(spec, colname) {
+        .Some(d) => d,
+        .None => return topk_none(),
+    }
+    let is_nullable = match dt.clone() {
+        .Nullable(_) => true,
+        _ => false,
+    }
+    if is_nullable {
+        return topk_none()
+    }
+    let kind = topk_bound_kind(dt)
+    if kind == TOPK_BOUND_NONE {
+        return topk_none()
+    }
+    TopKPushdown {
+        bound: SharedTopKBound.new(dt, desc)
+        order_col: colname
+        desc: desc
+        prefilter_capable: kind != TOPK_BOUND_STRING
+    }
+}
+
+priv fn topk_chunk_same(a: bh_storage.ScanChunkRef, b: bh_storage.ScanChunkRef) -> bool {
+    a.part_name == b.part_name
+        && a.mark_start == b.mark_start
+        && a.mark_end == b.mark_end
+}
+
+priv fn topk_ordered_chunk_ids(
+    original: Vec<bh_storage.ScanChunkRef>,
+    ordered: Vec<bh_storage.ScanChunkRef>
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ordered.len())
+    for o in ordered {
+        let found = false
+        let j = 0u64
+        while j < original.len() && !found {
+            if topk_chunk_same(original[j], o) {
+                out.push(j)
+                found = true
+            }
+            j += 1u64
+        }
+        if !found {
+            out.push(0u64)
+        }
+    }
+    out
+}
+
+priv fn topk_ids_increasing(ids: Vec<u64>) -> bool {
+    let i = 1u64
+    while i < ids.len() {
+        if ids[i] <= ids[i - 1u64] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
 
 priv fn effective_threads() -> u64 needs { ExecRuntime, std.tasks.Tasks } {
     let raw = ExecRuntime.threads()
@@ -8863,12 +9270,14 @@ priv fn late_mat_process_chunk(
     mut heap: TopKHeap,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
-    mut cols_seen: Vec<str>
+    mut cols_seen: Vec<str>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
 ) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
-    let sc = scan_chunk_filtered(
+    let sc = scan_chunk_filtered_topk(
         db, table, chunk, lm.stage1_cols, lm.where_cols,
         lm.stage1_extra_cols, q.where_clause, aliases,
-        stages, mut stats, mut trace
+        stages, mut stats, mut trace, topk
     )?
     add_unique_cols(mut cols_seen, sc.read_cols)
     trace.rows_filtered += sc.rows
@@ -8926,18 +9335,39 @@ priv fn late_mat_process_chunk(
             // (fetch_add is monotonic) and rows increase within each chunk, so
             // when there is a single order key, ties on that key always lose to
             // the heap root on the monotonic (chunk_idx, row_ord) tie-breaker.
-            let reject_ties = key_cols.len() == 1u64
+            let reject_ties = key_cols.len() == 1u64 && allow_tie_reject
             let bound = if fast_primary { topk_primary_bound(heap) } else { PrimaryTopKBound.None }
+            let shared_snap = topk_snapshot(topk)
+            let local_str_snap = if fast_primary {
+                primary_string_prefix_snapshot(bound, primary_desc)
+            } else {
+                TopKBoundSnapshot.inactive(TOPK_BOUND_STRING, primary_desc)
+            }
+            let key_is_string = if fast_primary {
+                order_key_is_string(key_cols[0u64], mut_work, mut_work)
+            } else {
+                false
+            }
             let r = 0u64
             while r < mut_work.rows {
-                if fast_primary && primary_bound_active(bound)
-                    && !order_key_primary_can_enter(
-                        key_cols[0u64], mut_work, mut_work, r, bound, primary_desc, reject_ties
-                    )
-                {
-                    row_ord += 1u64
-                    r += 1u64
-                    continue
+                if fast_primary {
+                    if key_is_string && !order_key_string_prefix_can_enter(
+                        key_cols[0u64], mut_work, mut_work, r,
+                        shared_snap, local_str_snap, primary_desc
+                    ) {
+                        row_ord += 1u64
+                        r += 1u64
+                        continue
+                    }
+                    if primary_bound_active(bound)
+                        && !order_key_primary_can_enter(
+                            key_cols[0u64], mut_work, mut_work, r, bound, primary_desc, reject_ties
+                        )
+                    {
+                        row_ord += 1u64
+                        r += 1u64
+                        continue
+                    }
                 }
                 let key: Vec<bh_types.Field> = []
                 let ki = 0u64
@@ -8969,8 +9399,13 @@ priv fn late_mat_process_chunk(
                     })
                     let row_block = bh_types.Block { columns: row_cols, rows: 1u64 }
                     heap.push_block(tied_key, row_block, row_ord)
+                    topk_publish_shared_root(topk, heap)
                     if fast_primary {
                         bound = topk_primary_bound(heap)
+                        if key_is_string {
+                            local_str_snap = primary_string_prefix_snapshot(bound, primary_desc)
+                        }
+                        shared_snap = topk_snapshot(topk)
                     }
                 }
                 row_ord += 1u64
@@ -8979,6 +9414,7 @@ priv fn late_mat_process_chunk(
         }
         bi += 1u64
     }
+    topk_publish_shared_root(topk, heap)
 }
 
 priv struct ParallelTopKWorkerResult {
@@ -8992,6 +9428,7 @@ priv fn parallel_late_worker(
     next_chunk: std.sync.Atomic<u64>,
     n_chunks: u64,
     chunks: Vec<bh_storage.ScanChunkRef>,
+    chunk_ids: Vec<u64>,
     cap: u64,
     ext_descs: Vec<bool>,
     ext_nulls: Vec<bool>,
@@ -9001,7 +9438,9 @@ priv fn parallel_late_worker(
     lm: LateMatPlan,
     stages: Vec<PrewhereStage>,
     expanded_proj: Vec<ProjItem>,
-    aliases: Vec<AliasDef>
+    aliases: Vec<AliasDef>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
 ) -> ParallelTopKWorkerResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
     let stats = bh_storage.ScanStats.zero()
@@ -9013,9 +9452,10 @@ priv fn parallel_late_worker(
             break
         }
         let chunk = chunks[idx].clone()
+        let cidx = if idx < chunk_ids.len() { chunk_ids[idx] } else { idx }
         late_mat_process_chunk(
-            db, table, idx, chunk, q, lm, stages, expanded_proj, aliases,
-            mut heap, mut stats, mut trace, mut read_cols
+            db, table, cidx, chunk, q, lm, stages, expanded_proj, aliases,
+            mut heap, mut stats, mut trace, mut read_cols, topk, allow_tie_reject
         )?
     }
     ParallelTopKWorkerResult {
@@ -9260,11 +9700,13 @@ priv fn stream_topk_process_chunk(
     mut heap: TopKHeap,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
-    mut cols_seen: Vec<str>
+    mut cols_seen: Vec<str>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
 ) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
-    let sc = scan_chunk_filtered(
+    let sc = scan_chunk_filtered_topk(
         db, table, chunk, projected, where_cols, extra_cols,
-        q.where_clause, aliases, stages, mut stats, mut trace
+        q.where_clause, aliases, stages, mut stats, mut trace, topk
     )?
     add_unique_cols(mut cols_seen, sc.read_cols)
     trace.rows_filtered += sc.rows
@@ -9288,18 +9730,39 @@ priv fn stream_topk_process_chunk(
         // (fetch_add is monotonic) and rows increase within each chunk, so when
         // there is a single order key, ties on that key always lose to the heap
         // root on the monotonic (chunk_idx, row_ord) tie-breaker.
-        let reject_ties = key_cols.len() == 1u64
+        let reject_ties = key_cols.len() == 1u64 && allow_tie_reject
         let bound = if fast_primary { topk_primary_bound(heap) } else { PrimaryTopKBound.None }
+        let shared_snap = topk_snapshot(topk)
+        let local_str_snap = if fast_primary {
+            primary_string_prefix_snapshot(bound, primary_desc)
+        } else {
+            TopKBoundSnapshot.inactive(TOPK_BOUND_STRING, primary_desc)
+        }
+        let key_is_string = if fast_primary {
+            order_key_is_string(key_cols[0u64], result, work2)
+        } else {
+            false
+        }
         let r = 0u64
         while r < result.rows {
-            if fast_primary && primary_bound_active(bound)
-                && !order_key_primary_can_enter(
-                    key_cols[0u64], result, work2, r, bound, primary_desc, reject_ties
-                )
-            {
-                row_ord += 1u64
-                r += 1u64
-                continue
+            if fast_primary {
+                if key_is_string && !order_key_string_prefix_can_enter(
+                    key_cols[0u64], result, work2, r,
+                    shared_snap, local_str_snap, primary_desc
+                ) {
+                    row_ord += 1u64
+                    r += 1u64
+                    continue
+                }
+                if primary_bound_active(bound)
+                    && !order_key_primary_can_enter(
+                        key_cols[0u64], result, work2, r, bound, primary_desc, reject_ties
+                    )
+                {
+                    row_ord += 1u64
+                    r += 1u64
+                    continue
+                }
             }
             let key: Vec<bh_types.Field> = []
             let ki = 0u64
@@ -9311,20 +9774,27 @@ priv fn stream_topk_process_chunk(
             if heap.accepts(full_key) {
                 let row_block = bh_types.Block.slice(result, r, r + 1u64)
                 heap.push_block(full_key, row_block, row_ord)
+                topk_publish_shared_root(topk, heap)
                 if fast_primary {
                     bound = topk_primary_bound(heap)
+                    if key_is_string {
+                        local_str_snap = primary_string_prefix_snapshot(bound, primary_desc)
+                    }
+                    shared_snap = topk_snapshot(topk)
                 }
             }
             row_ord += 1u64
             r += 1u64
         }
     }
+    topk_publish_shared_root(topk, heap)
 }
 
 priv fn parallel_stream_topk_worker(
     next_chunk: std.sync.Atomic<u64>,
     n_chunks: u64,
     chunks: Vec<bh_storage.ScanChunkRef>,
+    chunk_ids: Vec<u64>,
     cap: u64,
     ext_descs: Vec<bool>,
     ext_nulls: Vec<bool>,
@@ -9336,7 +9806,9 @@ priv fn parallel_stream_topk_worker(
     projected: Vec<str>,
     where_cols: Vec<str>,
     extra_cols: Vec<str>,
-    stages: Vec<PrewhereStage>
+    stages: Vec<PrewhereStage>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
 ) -> ParallelTopKWorkerResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
     let stats = bh_storage.ScanStats.zero()
@@ -9348,10 +9820,11 @@ priv fn parallel_stream_topk_worker(
             break
         }
         let chunk = chunks[idx].clone()
+        let cidx = if idx < chunk_ids.len() { chunk_ids[idx] } else { idx }
         stream_topk_process_chunk(
-            db, table, idx, chunk, q, expanded_proj, aliases,
+            db, table, cidx, chunk, q, expanded_proj, aliases,
             projected, where_cols, extra_cols, stages,
-            mut heap, mut stats, mut trace, mut read_cols
+            mut heap, mut stats, mut trace, mut read_cols, topk, allow_tie_reject
         )?
     }
     ParallelTopKWorkerResult {
@@ -10204,6 +10677,15 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
             // winning chunks down to the exact single mark holding each row.
             let lm_chunks: Vec<bh_storage.ScanChunkRef> = plan.chunks.clone()
             let n_lm = lm_chunks.len()
+            let primary_desc = if descs.len() > 0u64 { descs[0u64] } else { false }
+            let topk_pushdown = topk_pushdown_for_query(q, aliases, spec)
+            let scan_chunks: Vec<bh_storage.ScanChunkRef> = if topk_pushdown.bound.kind != TOPK_BOUND_NONE {
+                order_chunks_for_topk(lm_chunks.clone(), primary_desc)
+            } else {
+                lm_chunks.clone()
+            }
+            let scan_ids = topk_ordered_chunk_ids(lm_chunks, scan_chunks)
+            let allow_tie_reject = topk_ids_increasing(scan_ids)
             let threads = effective_threads()
             let (ext_descs, ext_nulls) = extend_topk_tie_dirs(descs, nulls_firsts)
             let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
@@ -10211,7 +10693,8 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
             if n_lm >= 2u64 && threads >= 2u64 {
                 let workers = min_u64(threads, n_lm)
                 let next_chunk = std.sync.Atomic.new<u64>(0u64)
-                let chunks = lm_chunks.clone()
+                let chunks = scan_chunks.clone()
+                let chunks_ids = scan_ids.clone()
                 let raw_results: Vec<std.Result<ParallelTopKWorkerResult, Error>> =
                     std.tasks.for_n_bounded<std.Result<ParallelTopKWorkerResult, Error>>(
                         workers,
@@ -10219,10 +10702,10 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
                         |_wi: u64| -> std.Result<ParallelTopKWorkerResult, Error> {
                             try {
                                 .Ok(parallel_late_worker(
-                                    next_chunk, n_lm, chunks, cap,
+                                    next_chunk, n_lm, chunks, chunks_ids, cap,
                                     ext_descs, ext_nulls,
                                     db, table, q, lm, prewhere_stages.clone(),
-                                    expanded_proj, aliases
+                                    expanded_proj, aliases, topk_pushdown, allow_tie_reject
                                 )?)
                             } catch {
                                 Error { code, msg } => .Err(Error { code: code, msg: msg }),
@@ -10244,14 +10727,16 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
                     seq = push_topk_candidates(mut heap, move candidates, mut seq)
                 }
             } else {
-                let chunk_idx = 0u64
-                while chunk_idx < n_lm {
+                let pos = 0u64
+                while pos < n_lm {
+                    let cidx = if pos < scan_ids.len() { scan_ids[pos] } else { pos }
                     late_mat_process_chunk(
-                        db, table, chunk_idx, lm_chunks[chunk_idx].clone(),
+                        db, table, cidx, scan_chunks[pos].clone(),
                         q, lm, prewhere_stages, expanded_proj, aliases,
-                        mut heap, mut stats, mut trace, mut cols_seen
+                        mut heap, mut stats, mut trace, mut cols_seen,
+                        topk_pushdown, allow_tie_reject
                     )?
-                    chunk_idx += 1u64
+                    pos += 1u64
                 }
             }
             let sorted_blocks = heap.into_sorted_row_blocks()
@@ -10419,15 +10904,26 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
                 .None => nulls_firsts.push(false),
             }
         }
+        let primary_desc = if descs.len() > 0u64 { descs[0u64] } else { false }
+        let topk_pushdown = topk_pushdown_for_query(q, aliases, spec)
+        let base_chunks: Vec<bh_storage.ScanChunkRef> = plan.chunks.clone()
+        let n_chunks = base_chunks.len()
+        let scan_chunks: Vec<bh_storage.ScanChunkRef> = if topk_pushdown.bound.kind != TOPK_BOUND_NONE {
+            order_chunks_for_topk(base_chunks.clone(), primary_desc)
+        } else {
+            base_chunks.clone()
+        }
+        let scan_ids = topk_ordered_chunk_ids(base_chunks, scan_chunks)
+        let allow_tie_reject = topk_ids_increasing(scan_ids)
         let (ext_descs, ext_nulls) = extend_topk_tie_dirs(descs, nulls_firsts)
         let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
         let seq = 0u64
         let threads = effective_threads()
-        let n_chunks = plan.chunks.len()
         if n_chunks >= 2u64 && threads >= 2u64 {
             let workers = min_u64(threads, n_chunks)
             let next_chunk = std.sync.Atomic.new<u64>(0u64)
-            let chunks = plan.chunks.clone()
+            let chunks = scan_chunks.clone()
+            let chunks_ids = scan_ids.clone()
             let raw_results: Vec<std.Result<ParallelTopKWorkerResult, Error>> =
                 std.tasks.for_n_bounded<std.Result<ParallelTopKWorkerResult, Error>>(
                     workers,
@@ -10435,10 +10931,11 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
                     |_wi: u64| -> std.Result<ParallelTopKWorkerResult, Error> {
                         try {
                             .Ok(parallel_stream_topk_worker(
-                                next_chunk, n_chunks, chunks, cap,
+                                next_chunk, n_chunks, chunks, chunks_ids, cap,
                                 ext_descs, ext_nulls,
                                 db, table, q, expanded_proj, aliases,
-                                projected, where_cols, extra_cols, prewhere_stages.clone()
+                                projected, where_cols, extra_cols, prewhere_stages.clone(),
+                                topk_pushdown, allow_tie_reject
                             )?)
                         } catch {
                             Error { code, msg } => .Err(Error { code: code, msg: msg }),
@@ -10460,15 +10957,17 @@ priv fn exec_select_table(q_in: bh_ast.SelectQuery, db: str, table: str, mut sta
                 seq = push_topk_candidates(mut heap, move candidates, mut seq)
             }
         } else {
-            let chunk_idx = 0u64
-            while chunk_idx < n_chunks {
+            let pos = 0u64
+            while pos < n_chunks {
+                let cidx = if pos < scan_ids.len() { scan_ids[pos] } else { pos }
                 stream_topk_process_chunk(
-                    db, table, chunk_idx, plan.chunks[chunk_idx].clone(),
+                    db, table, cidx, scan_chunks[pos].clone(),
                     q, expanded_proj, aliases,
                     projected, where_cols, extra_cols, prewhere_stages,
-                    mut heap, mut stats, mut trace, mut cols_seen
+                    mut heap, mut stats, mut trace, mut cols_seen,
+                    topk_pushdown, allow_tie_reject
                 )?
-                chunk_idx += 1u64
+                pos += 1u64
             }
         }
         let sorted_rows = heap.into_sorted_row_blocks()
