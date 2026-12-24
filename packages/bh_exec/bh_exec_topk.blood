@@ -1,0 +1,933 @@
+// Shared atomic dynamic Top-K filter pushdown helpers.
+//
+// One `SharedTopKBound` is created per non-aggregate Top-K query and shared by
+// every scan worker. Workers publish the worst accepted primary-key value from
+// their local `TopKHeap` whenever the heap is full; the shared bound keeps the
+// tightest published bound for the order direction:
+//   * ASC:  reject keys strictly greater than the bound (upper bound)
+//   * DESC: reject keys strictly less than the bound (lower bound)
+// Publishing is lock-free (CAS loops) and monotonic, so a worker only ever
+// tightens the bound and readers may load a snapshot at any time.
+//
+// Numeric/Date/DateTime keys are canonicalized to a total-order `i64` stored
+// in a cache-line-padded atomic. String keys store only the big-endian 8-byte
+// prefix in a cache-line-padded atomic; a row whose prefix is strictly worse
+// is rejected without allocating or touching the full string. Equal prefixes
+// always fall through to the exact full-string comparison in `TopKHeap`.
+namespace bh_exec
+
+pub const TOPK_BOUND_NONE: u8 = 0u8
+pub const TOPK_BOUND_UINT: u8 = 1u8
+pub const TOPK_BOUND_INT: u8 = 2u8
+pub const TOPK_BOUND_FLOAT: u8 = 3u8
+pub const TOPK_BOUND_STRING: u8 = 4u8
+
+pub const TOPK_PREFIX_BYTES: u64 = 8u64
+
+// ---------------------------------------------------------------------------
+// Big-endian 8-byte string prefix
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn topk_pack_upto3(bytes: [u8], off: u64, len: u64) -> u64 {
+    if len == 0u64 {
+        0u64
+    } else if len == 1u64 {
+        bytes[off].to_u64()
+    } else if len == 2u64 {
+        std.bytes.load_u16_le(bytes, off).to_u64()
+    } else {
+        std.bytes.load_u16_le(bytes, off).to_u64() | (bytes[off + 2u64].to_u64() << 16u64)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn topk_pack_str_u64(bytes: [u8], off: u64, len: u64) -> u64 {
+    if len >= 8u64 {
+        return std.bytes.load_u64_le(bytes, off)
+    }
+    if len >= 4u64 {
+        let lo = std.bytes.load_u32_le(bytes, off).to_u64()
+        let hi = topk_pack_upto3(bytes, off + 4u64, len - 4u64)
+        lo | (hi << 32u64)
+    } else {
+        topk_pack_upto3(bytes, off, len)
+    }
+}
+
+/// First 8 bytes packed big-endian (zero-padded on the right). Unsigned `u64`
+/// order matches lexicographic byte order; ties require the full string.
+@inline
+@overflow(wrap)
+pub fn str_prefix_be8(s: [u8]) -> u64 {
+    let n = s.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let take = if n < 8u64 { n } else { 8u64 }
+    std.u64.swap_bytes(topk_pack_str_u64(s, 0u64, take))
+}
+
+// ---------------------------------------------------------------------------
+// Canonical numeric total-order keys
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn topk_uint_key(v: u64) -> i64 {
+    (v ^ 0x8000_0000_0000_0000u64).to_i64()
+}
+
+@inline
+@overflow(wrap)
+priv fn topk_uint_value(key: i64) -> u64 {
+    key.to_u64() ^ 0x8000_0000_0000_0000u64
+}
+
+@inline
+@overflow(wrap)
+priv fn topk_float_key(x: f64) -> i64 {
+    let bits = if x == 0.0f64 { 0u64 } else { std.f64.to_bits(x) }
+    let ordered = if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        bits ^ std.u64.MAX
+    } else {
+        bits ^ 0x8000_0000_0000_0000u64
+    }
+    // Flip the sign bit once more so signed i64 comparison is monotonic
+    // across the full -inf..+inf range (negative keys < zero < positive).
+    (ordered ^ 0x8000_0000_0000_0000u64).to_i64()
+}
+
+@inline
+@overflow(wrap)
+priv fn topk_key_float(key: i64) -> f64 {
+    let ordered = key.to_u64() ^ 0x8000_0000_0000_0000u64
+    let bits = if (ordered & 0x8000_0000_0000_0000u64) != 0u64 {
+        ordered ^ 0x8000_0000_0000_0000u64
+    } else {
+        ordered ^ std.u64.MAX
+    }
+    std.f64.from_bits(bits)
+}
+
+/// Maps a ClickHouse data type to the numeric/string bound kind used by
+/// `SharedTopKBound`. Nullable types use their inner type; unsupported types
+/// map to `TOPK_BOUND_NONE`.
+pub fn topk_bound_kind(dt: bh_types.DataType) -> u8 {
+    match dt {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => TOPK_BOUND_UINT,
+        .Int8 | .Int16 | .Int32 | .Int64 => TOPK_BOUND_INT,
+        .Float32 | .Float64 => TOPK_BOUND_FLOAT,
+        .String => TOPK_BOUND_STRING,
+        .Nullable(inner) => topk_bound_kind(inner.get()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared atomic bound
+// ---------------------------------------------------------------------------
+
+pub struct SharedTopKBound {
+    pub kind: u8
+    pub desc: bool
+    pub numeric: std.sync.CachePadded<std.sync.Atomic<i64>>
+    pub string_prefix: std.sync.CachePadded<std.sync.Atomic<u64>>
+    pub numeric_active: std.sync.CachePadded<std.sync.Atomic<u8>>
+    pub string_active: std.sync.CachePadded<std.sync.Atomic<u8>>
+}
+
+pub fn SharedTopKBound.new(dt: bh_types.DataType, desc: bool) -> SharedTopKBound {
+    SharedTopKBound.new_kind(topk_bound_kind(dt), desc)
+}
+
+pub fn SharedTopKBound.new_kind(kind: u8, desc: bool) -> SharedTopKBound {
+    SharedTopKBound {
+        kind: kind
+        desc: desc
+        numeric: std.sync.CachePadded.new(std.sync.Atomic.new<i64>(0i64))
+        string_prefix: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0u64))
+        numeric_active: std.sync.CachePadded.new(std.sync.Atomic.new<u8>(0u8))
+        string_active: std.sync.CachePadded.new(std.sync.Atomic.new<u8>(0u8))
+    }
+}
+
+// 0 = uninitialized, 2 = one thread is publishing the first value.
+// Returns true for the unique first publisher, false once initialized.
+priv fn topk_claim_initial(active: std.sync.CachePadded<std.sync.Atomic<u8>>) -> bool {
+    loop {
+        let st = active.value.load(std.sync.Ordering.Acquire)
+        if st == 1u8 {
+            return false
+        }
+        if st == 2u8 {
+            continue
+        }
+        let (_, won): (u8, bool) = active.value.compare_exchange(
+            0u8, 2u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire
+        )
+        if won {
+            return true
+        }
+    }
+}
+
+priv fn topk_publish_numeric(bound: SharedTopKBound, key: i64) {
+    if topk_claim_initial(bound.numeric_active) {
+        bound.numeric.value.store(key, std.sync.Ordering.Release)
+        bound.numeric_active.value.store(1u8, std.sync.Ordering.Release)
+        return
+    }
+    loop {
+        let cur = bound.numeric.value.load(std.sync.Ordering.Acquire)
+        let tighter = if bound.desc { key > cur } else { key < cur }
+        if !tighter {
+            break
+        }
+        let (_, won): (i64, bool) = bound.numeric.value.compare_exchange(
+            cur, key, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire
+        )
+        if won {
+            break
+        }
+    }
+}
+
+priv fn topk_publish_string_prefix(bound: SharedTopKBound, prefix: u64) {
+    if topk_claim_initial(bound.string_active) {
+        bound.string_prefix.value.store(prefix, std.sync.Ordering.Release)
+        bound.string_active.value.store(1u8, std.sync.Ordering.Release)
+        return
+    }
+    loop {
+        let cur = bound.string_prefix.value.load(std.sync.Ordering.Acquire)
+        let tighter = if bound.desc { prefix > cur } else { prefix < cur }
+        if !tighter {
+            break
+        }
+        let (_, won): (u64, bool) = bound.string_prefix.value.compare_exchange(
+            cur, prefix, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire
+        )
+        if won {
+            break
+        }
+    }
+}
+
+pub fn SharedTopKBound.note_u64(bound: SharedTopKBound, v: u64) {
+    if bound.kind != TOPK_BOUND_UINT {
+        return
+    }
+    topk_publish_numeric(bound, topk_uint_key(v))
+}
+
+pub fn SharedTopKBound.note_i64(bound: SharedTopKBound, v: i64) {
+    if bound.kind != TOPK_BOUND_INT {
+        return
+    }
+    topk_publish_numeric(bound, v)
+}
+
+pub fn SharedTopKBound.note_f64(bound: SharedTopKBound, x: f64) {
+    if bound.kind != TOPK_BOUND_FLOAT || std.f64.is_nan(x) {
+        return
+    }
+    topk_publish_numeric(bound, topk_float_key(x))
+}
+
+pub fn SharedTopKBound.note_string_prefix(bound: SharedTopKBound, prefix_be8: u64) {
+    if bound.kind != TOPK_BOUND_STRING {
+        return
+    }
+    topk_publish_string_prefix(bound, prefix_be8)
+}
+
+pub fn SharedTopKBound.note_string(bound: SharedTopKBound, s: [u8]) {
+    if bound.kind != TOPK_BOUND_STRING {
+        return
+    }
+    topk_publish_string_prefix(bound, str_prefix_be8(s))
+}
+
+pub fn SharedTopKBound.note_field(bound: SharedTopKBound, f: bh_types.Field) {
+    match f {
+        .Null => ()
+        .UInt64(v) => bound.note_u64(v)
+        .Int64(v) => bound.note_i64(v)
+        .Float64(x) => bound.note_f64(x)
+        .String(s) => {
+            let sb: [u8] = s
+            bound.note_string(sb)
+        }
+        .Date(d) => bound.note_u64(d.to_u64())
+        .DateTime(t) => bound.note_u64(t.to_u64())
+    }
+}
+
+/// Publishes the heap root only after the heap has filled to capacity.
+pub fn SharedTopKBound.note_full_heap_root(
+    bound: SharedTopKBound,
+    heap_len: u64,
+    heap_cap: u64,
+    root: bh_types.Field
+) {
+    if heap_cap == 0u64 || heap_len < heap_cap {
+        return
+    }
+    bound.note_field(root)
+}
+
+priv fn topk_note_column_view(bound: SharedTopKBound, col: view bh_types.ColumnData, row: u64) {
+    match col {
+        .UInt8(v) => bound.note_u64(v[row].to_u64())
+        .UInt16(v) => bound.note_u64(v[row].to_u64())
+        .UInt32(v) => bound.note_u64(v[row].to_u64())
+        .UInt64(v) => bound.note_u64(v[row])
+        .Int8(v) => bound.note_i64(v[row].to_i64())
+        .Int16(v) => bound.note_i64(v[row].to_i64())
+        .Int32(v) => bound.note_i64(v[row].to_i64())
+        .Int64(v) => bound.note_i64(v[row])
+        .Float32(v) => bound.note_f64(v[row].to_f64())
+        .Float64(v) => bound.note_f64(v[row])
+        .String(c) => {
+            let s = c.get_view(row)
+            bound.note_string(s)
+        }
+        .Date(v) => bound.note_u64(v[row].to_u64())
+        .DateTime(v) => bound.note_u64(v[row].to_u64())
+        .Nullable { inner, nulls } => {
+            if nulls[row] == 0u8 {
+                let iv = std.Box.view(inner)
+                topk_note_column_view(bound, iv, row)
+            }
+        }
+    }
+}
+
+/// Reads row `row` of a typed column and publishes it as a candidate bound.
+pub fn SharedTopKBound.note_column_value(
+    bound: SharedTopKBound,
+    col: bh_types.ColumnData,
+    row: u64
+) {
+    if row >= bh_types.ColumnData.len(col) {
+        return
+    }
+    topk_note_column_view(bound, col, row)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots and row/column filters
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct TopKBoundSnapshot {
+    pub active: bool
+    pub kind: u8
+    pub desc: bool
+    pub numeric_key: i64
+    pub numeric_u64: u64
+    pub numeric_i64: i64
+    pub numeric_f64: f64
+    pub string_prefix: u64
+}
+
+pub fn TopKBoundSnapshot.inactive(kind: u8, desc: bool) -> TopKBoundSnapshot {
+    TopKBoundSnapshot {
+        active: false
+        kind: kind
+        desc: desc
+        numeric_key: 0i64
+        numeric_u64: 0u64
+        numeric_i64: 0i64
+        numeric_f64: 0.0f64
+        string_prefix: 0u64
+    }
+}
+
+pub fn SharedTopKBound.snapshot(bound: SharedTopKBound) -> TopKBoundSnapshot {
+    let kind = bound.kind
+    if kind == TOPK_BOUND_UINT || kind == TOPK_BOUND_INT || kind == TOPK_BOUND_FLOAT {
+        if bound.numeric_active.value.load(std.sync.Ordering.Acquire) != 1u8 {
+            return TopKBoundSnapshot.inactive(kind, bound.desc)
+        }
+        let key = bound.numeric.value.load(std.sync.Ordering.Acquire)
+        if kind == TOPK_BOUND_UINT {
+            return TopKBoundSnapshot {
+                active: true
+                kind: kind
+                desc: bound.desc
+                numeric_key: key
+                numeric_u64: topk_uint_value(key)
+                numeric_i64: 0i64
+                numeric_f64: 0.0f64
+                string_prefix: 0u64
+            }
+        }
+        if kind == TOPK_BOUND_INT {
+            return TopKBoundSnapshot {
+                active: true
+                kind: kind
+                desc: bound.desc
+                numeric_key: key
+                numeric_u64: 0u64
+                numeric_i64: key
+                numeric_f64: 0.0f64
+                string_prefix: 0u64
+            }
+        }
+        return TopKBoundSnapshot {
+            active: true
+            kind: kind
+            desc: bound.desc
+            numeric_key: key
+            numeric_u64: 0u64
+            numeric_i64: 0i64
+            numeric_f64: topk_key_float(key)
+            string_prefix: 0u64
+        }
+    }
+    if kind == TOPK_BOUND_STRING {
+        if bound.string_active.value.load(std.sync.Ordering.Acquire) != 1u8 {
+            return TopKBoundSnapshot.inactive(kind, bound.desc)
+        }
+        let prefix = bound.string_prefix.value.load(std.sync.Ordering.Acquire)
+        return TopKBoundSnapshot {
+            active: true
+            kind: kind
+            desc: bound.desc
+            numeric_key: 0i64
+            numeric_u64: 0u64
+            numeric_i64: 0i64
+            numeric_f64: 0.0f64
+            string_prefix: prefix
+        }
+    }
+    TopKBoundSnapshot.inactive(kind, bound.desc)
+}
+
+/// Whether a big-endian 8-byte string prefix may still enter the Top-K heap.
+/// Only strictly worse prefixes are rejected; equal prefixes fall through to
+/// the exact full-string check in `TopKHeap`.
+@inline
+pub fn topk_string_prefix_may_enter(prefix_be8: u64, bound: TopKBoundSnapshot, desc: bool) -> bool {
+    if !bound.active || bound.kind != TOPK_BOUND_STRING {
+        return true
+    }
+    if desc {
+        prefix_be8 >= bound.string_prefix
+    } else {
+        prefix_be8 <= bound.string_prefix
+    }
+}
+
+/// Per-row string-prefix check; allocates nothing and never touches `Field`.
+pub fn topk_string_row_may_enter(
+    sc: bh_types.StringColumn,
+    row: u64,
+    bound: TopKBoundSnapshot,
+    desc: bool
+) -> bool {
+    if !bound.active || bound.kind != TOPK_BOUND_STRING || row >= sc.len() {
+        return true
+    }
+    topk_string_prefix_may_enter(str_prefix_be8(sc.get_view(row)), bound, desc)
+}
+
+@inline
+priv fn topk_uint_keep(x: u64, b: u64, desc: bool, reject_ties: bool) -> bool {
+    if desc {
+        if reject_ties { x > b } else { x >= b }
+    } else {
+        if reject_ties { x < b } else { x <= b }
+    }
+}
+
+@inline
+priv fn topk_int_keep(x: i64, b: i64, desc: bool, reject_ties: bool) -> bool {
+    if desc {
+        if reject_ties { x > b } else { x >= b }
+    } else {
+        if reject_ties { x < b } else { x <= b }
+    }
+}
+
+@inline
+priv fn topk_float_keep(x: f64, b: f64, desc: bool, reject_ties: bool) -> bool {
+    if std.f64.is_nan(x) {
+        return true
+    }
+    if desc {
+        if reject_ties { x > b } else { x >= b }
+    } else {
+        if reject_ties { x < b } else { x <= b }
+    }
+}
+
+priv fn topk_append_keep_all(rows: u64, mut out_mask: Vec<u8>) -> u64 {
+    let i = 0u64
+    while i < rows {
+        out_mask.push(1u8)
+        i += 1u64
+    }
+    rows
+}
+
+priv fn topk_filter_u8_rows(
+    xs: [u8], rows: u64, b: u64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_uint_keep(xs[i].to_u64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_u16_rows(
+    xs: [u16], rows: u64, b: u64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_uint_keep(xs[i].to_u64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_u32_rows(
+    xs: [u32], rows: u64, b: u64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_uint_keep(xs[i].to_u64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_u64_rows(
+    xs: [u64], rows: u64, b: u64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_uint_keep(xs[i], b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_i8_rows(
+    xs: [i8], rows: u64, b: i64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_int_keep(xs[i].to_i64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_i16_rows(
+    xs: [i16], rows: u64, b: i64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_int_keep(xs[i].to_i64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_i32_rows(
+    xs: [i32], rows: u64, b: i64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_int_keep(xs[i].to_i64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_i64_rows(
+    xs: [i64], rows: u64, b: i64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_int_keep(xs[i], b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_f32_rows(
+    xs: [f32], rows: u64, b: f64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_float_keep(xs[i].to_f64(), b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_f64_rows(
+    xs: [f64], rows: u64, b: f64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let keep = topk_float_keep(xs[i], b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_string_rows(
+    sc: bh_types.StringColumn,
+    rows: u64,
+    bp: u64,
+    desc: bool,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let prefix = str_prefix_be8(sc.get_view(i))
+        let keep = if desc { prefix >= bp } else { prefix <= bp }
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_column_view(
+    col: view bh_types.ColumnData,
+    bound: TopKBoundSnapshot,
+    desc: bool,
+    reject_ties: bool,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    let rows = bh_types.ColumnData.len(col)
+    if rows == 0u64 {
+        return 0u64
+    }
+    if !bound.active {
+        return topk_append_keep_all(rows, mut out_mask)
+    }
+    match col {
+        .UInt8(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u8_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .UInt16(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u16_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .UInt32(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u32_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .UInt64(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u64_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Int8(xs) => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i8_rows(xs.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Int16(xs) => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i16_rows(xs.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Int32(xs) => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i32_rows(xs.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Int64(xs) => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i64_rows(xs.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Float32(xs) => if bound.kind == TOPK_BOUND_FLOAT {
+            topk_filter_f32_rows(xs.view_of(), rows, bound.numeric_f64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Float64(xs) => if bound.kind == TOPK_BOUND_FLOAT {
+            topk_filter_f64_rows(xs.view_of(), rows, bound.numeric_f64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .String(sc) => if bound.kind == TOPK_BOUND_STRING {
+            topk_filter_string_rows(sc, rows, bound.string_prefix, desc, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Date(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u16_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .DateTime(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u32_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Nullable { inner, nulls } => {
+            let base = out_mask.len()
+            let iv = std.Box.view(inner)
+            let mut_kept = topk_filter_column_view(iv, bound, desc, reject_ties, mut out_mask)
+            let produced = out_mask.len() - base
+            if produced != rows {
+                let j = produced
+                while j < rows {
+                    out_mask.push(1u8)
+                    j += 1u64
+                }
+                return rows
+            }
+            let kept = mut_kept
+            let i = 0u64
+            while i < rows && i < nulls.len() {
+                if nulls[i] != 0u8 && out_mask[base + i] == 0u8 {
+                    out_mask[base + i] = 1u8
+                    kept += 1u64
+                }
+                i += 1u64
+            }
+            kept
+        }
+    }
+}
+
+/// Appends one `u8` per column row to `out_mask` (`1` = row may enter Top-K,
+/// `0` = row is rejected) and returns the number of rows kept (`1` bytes).
+/// The check is conservative for nullable NULLs, NaNs, unsupported types, and
+/// inactive bounds: those rows are kept. `reject_ties` mirrors the local heap
+/// filter (`true` rejects equality on the bound key).
+priv fn topk_filter_column_mask(
+    col: bh_types.ColumnData,
+    bound: TopKBoundSnapshot,
+    desc: bool,
+    reject_ties: bool,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    topk_filter_column_view(col, bound, desc, reject_ties, mut out_mask)
+}
+
+@derive(Copy)
+pub struct TopKFilterOptions {
+    pub desc: bool
+    pub reject_ties: bool
+}
+
+/// Public batch filter entry point taking named flags as a record.
+pub fn topk_filter_column_mask_with(
+    col: bh_types.ColumnData,
+    bound: TopKBoundSnapshot,
+    options: TopKFilterOptions,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    topk_filter_column_view(col, bound, options.desc, options.reject_ties, mut out_mask)
+}
+
+/// String-only prefix filter: rejects only strictly worse 8-byte prefixes and
+/// returns the number of rows that may enter (`1` bytes appended to `out_mask`).
+/// It never clones or allocates a `str`/`Field` for rejected rows.
+pub fn topk_filter_string_prefix_mask(
+    col: bh_types.ColumnData,
+    bound: TopKBoundSnapshot,
+    desc: bool,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    topk_filter_column_mask(col, bound, desc, false, mut out_mask)
+}
+
+// ---------------------------------------------------------------------------
+// Chunk ordering for early bound tightening
+// ---------------------------------------------------------------------------
+
+priv fn topk_reverse_ordering(o: Ordering) -> Ordering {
+    if o == .Less {
+        .Greater
+    } else if o == .Greater {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+priv fn topk_cmp_chunks(a: bh_storage.ScanChunkRef, b: bh_storage.ScanChunkRef) -> Ordering {
+    let pa: [u8] = a.part_name
+    let pb: [u8] = b.part_name
+    let po = std.bytes.cmp(pa, pb)
+    if po != .Equal {
+        return po
+    }
+    if a.mark_start < b.mark_start {
+        return .Less
+    }
+    if a.mark_start > b.mark_start {
+        return .Greater
+    }
+    if a.mark_end < b.mark_end {
+        return .Less
+    }
+    if a.mark_end > b.mark_end {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Orders scan chunks so the scan likely hits tight keys early and starts
+/// publishing the shared bound immediately: ASC scans parts/marks forward,
+/// DESC scans them backward. Correctness never depends on this order; it is
+/// purely a bound-tightening heuristic.
+pub fn order_chunks_for_topk(
+    move chunks: Vec<bh_storage.ScanChunkRef>,
+    desc: bool
+) -> Vec<bh_storage.ScanChunkRef> {
+    if chunks.len() <= 1u64 {
+        return chunks
+    }
+    chunks.sort_by(|a: bh_storage.ScanChunkRef, b: bh_storage.ScanChunkRef| -> Ordering {
+        let o = topk_cmp_chunks(a, b)
+        if desc { topk_reverse_ordering(o) } else { o }
+    })
+    chunks
+}
+
+priv struct TopKHintedChunk {
+    priv hint: i64
+    priv idx: u64
+    priv chunk: bh_storage.ScanChunkRef
+}
+
+/// Orders chunks using optional per-chunk key hints (for example granule min
+/// for ASC or granule max for DESC). Equal hints keep original order.
+pub fn order_chunks_for_topk_hinted(
+    move chunks: Vec<bh_storage.ScanChunkRef>,
+    move hints: Vec<i64>,
+    desc: bool
+) -> Vec<bh_storage.ScanChunkRef> {
+    let n = chunks.len()
+    if n <= 1u64 {
+        return chunks
+    }
+    if hints.len() != n {
+        return order_chunks_for_topk(move chunks, desc)
+    }
+    let items: Vec<TopKHintedChunk> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        items.push(TopKHintedChunk {
+            hint: hints[i]
+            idx: i
+            chunk: chunks[i].clone()
+        })
+        i += 1u64
+    }
+    items.sort_by(|a: TopKHintedChunk, b: TopKHintedChunk| -> Ordering {
+        let o: Ordering = if a.hint < b.hint {
+            .Less
+        } else if a.hint > b.hint {
+            .Greater
+        } else if a.idx < b.idx {
+            .Less
+        } else if a.idx > b.idx {
+            .Greater
+        } else {
+            .Equal
+        }
+        if desc { topk_reverse_ordering(o) } else { o }
+    })
+    let out: Vec<bh_storage.ScanChunkRef> = Vec.with_capacity(n)
+    for item in items {
+        out.push(item.chunk.clone())
+    }
+    out
+}
