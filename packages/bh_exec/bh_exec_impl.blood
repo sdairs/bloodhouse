@@ -8038,6 +8038,68 @@ priv fn run_keyed_small_uniq_worker(
     }
 }
 
+priv struct ParallelBucketFinalResult {
+    pub blocks: Vec<(u64, bh_types.Block)>
+    pub stats: bh_storage.ScanStats
+    pub trace: bh_trace.TraceMetrics
+    pub groups: u64
+}
+
+priv fn parallel_final_bucket_agg_worker(
+    next_bucket: std.sync.Atomic<u64>,
+    n_buckets: u64,
+    sh: view std.sync.Shared<std.sync.Mutex<Vec<bh_agg.Aggregator>>>,
+    q: bh_ast.SelectQuery,
+    aliases: Vec<AliasDef>,
+    plan: StreamAggPlan,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    any_spilled: bool
+) -> ParallelBucketFinalResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let blocks: Vec<(u64, bh_types.Block)> = []
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let groups = 0u64
+    let processed = 0u64
+    loop {
+        let bucket = next_bucket.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if bucket >= n_buckets {
+            break
+        }
+        let states = std.sync.Shared.with_mutex(sh, { mut aggs => {
+            let out: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
+            let i = 0u64
+            while i < aggs.len() {
+                out.push(aggs[i].extract_bucket(bucket))
+                i += 1u64
+            }
+            out
+        } })
+        match merge_bucket_states(move states, key_names, agg_names, plan, mut trace)? {
+            .Some(fin) => {
+                groups += fin.rows
+                let filtered = stream_agg_having_filter(
+                    q, aliases, plan, move fin, mut stats, mut trace
+                )?
+                if filtered.rows > 0u64 {
+                    blocks.push((bucket, filtered))
+                }
+            }
+            .None => ()
+        }
+        processed += 1u64
+        if any_spilled && processed % 4u64 == 0u64 {
+            let _ = std.mem.trim_heap()
+        }
+    }
+    ParallelBucketFinalResult {
+        blocks: blocks
+        stats: stats
+        trace: trace
+        groups: groups
+    }
+}
+
 priv fn finalize_aggs_core(
     q: bh_ast.SelectQuery,
     expanded_proj: Vec<ProjItem>,
@@ -8443,19 +8505,103 @@ priv fn finalize_aggs_core(
 
     let acc_opt: Option<bh_types.Block> = Option.None
     let total_groups = 0u64
-    let b = 0u64
-    while b < 256u64 {
-        let states: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
-        let wi = 0u64
-        while wi < aggs.len() {
-            states.push(aggs[wi].extract_bucket(b))
-            wi += 1u64
+    let threads = effective_threads()
+    let max_bucket_workers = min_u64(threads, 256u64)
+    let bucket_workers = if any_spilled {
+        let budget_bytes = ExecRuntime.max_bytes_before_external_group_by()
+        let per_bucket = total_spill_bytes / 128u64
+        let est_bucket_bytes = if per_bucket > 16_777_216u64 {
+            per_bucket
+        } else {
+            16_777_216u64
         }
-        match merge_bucket_states(move states, key_names, agg_names, plan, mut trace)? {
-            .Some(fin) => {
-                total_groups += fin.rows
-                let filtered = stream_agg_having_filter(q, aliases, plan, move fin, mut stats, mut trace)?
-                if filtered.rows > 0u64 {
+        let denom = if est_bucket_bytes > std.u64.MAX / 4u64 {
+            std.u64.MAX
+        } else {
+            let d = est_bucket_bytes * 4u64
+            if d < 1u64 { 1u64 } else { d }
+        }
+        let raw_workers = if budget_bytes == 0u64 {
+            2u64
+        } else {
+            budget_bytes / denom
+        }
+        let spilled_bucket_workers = if raw_workers < 3u64 {
+            3u64
+        } else if raw_workers > 8u64 {
+            8u64
+        } else {
+            raw_workers
+        }
+        min_u64(max_bucket_workers, spilled_bucket_workers)
+    } else {
+        max_bucket_workers
+    }
+    if bucket_workers >= 2u64 {
+        let owned_aggs = std.mem.take(mut aggs)
+        let sh = std.sync.Shared.new_mutex(move owned_aggs)
+        let next_bucket = std.sync.Atomic.new<u64>(0u64)
+        let raw_results: Vec<std.Result<ParallelBucketFinalResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<ParallelBucketFinalResult, Error>>(
+                bucket_workers,
+                bucket_workers,
+                |_wi: u64| -> std.Result<ParallelBucketFinalResult, Error> {
+                    try {
+                        .Ok(parallel_final_bucket_agg_worker(
+                            next_bucket, 256u64, sh,
+                            q, aliases, plan, key_names, agg_names, any_spilled
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        match std.sync.Shared.try_unwrap_mutex(move sh) {
+            .Ok(recovered) => {
+                let _ = std.mem.replace(mut aggs, recovered)
+            }
+            .Err(s2) => {
+                std.sync.Shared.release_mutex(move s2)
+            }
+        }
+        let per_bucket: Vec<Option<bh_types.Block>> = Vec.with_capacity(256u64)
+        let pi = 0u64
+        while pi < 256u64 {
+            per_bucket.push(Option<bh_types.Block>.None)
+            pi += 1u64
+        }
+        let err_opt: Option<Error> = Option.None
+        for raw in move raw_results {
+            match raw {
+                .Ok(br) => {
+                    stats_add(mut stats, br.stats)
+                    trace.accumulate(br.trace)
+                    total_groups += br.groups
+                    for item in move br.blocks {
+                        let (bi, blk) = item
+                        if bi < 256u64 {
+                            per_bucket[bi] = Option.Some(blk)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if err_opt is .None {
+                        err_opt = .Some(e)
+                    }
+                }
+            }
+        }
+        match err_opt {
+            .Some(e) => fail e
+            .None => ()
+        }
+        if any_spilled {
+            let _ = std.mem.trim_heap()
+        }
+        let bi2 = 0u64
+        while bi2 < 256u64 {
+            match std.mem.replace(mut per_bucket[bi2], Option<bh_types.Block>.None) {
+                .Some(filtered) => {
                     match std.mem.replace(mut acc_opt, Option<bh_types.Block>.None) {
                         .None => {
                             acc_opt = .Some(filtered)
@@ -8465,12 +8611,40 @@ priv fn finalize_aggs_core(
                         }
                     }
                 }
+                .None => ()
             }
-            .None => ()
+            bi2 += 1u64
         }
-        b += 1u64
-        if any_spilled && b % 4u64 == 0u64 {
-            let _ = std.mem.trim_heap()
+    } else {
+        let b = 0u64
+        while b < 256u64 {
+            let states: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
+            let wi = 0u64
+            while wi < aggs.len() {
+                states.push(aggs[wi].extract_bucket(b))
+                wi += 1u64
+            }
+            match merge_bucket_states(move states, key_names, agg_names, plan, mut trace)? {
+                .Some(fin) => {
+                    total_groups += fin.rows
+                    let filtered = stream_agg_having_filter(q, aliases, plan, move fin, mut stats, mut trace)?
+                    if filtered.rows > 0u64 {
+                        match std.mem.replace(mut acc_opt, Option<bh_types.Block>.None) {
+                            .None => {
+                                acc_opt = .Some(filtered)
+                            }
+                            .Some(prev) => {
+                                acc_opt = .Some(bh_types.Block.concat(prev, filtered))
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            b += 1u64
+            if any_spilled && b % 4u64 == 0u64 {
+                let _ = std.mem.trim_heap()
+            }
         }
     }
     trace.groups_created += total_groups
