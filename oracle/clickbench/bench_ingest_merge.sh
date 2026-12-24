@@ -17,6 +17,7 @@ REMOTE_DIR_OVERRIDE=""
 SCALE="100m"
 SKIP_BUILD=0
 SKIP_CH=0
+REFRESH_CH=0
 BH_ARGS=""
 OUT_LOCAL=""
 LTO_MODE="thin"
@@ -31,7 +32,8 @@ Options:
   --remote-dir PATH   Remote work/build dir (default: \$HOME/builds/bloodhouse/p5_w5a)
   --scale SCALE       10m or 100m Parquet dataset (default: 100m)
   --skip-build        Reuse the existing remote bloodhouse-local binary
-  --skip-ch           Skip the ClickHouse 27.1 ingest run
+  --skip-ch           Never run ClickHouse 27.1 live (use cached baseline if present)
+  --refresh-ch        Re-run ClickHouse 27.1 ingest live and refresh cached baseline
   --bh-args ARGS      Extra arguments passed to bloodhouse-local
   --out LOCAL_JSON    Fetch the remote JSON report to this local path
   --lto MODE          Blood LTO mode: off, thin, or full (default: ${LTO_MODE})
@@ -61,6 +63,8 @@ while [[ $# -gt 0 ]]; do
             SKIP_BUILD=1; shift ;;
         --skip-ch)
             SKIP_CH=1; shift ;;
+        --refresh-ch)
+            REFRESH_CH=1; shift ;;
         --bh-args)
             [[ $# -ge 2 ]] || { echo "error: --bh-args requires a value" >&2; exit 2; }
             BH_ARGS="$2"; shift 2 ;;
@@ -102,6 +106,10 @@ if ! [[ "$OPT_LEVEL" =~ ^[0-3]$ ]]; then
     echo "error: --opt must be 0..3 (got: ${OPT_LEVEL})" >&2
     exit 2
 fi
+if [[ "$REFRESH_CH" -eq 1 && "$SKIP_CH" -eq 1 ]]; then
+    echo "error: --refresh-ch and --skip-ch are mutually exclusive" >&2
+    exit 2
+fi
 
 REMOTE_HOME="$(ssh "$REMOTE" 'printf %s "$HOME"')"
 if [[ -z "$REMOTE_HOME" ]]; then
@@ -125,6 +133,7 @@ ORACLE_BIN="${REMOTE_HOME}/data/clickbench/bin/clickhouse"
 DATA_DIR="${REMOTE_HOME}/data/clickbench/hits_100m_parquet"
 SRC_CH_DB="${REMOTE_HOME}/data/clickbench/ch_100m_db"
 SRC_BH_DB="${REMOTE_HOME}/data/clickbench/bh_100m_db"
+SHARED_BASELINES_DIR="${REMOTE_HOME}/data/clickbench/baselines"
 REPORT_REMOTE="${REMOTE_ROOT}/ingest_merge_report_${SCALE}.json"
 
 if [[ "$REMOTE_ROOT" == "$SRC_CH_DB" || "$REMOTE_ROOT" == "$SRC_CH_DB/"* ||
@@ -189,7 +198,7 @@ fi
 quoted_args=""
 for arg in \
     "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$SCALE" "$SKIP_CH" \
-    "$BH_ARGS" "$REPORT_REMOTE"; do
+    "$REFRESH_CH" "$BH_ARGS" "$REPORT_REMOTE" "$SHARED_BASELINES_DIR"; do
     quoted_args+="$(printf '%q' "$arg") "
 done
 
@@ -204,8 +213,10 @@ ORACLE_BIN="$3"
 DATA_DIR="$4"
 SCALE="$5"
 SKIP_CH="$6"
-BH_ARGS="$7"
-REPORT_PATH="$8"
+REFRESH_CH="$7"
+BH_ARGS="$8"
+REPORT_PATH="$9"
+SHARED_BASELINES_DIR="${10}"
 
 REPO_DIR="$REMOTE_ROOT"
 
@@ -223,12 +234,16 @@ if [[ ! -x "$SUT_BIN" ]]; then
     echo "error: bloodhouse-local not found/executable: $SUT_BIN" >&2
     exit 1
 fi
-if [[ "$SKIP_CH" -eq 0 && ! -x "$ORACLE_BIN" ]]; then
-    echo "error: clickhouse binary not found/executable: $ORACLE_BIN" >&2
-    exit 1
+CH_BASELINE="${SHARED_BASELINES_DIR}/ch_ingest_${SCALE}.json"
+if [[ "$REFRESH_CH" -eq 1 || ( "$SKIP_CH" -eq 0 && ! -f "$CH_BASELINE" ) ]]; then
+    if [[ ! -x "$ORACLE_BIN" ]]; then
+        echo "error: clickhouse binary not found/executable: $ORACLE_BIN" >&2
+        exit 1
+    fi
 fi
 
-python3 - "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$SCALE" "$SKIP_CH" "$BH_ARGS" "$REPORT_PATH" <<'PY'
+python3 - "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$SCALE" \
+    "$SKIP_CH" "$REFRESH_CH" "$BH_ARGS" "$REPORT_PATH" "$SHARED_BASELINES_DIR" <<'PY'
 import datetime
 import glob
 import json
@@ -248,10 +263,14 @@ import time
     data_dir,
     scale,
     skip_ch_raw,
+    refresh_ch_raw,
     bh_args_raw,
     report_path,
-) = sys.argv[1:9]
+    shared_baselines_dir,
+) = sys.argv[1:11]
 skip_ch = skip_ch_raw == "1"
+refresh_ch = refresh_ch_raw == "1"
+baseline_path = os.path.join(shared_baselines_dir, f"ch_ingest_{scale}.json")
 repo_dir = remote_root
 create_sql_path = os.path.join(repo_dir, "oracle", "clickbench", "create.sql")
 bh_db = os.path.join(remote_root, f"ingest_bh_{scale}")
@@ -506,9 +525,33 @@ if not bh_check_ok:
         f"{bh_check_res.get('stderr', '')[-1000:]}"
     )
 
-# --- ClickHouse 27.1 fresh ingest ---
+# --- ClickHouse 27.1 ingest: cached baseline by default, live when needed ---
 ch_entry = None
-if not skip_ch:
+clickhouse_cached = False
+if not refresh_ch and os.path.isfile(baseline_path):
+    try:
+        with open(baseline_path, "r", encoding="utf-8") as fh:
+            cached_entry = json.load(fh)
+        if isinstance(cached_entry, dict) and "ingest_ms" in cached_entry:
+            ch_entry = dict(cached_entry)
+            ch_entry["cached"] = True
+            clickhouse_cached = True
+            print(
+                f"[{scale}] ClickHouse 27.1: reusing cached ingest baseline "
+                f"{baseline_path} (ingest={ch_entry.get('ingest_seconds')}s)",
+                flush=True,
+            )
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"[{scale}] warning: ignoring unreadable ClickHouse baseline "
+            f"{baseline_path}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        ch_entry = None
+
+run_live_ch = refresh_ch or (ch_entry is None and not skip_ch)
+if run_live_ch:
     print(f"[{scale}] ClickHouse 27.1: preparing fresh DB {ch_db}", flush=True)
     shutil.rmtree(ch_db, ignore_errors=True)
     os.makedirs(ch_db, exist_ok=True)
@@ -540,6 +583,7 @@ if not skip_ch:
     ch_parts = analyze_parts(ch_table_dir)
     ch_entry = {
         "db_dir": ch_db,
+        "cached": False,
         "create_ms": ch_create["ms"],
         "create_peak_rss_mib": round(ch_create["peak_rss_kb"] / 1024.0, 3),
         "ingest_ms": ch_insert["ms"],
@@ -566,10 +610,19 @@ if not skip_ch:
         raise SystemExit(
             f"ClickHouse row count mismatch: got {ch_rows}, expected {expected_rows}"
         )
+    os.makedirs(shared_baselines_dir, exist_ok=True)
+    with open(baseline_path, "w", encoding="utf-8") as fh:
+        json.dump(ch_entry, fh, indent=2)
+        fh.write("\n")
+    print(
+        f"[{scale}] Saved ClickHouse 27.1 ingest baseline to {baseline_path}",
+        flush=True,
+    )
 
 comparison = None
 if ch_entry is not None:
     comparison = {
+        "clickhouse_cached": clickhouse_cached,
         "ingest_ms_bloodhouse": bh_entry["ingest_ms"],
         "ingest_ms_clickhouse": ch_entry["ingest_ms"],
         "ingest_ms_ratio_bh_over_ch": round(
@@ -607,6 +660,7 @@ report = {
     },
     "bloodhouse": bh_entry,
     "clickhouse": ch_entry,
+    "clickhouse_cached": clickhouse_cached,
     "comparison": comparison,
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
@@ -627,8 +681,9 @@ print(
     f"active_gib={bh_entry['active_gib']:.3f} check=1"
 )
 if ch_entry is not None:
+    ch_label = "ClickHouse 27.1 (cached baseline)" if clickhouse_cached else "ClickHouse 27.1"
     print(
-        f"ClickHouse 27.1: ingest={ch_entry['ingest_seconds']}s "
+        f"{ch_label}: ingest={ch_entry['ingest_seconds']}s "
         f"peak_rss={ch_entry['ingest_peak_rss_mib']}MiB "
         f"active_parts={ch_entry['active_part_count']} "
         f"total_part_dirs={ch_entry['total_part_dirs']} "

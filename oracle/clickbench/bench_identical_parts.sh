@@ -20,10 +20,16 @@ TIMEOUT="600"
 RUNS="3"
 SKIP_BUILD=0
 SKIP_CH=0
+REFRESH_CH=0
+NO_CH_BASELINE=0
+REUSE_DB=0
+SKIP_CHECK_TABLE=0
+REBUILD_LZ4_PARTS=0
 LTO_MODE="thin"
 OPT_LEVEL="3"
 SUT_ARGS=""
 OUT_DIR=""
+STAGE_START_EPOCH="$(date +%s)"
 
 usage() {
     cat <<EOF
@@ -38,7 +44,12 @@ Options:
   --timeout SECS      Per-query timeout in seconds (default: ${TIMEOUT})
   --runs N            Number of hot runs per engine/mode (default: ${RUNS})
   --skip-build        Reuse the existing remote bloodhouse-local binary
-  --skip-ch           Skip the live ClickHouse 27.1 benchmark
+  --refresh-ch        Run ClickHouse 27.1 live and refresh cached baseline
+  --skip-ch           Never run ClickHouse live (still show cached baseline)
+  --no-ch-baseline    Do not show a cached ClickHouse baseline
+  --reuse-db          Reuse existing valid BH/CH scratch DBs
+  --skip-check-table  Skip CHECK TABLE hits on fresh BloodHouse setup
+  --rebuild-lz4-parts Force rebuilding shared prepared LZ4 source parts
   --lto MODE          Blood LTO mode: off, thin, or full (default: ${LTO_MODE})
   --opt LEVEL         Blood optimizer level (default: ${OPT_LEVEL})
   --sut-args ARGS     Extra bloodhouse-local args appended to mode args
@@ -92,6 +103,16 @@ while [[ $# -gt 0 ]]; do
             SKIP_BUILD=1; shift ;;
         --skip-ch)
             SKIP_CH=1; shift ;;
+        --refresh-ch)
+            REFRESH_CH=1; shift ;;
+        --no-ch-baseline)
+            NO_CH_BASELINE=1; shift ;;
+        --reuse-db)
+            REUSE_DB=1; shift ;;
+        --skip-check-table)
+            SKIP_CHECK_TABLE=1; shift ;;
+        --rebuild-lz4-parts)
+            REBUILD_LZ4_PARTS=1; shift ;;
         --lto)
             [[ $# -ge 2 ]] || { echo "error: --lto requires a value" >&2; exit 2; }
             LTO_MODE="$2"; shift 2 ;;
@@ -148,6 +169,10 @@ if ! [[ "$OPT_LEVEL" =~ ^[0-3]$ ]]; then
     echo "error: --opt must be 0..3 (got: ${OPT_LEVEL})" >&2
     exit 2
 fi
+if [[ "$REFRESH_CH" -eq 1 && "$SKIP_CH" -eq 1 ]]; then
+    echo "error: --refresh-ch and --skip-ch are mutually exclusive" >&2
+    exit 2
+fi
 
 REMOTE_HOME="$(ssh "$REMOTE" 'printf %s "$HOME"')"
 if [[ -z "$REMOTE_HOME" ]]; then
@@ -171,6 +196,8 @@ ORACLE_BIN="${REMOTE_HOME}/data/clickbench/bin/clickhouse"
 DATA_DIR="${REMOTE_HOME}/data/clickbench/hits_100m_parquet"
 ORACLE_REF="${REMOTE_HOME}/data/clickbench/oracle_100m_ref"
 SRC_CH_DB="${REMOTE_HOME}/data/clickbench/ch_100m_db"
+SHARED_BASELINES_DIR="${REMOTE_HOME}/data/clickbench/baselines"
+SHARED_LZ4_PARTS_DIR="${REMOTE_HOME}/data/clickbench/src_parts_lz4"
 REPORT_DIR="${REMOTE_ROOT}/reports/identical_${CODEC}"
 
 if [[ -z "$OUT_DIR" ]]; then
@@ -182,7 +209,9 @@ if [[ "$REMOTE_ROOT" == "$SRC_CH_DB" || "$REMOTE_ROOT" == "$SRC_CH_DB/"* ]]; the
     exit 2
 fi
 
+SYNC_BUILD_S=0
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    SYNC_BUILD_T0="$(date +%s)"
     echo "==> Syncing ${REPO_ROOT} -> ${REMOTE}:${REMOTE_ROOT}/"
     ssh "$REMOTE" "mkdir -p '${REMOTE_ROOT}'"
     if command -v rsync >/dev/null 2>&1; then
@@ -231,13 +260,18 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 
     echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
     ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+    SYNC_BUILD_S=$(( $(date +%s) - SYNC_BUILD_T0 ))
 fi
+echo "==> sync_build_s=${SYNC_BUILD_S}"
 
 quoted_args=""
 for arg in \
     "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$ORACLE_REF" \
     "$SRC_CH_DB" "$CODEC" "$MODE" "$QUERIES" "$TIMEOUT" "$RUNS" \
-    "$SKIP_CH" "$SUT_ARGS" "$REPORT_DIR"; do
+    "$SKIP_CH" "$SUT_ARGS" "$REPORT_DIR" \
+    "$REFRESH_CH" "$REUSE_DB" "$SKIP_CHECK_TABLE" "$REBUILD_LZ4_PARTS" \
+    "$NO_CH_BASELINE" "$SHARED_BASELINES_DIR" "$SHARED_LZ4_PARTS_DIR" \
+    "$SYNC_BUILD_S"; do
     quoted_args+="$(printf '%q' "$arg") "
 done
 
@@ -260,6 +294,15 @@ RUNS="${11}"
 SKIP_CH="${12}"
 SUT_ARGS="${13}"
 REPORT_DIR="${14}"
+REFRESH_CH="${15}"
+REUSE_DB="${16}"
+SKIP_CHECK_TABLE="${17}"
+REBUILD_LZ4_PARTS="${18}"
+NO_CH_BASELINE="${19}"
+SHARED_BASELINES_DIR="${20}"
+SHARED_LZ4_PARTS_DIR="${21}"
+SYNC_BUILD_S="${22}"
+REMOTE_START_S="$(date +%s)"
 
 REPO_DIR="$REMOTE_ROOT"
 case "$REMOTE_ROOT" in
@@ -483,6 +526,87 @@ else:
 PY
 }
 
+dir_active_parts_match() {
+    local hits_dir="$1"
+    local meta_path="$2"
+    python3 - "$hits_dir" "$meta_path" <<'PY'
+import json
+import os
+import re
+import sys
+
+hits_dir, meta_path = sys.argv[1], sys.argv[2]
+if not os.path.isdir(hits_dir):
+    raise SystemExit(1)
+with open(meta_path, "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+expected = sorted(meta.get("active_parts", []))
+actual = sorted(
+    name
+    for name in os.listdir(hits_dir)
+    if os.path.isdir(os.path.join(hits_dir, name))
+    and re.fullmatch(r"all_\d+_\d+_\d+(?:_\d+)?", name)
+)
+if actual != expected:
+    raise SystemExit(
+        f"active parts mismatch in {hits_dir}: actual={actual[:5]}... "
+        f"expected={expected[:5]}..."
+    )
+PY
+}
+
+lz4_shared_parts_valid() {
+    local src_dir="$1"
+    local parts_dir="$src_dir/parts"
+    local meta_path="$src_dir/meta.json"
+    [[ -d "$parts_dir" && -f "$meta_path" ]] || return 1
+    python3 - "$parts_dir" "$meta_path" <<'PY'
+import json
+import os
+import sys
+
+parts_dir, meta_path = sys.argv[1], sys.argv[2]
+with open(meta_path, "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+if meta.get("total_rows") != 99997497:
+    raise SystemExit(1)
+if int(meta.get("active_count", 0)) < 1:
+    raise SystemExit(1)
+active_parts = meta.get("active_parts") or []
+if not active_parts:
+    raise SystemExit(1)
+for name in active_parts:
+    if not os.path.isdir(os.path.join(parts_dir, name)):
+        raise SystemExit(1)
+PY
+}
+
+bh_db_reusable() {
+    local bh_db="$1"
+    [[ "$REUSE_DB" -eq 1 ]] || return 1
+    [[ -d "$bh_db/data/default/hits" ]] || return 1
+    dir_active_parts_match "$bh_db/data/default/hits" "$META_PATH" || return 1
+    local count
+    if ! count="$("$SUT_BIN" --path "$bh_db" -q "SELECT COUNT(*) FROM hits" 2>/dev/null | tr -d '[:space:]')"; then
+        return 1
+    fi
+    [[ "$count" == "99997497" ]]
+}
+
+ch_db_reusable() {
+    local ch_db="$1"
+    [[ "$REUSE_DB" -eq 1 ]] || return 1
+    [[ -d "$ch_db/data/default/hits" ]] || return 1
+    local hits_real
+    hits_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ch_db/data/default/hits")"
+    dir_active_parts_match "$hits_real" "$META_PATH" || return 1
+    local count
+    if ! count="$("$ORACLE_BIN" local --path "$ch_db" -q "SELECT count() FROM hits" 2>/dev/null | tr -d '[:space:]')"; then
+        return 1
+    fi
+    [[ "$count" == "99997497" ]]
+}
+
 combine_reports() {
     local out_path="$1"
     local metric="$2"
@@ -620,6 +744,8 @@ if total == 0 or passed != total:
 PY
 }
 
+SETUP_T0="$(date +%s)"
+mkdir -p "$SHARED_BASELINES_DIR"
 META_PATH=""
 PARTS_DIR=""
 
@@ -647,11 +773,12 @@ if meta["total_rows"] != 99997497:
     raise SystemExit(f"expected 99997497 rows, got {meta['total_rows']}")
 PY
 else
-    SRC_DIR="$REMOTE_ROOT/src_parts_lz4"
+    SRC_DIR="$SHARED_LZ4_PARTS_DIR"
     PARTS_DIR="$SRC_DIR/parts"
     META_PATH="$SRC_DIR/meta.json"
-    if [[ ! -d "$PARTS_DIR" || ! -f "$META_PATH" ]]; then
-        echo "==> Building clean ClickHouse-merged LZ4 source part set"
+    if [[ "$REBUILD_LZ4_PARTS" -eq 1 ]] || ! lz4_shared_parts_valid "$SHARED_LZ4_PARTS_DIR"; then
+        echo "==> Building clean ClickHouse-merged LZ4 source part set into ${SHARED_LZ4_PARTS_DIR}"
+        mkdir -p "$SHARED_LZ4_PARTS_DIR"
         WORK="$REMOTE_ROOT/src_parts_lz4_build"
         make_ch_db_skeleton "$SRC_CH_DB" "$WORK"
         select_active_parts "$SRC_CH_DB/data/default/hits" "$WORK/active_39.txt"
@@ -752,7 +879,7 @@ if meta["total_rows"] != 99997497:
     raise SystemExit(f"expected 99997497 rows, got {meta['total_rows']}")
 PY
     else
-        echo "==> Reusing prepared LZ4 source parts at ${PARTS_DIR}"
+        echo "==> Reusing cached shared LZ4 source parts at ${PARTS_DIR}"
         summarize_parts_dir "$PARTS_DIR" "$META_PATH" "$CODEC"
     fi
 fi
@@ -766,51 +893,65 @@ fi
 
 # --- BloodHouse scratch DB on the exact active part dirs ---
 BH_DB="$REMOTE_ROOT/bh_identical_${CODEC}"
-echo "==> Initializing BloodHouse scratch DB $BH_DB"
-rm -rf "$BH_DB"
-mkdir -p "$BH_DB"
-"$SUT_BIN" --path "$BH_DB" -q "$(cat "$REPO_DIR/oracle/clickbench/create.sql")"
-BH_HITS="$BH_DB/data/default/hits"
-mkdir -p "$BH_HITS"
-for d in "$PARTS_DIR"/*; do
-    cp -a --reflink=auto "$d" "$BH_HITS/"
-done
-BH_COUNT="$("$SUT_BIN" --path "$BH_DB" -q "SELECT COUNT(*) FROM hits" | tr -d '[:space:]')"
-echo "==> BloodHouse SELECT COUNT(*) FROM hits = ${BH_COUNT}"
-if [[ "$BH_COUNT" != "99997497" ]]; then
-    echo "error: BloodHouse row count mismatch: got $BH_COUNT expected 99997497" >&2
-    exit 1
-fi
-BH_CHECK="$("$SUT_BIN" --path "$BH_DB" -q "CHECK TABLE hits" | tr -d '[:space:]')"
-echo "==> BloodHouse CHECK TABLE hits = ${BH_CHECK}"
-if [[ "$BH_CHECK" != "1" ]]; then
-    echo "error: BloodHouse CHECK TABLE hits failed: got $BH_CHECK expected 1" >&2
-    exit 1
+if bh_db_reusable "$BH_DB"; then
+    echo "==> Reusing valid BloodHouse scratch DB $BH_DB"
+else
+    echo "==> Initializing BloodHouse scratch DB $BH_DB"
+    rm -rf "$BH_DB"
+    mkdir -p "$BH_DB"
+    "$SUT_BIN" --path "$BH_DB" -q "$(cat "$REPO_DIR/oracle/clickbench/create.sql")"
+    BH_HITS="$BH_DB/data/default/hits"
+    mkdir -p "$BH_HITS"
+    for d in "$PARTS_DIR"/*; do
+        cp -a --reflink=auto "$d" "$BH_HITS/"
+    done
+    BH_COUNT="$("$SUT_BIN" --path "$BH_DB" -q "SELECT COUNT(*) FROM hits" | tr -d '[:space:]')"
+    echo "==> BloodHouse SELECT COUNT(*) FROM hits = ${BH_COUNT}"
+    if [[ "$BH_COUNT" != "99997497" ]]; then
+        echo "error: BloodHouse row count mismatch: got $BH_COUNT expected 99997497" >&2
+        exit 1
+    fi
+    if [[ "$SKIP_CHECK_TABLE" -eq 1 ]]; then
+        echo "==> BloodHouse CHECK TABLE hits skipped (--skip-check-table)"
+    else
+        BH_CHECK="$("$SUT_BIN" --path "$BH_DB" -q "CHECK TABLE hits" | tr -d '[:space:]')"
+        echo "==> BloodHouse CHECK TABLE hits = ${BH_CHECK}"
+        if [[ "$BH_CHECK" != "1" ]]; then
+            echo "error: BloodHouse CHECK TABLE hits failed: got $BH_CHECK expected 1" >&2
+            exit 1
+        fi
+    fi
 fi
 
 # --- ClickHouse scratch DB on the exact same active part dirs ---
 CH_DB="$REMOTE_ROOT/ch_identical_${CODEC}"
-echo "==> Initializing ClickHouse scratch DB $CH_DB"
-make_ch_db_skeleton "$SRC_CH_DB" "$CH_DB"
-CH_HITS_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CH_DB/data/default/hits")"
-for d in "$PARTS_DIR"/*; do
-    cp -a --reflink=auto "$d" "$CH_HITS_REAL/"
-done
-CH_COUNT="$("$ORACLE_BIN" local --path "$CH_DB" -q "SELECT count() FROM hits" | tr -d '[:space:]')"
-echo "==> ClickHouse SELECT count() FROM hits = ${CH_COUNT}"
-if [[ "$CH_COUNT" != "99997497" ]]; then
-    echo "error: ClickHouse row count mismatch: got $CH_COUNT expected 99997497" >&2
-    exit 1
+if ch_db_reusable "$CH_DB"; then
+    echo "==> Reusing valid ClickHouse scratch DB $CH_DB"
+else
+    echo "==> Initializing ClickHouse scratch DB $CH_DB"
+    make_ch_db_skeleton "$SRC_CH_DB" "$CH_DB"
+    CH_HITS_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CH_DB/data/default/hits")"
+    for d in "$PARTS_DIR"/*; do
+        cp -a --reflink=auto "$d" "$CH_HITS_REAL/"
+    done
+    CH_COUNT="$("$ORACLE_BIN" local --path "$CH_DB" -q "SELECT count() FROM hits" | tr -d '[:space:]')"
+    echo "==> ClickHouse SELECT count() FROM hits = ${CH_COUNT}"
+    if [[ "$CH_COUNT" != "99997497" ]]; then
+        echo "error: ClickHouse row count mismatch: got $CH_COUNT expected 99997497" >&2
+        exit 1
+    fi
+    read -r CH_ACTIVE CH_UNIQ < <(
+        "$ORACLE_BIN" local --path "$CH_DB" -q \
+            "SELECT count(), uniqExact(name) FROM system.parts WHERE database='default' AND table='hits' AND active"
+    )
+    echo "==> ClickHouse active parts=${CH_ACTIVE} unique=${CH_UNIQ} expected=${META_ACTIVE_COUNT}"
+    if [[ "$CH_ACTIVE" != "$CH_UNIQ" || "$CH_ACTIVE" != "$META_ACTIVE_COUNT" ]]; then
+        echo "error: ClickHouse active part count mismatch (expected ${META_ACTIVE_COUNT})" >&2
+        exit 1
+    fi
 fi
-read -r CH_ACTIVE CH_UNIQ < <(
-    "$ORACLE_BIN" local --path "$CH_DB" -q \
-        "SELECT count(), uniqExact(name) FROM system.parts WHERE database='default' AND table='hits' AND active"
-)
-echo "==> ClickHouse active parts=${CH_ACTIVE} unique=${CH_UNIQ} expected=${META_ACTIVE_COUNT}"
-if [[ "$CH_ACTIVE" != "$CH_UNIQ" || "$CH_ACTIVE" != "$META_ACTIVE_COUNT" ]]; then
-    echo "error: ClickHouse active part count mismatch (expected ${META_ACTIVE_COUNT})" >&2
-    exit 1
-fi
+SETUP_AND_CHECK_TABLE_S=$(( $(date +%s) - SETUP_T0 ))
+echo "==> setup_and_check_table_s=${SETUP_AND_CHECK_TABLE_S}"
 
 # --- Benchmark BloodHouse ---
 MODES=()
@@ -821,7 +962,10 @@ case "$MODE" in
 esac
 
 FAIL=0
+BH_INMEM_S=0
+BH_SPILL_S=0
 for mode in "${MODES[@]}"; do
+    MODE_T0="$(date +%s)"
     if [[ "$mode" == "inmem" ]]; then
         MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 25769803776"
     else
@@ -873,10 +1017,29 @@ for mode in "${MODES[@]}"; do
             FAIL=1
         fi
     fi
+    MODE_ELAPSED_S=$(( $(date +%s) - MODE_T0 ))
+    if [[ "$mode" == "inmem" ]]; then
+        BH_INMEM_S="$MODE_ELAPSED_S"
+    else
+        BH_SPILL_S="$MODE_ELAPSED_S"
+    fi
 done
 
-# --- Benchmark live ClickHouse 27.1 on the same parts ---
-if [[ "$SKIP_CH" -eq 0 ]]; then
+# --- ClickHouse 27.1: cached baseline by default, live only when needed ---
+CH_BASELINE="${SHARED_BASELINES_DIR}/ch_identical_${CODEC}.json"
+CH_SOURCE="none"
+CH_LIVE_S=0
+RUN_CH_LIVE=0
+if [[ "$REFRESH_CH" -eq 1 ]]; then
+    RUN_CH_LIVE=1
+elif [[ "$SKIP_CH" -eq 1 ]]; then
+    RUN_CH_LIVE=0
+elif [[ ! -f "$CH_BASELINE" ]]; then
+    RUN_CH_LIVE=1
+fi
+
+if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
+    CH_LIVE_T0="$(date +%s)"
     CH_RUN_FILES=()
     for ((r = 1; r <= RUNS; r++)); do
         ch_out="$REPORT_DIR/ch_run${r}.json"
@@ -911,21 +1074,51 @@ if [[ "$SKIP_CH" -eq 0 ]]; then
     done
     if [[ "$CH_ALL_PRESENT" -eq 1 ]]; then
         combine_reports "$REPORT_DIR/ch_combined.json" oracle_ms "ch_${CODEC}" "$CODEC" "live" "${CH_RUN_FILES[@]}"
+        CH_SUMMARY_OK=1
         if ! check_combined_summary "$REPORT_DIR/ch_combined.json" "ch_${CODEC}"; then
             FAIL=1
+            CH_SUMMARY_OK=0
         fi
+        if [[ "$CH_SUMMARY_OK" -eq 1 ]]; then
+            mkdir -p "$SHARED_BASELINES_DIR"
+            cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
+            echo "==> Saved ClickHouse 27.1 baseline to ${CH_BASELINE}"
+        fi
+    fi
+    CH_SOURCE="live"
+    CH_LIVE_S=$(( $(date +%s) - CH_LIVE_T0 ))
+else
+    if [[ "$NO_CH_BASELINE" -eq 0 && -f "$CH_BASELINE" ]]; then
+        cp "$CH_BASELINE" "$REPORT_DIR/ch_combined.json"
+        CH_SOURCE="cached"
+        echo "==> Using cached ClickHouse 27.1 baseline ${CH_BASELINE}"
+    else
+        CH_SOURCE="none"
     fi
 fi
 
+REMOTE_ELAPSED_S=$(( $(date +%s) - REMOTE_START_S ))
+TOTAL_S=$(( SYNC_BUILD_S + REMOTE_ELAPSED_S ))
+
 # --- Side-by-side summary + summary.json ---
-python3 - "$REPORT_DIR" "$META_PATH" "$CODEC" "$SKIP_CH" "${MODES[@]}" <<'PY'
+python3 - "$REPORT_DIR" "$META_PATH" "$CODEC" "$CH_SOURCE" \
+    "$SYNC_BUILD_S" "$SETUP_AND_CHECK_TABLE_S" "$BH_INMEM_S" "$BH_SPILL_S" \
+    "$CH_LIVE_S" "$TOTAL_S" "${MODES[@]}" <<'PY'
 import datetime
 import json
 import os
 import sys
 
-report_dir, meta_path, codec_label, skip_ch_raw = sys.argv[1:5]
-modes = sys.argv[5:]
+report_dir, meta_path, codec_label, ch_source = sys.argv[1:5]
+stage_timings = {
+    "sync_build_s": int(sys.argv[5]),
+    "setup_and_check_table_s": int(sys.argv[6]),
+    "bh_inmem_s": int(sys.argv[7]),
+    "bh_spill_s": int(sys.argv[8]),
+    "ch_live_s": int(sys.argv[9]),
+    "total_s": int(sys.argv[10]),
+}
+modes = sys.argv[11:]
 with open(meta_path, "r", encoding="utf-8") as fh:
     meta = json.load(fh)
 
@@ -938,7 +1131,7 @@ def load_report(path):
 bh_reports = {}
 for mode in modes:
     bh_reports[mode] = load_report(os.path.join(report_dir, f"bh_{mode}_combined.json"))
-ch_report = None if skip_ch_raw == "1" else load_report(os.path.join(report_dir, "ch_combined.json"))
+ch_report = None if ch_source == "none" else load_report(os.path.join(report_dir, "ch_combined.json"))
 
 print("")
 print(
@@ -961,8 +1154,9 @@ for mode in modes:
 if ch_report is not None:
     s = ch_report["summary"]
     t = ch_report.get("timings", {}).get("oracle", {})
+    ch_label = "ClickHouse 27.1 (cached baseline)" if ch_source == "cached" else "ClickHouse live"
     print(
-        f"ClickHouse live: passed={s['passed']}/{s['total']} "
+        f"{ch_label}: passed={s['passed']}/{s['total']} "
         f"total_median_ms={t.get('total_ms')} median_ms={t.get('median_ms')} "
         f"max_ms={t.get('max_ms')} runs={ch_report.get('runs')}"
     )
@@ -1032,14 +1226,21 @@ summary = {
     },
     "clickhouse": None if ch_report is None else {
         "report": "ch_combined.json",
+        "source": ch_source,
         "summary": ch_report.get("summary"),
         "timings": ch_report.get("timings"),
     },
+    "stage_timings": stage_timings,
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
 with open(os.path.join(report_dir, "summary.json"), "w", encoding="utf-8") as fh:
     json.dump(summary, fh, indent=2)
     fh.write("\n")
+print("")
+print(
+    "=== Stage Timings === "
+    + " ".join(f"{k}={v}" for k, v in stage_timings.items())
+)
 print("")
 print(f"Wrote {os.path.join(report_dir, 'summary.json')}")
 PY
