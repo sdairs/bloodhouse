@@ -1,8 +1,8 @@
-# BloodHouse Master Roadmap (Post-Phase 5)
+# BloodHouse Master Roadmap (Post-Phase 6)
 
-> **Baseline:** `main` @ `1b3d1e8` (Phase 5 Complete — Blood `0.0.22`, 100% Pure Blood, 43/43 ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts, `12.57 s` In-Mem / `1.05×` GeoMean vs CH 27.1, `3.31 GiB` Peak RSS under 3 GiB external spill, background merges + `PARTITION BY` complete).
+> **Baseline:** `main` @ `1afa7e8` (Phase 6 Complete — Blood `0.0.22`, 100% Pure Blood, `721/721` unit & bidirectional ClickHouse 27.1 interop tests, `503/724` ClickHouse `0_stateless` `v3` tests passing with `0` timeouts, `0` regressions across 1,000 base + 200 `--phase6` fuzzer seeds and `200/200` ClickBench mutants, `43/43` ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts at `12.53 s` In-Mem / `3.39 GiB` Peak RSS under 3 GiB external spill).
 
-With single-table query execution and MergeTree storage lifecycle complete, the remaining roadmap covers **core ClickHouse SQL/type parity** and **modern opinionated connectivity**.
+With single-table query execution, MergeTree storage lifecycle, core data types, and analytical SQL/functions parity complete, the remaining roadmap covers **modern opinionated connectivity & formats** and deferred post-Phase 7 items.
 
 ---
 
@@ -23,29 +23,29 @@ With single-table query execution and MergeTree storage lifecycle complete, the 
 
 ---
 
-## Roadmap Item 2 — Phase 6: Core Data Types, Analytical SQL & Functions Parity *(Scoped — Ready for Wave Planning)*
-**Plan:** [phase6_sql_types_plan.md](phase6_sql_types_plan.md)
+## Roadmap Item 2 — Phase 6: Core Data Types, Analytical SQL & Functions Parity *(Complete)*
+**Plan:** [phase6_sql_types_plan.md](phase6_sql_types_plan.md) · **Parity Subset:** [in_scope_v3.txt](../oracle/in_scope_v3.txt)
 
-Strict build order **6B → 6A → 6C** so every new SQL operator and function is built once on top of the complete type system, with **full bidirectional ClickHouse 27.1 MergeTree binary interop** across all new types:
+Shipped in strict build order **6B → 6A → 6C** (Waves 6.1–6.5) with **full bidirectional ClickHouse 27.1 MergeTree binary interop** (Compact & Wide `ATTACH PART` + `CHECK TABLE = 1` + exact `SELECT` parity) and zero regression on 100M ClickBench (`12.53 s` In-Mem, `3.39 GiB` 3 GiB Spill Peak RSS):
 
-1. **6B — Essential Data Types (First):**
-   - Tier 1 (fixed-width/single-stream): `Bool`, `Date32`, `DateTime64(P, tz)`, `Decimal(P, S)` (`Decimal32`/`64`/`128`), `Int128`/`UInt128`, `UUID`, `IPv4`/`IPv6`, `Enum8`/`Enum16`, `FixedString(N)`.
-   - Tier 2 (multi-stream composites): `Array(T)`, `Tuple(...)`, `Map(K, V)` (including nested combinations).
-   - Tier 3 (dictionary-encoded): `LowCardinality(T)` (dictionary-encoded on-disk interop & vectorized execution).
-2. **6A — Core Analytical SQL (Second):**
-   - `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `LEFT/RIGHT SEMI`, `LEFT/RIGHT ANTI`, `ANY`/`ALL`, `ON`/`USING`, `join_use_nulls` — parallel in-memory hash join).
+1. **6B — Essential Data Types (Waves 6.1–6.2):**
+   - Tier 1 (fixed-width/single-stream): `Bool`, `Date32`, `DateTime64(P, tz)` (IANA TZif via `pkg/time` + `/usr/share/zoneinfo`), `Decimal(P, S)` (`Decimal32`/`64`/`128`), `Int128`/`UInt128` (via `pkg/uint`), `UUID`, `IPv4`/`IPv6`, `Enum8`/`Enum16`, `FixedString(N)`.
+   - Tier 2 (multi-stream composites): `Array(T)`, positional & named `Tuple(...)`, `Map(K, V)` (including nested combinations).
+   - Tier 3 (dictionary-encoded): `LowCardinality(T)` (Compact & Wide `.dict`/`.idx` on-disk interop & dictionary-aware execution).
+2. **6A — Core Analytical SQL (Waves 6.3–6.4):**
+   - `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `LEFT/RIGHT SEMI`, `LEFT/RIGHT ANTI`, `ANY`/`ALL`, `ON`/`USING`, `join_use_nulls = 0|1` — parallel in-memory hash join).
    - `WITH` CTEs (named subquery CTEs + ClickHouse scalar `WITH expr AS alias`).
    - `UNION ALL` / `UNION DISTINCT`.
-   - Window functions (`OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])`, `WINDOW`, `row_number`, `rank`, `dense_rank`, `ntile`, `lag`/`lead`/`lagInFrame`/`leadInFrame`, `first_value`/`last_value`, frame aggregates).
-   - `LIMIT BY`, `[LEFT] ARRAY JOIN`, `CREATE/DROP/SHOW DATABASE` / `USE`, and minimal honest query-level `SETTINGS` (`join_use_nulls`, `max_threads`, `max_bytes_before_external_group_by`, `union_default_mode`).
-3. **6C — Everyday Functions, Combinators & Parity Gate (Third):**
-   - General `-If` combinators, `argMin`/`argMax`, `quantile`/`quantiles`/`quantileExact`, `groupArray`/`groupUniqArray`.
-   - `INTERVAL` arithmetic (`toInterval*`, `dateAdd`/`dateSub`/`dateDiff`, `add*`/`subtract*`, `now`, `today`, `toTimeZone`), `JSONExtract*`, non-lambda `Array`/`Tuple`/`Map` functions, and high-leverage helpers (`toTypeName`, `materialize`, `hex`/`unhex`, `round`/`floor`/`ceil`, `currentDatabase`).
-   - Expand ClickHouse `0_stateless` parity gate from 215 (`v2`) to **500–1,000+ passing tests** (`in_scope_v3.txt`).
+   - Window functions (`OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])`, named `WINDOW`, `row_number`, `rank`, `dense_rank`, `ntile`, `lag`/`lead`/`lagInFrame`/`leadInFrame`, `first_value`/`last_value`, frame aggregates).
+   - `LIMIT BY`, `[LEFT] ARRAY JOIN`, Multi-DB (`CREATE/DROP/SHOW DATABASE`, `USE`, `system.databases`, `currentDatabase()`), and minimal honest query-level `SETTINGS` (`join_use_nulls`, `max_threads`, `max_bytes_before_external_group_by`, `union_default_mode`).
+3. **6C — Everyday Functions, Combinators & Parity Gate (Wave 6.5):**
+   - General `-If` combinators, `argMin`/`argMax`, `quantile`/`quantiles`/`quantileExact*`, `groupArray`/`groupUniqArray`.
+   - `INTERVAL` arithmetic (`toInterval*`, `dateAdd`/`dateSub`/`dateDiff`, `add*`/`subtract*`, `now`, `today`, `toTimeZone`), `JSONExtract*` (via `std.json.Cursor`), non-lambda `Array`/`Tuple`/`Map` functions (`untuple`, etc.), and helpers (`toTypeName`, `materialize`, `hex`/`unhex`, `round`/`floor`/`ceil`, `currentDatabase`).
+   - Expanded ClickHouse `0_stateless` parity gate to `in_scope_v3.txt` (**503/724** passing, `0` timeouts; `v1` **171/207**, `v2` **176/215**) and verified `0` regressions on base (1,000 seeds) and `--phase6` (200 seeds) differential fuzzers plus `200/200` ClickBench mutants.
 
 ---
 
-## Roadmap Item 3 — Phase 7: Opinionated Modern Connectivity & Formats
+## Roadmap Item 3 — Phase 7: Opinionated Modern Connectivity & Formats *(Next)*
 **Plan:** `docs/phase7_connectivity_plan.md` *(third separate plan & swarm)*
 
 Deliberately avoids ClickHouse's ~80 legacy text formats and sprawling TCP protocol surface in favor of a tight, modern, zero-copy analytical interface:
