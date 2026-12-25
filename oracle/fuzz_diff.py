@@ -1027,7 +1027,13 @@ def _p6_window_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
             " RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
         ]
     )
-    over_po = f"PARTITION BY {p} ORDER BY {o}"
+    tie_parts = [
+        f"toString({c['name']})"
+        for c in cols
+        if c["name"] != p and c["name"] != o
+    ]
+    order_expr = f"{o}, " + ", ".join(tie_parts) if tie_parts else o
+    over_po = f"PARTITION BY {p} ORDER BY {order_expr}"
     over_full = f"{over_po}{frame}"
     return (
         f"SELECT toString({p}) AS k0, toString({o}) AS k1, "
@@ -1396,6 +1402,8 @@ class Shrinker:
         self.sut = sut
         self.timeout = timeout
         self.cache: dict[str, bool] = {}
+        self.base_oracle_rc = 0
+        self.base_sut_rc = 0
 
     def fails(self, sql: str) -> bool:
         if not sql.strip():
@@ -1405,10 +1413,26 @@ class Shrinker:
         o = run_sql(self.oracle, sql, self.timeout)
         s = run_sql(self.sut, sql, self.timeout)
         result = results_differ(o, s)
+        # Preserve the original failure class: if the oracle initially
+        # succeeded (or rc differed), do not shrink into a script where both
+        # sides fail with an unrelated error (e.g. missing table rc=60).
+        if result and (self.base_oracle_rc == 0 or self.base_oracle_rc != self.base_sut_rc):
+            if o[0] != 0 and s[0] != 0:
+                result = False
         self.cache[sql] = result
         return result
 
-    def shrink(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def shrink(
+        self,
+        items: list[dict[str, Any]],
+        oracle_rc: int | None = None,
+        sut_rc: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if oracle_rc is not None:
+            self.base_oracle_rc = oracle_rc
+        if sut_rc is not None:
+            self.base_sut_rc = sut_rc
+        self.cache = {}
         # Classic ddmin over statement/row items, followed by a 1-minimal pass.
         self.cache[render_items(items)] = True
         n = 2
@@ -1520,7 +1544,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         print(f"MISMATCH seed {seed}; shrinking...")
-        minimal = shrinker.shrink(items)
+        minimal = shrinker.shrink(items, oracle_result[0], sut_result[0])
         minimal_sql = render_items(minimal)
         # Re-run the minimal script to save the exact outputs observed.
         min_oracle = run_sql(args.oracle, minimal_sql, args.timeout)
