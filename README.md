@@ -25,7 +25,22 @@ The goal is simple: have fun with [Blood](https://github.com/anomalyco/blood), a
 
 ## 100M-Row ClickBench Results
 
-Evaluated on the full **100,000,000-row ClickBench dataset** (`99,997,497` rows × 105 columns, 14.74 GB Parquet) against **Stock ClickHouse 27.1.1.1793** on the exact same machine (**18-core Apple M5 Max Linux VM**, 47 GiB RAM, warm cache, `verify_checksum = true` on every ClickHouse block read).
+Evaluated on the full **100,000,000-row ClickBench dataset** (`99,997,497` rows × 105 columns, 14.74 GB Parquet) against **Stock ClickHouse 27.1.1.1793** on the same machine (**18-core Apple M5 Max Linux VM**, warm cache, `verify_checksum = true` on every ClickHouse block read).
+
+### Latest — Byte-for-Byte Identical ClickHouse 27.1 Parts (Phase 6 `HEAD`)
+
+Starting in Phase 5, BloodHouse directly attaches ClickHouse 27.1's exact on-disk **`ZSTD + T64 + Sparse`** MergeTree part directories (`27` active Wide parts, `8.43 GiB`) via btrfs reflink, passes `CHECK TABLE hits = 1` and `SELECT COUNT(*) = 99,997,497`, and runs all 43 queries on the **exact same files on disk** as ClickHouse 27.1 (3-run medians; see [report_100m_p5.md](oracle/clickbench/report_100m_p5.md) for the full per-query breakdown and pure-`LZ4` comparison):
+
+| Configuration (Same 27 `ZSTD+T64+Sparse` Parts) | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH Total | GeoMean vs CH | Faster than CH |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BloodHouse Phase 6 (24 GiB In-Mem)** | **43/43** | **12.53** | **182.8** | **1,238.3** | **8.64 GiB** | **1.46×** | **1.06×** | **17 / 43** |
+| **BloodHouse Phase 6 (3 GiB External Spill)** | **43/43** | **21.87** | **215.0** | **2,767.8** | **3.39 GiB** | **2.55×** | **1.36×** | **16 / 43** |
+| Stock ClickHouse 27.1.1.1793 (same 27 parts) | 43/43 | 8.58 | 127.4 | 796.1 | 6.29 GiB | 1.00× | 1.00× | — |
+
+- **Fresh 100M Ingest & Background Compaction:** Streaming all 100 Parquet files (`13.73 GiB`, `99,997,497` rows) with BloodHouse's tiered `SimpleMergeSelector` background merge pool (`--background-merges --wait-for-merges --merge-threads 4`) automatically compacts 909 L0 parts down to **17 clean active parts** (`0` outdated directories, `CHECK TABLE hits = 1`) at **`4.99 GiB` Peak RSS** vs ClickHouse's `14.38 GiB` (`2.88×` lower RAM; `683.25 s` wall time vs ClickHouse's `44.56 s` due to single-stream Pure-Blood Parquet decode and row-wise merge).
+- **Codec Isolation (`LZ4`):** On a single ClickHouse-merged `CODEC(LZ4)` part (`13.64 GiB`), BloodHouse In-Mem drops from `12.57 s` → **`10.96 s`** (vs ClickHouse `5.74 s`).
+
+### Engine Optimization Progression (Phase 4 Arc, LZ4 Parts)
 
 <div align="center">
 
@@ -33,19 +48,17 @@ Evaluated on the full **100,000,000-row ClickBench dataset** (`99,997,497` rows 
 
 </div>
 
-### Scoreboard Summary (43 / 43 Queries Passing)
-
-| Configuration | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH 27.1 Total | vs CH 27.1 Median | Faster than CH |
+| Configuration (Phase 4 Progression, LZ4 Parts) | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH 27.1 Total | vs CH 27.1 Median | Faster than CH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Initial 100M Prototype (3 GiB Spill, 909 parts) | 43/43 | 115.24 | 745.2 | 22,205.9 | 4.47 GiB | 10.69× | 4.15× | 7 / 43 |
 | Early In-Memory Engine (24 GiB, 909 parts) | 43/43 | 51.04 | 672.4 | 9,785.3 | 15.66 GiB | 4.74× | 3.74× | 7 / 43 |
 | Vectorized + PGO Pass (24 GiB, 909 parts) | 43/43 | 15.20 | 263.5 | 1,176.6 | 8.26 GiB | 1.41× | 1.47× | 14 / 43 |
-| **Latest — 3 GiB External Spill (909 parts)** | **43/43** | **18.73** | **229.1** | **2,444.4** | **3.36 GiB** | **1.74×** | **1.28×** | **17 / 43** |
-| **Latest — 24 GiB In-Memory (909 uncompacted L0 parts)** | **43/43** | **13.22** | **219.0** | **1,183.7** | **8.13 GiB** | **1.23×** | **1.22×** | **17 / 43** |
-| **Latest — 24 GiB In-Memory (35 compacted parts)** | **43/43** | **11.05** | **165.8** | **1,215.8** | **8.76 GiB** | **1.03×** | **0.92×** | **29 / 43** |
-| Stock ClickHouse 27.1.1.1793 (18 cores, 39 merged parts) | 43/43 | 10.78 | 179.6 | 789.0 | — | 1.00× | 1.00× | — |
+| Phase 4 — 3 GiB External Spill (909 parts) | 43/43 | 18.73 | 229.1 | 2,444.4 | 3.36 GiB | 1.74× | 1.28× | 17 / 43 |
+| Phase 4 — 24 GiB In-Memory (909 uncompacted L0 parts) | 43/43 | 13.22 | 219.0 | 1,183.7 | 8.13 GiB | 1.23× | 1.22× | 17 / 43 |
+| Phase 4 — 24 GiB In-Memory (35 compacted LZ4 parts) | 43/43 | 11.05 | 165.8 | 1,215.8 | 8.76 GiB | 1.03× | 0.92× | 29 / 43 |
+| Stock ClickHouse 27.1.1.1793 (39 merged ZSTD+T64 parts) | 43/43 | 10.78 | 179.6 | 789.0 | — | 1.00× | 1.00× | — |
 
-BloodHouse doesn't run a background merge daemon, so ingesting 100M rows left 909 small L0 parts while ClickHouse auto-merged into 39 parts. We report both the untouched 909-part table and a manually compacted 35-part table (`OPTIMIZE TABLE hits FINAL`) for an apples-to-apples comparison.
+The charts above and below capture the Phase 4 optimization pass (`115.24 s → 11.05 s` on LZ4 parts before Phase 5 added `ZSTD+T64` codec interop and background compaction).
 
 ### All 43 Queries at 100M Rows
 
@@ -72,20 +85,20 @@ These general relational, storage, and execution optimizations brought the 100M-
 
 ## What's Supported vs. ClickHouse
 
-BloodHouse implements a **focused, single-node analytical subset** of ClickHouse—with genuine binary compatibility at the MergeTree storage layer—while deliberately omitting the vast majority of ClickHouse's production feature set.
+BloodHouse implements a **single-node analytical SQL engine and MergeTree storage stack** compatible with **ClickHouse 27.1**—with genuine bidirectional on-disk binary interop across codecs, partitions, scalar types, composites, and `LowCardinality`—while deliberately omitting distributed/replicated engines, mutations, and ClickHouse's long tail of legacy wire formats. See [docs/ROADMAP.md](docs/ROADMAP.md) for the full phase history (Phases 1–6 complete; Phase 7 modern connectivity & formats next).
 
 ### At a Glance
 
 | Area | Supported in BloodHouse | Not Supported (vs. ClickHouse) |
 |---|---|---|
 | **Table Engines** | `MergeTree` (Compact, Wide, & sparse Wide parts), `Memory`, `Null` | `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `Replicated*`, `Distributed`, `Log`, `StripeLog`, `Kafka`, `S3`, `Iceberg`, etc. |
-| **On-Disk Interop** | Bidirectional ClickHouse 27.1 `MergeTree` parts (`ATTACH PART` + `CHECK TABLE = 1`), `primary.cidx`, `.cmrk3`/`.cmrk4`/`.mrk3`, `checksums.txt` v4, 25B CityHash128-framed `NONE`/`LZ4`/`ZSTD` blocks | Background automatic merge daemon (compaction is manual via `OPTIMIZE TABLE ... FINAL`), secondary data-skipping indices, projections, TTL rules, custom codec chains (`Delta`, `DoubleDelta`, `Gorilla`, `T64`) |
-| **Data Types** | `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Int8`, `Int16`, `Int32`, `Int64`, `Float32`, `Float64`, `String`, `Date`, `DateTime`, `Nullable(T)` | `Decimal`, `LowCardinality`, `FixedString`, `Array`, `Map`, `Tuple`, `JSON`, `Variant`, `Dynamic`, `UUID`, `IPv4`/`IPv6`, `Date32`, `DateTime64`, `Enum8`/`Enum16`, `Int128`/`256`, `AggregateFunction` |
-| **SQL Clauses** | `SELECT [DISTINCT]`, `FROM` (tables, subqueries, `numbers()`, `file(..., Parquet)`, `system.{one,numbers,tables,parts}`), `WHERE` (with automatic `PREWHERE`), `GROUP BY`, `HAVING`, `ORDER BY` (`NULLS FIRST/LAST`), `LIMIT`/`OFFSET`, `FORMAT`, `CASE WHEN`, `IN`, `BETWEEN`, `LIKE`/`NOT LIKE`, `IS [NOT] NULL`, `CAST` / `::` | `JOIN`s, `UNION` / `INTERSECT` / `EXCEPT`, `WITH` (CTEs), window functions (`OVER (...)`), `ARRAY JOIN`, `LIMIT BY`, `SAMPLE`, `WITH TOTALS`, `WITH ROLLUP`/`CUBE`, `SETTINGS` clauses |
-| **DDL & Admin** | `CREATE TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `INSERT INTO` (`VALUES` / `FORMAT` / `SELECT`), `SHOW TABLES`, `SHOW CREATE TABLE`, `DESCRIBE`, `EXISTS`, `CHECK TABLE`, `OPTIMIZE TABLE [FINAL] [DEDUPLICATE]`, `EXPLAIN [AST\|SYNTAX\|PLAN\|PIPELINE] [indexes = 1]`, `ALTER TABLE ... ATTACH/DETACH PART` | `UPDATE`/`DELETE` mutations, `ALTER TABLE ADD/DROP/MODIFY COLUMN`, materialized views, dictionaries, databases/schemas beyond basic naming, backup/restore |
-| **Aggregates** | `count`, `sum`, `avg`, `min`, `max`, `any`, `anyLast`, `uniqExact` + `*If` combinators (`countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`), `COUNT(DISTINCT ...)` | `quantile*`, `topK`, `groupArray`, `uniq` (HLL), `argMin`/`argMax`, `stddev*`, `-State`/`-Merge`/`-Array` combinators, and 100+ other aggregates |
-| **Scalar Functions** | Arithmetic, bitwise, comparisons, boolean logic, `if`/`multiIf`/`ifNull`/`coalesce`/`nullIf`, casts (`toInt*`/`toUInt*`/`toFloat*`/`toString`/`toDate*` + `OrZero`/`OrNull`), strings (`length`, `lower`, `upper`, `substr`, `concat`, `position`, `startsWith`, `endsWith`, `empty`, `notEmpty`, `trimBoth`, `reverse`, `repeat`, `like`/`notLike`), regex (`match`, `regexpExtract`, `replaceRegexpOne`, `replaceRegexpAll`), date/time (`toYear`/`Month`/`Day*`/`Hour`/`Minute`/`Second`, `dateTrunc`, `toStartOf*`, `extract`), `cityHash64` | ClickHouse's 1,000+ remaining scalar, array, map, geo, JSON, crypto, ML, and higher-order lambda functions |
-| **Interfaces & Formats** | `bloodhouse-local` CLI (`--query`, `--path`, `--format`, `--threads`, `--max-bytes-before-external-group-by`, `--trace`, `--trace-json`), `bloodhouse-server` HTTP/1.1 `:8123` (`/ping`, `GET`/`POST /?query=`, `X-ClickHouse-Format`, `X-ClickHouse-Summary`); formats: `TabSeparated`, `TabSeparatedWithNames`, `CSV`, `JSONEachRow`, `RowBinary`, `Parquet` (read) | Native ClickHouse TCP protocol (`:9000`) / `clickhouse-client`, gRPC, MySQL/PostgreSQL wire protocols, TLS/RBAC/users/quotas, distributed query routing, Keeper/ZooKeeper, 60+ additional wire formats |
+| **Storage Lifecycle & On-Disk Interop** | Bidirectional ClickHouse 27.1 `MergeTree` parts (`ATTACH PART` + `CHECK TABLE = 1`), `primary.cidx`, `.cmrk2`/`.cmrk3`/`.cmrk4`/`.mrk3`, `checksums.txt` v4, 25B CityHash128-framed blocks; multi-codec chains (`0x02` `NONE`, `0x82` `LZ4`, `0x90` `ZSTD`, `0x91` `Multiple`, `0x92` `Delta`, `0x93` `T64`, `0x94` `DoubleDelta`, `0x95` `Gorilla`) + write-side `CODEC(...)`; tiered LSM background merge engine (`SimpleMergeSelector`, min-heap K-way merge, reader-safe `Active → Outdated` refcounted snapshots, delayed GC, startup crash recovery, `too_many_parts` guard); `PARTITION BY <expr>` with ClickHouse-compatible `partition_id`, `partition.dat`, `minmax_<col>.idx` partition pruning, and per-partition merges | Secondary data-skipping indices (beyond partition `minmax`), projections, TTL rules, storage policies/tiering |
+| **Data Types** *(all bidirectional CH 27.1 MergeTree interop)* | **Scalars:** `Bool`, `UInt8`/`16`/`32`/`64`/`128`, `Int8`/`16`/`32`/`64`/`128`, `Float32`/`64`, `Decimal(P, S)` / `Decimal32`/`64`/`128`, `String`, `FixedString(N)`, `Date`, `Date32`, `DateTime`, `DateTime64(P, tz)` (IANA TZif), `UUID`, `IPv4`, `IPv6`, `Enum8`/`Enum16`<br>**Wrappers & Composites:** `Nullable(T)`, `LowCardinality(T)`, `Array(T)`, positional & named `Tuple(...)`, `Map(K, V)` (including nested combinations) | `Int256`/`UInt256`, `Decimal256`, `Float16`/`BFloat16`, `JSON`, `Variant`, `Dynamic`, `Nested`, `AggregateFunction`/`SimpleAggregateFunction`, `Geo` (`Point`/`Ring`/etc.) |
+| **SQL Clauses** | `SELECT [DISTINCT]`, `FROM` (tables, subqueries, `numbers()`, `file(..., Parquet)`, `system.{one,numbers,databases,tables,parts,merges}`), `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `LEFT/RIGHT SEMI`, `LEFT/RIGHT ANTI`, `ANY`/`ALL`, `ON`/`USING`, `join_use_nulls = 0\|1`, parallel in-memory hash join), `WITH` (named subquery CTEs + ClickHouse scalar `WITH expr AS alias`), `UNION ALL` / `UNION DISTINCT`, window functions (`OVER (PARTITION BY ... ORDER BY ... [ROWS\|RANGE ...])`, named `WINDOW`, `row_number`, `rank`, `dense_rank`, `ntile`, `lag`/`lead`/`lagInFrame`/`leadInFrame`, `first_value`, `last_value`, `nth_value`, frame aggregates), `[LEFT] ARRAY JOIN`, `LIMIT BY`, `WHERE` (with automatic `PREWHERE`), `GROUP BY`, `HAVING`, `ORDER BY` (`NULLS FIRST/LAST`), `LIMIT`/`OFFSET`, `FORMAT`, `CASE WHEN`, `IN`, `BETWEEN`, `LIKE`/`NOT LIKE`, `IS [NOT] NULL`, `CAST` / `::`, query-level `SETTINGS` (`join_use_nulls`, `max_threads`, `max_bytes_before_external_group_by`, `union_default_mode`) | `INTERSECT` / `EXCEPT`, `WITH RECURSIVE`, `QUALIFY`, `ASOF` / `PASTE JOIN`, disk-spilling hash join, `SAMPLE`, `WITH TOTALS`, `WITH ROLLUP`/`CUBE`/`GROUPING SETS`, `GROUPS` window frames / `EXCLUDE` / `IGNORE NULLS`, broad `SETTINGS` surface |
+| **DDL & Admin** | Multi-DB (`CREATE/DROP/SHOW DATABASES`, `USE db`, `currentDatabase()`), `CREATE TABLE` (`PARTITION BY`, `ORDER BY`, `CODEC(...)`), `DROP TABLE`, `TRUNCATE TABLE`, `INSERT INTO` (`VALUES` / `FORMAT` / `SELECT` / `FROM INFILE`), `SHOW TABLES`, `SHOW CREATE TABLE`, `DESCRIBE`, `EXISTS`, `CHECK TABLE` (parallelized across parts & streams), `OPTIMIZE TABLE [PARTITION ...] [FINAL] [DEDUPLICATE]`, `EXPLAIN [AST\|SYNTAX\|PLAN\|PIPELINE] [indexes = 1]` (partition & granule pruning counts), `ALTER TABLE ... ATTACH/DETACH PART`, `ALTER TABLE ... DROP/DETACH/ATTACH PARTITION` | `UPDATE`/`DELETE` mutations, `ALTER TABLE ADD/DROP/MODIFY COLUMN`, `CREATE TABLE ... AS SELECT`, `CREATE VIEW` / materialized views, dictionaries, backup/restore |
+| **Aggregates** | `count`, `sum`, `avg`, `min`, `max`, `any`, `anyLast`, `uniqExact`, `argMin`, `argMax`, `quantile`, `quantiles`, `quantileExact*` (`Inclusive`/`Exclusive`), `groupArray`, `groupUniqArray`, `COUNT(DISTINCT ...)`, plus general `-If` combinators across all aggregates (`countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`, `uniqExactIf`, `anyIf`, `anyLastIf`, `argMinIf`, `argMaxIf`, `groupArrayIf`, `groupUniqArrayIf`, `quantileIf`, `quantilesIf`) | `uniq` (HLL), `topK`, `stddev*`, `-State`/`-Merge`/`-Array`/`-ForEach` combinators, and 100+ other aggregates |
+| **Scalar Functions** | Arithmetic, bitwise, comparisons, boolean logic, `if`/`multiIf`/`ifNull`/`coalesce`/`nullIf`, casts & constructors (`toBool`, `toInt*`/`toUInt*` incl. `128`, `toFloat*`, `toDecimal32`/`64`/`128`, `toString`, `toFixedString`, `toDate*`/`toDate32`/`toDateTime64`, `toUUID`, `toIPv4`/`toIPv6`, `toLowCardinality` + `OrZero`/`OrNull`), strings (`length`, `lower`, `upper`, `substr`, `concat`, `position`, `startsWith`, `endsWith`, `empty`, `notEmpty`, `trimBoth`, `reverse`, `repeat`, `like`/`notLike`, `hex`/`unhex`), regex (`match`, `regexpExtract`, `replaceRegexpOne`, `replaceRegexpAll`), date/time & `INTERVAL` (`toYear`/`Month`/`Day*`/`Hour`/`Minute`/`Second`, `dateTrunc`, `toStartOf*`, `extract`, `toInterval*`, `dateAdd`/`dateSub`/`dateDiff`, `add*`/`subtract*`, `now`, `today`, `toTimeZone`), `JSONExtract*` (`Int`/`UInt`/`Float`/`Bool`/`String`/`Raw`/`KeysAndValues`, `JSONHas`, `JSONLength`, `JSONType`), non-lambda `Array`/`Tuple`/`Map` (`arrayElement`/`[i]`, `has`/`hasAll`/`hasAny`, `indexOf`, `arrayConcat`, `arraySlice`, `arrayPush*`/`Pop*`, `arrayReverse`, `arraySort`, `arrayDistinct`, `arrayFlatten`, `arrayUniq`, `arrayResize`, `arrayZip`, `arrayStringConcat`, `arrayEnumerate`, `range`, `emptyArray*`, `tuple`, `tupleElement`, `untuple`, `map`, `mapKeys`, `mapValues`, `mapContains`, `mapFromArrays`), `round`/`floor`/`ceil`, `toTypeName`, `materialize`, `cityHash64` | Higher-order lambda functions (`->`, `arrayMap`, `arrayFilter`, `arrayExists`, `arrayAll`, `arrayReduce`), geo, crypto, ML, and ClickHouse's remaining 1,000+ scalar functions |
+| **Interfaces & Formats** | `bloodhouse-local` CLI (`--query`, `--path`, `--format`, `--threads`, `--max-bytes-before-external-group-by`, `--background-merges`/`--no-background-merges`, `--wait-for-merges`, `--merge-threads`, `--trace`, `--trace-json`), `bloodhouse-server` HTTP/1.1 `:8123` (`/ping`, `GET`/`POST /?query=`, `X-ClickHouse-Format`, `X-ClickHouse-Summary`, `--merge-threads`); formats: `TabSeparated`, `TabSeparatedWithNames`, `CSV`, `JSONEachRow`, `RowBinary`, `Parquet` (read) | **Planned for Phase 7:** Arrow IPC, Parquet write (`INTO OUTFILE`), ClickHouse `Native`, Vortex, ADBC / Arrow Flight SQL, wired HTTP `?database=` / streaming compression & `KILL QUERY`, interactive CLI REPL.<br>**Out of scope:** Native ClickHouse TCP (`:9000`), gRPC, MySQL/PostgreSQL wire protocols, TLS/RBAC/users/quotas, distributed routing, Keeper/ZooKeeper, 60+ legacy text formats |
 
 ---
 
@@ -95,14 +108,20 @@ BloodHouse is organized as a workspace of **16 pure-Blood library packages** and
 
 - **Interfaces & Wire:** `bloodhouse-local` (CLI), `bloodhouse-server` (`bh_http` HTTP/1.1 `:8123`), `bh_formats` (`TabSeparated`, `CSV`, `JSONEachRow`, `RowBinary`, `Parquet`)
 - **SQL & Planner:** `bh_ast`, `bh_catalog`, `bh_engine`, `bh_types`, `bh_trace`
-- **Vectorized Execution:** `bh_exec`, `bh_agg`, `bh_funcs`
-- **MergeTree Storage & Codecs:** `bh_mergetree`, `bh_part_format`, `bh_storage`, `bh_parquet`, `bh_codec`, `bh_hash` (bidirectional ClickHouse 27.1 Layer-1 `MergeTree` on-disk interop)
+- **Vectorized Execution:** `bh_exec` (scans, parallel hash `JOIN`, `WITH`/`UNION`, window functions, `ARRAY JOIN`, `LIMIT BY`), `bh_agg`, `bh_funcs`
+- **MergeTree Storage & Codecs:** `bh_mergetree` (`PartRegistry`, `SimpleMergeSelector`, min-heap K-way merge, `PARTITION BY` & `minmax` pruning), `bh_part_format`, `bh_storage`, `bh_parquet`, `bh_codec` (`NONE`/`LZ4`/`ZSTD`/`Multiple`/`Delta`/`T64`/`DoubleDelta`/`Gorilla`), `bh_hash`
 
 ---
 
 ## Verification & Zero-Cheating Gates
 
-Because it's easy for autonomous agents to accidentally overfit to a fixed benchmark, we guard against ClickBench-specific shortcuts with differential testing and fuzzing against stock ClickHouse 27.1. Beyond matching all 43 ClickBench queries at both 1M and 100M rows (in-memory and 3 GiB spill, with `CHECK TABLE hits = 1` and no leftover spill files), changes are checked against an anti-cheating mutant fuzzer (`oracle/clickbench/fuzz_clickbench_mutants.py`, 200/200 passing across randomized tables, columns, filters, and literals), a differential SQL fuzzer (`oracle/fuzz_diff.py`, 1,000/1,000 seeds with 0 regressions), ClickHouse's in-scope `0_stateless` suite (`oracle/run_stateless.py`, 171/207 v1 and 176/215 v2 with 0 timeouts), and bidirectional MergeTree part interop (`ATTACH PART`, `CHECK TABLE = 1`, and `SELECT` parity across Compact, Wide, and sparse Wide parts).
+Because it's easy for autonomous agents to accidentally overfit to a fixed benchmark, we guard against ClickBench-specific shortcuts with differential testing, fuzzing, and bidirectional on-disk compatibility checks against stock ClickHouse `27.1.1.1793`:
+
+- **Unit & Interop Suite:** `721/721` passing (`blood check`, `blood test --all-reaching`, `0` lint findings), including concurrent reader/writer/merge + `DROP PARTITION` stress tests (`0` errors, `0` `ENOENT`, `0` leaked `tmp_*` dirs).
+- **ClickHouse `0_stateless` Parity (`oracle/run_stateless.py`):** `503/724` passing on the expanded Phase 6 `v3` suite (`0` timeouts), plus `171/207` (`v1`) and `176/215` (`v2`) with `0` regressions.
+- **Differential & Anti-Cheating Fuzzing:** `1,000/1,000` base + `200/200` `--phase6` differential SQL fuzzer seeds (`oracle/fuzz_diff.py`, `0` regressions) and `200/200` ClickBench mutant queries (`oracle/clickbench/fuzz_clickbench_mutants.py`) across randomized tables, columns, filters, and literals.
+- **Bidirectional Layer-1 MergeTree Interop:** ClickHouse 27.1 ↔ BloodHouse `ATTACH PART`, `CHECK TABLE = 1`, and exact `SELECT` parity in both directions across Compact, Wide, sparse Wide, multi-codec (`0x91`–`0x95`), `PARTITION BY`, and all Phase 6 data types (Tier-1 scalars, `Array`/`Tuple`/`Map`, `LowCardinality`).
+- **100M ClickBench Gate:** `43/43` exact pass on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts in both In-Memory (`12.53 s`) and 3 GiB Spill (`3.39 GiB` Peak RSS, `0` leftover spill files) modes, with `CHECK TABLE hits = 1`.
 
 ---
 
@@ -128,28 +147,45 @@ blood build apps/bloodhouse_server --release --opt 3 --lto thin -o dist/bloodhou
 ### Query Locally (`bloodhouse-local`)
 
 ```bash
-# Run ad-hoc SQL
-./dist/bloodhouse-local -q "SELECT number, number * number AS sq FROM numbers(5)"
-
-# Create a persistent MergeTree table, ingest, and inspect execution with --trace
-./dist/bloodhouse-local --path ./demo_db --trace -q "
-  CREATE TABLE events (id UInt64, day Date, tag String, val Float64)
-  ENGINE = MergeTree() ORDER BY (day, id);
-  INSERT INTO events VALUES
-    (1, '2026-12-24', 'alpha', 12.5),
-    (2, '2026-12-24', 'beta',  42.0),
-    (3, '2026-12-24', 'alpha', 19.5);
-  SELECT tag, count(), sum(val) FROM events GROUP BY tag ORDER BY tag FORMAT JSONEachRow;
+# Run ad-hoc SQL (CTEs, arrays, window functions, JSON extraction)
+./dist/bloodhouse-local -q "
+  WITH nums AS (SELECT number AS n FROM numbers(5))
+  SELECT n, sum(n) OVER (ORDER BY n) AS running_sum FROM nums
 "
 
-# Query a Parquet file directly
+# Create a partitioned MergeTree table with custom codecs, ingest, and inspect execution
+./dist/bloodhouse-local --path ./demo_db --trace -q "
+  CREATE TABLE events (
+    id UInt64 CODEC(Delta, ZSTD),
+    day Date,
+    tag LowCardinality(String),
+    val Decimal64(2),
+    labels Array(String)
+  )
+  ENGINE = MergeTree()
+  PARTITION BY toYYYYMM(day)
+  ORDER BY (day, id);
+
+  INSERT INTO events VALUES
+    (1, '2026-12-24', 'alpha', 12.50, ['web', 'us']),
+    (2, '2026-12-24', 'beta',  42.00, ['api']),
+    (3, '2026-12-24', 'alpha', 19.50, ['web', 'eu']);
+
+  SELECT tag, count(), sum(val), groupArray(id)
+  FROM events
+  GROUP BY tag
+  ORDER BY tag
+  FORMAT JSONEachRow;
+"
+
+# Query a Parquet file directly (or bulk-load with background compaction via --background-merges)
 ./dist/bloodhouse-local -q "SELECT count() FROM file('path/to/data.parquet', Parquet)"
 ```
 
 ### Run the ClickHouse-Compatible HTTP Server (`bloodhouse-server`)
 
 ```bash
-./dist/bloodhouse-server --host 127.0.0.1 --port 8123 --path ./demo_db
+./dist/bloodhouse-server --host 127.0.0.1 --port 8123 --path ./demo_db --merge-threads 2
 
 # In another terminal:
 curl http://127.0.0.1:8123/ping
