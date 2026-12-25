@@ -352,7 +352,7 @@ _DDL_PATTERN_V3 = (
     r"|\bSYSTEM\s"
     r"|\bCREATE\s+(FUNCTION|USER|DICTIONARY)\b"
     r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\b[^;]*\bAS\b"
-    r"|\bSET\s+\w|\bTEMPORARY\s+TABLE\b"
+    r"|\bSET\s+\w|\bTEMPORARY\s+TABLE\b|\bROW\s+POLICY\b"
     r"|\bSHOW\s+(?!DATABASES\b|CREATE\s+(?:TABLE|DATABASE)\b|TABLES\b)"
 )
 DDL_PAT_V3 = re.compile(_DDL_PATTERN_V3, re.I)
@@ -391,6 +391,10 @@ V3_NONV1_PATS = [
     ),
     ("lambda", re.compile(r"->")),
     ("filter_clause", re.compile(r"\bFILTER\s*\(\s*WHERE\b", re.I)),
+    ("with_fill", re.compile(r"\bWITH\s+FILL\b", re.I)),
+    ("format_pcap", re.compile(r"\bFORMAT\s+PCAP\b", re.I)),
+    ("format_form", re.compile(r"\bFORMAT\s+Form\b", re.I)),
+    ("log_engine", re.compile(r"\bENGINE\s*=\s*Log\b", re.I)),
 ]
 
 ALLOWED_SYSTABLES = {"one", "numbers", "tables", "parts"}
