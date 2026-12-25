@@ -1,0 +1,2794 @@
+/// Apache Arrow IPC encapsulated message framing, RecordBatch / DictionaryBatch encoding
+/// & decoding, body compression (LZ4_FRAME, ZSTD), and zero-copy `BatchLayout` decoding.
+namespace arrow
+
+priv const IPC_CONTINUATION: u32 = 0xffff_ffffu32
+priv const FB_MSG_SCHEMA: u8 = 1u8
+priv const FB_MSG_DICT_BATCH: u8 = 2u8
+priv const FB_MSG_RECORD_BATCH: u8 = 3u8
+
+/// Default safety limit for a single IPC message metadata header (64 MiB).
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 67_108_864u64
+/// Default safety limit for a single decompressed IPC buffer (256 MiB).
+/// For dictionary batches, this also caps total retained dictionary bytes, cumulative
+/// delta-concatenation work, and cumulative materialized wire/decompressed buffer bytes
+/// during decode. Each batch's decode budget is drawn from the remaining dictionary/delta-work
+/// headroom after accounting for other retained dictionaries (and, for delta batches, the
+/// existing dictionary's minimum retained bytes minus merge slack), so explicit all-valid
+/// bitmaps, trailing `Buffer.length` padding, or null-slot payload bytes count against that
+/// remaining headroom.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 268_435_456u64
+
+/// Optional Arrow IPC body buffer compression codec (`BodyCompression`).
+@derive(Copy, Eq, Show)
+pub enum IpcCompression {
+    None
+    Lz4Frame
+    Zstd
+}
+
+/// Options controlling Arrow IPC stream and file writing.
+@derive(Copy, Eq, Show)
+pub struct IpcWriteOptions {
+    /// Per-message padding boundary in bytes for encapsulated header lengths, body-relative
+    /// buffer offsets, and trailing body length (`64` for 64-byte padding; all other values
+    /// coerce to `8`; defaults to `8`). In `FileWriter`, messages still follow the 8-byte
+    /// `ARROW1\0\0` prefix.
+    pub alignment: u64 = 8u64
+    /// Optional per-buffer compression codec.
+    pub compression: IpcCompression = IpcCompression.None
+}
+
+/// Options controlling Arrow IPC stream and file reading and safety bounds.
+@derive(Copy, Eq, Show)
+pub struct IpcReadOptions {
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    /// Maximum decompressed buffer bytes; for dictionary batches also caps total retained
+    /// dictionary bytes, cumulative delta-concatenation work, and cumulative materialized
+    /// wire/decompressed buffer bytes during decode. Each batch's decode budget is drawn from
+    /// the remaining dictionary/delta-work headroom after accounting for other retained
+    /// dictionaries (and, for delta batches, the existing dictionary's minimum retained bytes
+    /// minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length` padding, or
+    /// null-slot payload bytes count against that remaining headroom.
+    pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
+}
+
+/// Reusable scratch buffers for IPC body compression (zero allocations when uncompressed).
+pub struct IpcCompressScratch {
+    priv lz4: lz4.CompressScratch
+    priv zstd: std.compress.zstd.CompressScratch
+    priv tmp: Vec<u8>
+}
+
+pub fn IpcCompressScratch.new() -> IpcCompressScratch {
+    IpcCompressScratch {
+        lz4: lz4.CompressScratch.new(),
+        zstd: std.compress.zstd.CompressScratch.new(),
+        tmp: [],
+    }
+}
+
+/// Reusable scratch buffers for IPC body decompression (zero allocations when uncompressed).
+pub struct IpcDecompressScratch {
+    priv lz4: lz4.DecompressScratch
+    priv zstd: std.compress.zstd.DecompressScratch
+}
+
+pub fn IpcDecompressScratch.new() -> IpcDecompressScratch {
+    IpcDecompressScratch {
+        lz4: lz4.DecompressScratch.new(),
+        zstd: std.compress.zstd.DecompressScratch.new(),
+    }
+}
+
+/// Arrow IPC LZ4_FRAME defaults matching `arrow-rs` (`64 KiB` independent blocks, no content checksum).
+priv fn arrow_lz4_options() -> lz4.FrameOptions {
+    lz4.FrameOptions {
+        block_size: lz4.BlockSize.K64,
+        content_size: false,
+        content_checksum: false,
+        block_checksum: false,
+        acceleration: 1u32,
+    }
+}
+
+/// An IPC dictionary entry stored by ID while reading a stream or file.
+pub struct DictEntry {
+    pub id: i64
+    pub values: Array
+}
+
+/// Parsed encapsulated IPC message header pointing into the original `[u8]` slice.
+@derive(Copy)
+pub struct EncapsulatedMessage {
+    pub header_type: u8
+    pub fb_start: u64
+    pub fb_len: u64
+    pub body_start: u64
+    pub body_len: u64
+    pub next_pos: u64
+}
+
+/// Parse one encapsulated IPC message starting at `pos` in `src`.
+/// Returns `.None` on EOS marker (`0xFFFFFFFF 0x00000000` or legacy `0x00000000`) or clean EOF.
+pub fn parse_encapsulated_message(
+    src: [u8],
+    pos: u64,
+    options: IpcReadOptions
+) -> Option<EncapsulatedMessage> fails { Error } {
+    if pos >= src.len() {
+        return .None
+    }
+    if src.len() - pos < 4u64 {
+        fail Error.UnexpectedEof
+    }
+    let first: u32 = std.bytes.load_u32_le(src, pos)
+    let cur: u64 = pos + 4u64
+    let meta_len_i: i32 = if first == IPC_CONTINUATION {
+        if src.len() - cur < 4u64 { fail Error.UnexpectedEof }
+        let m: i32 = std.bytes.load_i32_le(src, cur)
+        cur += 4u64
+        m
+    } else {
+        // Legacy pre-0.15 framing without continuation token.
+        first.to_i32()
+    }
+    if meta_len_i == 0i32 {
+        return .None
+    }
+    if meta_len_i < 0i32 {
+        fail Error.InvalidHeader
+    }
+    let meta_len: u64 = meta_len_i.to_u64()
+    if meta_len > options.max_message_bytes {
+        fail Error.SizeLimit
+    }
+    if meta_len > src.len() - cur {
+        fail Error.UnexpectedEof
+    }
+    let fb_start: u64 = cur
+    let msg_tbl: FbTable = FbTable.root(src[fb_start..fb_start + meta_len])?
+    let ver: i16 = msg_tbl.get_i16(4u64, 0i16)?
+    if ver < 0i16 || ver > 4i16 {
+        fail Error.UnsupportedType
+    }
+    let header_type: u8 = msg_tbl.get_u8(6u64, 0u8)?
+    let body_len_i: i64 = msg_tbl.get_i64(10u64, 0i64)?
+    if body_len_i < 0i64 {
+        fail Error.InvalidHeader
+    }
+    let body_len: u64 = body_len_i.to_u64()
+    let body_start: u64 = checked_add_u64(fb_start, meta_len)?
+    if body_len > src.len() - body_start {
+        fail Error.UnexpectedEof
+    }
+    let next_pos: u64 = checked_add_u64(body_start, body_len)?
+    .Some(EncapsulatedMessage {
+        header_type,
+        fb_start,
+        fb_len: meta_len,
+        body_start,
+        body_len,
+        next_pos,
+    })
+}
+
+/// Write an encapsulated IPC message header (`0xFFFFFFFF` + padded `meta_len` + FlatBuffer + pad),
+/// reserving `header_total + body_total` bytes up front and returning `header_total`.
+priv fn write_encapsulated_header(
+    mut out: std.bytes.Bytes,
+    fb_bytes: [u8],
+    body_total: u64,
+    alignment: u64
+) -> u64 fails { Error } {
+    let eff_align: u64 = if alignment == 64u64 { 64u64 } else { 8u64 }
+    let header_raw: u64 = checked_add_u64(8u64, fb_bytes.len())?
+    let header_total: u64 = align_up(header_raw, eff_align)?
+    let padded_fb_len: u64 = header_total - 8u64
+    if padded_fb_len > 2_147_483_647u64 { fail Error.SizeLimit }
+
+    let need_total: u64 = checked_add_u64(checked_add_u64(out.len(), header_total)?, body_total)?
+    if need_total > out.cap() && out.len() <= 4096u64 {
+        // Avoid power-of-2 doubling (e.g. 1 KiB -> 16 MiB for an 8.8 MiB stream) when growing
+        // from the small initial schema header: allocate exact needed capacity (+64B for EOS/footer).
+        let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need_total + 64u64)
+        exact.push_bytes(out.view_of())
+        out = move exact
+    } else {
+        out.reserve(header_total + body_total)
+    }
+    out.push_u32_le(IPC_CONTINUATION)
+    out.push_u32_le(padded_fb_len.to_u32())
+    out.push_bytes(fb_bytes)
+    let fb_pad: u64 = padded_fb_len - fb_bytes.len()
+    if fb_pad > 0u64 {
+        let cur: u64 = out.len()
+        out.resize(cur + fb_pad, 0u8)
+    }
+    header_total
+}
+
+/// Write an encapsulated IPC message (`0xFFFFFFFF` + padded `meta_len` + FlatBuffer + pad + body).
+/// Returns `(encapsulated_meta_bytes, body_bytes)`.
+pub fn write_encapsulated_message(
+    mut out: std.bytes.Bytes,
+    fb_bytes: [u8],
+    body: [u8],
+    alignment: u64
+) -> (u64, u64) fails { Error } {
+    let eff_align: u64 = if alignment == 64u64 { 64u64 } else { 8u64 }
+    let body_total: u64 = align_up(body.len(), eff_align)?
+    let header_total: u64 = write_encapsulated_header(mut out, fb_bytes, body_total, eff_align)?
+    if body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+    let body_pad: u64 = body_total - body.len()
+    if body_pad > 0u64 {
+        let cur: u64 = out.len()
+        out.resize(cur + body_pad, 0u8)
+    }
+    (header_total, body_total)
+}
+
+// ---------------------------------------------------------------------------
+// Direct Two-Pass Uncompressed Buffer Serialization (Zero Intermediate Body Copy)
+// ---------------------------------------------------------------------------
+
+priv fn push_field_node(mut nodes: std.bytes.Bytes, len: u64, null_count: u64) {
+    nodes.push_u64_le(len)
+    nodes.push_u64_le(null_count)
+}
+
+priv fn measure_buf(raw_len: u64, eff_align: u64, mut body_pos: u64, mut buf_descs: std.bytes.Bytes) fails { Error } {
+    body_pos = align_up(body_pos, eff_align)?
+    buf_descs.push_u64_le(body_pos)
+    buf_descs.push_u64_le(raw_len)
+    body_pos = checked_add_u64(body_pos, raw_len)?
+}
+
+priv fn emit_buf_direct(raw: [u8], eff_align: u64, body_base: u64, mut out: std.bytes.Bytes) {
+    let rel: u64 = out.len() - body_base
+    let rem: u64 = rel & (eff_align - 1u64)
+    if rem != 0u64 {
+        let pad: u64 = eff_align - rem
+        let cur: u64 = out.len()
+        out.resize(cur + pad, 0u8)
+    }
+    if raw.len() > 0u64 {
+        out.push_bytes(raw)
+    }
+}
+
+priv fn map_needs_compact(a: MapArray) -> bool {
+    if a.offset() != 0u64 {
+        return true
+    }
+    if a.len() == 0u64 {
+        return a.entries_view().len() != 0u64
+    }
+    let (s0, _): (u64, u64) = a.entry_range(0u64)
+    let (_, en): (u64, u64) = a.entry_range(a.len() - 1u64)
+    s0 != 0u64 || en != a.entries_view().len()
+}
+
+priv fn ree_needs_normalize(a: RunEndEncodedArray) -> bool {
+    if a.offset() != 0u64 {
+        return true
+    }
+    let nr: u64 = a.run_ends_view().len()
+    if a.len() == 0u64 {
+        return nr != 0u64
+    }
+    nr == 0u64 || a.run_end_at(nr - 1u64).to_u64() != a.len()
+}
+
+/// Pass 1 (O(num_columns), zero data copies): record FieldNodes, Buffer descriptors, and variadic buffer counts for an uncompressed array.
+priv fn measure_array_uncompressed(
+    arr: Array,
+    eff_align: u64,
+    mut body_pos: u64,
+    mut nodes: std.bytes.Bytes,
+    mut buf_descs: std.bytes.Bytes,
+    mut variadic_counts: Vec<i64>
+) fails { Error } {
+    match arr {
+        .Null(a) => {
+            push_field_node(mut nodes, a.len(), a.len())
+        }
+        .Boolean(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(bit_ceil_bytes(a.len()), eff_align, mut body_pos, mut buf_descs)?
+        }
+        .Primitive(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(a.raw_values().len(), eff_align, mut body_pos, mut buf_descs)?
+        }
+        .Binary(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
+            if a.offset() == 0u64 {
+                let off_len: u64 = (a.len() + 1u64) * off_w
+                let real_off_len: u64 = if a.offsets_bytes().len() >= off_len { off_len } else { a.offsets_bytes().len() }
+                let data_len: u64 = if a.len() == 0u64 {
+                    0u64
+                } else if a.is_large() {
+                    let s: i64 = std.bytes.load_i64_le(a.offsets_bytes(), 0u64)
+                    let e: i64 = std.bytes.load_i64_le(a.offsets_bytes(), a.len() * 8u64)
+                    if s == 0i64 { e.to_u64() } else { (e - s).to_u64() }
+                } else {
+                    let s: i32 = std.bytes.load_i32_le(a.offsets_bytes(), 0u64)
+                    let e: i32 = std.bytes.load_i32_le(a.offsets_bytes(), a.len() * 4u64)
+                    if s == 0i32 { e.to_u64() } else { (e - s).to_u64() }
+                }
+                measure_buf(real_off_len, eff_align, mut body_pos, mut buf_descs)?
+                measure_buf(data_len, eff_align, mut body_pos, mut buf_descs)?
+            } else {
+                let off_len: u64 = (a.len() + 1u64) * off_w
+                let data_len: u64 = if a.len() == 0u64 {
+                    0u64
+                } else if a.is_large() {
+                    let s: i64 = std.bytes.load_i64_le(a.offsets_bytes(), a.offset() * 8u64)
+                    let e: i64 = std.bytes.load_i64_le(a.offsets_bytes(), (a.offset() + a.len()) * 8u64)
+                    (e - s).to_u64()
+                } else {
+                    let s: i32 = std.bytes.load_i32_le(a.offsets_bytes(), a.offset() * 4u64)
+                    let e: i32 = std.bytes.load_i32_le(a.offsets_bytes(), (a.offset() + a.len()) * 4u64)
+                    (e - s).to_u64()
+                }
+                measure_buf(off_len, eff_align, mut body_pos, mut buf_descs)?
+                measure_buf(data_len, eff_align, mut body_pos, mut buf_descs)?
+            }
+        }
+        .BinaryView(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(a.views_bytes().len(), eff_align, mut body_pos, mut buf_descs)?
+            let nbuf: u64 = a.num_data_buffers()
+            for bi in 0u64..nbuf {
+                measure_buf(a.data_buffer_bytes(bi).len(), eff_align, mut body_pos, mut buf_descs)?
+            }
+            variadic_counts.push(nbuf.to_i64())
+        }
+        .FixedSizeBinary(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(a.raw_data().len(), eff_align, mut body_pos, mut buf_descs)?
+        }
+        .List(a) => {
+            if a.offset() == 0u64 {
+                push_field_node(mut nodes, a.len(), a.null_count())
+                let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+                measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+                let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
+                let want_off: u64 = (a.len() + 1u64) * off_w
+                let real_off: u64 = if a.offsets_bytes().len() >= want_off { want_off } else { a.offsets_bytes().len() }
+                measure_buf(real_off, eff_align, mut body_pos, mut buf_descs)?
+                measure_array_uncompressed(a.values(), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            } else {
+                let compacted: ListArray = a.slice(0u64, a.len())?
+                measure_array_uncompressed(Array.List(move compacted), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            }
+        }
+        .ListView(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(a.offsets_bytes().len(), eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(a.sizes_bytes().len(), eff_align, mut body_pos, mut buf_descs)?
+            measure_array_uncompressed(a.values_view(), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+        }
+        .FixedSizeList(a) => {
+            if a.offset() == 0u64 {
+                push_field_node(mut nodes, a.len(), a.null_count())
+                let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+                measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+                measure_array_uncompressed(a.values(), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            } else {
+                let compacted: FixedSizeListArray = a.slice(0u64, a.len())?
+                measure_array_uncompressed(Array.FixedSizeList(move compacted), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            }
+        }
+        .Map(a) => {
+            if !map_needs_compact(a) {
+                push_field_node(mut nodes, a.len(), a.null_count())
+                let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+                measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+                let want_off: u64 = (a.len() + 1u64) * 4u64
+                let real_off: u64 = if a.offsets_bytes().len() >= want_off { want_off } else { a.offsets_bytes().len() }
+                measure_buf(real_off, eff_align, mut body_pos, mut buf_descs)?
+                measure_array_uncompressed(a.entries_view(), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            } else {
+                let compacted: MapArray = a.slice(0u64, a.len())?
+                measure_array_uncompressed(Array.Map(move compacted), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            }
+        }
+        .Struct(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            for i in 0u64..a.num_fields() {
+                measure_array_uncompressed(a.column(i), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            }
+        }
+        .Union(a) => {
+            push_field_node(mut nodes, a.len(), 0u64)
+            measure_buf(a.type_ids_bytes().len(), eff_align, mut body_pos, mut buf_descs)?
+            if a.offsets_bytes() is .Some(ob) {
+                measure_buf(ob.len(), eff_align, mut body_pos, mut buf_descs)?
+            }
+            for i in 0u64..a.num_children() {
+                measure_array_uncompressed(a.child(i), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            }
+        }
+        .RunEndEncoded(a) => {
+            if !ree_needs_normalize(a) {
+                push_field_node(mut nodes, a.len(), 0u64)
+                measure_array_uncompressed(a.run_ends_view(), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+                measure_array_uncompressed(a.values_view(), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            } else {
+                let norm: RunEndEncodedArray = a.normalize_for_ipc()?
+                measure_array_uncompressed(Array.RunEndEncoded(move norm), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+            }
+        }
+        .Dictionary(a) => {
+            let k: view PrimitiveArray = a.keys()
+            push_field_node(mut nodes, k.len(), k.null_count())
+            let n_len: u64 = if k.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(k.len()) }
+            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
+            measure_buf(k.raw_values().len(), eff_align, mut body_pos, mut buf_descs)?
+        }
+    }
+}
+
+/// Pass 2: emit raw buffers directly into `out` (single memcpy per buffer, zero staging copy).
+priv fn write_array_direct(
+    arr: Array,
+    eff_align: u64,
+    body_base: u64,
+    mut out: std.bytes.Bytes
+) fails { Error } {
+    match arr {
+        .Null(_) => ()
+        .Boolean(a) => {
+            if a.null_count() > 0u64 {
+                if a.nulls.bit_offset() == 0u64 {
+                    emit_buf_direct(a.nulls.raw_bytes()[0u64..bit_ceil_bytes(a.len())], eff_align, body_base, mut out)
+                } else {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+            }
+            if a.offset() == 0u64 {
+                emit_buf_direct(a.values_bytes()[0u64..bit_ceil_bytes(a.len())], eff_align, body_base, mut out)
+            } else {
+                let shifted: std.bytes.Bytes = copy_bit_slice(a.values_bytes(), a.offset(), a.len())
+                emit_buf_direct(shifted.view_of(), eff_align, body_base, mut out)
+            }
+        }
+        .Primitive(a) => {
+            if a.null_count() > 0u64 {
+                if a.nulls.bit_offset() == 0u64 {
+                    emit_buf_direct(a.nulls.raw_bytes()[0u64..bit_ceil_bytes(a.len())], eff_align, body_base, mut out)
+                } else {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+            }
+            emit_buf_direct(a.raw_values(), eff_align, body_base, mut out)
+        }
+        .Binary(a) => {
+            if a.null_count() > 0u64 {
+                if a.nulls.bit_offset() == 0u64 {
+                    emit_buf_direct(a.nulls.raw_bytes()[0u64..bit_ceil_bytes(a.len())], eff_align, body_base, mut out)
+                } else {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+            }
+            if a.offset() == 0u64 {
+                let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
+                let off_len: u64 = (a.len() + 1u64) * off_w
+                let needs_rebase: bool = if a.len() == 0u64 {
+                    false
+                } else if a.is_large() {
+                    std.bytes.load_i64_le(a.offsets_bytes(), 0u64) != 0i64
+                } else {
+                    std.bytes.load_i32_le(a.offsets_bytes(), 0u64) != 0i32
+                }
+                if needs_rebase {
+                    let compacted: BinaryArray = a.slice(0u64, a.len())?
+                    emit_buf_direct(compacted.offsets_bytes(), eff_align, body_base, mut out)
+                    emit_buf_direct(compacted.data_bytes(), eff_align, body_base, mut out)
+                } else {
+                    let off_raw: [u8] = if a.offsets_bytes().len() >= off_len {
+                        a.offsets_bytes()[0u64..off_len]
+                    } else {
+                        a.offsets_bytes()
+                    }
+                    let data_end: u64 = if a.len() == 0u64 {
+                        0u64
+                    } else if a.is_large() {
+                        std.bytes.load_i64_le(a.offsets_bytes(), a.len() * 8u64).to_u64()
+                    } else {
+                        std.bytes.load_i32_le(a.offsets_bytes(), a.len() * 4u64).to_u64()
+                    }
+                    emit_buf_direct(off_raw, eff_align, body_base, mut out)
+                    emit_buf_direct(a.data_bytes()[0u64..data_end], eff_align, body_base, mut out)
+                }
+            } else {
+                let compacted: BinaryArray = a.slice(0u64, a.len())?
+                emit_buf_direct(compacted.offsets_bytes(), eff_align, body_base, mut out)
+                emit_buf_direct(compacted.data_bytes(), eff_align, body_base, mut out)
+            }
+        }
+        .BinaryView(a) => {
+            if a.null_count() > 0u64 {
+                if a.nulls.bit_offset() == 0u64 {
+                    emit_buf_direct(a.nulls.raw_bytes()[0u64..bit_ceil_bytes(a.len())], eff_align, body_base, mut out)
+                } else {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+            }
+            emit_buf_direct(a.views_bytes(), eff_align, body_base, mut out)
+            for bi in 0u64..a.num_data_buffers() {
+                emit_buf_direct(a.data_buffer_bytes(bi), eff_align, body_base, mut out)
+            }
+        }
+        .FixedSizeBinary(a) => {
+            if a.null_count() > 0u64 {
+                let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+            }
+            emit_buf_direct(a.raw_data(), eff_align, body_base, mut out)
+        }
+        .List(a) => {
+            if a.offset() == 0u64 {
+                if a.null_count() > 0u64 {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+                let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
+                let want_off: u64 = (a.len() + 1u64) * off_w
+                let off_raw: [u8] = if a.offsets_bytes().len() >= want_off {
+                    a.offsets_bytes()[0u64..want_off]
+                } else {
+                    a.offsets_bytes()
+                }
+                emit_buf_direct(off_raw, eff_align, body_base, mut out)
+                write_array_direct(a.values(), eff_align, body_base, mut out)?
+            } else {
+                let compacted: ListArray = a.slice(0u64, a.len())?
+                write_array_direct(Array.List(move compacted), eff_align, body_base, mut out)?
+            }
+        }
+        .ListView(a) => {
+            if a.null_count() > 0u64 {
+                let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+            }
+            emit_buf_direct(a.offsets_bytes(), eff_align, body_base, mut out)
+            emit_buf_direct(a.sizes_bytes(), eff_align, body_base, mut out)
+            write_array_direct(a.values_view(), eff_align, body_base, mut out)?
+        }
+        .FixedSizeList(a) => {
+            if a.offset() == 0u64 {
+                if a.null_count() > 0u64 {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+                write_array_direct(a.values(), eff_align, body_base, mut out)?
+            } else {
+                let compacted: FixedSizeListArray = a.slice(0u64, a.len())?
+                write_array_direct(Array.FixedSizeList(move compacted), eff_align, body_base, mut out)?
+            }
+        }
+        .Map(a) => {
+            if !map_needs_compact(a) {
+                if a.null_count() > 0u64 {
+                    let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                    emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+                }
+                let want_off: u64 = (a.len() + 1u64) * 4u64
+                let off_raw: [u8] = if a.offsets_bytes().len() >= want_off {
+                    a.offsets_bytes()[0u64..want_off]
+                } else {
+                    a.offsets_bytes()
+                }
+                emit_buf_direct(off_raw, eff_align, body_base, mut out)
+                write_array_direct(a.entries_view(), eff_align, body_base, mut out)?
+            } else {
+                let compacted: MapArray = a.slice(0u64, a.len())?
+                write_array_direct(Array.Map(move compacted), eff_align, body_base, mut out)?
+            }
+        }
+        .Struct(a) => {
+            if a.null_count() > 0u64 {
+                let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+            }
+            for i in 0u64..a.num_fields() {
+                write_array_direct(a.column(i), eff_align, body_base, mut out)?
+            }
+        }
+        .Union(a) => {
+            emit_buf_direct(a.type_ids_bytes(), eff_align, body_base, mut out)
+            if a.offsets_bytes() is .Some(ob) {
+                emit_buf_direct(ob, eff_align, body_base, mut out)
+            }
+            for i in 0u64..a.num_children() {
+                write_array_direct(a.child(i), eff_align, body_base, mut out)?
+            }
+        }
+        .RunEndEncoded(a) => {
+            if !ree_needs_normalize(a) {
+                write_array_direct(a.run_ends_view(), eff_align, body_base, mut out)?
+                write_array_direct(a.values_view(), eff_align, body_base, mut out)?
+            } else {
+                let norm: RunEndEncodedArray = a.normalize_for_ipc()?
+                write_array_direct(Array.RunEndEncoded(move norm), eff_align, body_base, mut out)?
+            }
+        }
+        .Dictionary(a) => {
+            let k: view PrimitiveArray = a.keys()
+            if k.null_count() > 0u64 {
+                let nb: std.bytes.Bytes = k.nulls.to_ipc_bytes()
+                emit_buf_direct(nb.view_of(), eff_align, body_base, mut out)
+            }
+            emit_buf_direct(k.raw_values(), eff_align, body_base, mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compressed Body Packing & Decompression (Reusable Scratch)
+// ---------------------------------------------------------------------------
+
+priv fn append_ipc_buffer_compressed(
+    raw: [u8],
+    alignment: u64,
+    comp: IpcCompression,
+    mut scratch: IpcCompressScratch,
+    mut body: std.bytes.Bytes,
+    mut buf_descs: std.bytes.Bytes
+) {
+    let eff_align: u64 = if alignment == 64u64 { 64u64 } else { 8u64 }
+    pad_bytes_to(mut body, eff_align)
+    let offset: u64 = body.len()
+    if raw.len() == 0u64 {
+        buf_descs.push_u64_le(offset)
+        buf_descs.push_u64_le(0u64)
+        return
+    }
+    match comp {
+        .None => {
+            body.push_bytes(raw)
+            buf_descs.push_u64_le(offset)
+            buf_descs.push_u64_le(raw.len())
+        }
+        .Lz4Frame => {
+            scratch.tmp.clear()
+            let _ = lz4.compress_frame_with_scratch_into(raw, arrow_lz4_options(), mut scratch.lz4, mut scratch.tmp)
+            let clen: u64 = scratch.tmp.len()
+            if clen < raw.len() {
+                body.push_u64_le(raw.len())
+                body.push_bytes(scratch.tmp.view_of())
+                buf_descs.push_u64_le(offset)
+                buf_descs.push_u64_le(8u64 + clen)
+            } else {
+                body.push_u64_le((-1i64).to_u64())
+                body.push_bytes(raw)
+                buf_descs.push_u64_le(offset)
+                buf_descs.push_u64_le(8u64 + raw.len())
+            }
+        }
+        .Zstd => {
+            scratch.tmp.clear()
+            let _ = std.compress.zstd.compress_with_scratch_into(raw, mut scratch.zstd, mut scratch.tmp)
+            let clen: u64 = scratch.tmp.len()
+            if clen < raw.len() {
+                body.push_u64_le(raw.len())
+                body.push_bytes(scratch.tmp.view_of())
+                buf_descs.push_u64_le(offset)
+                buf_descs.push_u64_le(8u64 + clen)
+            } else {
+                body.push_u64_le((-1i64).to_u64())
+                body.push_bytes(raw)
+                buf_descs.push_u64_le(offset)
+                buf_descs.push_u64_le(8u64 + raw.len())
+            }
+        }
+    }
+}
+
+priv fn pack_array_buffers_compressed(
+    arr: Array,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch,
+    mut nodes: std.bytes.Bytes,
+    mut buf_descs: std.bytes.Bytes,
+    mut body: std.bytes.Bytes,
+    mut variadic_counts: Vec<i64>
+) fails { Error } {
+    match arr {
+        .Null(a) => {
+            push_field_node(mut nodes, a.len(), a.len())
+        }
+        .Boolean(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            if a.offset() == 0u64 {
+                let raw: [u8] = a.values_bytes()[0u64..bit_ceil_bytes(a.len())]
+                append_ipc_buffer_compressed(raw, options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            } else {
+                let shifted: std.bytes.Bytes = copy_bit_slice(a.values_bytes(), a.offset(), a.len())
+                append_ipc_buffer_compressed(shifted.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            }
+        }
+        .Primitive(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            append_ipc_buffer_compressed(a.raw_values(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+        }
+        .Binary(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            if a.offset() == 0u64 {
+                let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
+                let off_len: u64 = (a.len() + 1u64) * off_w
+                let off_raw: [u8] = if a.offsets_bytes().len() >= off_len {
+                    a.offsets_bytes()[0u64..off_len]
+                } else {
+                    a.offsets_bytes()
+                }
+                append_ipc_buffer_compressed(off_raw, options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                append_ipc_buffer_compressed(a.data_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            } else {
+                let compacted: BinaryArray = a.slice(0u64, a.len())?
+                append_ipc_buffer_compressed(compacted.offsets_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                append_ipc_buffer_compressed(compacted.data_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            }
+        }
+        .BinaryView(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            append_ipc_buffer_compressed(a.views_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            let nbuf: u64 = a.num_data_buffers()
+            for bi in 0u64..nbuf {
+                append_ipc_buffer_compressed(a.data_buffer_bytes(bi), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            }
+            variadic_counts.push(nbuf.to_i64())
+        }
+        .FixedSizeBinary(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            append_ipc_buffer_compressed(a.raw_data(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+        }
+        .List(a) => {
+            if a.offset() == 0u64 {
+                push_field_node(mut nodes, a.len(), a.null_count())
+                let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
+                let want_off: u64 = (a.len() + 1u64) * off_w
+                let off_raw: [u8] = if a.offsets_bytes().len() >= want_off {
+                    a.offsets_bytes()[0u64..want_off]
+                } else {
+                    a.offsets_bytes()
+                }
+                append_ipc_buffer_compressed(off_raw, options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                pack_array_buffers_compressed(a.values(), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            } else {
+                let compacted: ListArray = a.slice(0u64, a.len())?
+                pack_array_buffers_compressed(Array.List(move compacted), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            }
+        }
+        .ListView(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            append_ipc_buffer_compressed(a.offsets_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            append_ipc_buffer_compressed(a.sizes_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            pack_array_buffers_compressed(a.values_view(), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+        }
+        .FixedSizeList(a) => {
+            if a.offset() == 0u64 {
+                push_field_node(mut nodes, a.len(), a.null_count())
+                let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                pack_array_buffers_compressed(a.values(), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            } else {
+                let compacted: FixedSizeListArray = a.slice(0u64, a.len())?
+                pack_array_buffers_compressed(Array.FixedSizeList(move compacted), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            }
+        }
+        .Map(a) => {
+            if !map_needs_compact(a) {
+                push_field_node(mut nodes, a.len(), a.null_count())
+                let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+                append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                let want_off: u64 = (a.len() + 1u64) * 4u64
+                let off_raw: [u8] = if a.offsets_bytes().len() >= want_off {
+                    a.offsets_bytes()[0u64..want_off]
+                } else {
+                    a.offsets_bytes()
+                }
+                append_ipc_buffer_compressed(off_raw, options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+                pack_array_buffers_compressed(a.entries_view(), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            } else {
+                let compacted: MapArray = a.slice(0u64, a.len())?
+                pack_array_buffers_compressed(Array.Map(move compacted), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            }
+        }
+        .Struct(a) => {
+            push_field_node(mut nodes, a.len(), a.null_count())
+            let nb: std.bytes.Bytes = a.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            for i in 0u64..a.num_fields() {
+                pack_array_buffers_compressed(a.column(i), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            }
+        }
+        .Union(a) => {
+            push_field_node(mut nodes, a.len(), 0u64)
+            append_ipc_buffer_compressed(a.type_ids_bytes(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            if a.offsets_bytes() is .Some(ob) {
+                append_ipc_buffer_compressed(ob, options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            }
+            for i in 0u64..a.num_children() {
+                pack_array_buffers_compressed(a.child(i), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            }
+        }
+        .RunEndEncoded(a) => {
+            if !ree_needs_normalize(a) {
+                push_field_node(mut nodes, a.len(), 0u64)
+                pack_array_buffers_compressed(a.run_ends_view(), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+                pack_array_buffers_compressed(a.values_view(), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            } else {
+                let norm: RunEndEncodedArray = a.normalize_for_ipc()?
+                pack_array_buffers_compressed(Array.RunEndEncoded(move norm), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+            }
+        }
+        .Dictionary(a) => {
+            let k: view PrimitiveArray = a.keys()
+            push_field_node(mut nodes, k.len(), k.null_count())
+            let nb: std.bytes.Bytes = k.nulls.to_ipc_bytes()
+            append_ipc_buffer_compressed(nb.view_of(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+            append_ipc_buffer_compressed(k.raw_values(), options.alignment, options.compression, mut scratch, mut body, mut buf_descs)
+        }
+    }
+}
+
+priv fn read_ipc_buffer_desc(
+    buf_bytes: [u8],
+    buf_count: u64,
+    mut buf_idx: u64,
+    body_len: u64
+) -> (u64, u64) fails { Error } {
+    if buf_idx >= buf_count { fail Error.InvalidBatch }
+    let pos: u64 = buf_idx * 16u64
+    buf_idx += 1u64
+    let off_i: i64 = std.bytes.load_i64_le(buf_bytes, pos)
+    let len_i: i64 = std.bytes.load_i64_le(buf_bytes, pos + 8u64)
+    if off_i < 0i64 || len_i < 0i64 { fail Error.InvalidBuffer }
+    let off: u64 = off_i.to_u64()
+    let len: u64 = len_i.to_u64()
+    if off > body_len || len > body_len - off { fail Error.InvalidBuffer }
+    (off, len)
+}
+
+priv const MAX_DECOMPRESS_PREALLOC: u64 = 65_536u64
+
+priv fn bounded_decompress_cap(uncomp: u64, payload_len: u64) -> u64 {
+    let scaled: u64 = if payload_len > MAX_DECOMPRESS_PREALLOC / 16u64 {
+        MAX_DECOMPRESS_PREALLOC
+    } else {
+        payload_len * 16u64
+    }
+    std.num.min<u64>(uncomp, scaled)
+}
+
+priv fn charge_ipc_budget(mut budget: Option<u64>, n: u64) fails { Error } {
+    if budget is .Some(rem) {
+        if n > rem { fail Error.SizeLimit }
+        budget = .Some(rem - n)
+    }
+}
+
+priv fn materialize_ipc_buffer(
+    body: [u8],
+    off: u64,
+    len: u64,
+    comp: IpcCompression,
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch
+) -> Buffer fails { Error } {
+    let no_budget: Option<u64> = .None
+    materialize_ipc_buffer_with_budget(body, off, len, comp, options, mut scratch, mut no_budget)?
+}
+
+priv fn materialize_ipc_buffer_with_budget(
+    body: [u8],
+    off: u64,
+    len: u64,
+    comp: IpcCompression,
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    mut budget: Option<u64>
+) -> Buffer fails { Error } {
+    if len == 0u64 {
+        return Buffer.empty()
+    }
+    let slice: [u8] = body[off..off + len]
+    match comp {
+        .None => {
+            charge_ipc_budget(mut budget, len)?
+            Buffer.from_slice(slice)
+        }
+        .Lz4Frame => {
+            if len < 8u64 { fail Error.InvalidBuffer }
+            let uncomp_i: i64 = std.bytes.load_i64_le(slice, 0u64)
+            let payload: [u8] = slice[8u64..len]
+            if uncomp_i == -1i64 {
+                charge_ipc_budget(mut budget, payload.len())?
+                return Buffer.from_slice(payload)
+            }
+            if uncomp_i < 0i64 { fail Error.InvalidBuffer }
+            let uncomp: u64 = uncomp_i.to_u64()
+            if uncomp > options.max_decompressed_bytes { fail Error.SizeLimit }
+            charge_ipc_budget(mut budget, uncomp)?
+            let out: Vec<u8> = Vec.with_capacity(bounded_decompress_cap(uncomp, payload.len()))
+            let got: u64 = try {
+                lz4.decompress_frame_with_scratch_into(payload, uncomp, mut scratch.lz4, mut out)?
+            } catch {
+                _ => fail Error.CompressionFailed
+            }
+            if got != uncomp { fail Error.CompressionFailed }
+            Buffer.from_bytes(std.bytes.Bytes.from_vec(move out))
+        }
+        .Zstd => {
+            if len < 8u64 { fail Error.InvalidBuffer }
+            let uncomp_i: i64 = std.bytes.load_i64_le(slice, 0u64)
+            let payload: [u8] = slice[8u64..len]
+            if uncomp_i == -1i64 {
+                charge_ipc_budget(mut budget, payload.len())?
+                return Buffer.from_slice(payload)
+            }
+            if uncomp_i < 0i64 { fail Error.InvalidBuffer }
+            let uncomp: u64 = uncomp_i.to_u64()
+            if uncomp > options.max_decompressed_bytes { fail Error.SizeLimit }
+            charge_ipc_budget(mut budget, uncomp)?
+            let out: Vec<u8> = Vec.with_capacity(bounded_decompress_cap(uncomp, payload.len()))
+            let got: u64 = try {
+                std.compress.zstd.decompress_with_scratch_into(payload, uncomp, mut scratch.zstd, mut out)?
+            } catch {
+                _ => fail Error.CompressionFailed
+            }
+            if got != uncomp { fail Error.CompressionFailed }
+            Buffer.from_bytes(std.bytes.Bytes.from_vec(move out))
+        }
+    }
+}
+
+priv fn decode_body_compression(rb_tbl: FbTable) -> IpcCompression fails { Error } {
+    let .Some(ct) = rb_tbl.get_table(10u64)? else { return IpcCompression.None }
+    let codec: i8 = ct.get_i8(4u64, 0i8)?
+    let method: i8 = ct.get_i8(6u64, 0i8)?
+    if method != 0i8 { fail Error.UnsupportedCompression }
+    match codec {
+        0i8 => IpcCompression.Lz4Frame
+        1i8 => IpcCompression.Zstd
+        _ => fail Error.UnsupportedCompression
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecordBatch & DictionaryBatch Encoding
+// ---------------------------------------------------------------------------
+
+priv fn build_record_batch_fb(
+    mut b: FbBuilder,
+    num_rows: u64,
+    nodes: [u8],
+    buf_descs: [u8],
+    comp: IpcCompression,
+    variadic_counts: [i64]
+) -> u32 {
+    let nodes_vec: u32 = b.create_struct_vector(nodes, nodes.len() / 16u64, 8u64)
+    let bufs_vec: u32 = b.create_struct_vector(buf_descs, buf_descs.len() / 16u64, 8u64)
+    let comp_off: Option<u32> = match comp {
+        .None => .None
+        .Lz4Frame => {
+            b.start_table(2u64)
+            b.add_i8(0u64, 0i8)
+            b.add_i8(1u64, 0i8)
+            .Some(b.end_table())
+        }
+        .Zstd => {
+            b.start_table(2u64)
+            b.add_i8(0u64, 1i8)
+            b.add_i8(1u64, 0i8)
+            .Some(b.end_table())
+        }
+    }
+    let var_off: Option<u32> = if variadic_counts.len() > 0u64 {
+        .Some(b.create_i64_vector(variadic_counts))
+    } else {
+        .None
+    }
+    b.start_table(5u64)
+    b.add_i64(0u64, num_rows.to_i64())
+    b.add_uoffset(1u64, nodes_vec)
+    b.add_uoffset(2u64, bufs_vec)
+    if comp_off is .Some(c) { b.add_uoffset(3u64, c) }
+    if var_off is .Some(v) { b.add_uoffset(4u64, v) }
+    b.end_table()
+}
+
+/// Encode a `Schema` message into `out`, returning `(meta_bytes, body_bytes)`.
+pub fn write_schema_message(
+    mut out: std.bytes.Bytes,
+    schema: Schema,
+    options: IpcWriteOptions
+) -> (u64, u64) fails { Error } {
+    let fb: FbBuilder = FbBuilder.with_capacity(512u64)
+    let has_comp: bool = !(options.compression is .None)
+    let schema_off: u32 = encode_schema_fb(mut fb, schema, has_comp)?
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_SCHEMA)
+    fb.add_uoffset(2u64, schema_off)
+    fb.add_i64(3u64, 0i64)
+    let root: u32 = fb.end_table()
+    let fb_bytes: [u8] = fb.finish(root)
+    let empty_body: [u8] = fb_bytes[0u64..0u64]
+    write_encapsulated_message(mut out, fb_bytes, empty_body, options.alignment)?
+}
+
+/// Encode a single `DictionaryBatch` message into `out`, returning `(meta_bytes, body_bytes)`.
+pub fn write_dictionary_message(
+    mut out: std.bytes.Bytes,
+    dict_id: i64,
+    values: Array,
+    is_delta: bool,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch
+) -> (u64, u64) fails { Error } {
+    let eff_align: u64 = if options.alignment == 64u64 { 64u64 } else { 8u64 }
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let variadic_counts: Vec<i64> = []
+    pack_array_buffers_compressed(values, options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+    pad_bytes_to(mut body, eff_align)
+
+    let fb: FbBuilder = FbBuilder.with_capacity(256u64)
+    let rb_off: u32 = build_record_batch_fb(mut fb, values.len(), nodes.view_of(), buf_descs.view_of(), options.compression, variadic_counts.view_of())
+    fb.start_table(3u64)
+    fb.add_i64(0u64, dict_id)
+    fb.add_uoffset(1u64, rb_off)
+    fb.add_bool(2u64, is_delta)
+    let db_off: u32 = fb.end_table()
+
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_DICT_BATCH)
+    fb.add_uoffset(2u64, db_off)
+    fb.add_i64(3u64, body.len().to_i64())
+    let root: u32 = fb.end_table()
+    let fb_bytes: [u8] = fb.finish(root)
+    write_encapsulated_message(mut out, fb_bytes, body.view_of(), eff_align)?
+}
+
+/// Policy governing whether a writer permits replacing an already-emitted dictionary ID
+/// in a subsequent `RecordBatch`.
+@derive(Copy, Eq, Show)
+pub enum DictionaryPolicy {
+    /// Arrow IPC Streaming format: permits replacing a dictionary ID between batches.
+    AllowReplacement
+    /// Arrow IPC File format: forbids replacing an already-emitted dictionary ID.
+    ForbidReplacement
+}
+
+/// Track an emitted dictionary ID along with a fingerprint of its serialized values
+/// so identical dictionaries reuse their prior message and conflicts/replacements are detected.
+pub struct EmittedDict {
+    pub id: i64
+    pub len: u64
+    pub raw_bytes: std.bytes.Bytes
+}
+
+priv struct PlannedDict {
+    id: i64
+    len: u64
+    raw_bytes: std.bytes.Bytes
+    existing_idx: Option<u64>
+    emitted_now: bool
+}
+
+priv fn serialize_dict_fingerprint(values: Array) -> std.bytes.Bytes fails { Error } {
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bufs: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body_pos: u64 = 0u64
+    let variadic_counts: Vec<i64> = []
+    measure_array_uncompressed(values, 8u64, mut body_pos, mut nodes, mut bufs, mut variadic_counts)?
+    out.reserve(nodes.len() + variadic_counts.len() * 8u64 + body_pos)
+    out.push_bytes(nodes.view_of())
+    for i in 0u64..variadic_counts.len() {
+        out.push_u64_le(variadic_counts[i].to_u64())
+    }
+    let base: u64 = out.len()
+    write_array_direct(values, 8u64, base, mut out)?
+    out
+}
+
+/// Phase 1 (pure validation, zero writer mutation): verify intra-batch dictionary consistency
+/// and cross-batch replacement policy, queueing every dictionary that must be emitted.
+priv fn plan_field_dictionaries(
+    f: Field,
+    arr: Array,
+    mut next_auto_id: i64,
+    policy: DictionaryPolicy,
+    emitted: [EmittedDict],
+    mut batch_seen: Vec<EmittedDict>,
+    mut to_emit: Vec<PlannedDict>,
+    depth: u64
+) fails { Error } {
+    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
+    match arr {
+        .Dictionary(da) => {
+            let did: i64 = match f.dict_id {
+                .Some(id) => id
+                .None => {
+                    let a: i64 = next_auto_id
+                    next_auto_id += 1i64
+                    a
+                }
+            }
+            let fp: std.bytes.Bytes = serialize_dict_fingerprint(da.values())?
+            let vlen: u64 = da.values().len()
+
+            // Intra-batch check: same dict_id within one RecordBatch must have identical values.
+            let seen_idx: Option<u64> = for j in 0u64..batch_seen.len() {
+                if batch_seen[j].id == did { break .Some(j) }
+            } else {
+                .None
+            }
+            if seen_idx is .Some(si) {
+                if batch_seen[si].len != vlen || !batch_seen[si].raw_bytes.view_of().eq(fp.view_of()) {
+                    fail Error.InvalidBatch
+                }
+                return
+            }
+
+            // Cross-batch check against already-emitted dictionaries.
+            let existing_idx: Option<u64> = for j in 0u64..emitted.len() {
+                if emitted[j].id == did { break .Some(j) }
+            } else {
+                .None
+            }
+            let need_emit: bool = match existing_idx {
+                .None => true
+                .Some(idx) => {
+                    let same: bool = emitted[idx].len == vlen
+                        && emitted[idx].raw_bytes.view_of().eq(fp.view_of())
+                    if same {
+                        false
+                    } else if policy is .ForbidReplacement {
+                        fail Error.InvalidBatch
+                    } else {
+                        true
+                    }
+                }
+            }
+
+            if need_emit {
+                let fp_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fp.len())
+                fp_copy.push_bytes(fp.view_of())
+                batch_seen.push(EmittedDict { id: did, len: vlen, raw_bytes: move fp_copy })
+                to_emit.push(PlannedDict {
+                    id: did,
+                    len: vlen,
+                    raw_bytes: move fp,
+                    existing_idx,
+                    emitted_now: false,
+                })
+            } else {
+                batch_seen.push(EmittedDict { id: did, len: vlen, raw_bytes: move fp })
+            }
+        }
+        .Map(ma) => {
+            if f.data_type is .Map { entries, .. } {
+                plan_field_dictionaries(entries.view(), ma.entries_view(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+            }
+        }
+        .Struct(sa) => {
+            if f.data_type is .Struct { fields: cf } {
+                for i in 0u64..sa.num_fields() {
+                    plan_field_dictionaries(cf[i], sa.column(i), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+                }
+            }
+        }
+        .Union(ua) => {
+            if f.data_type is .Union { fields: cf, .. } {
+                for i in 0u64..ua.num_children() {
+                    plan_field_dictionaries(cf[i], ua.child(i), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+                }
+            }
+        }
+        .List(la) => {
+            match f.data_type {
+                .List { item } | .LargeList { item } => {
+                    plan_field_dictionaries(item.view(), la.values(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+                }
+                _ => ()
+            }
+        }
+        .ListView(lv) => {
+            match f.data_type {
+                .ListView { item } | .LargeListView { item } => {
+                    plan_field_dictionaries(item.view(), lv.values_view(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+                }
+                _ => ()
+            }
+        }
+        .FixedSizeList(fl) => {
+            if f.data_type is .FixedSizeList { item, .. } {
+                plan_field_dictionaries(item.view(), fl.values(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+            }
+        }
+        .RunEndEncoded(ree) => {
+            if f.data_type is .RunEndEncoded { values, .. } {
+                plan_field_dictionaries(values.view(), ree.values_view(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Phase 2 (commit): emit each planned dictionary once and update writer state.
+priv fn emit_planned_field_dictionaries(
+    f: Field,
+    arr: Array,
+    mut next_auto_id: i64,
+    mut out: std.bytes.Bytes,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch,
+    mut dict_blocks: std.bytes.Bytes,
+    mut emitted: Vec<EmittedDict>,
+    mut to_emit: Vec<PlannedDict>,
+    depth: u64
+) fails { Error } {
+    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
+    match arr {
+        .Dictionary(da) => {
+            let did: i64 = match f.dict_id {
+                .Some(id) => id
+                .None => {
+                    let a: i64 = next_auto_id
+                    next_auto_id += 1i64
+                    a
+                }
+            }
+            let plan_idx: Option<u64> = for j in 0u64..to_emit.len() {
+                if to_emit[j].id == did && !to_emit[j].emitted_now { break .Some(j) }
+            } else {
+                .None
+            }
+            if plan_idx is .Some(pi) {
+                let start_off: u64 = out.len()
+                let (meta_len, body_len): (u64, u64) = write_dictionary_message(mut out, did, da.values(), false, options, mut scratch)?
+                to_emit[pi].emitted_now = true
+                let fp_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to_emit[pi].raw_bytes.len())
+                fp_copy.push_bytes(to_emit[pi].raw_bytes.view_of())
+                let entry: EmittedDict = EmittedDict { id: did, len: to_emit[pi].len, raw_bytes: move fp_copy }
+                if to_emit[pi].existing_idx is .Some(eidx) {
+                    emitted[eidx] = move entry
+                } else {
+                    emitted.push(move entry)
+                }
+                dict_blocks.push_u64_le(start_off)
+                dict_blocks.push_u32_le(meta_len.to_u32())
+                dict_blocks.push_u32_le(0u32)
+                dict_blocks.push_u64_le(body_len)
+            }
+        }
+        .Map(ma) => {
+            if f.data_type is .Map { entries, .. } {
+                emit_planned_field_dictionaries(entries.view(), ma.entries_view(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+            }
+        }
+        .Struct(sa) => {
+            if f.data_type is .Struct { fields: cf } {
+                for i in 0u64..sa.num_fields() {
+                    emit_planned_field_dictionaries(cf[i], sa.column(i), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+                }
+            }
+        }
+        .Union(ua) => {
+            if f.data_type is .Union { fields: cf, .. } {
+                for i in 0u64..ua.num_children() {
+                    emit_planned_field_dictionaries(cf[i], ua.child(i), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+                }
+            }
+        }
+        .List(la) => {
+            match f.data_type {
+                .List { item } | .LargeList { item } => {
+                    emit_planned_field_dictionaries(item.view(), la.values(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+                }
+                _ => ()
+            }
+        }
+        .ListView(lv) => {
+            match f.data_type {
+                .ListView { item } | .LargeListView { item } => {
+                    emit_planned_field_dictionaries(item.view(), lv.values_view(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+                }
+                _ => ()
+            }
+        }
+        .FixedSizeList(fl) => {
+            if f.data_type is .FixedSizeList { item, .. } {
+                emit_planned_field_dictionaries(item.view(), fl.values(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+            }
+        }
+        .RunEndEncoded(ree) => {
+            if f.data_type is .RunEndEncoded { values, .. } {
+                emit_planned_field_dictionaries(values.view(), ree.values_view(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Validate all dictionaries in `batch` before mutating writer state, then emit any needed
+/// `DictionaryBatch` messages according to `policy`.
+/// Rejects intra-batch conflicting dictionaries for the same ID under both policies,
+/// and rejects cross-batch dictionary replacement under `DictionaryPolicy.ForbidReplacement`.
+pub fn write_batch_dictionaries_with(
+    mut out: std.bytes.Bytes,
+    batch: RecordBatch,
+    options: IpcWriteOptions,
+    policy: DictionaryPolicy,
+    mut scratch: IpcCompressScratch,
+    mut dict_blocks: std.bytes.Bytes,
+    mut emitted: Vec<EmittedDict>
+) fails { Error } {
+    let n: u64 = batch.num_columns()
+    let batch_seen: Vec<EmittedDict> = []
+    let to_emit: Vec<PlannedDict> = []
+    let next_auto_id: i64 = 0i64
+    for i in 0u64..n {
+        plan_field_dictionaries(
+            batch.schema().fields[i],
+            batch.column(i),
+            mut next_auto_id,
+            policy,
+            emitted.view_of(),
+            mut batch_seen,
+            mut to_emit,
+            0u64,
+        )?
+    }
+    if to_emit.len() == 0u64 {
+        return
+    }
+    let emit_auto_id: i64 = 0i64
+    for i in 0u64..n {
+        emit_planned_field_dictionaries(
+            batch.schema().fields[i],
+            batch.column(i),
+            mut emit_auto_id,
+            mut out,
+            options,
+            mut scratch,
+            mut dict_blocks,
+            mut emitted,
+            mut to_emit,
+            0u64,
+        )?
+    }
+}
+
+/// Emit any dictionary batches present in `batch` columns (permitting between-batch replacement;
+/// used by `StreamWriter`).
+pub fn write_batch_dictionaries(
+    mut out: std.bytes.Bytes,
+    batch: RecordBatch,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch,
+    mut dict_blocks: std.bytes.Bytes,
+    mut emitted: Vec<EmittedDict>
+) fails { Error } {
+    write_batch_dictionaries_with(
+        mut out,
+        batch,
+        options,
+        DictionaryPolicy.AllowReplacement,
+        mut scratch,
+        mut dict_blocks,
+        mut emitted,
+    )?
+}
+
+/// Encode a `RecordBatch` message into `out`, returning `(meta_bytes, body_bytes)`.
+/// Uncompressed batches write directly into `out` in two passes with zero intermediate body copy.
+pub fn write_record_batch_message(
+    mut out: std.bytes.Bytes,
+    batch: RecordBatch,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch
+) -> (u64, u64) fails { Error } {
+    let eff_align: u64 = if options.alignment == 64u64 { 64u64 } else { 8u64 }
+    let n_cols: u64 = batch.num_columns()
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_cols * 16u64)
+    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_cols * 48u64)
+    let variadic_counts: Vec<i64> = []
+
+    if options.compression is .None {
+        // Pass 1: measure exact body offsets and total length without copying any data.
+        let body_pos: u64 = 0u64
+        for i in 0u64..n_cols {
+            measure_array_uncompressed(batch.column(i), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+        }
+        let body_total: u64 = align_up(body_pos, eff_align)?
+        let fb: FbBuilder = FbBuilder.with_capacity(256u64 + n_cols * 64u64)
+        let rb_off: u32 = build_record_batch_fb(mut fb, batch.num_rows(), nodes.view_of(), buf_descs.view_of(), IpcCompression.None, variadic_counts.view_of())
+        fb.start_table(4u64)
+        fb.add_i16(0u64, FB_METADATA_V5)
+        fb.add_u8(1u64, FB_MSG_RECORD_BATCH)
+        fb.add_uoffset(2u64, rb_off)
+        fb.add_i64(3u64, body_total.to_i64())
+        let root: u32 = fb.end_table()
+        let fb_bytes: [u8] = fb.finish(root)
+
+        let header_total: u64 = write_encapsulated_header(mut out, fb_bytes, body_total, eff_align)?
+        let body_base: u64 = out.len()
+        // Pass 2: stream column buffers directly into `out`.
+        for i in 0u64..n_cols {
+            write_array_direct(batch.column(i), eff_align, body_base, mut out)?
+        }
+        let written_body: u64 = out.len() - body_base
+        if written_body < body_total {
+            let cur: u64 = out.len()
+            out.resize(cur + (body_total - written_body), 0u8)
+        }
+        return (header_total, body_total)
+    }
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0u64..n_cols {
+        pack_array_buffers_compressed(batch.column(i), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+    }
+    pad_bytes_to(mut body, eff_align)
+
+    let fb: FbBuilder = FbBuilder.with_capacity(256u64 + n_cols * 64u64)
+    let rb_off: u32 = build_record_batch_fb(mut fb, batch.num_rows(), nodes.view_of(), buf_descs.view_of(), options.compression, variadic_counts.view_of())
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_RECORD_BATCH)
+    fb.add_uoffset(2u64, rb_off)
+    fb.add_i64(3u64, body.len().to_i64())
+    let root: u32 = fb.end_table()
+    let fb_bytes: [u8] = fb.finish(root)
+    write_encapsulated_message(mut out, fb_bytes, body.view_of(), eff_align)?
+}
+
+// ---------------------------------------------------------------------------
+// RecordBatch & DictionaryBatch Decoding (Owned, with Reusable Scratch)
+// ---------------------------------------------------------------------------
+
+priv fn read_field_node(
+    node_bytes: [u8],
+    node_count: u64,
+    mut node_idx: u64
+) -> (u64, i64) fails { Error } {
+    if node_idx >= node_count { fail Error.InvalidBatch }
+    let pos: u64 = node_idx * 16u64
+    node_idx += 1u64
+    let len_i: i64 = std.bytes.load_i64_le(node_bytes, pos)
+    let nc_i: i64 = std.bytes.load_i64_le(node_bytes, pos + 8u64)
+    if len_i < 0i64 || nc_i < -1i64 || nc_i > len_i { fail Error.InvalidBatch }
+    (len_i.to_u64(), nc_i)
+}
+
+priv fn decode_null_buffer_ipc(
+    body: [u8],
+    buf_bytes: [u8],
+    buf_count: u64,
+    mut buf_idx: u64,
+    len: u64,
+    declared_nulls: i64,
+    comp: IpcCompression,
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    mut budget: Option<u64>
+) -> NullBuffer fails { Error } {
+    let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+    if blen == 0u64 {
+        if declared_nulls > 0i64 { fail Error.InvalidBatch }
+        return NullBuffer.none(len)
+    }
+    let buf: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+    if declared_nulls == -1i64 {
+        NullBuffer.from_buffer(move buf, 0u64, len)?
+    } else {
+        let nb: NullBuffer = NullBuffer.from_buffer(move buf, 0u64, len)?
+        if nb.null_count() != declared_nulls.to_u64() {
+            fail Error.InvalidBatch
+        }
+        nb
+    }
+}
+
+priv fn find_dict(dicts: [DictEntry], id: i64) -> Option<u64> {
+    for i in 0u64..dicts.len() {
+        if dicts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn decode_array_ipc(
+    field: Field,
+    body: [u8],
+    node_bytes: [u8],
+    node_count: u64,
+    mut node_idx: u64,
+    buf_bytes: [u8],
+    buf_count: u64,
+    mut buf_idx: u64,
+    variadic_counts: [i64],
+    mut var_idx: u64,
+    comp: IpcCompression,
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    dicts: [DictEntry],
+    depth: u64,
+    mut budget: Option<u64>
+) -> Array fails { Error } {
+    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
+    let (len, declared_nulls): (u64, i64) = read_field_node(node_bytes, node_count, mut node_idx)?
+
+    match field.data_type {
+        .Null => {
+            if declared_nulls != -1i64 && declared_nulls.to_u64() != len { fail Error.InvalidBatch }
+            Array.Null(NullArray.new(len))
+        }
+        .Boolean => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let vals: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            Array.Boolean(BooleanArray.from_parts(move vals, move nulls, 0u64, len)?)
+        }
+        .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
+            let bkind: BinaryKind = match field.data_type {
+                .Utf8 => BinaryKind.Utf8
+                .LargeUtf8 => BinaryKind.LargeUtf8
+                .Binary => BinaryKind.Binary
+                _ => BinaryKind.LargeBinary
+            }
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let (d_off, d_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let data: Buffer = materialize_ipc_buffer_with_budget(body, d_off, d_len, comp, options, mut scratch, mut budget)?
+            Array.Binary(BinaryArray.from_parts(bkind, move offsets, move data, move nulls, 0u64, len)?)
+        }
+        .BinaryView | .Utf8View => {
+            let is_utf8: bool = field.data_type is .Utf8View
+            if var_idx >= variadic_counts.len() { fail Error.InvalidBatch }
+            let vcount_i: i64 = variadic_counts[var_idx]
+            var_idx += 1u64
+            if vcount_i < 0i64 { fail Error.InvalidBatch }
+            let vcount: u64 = vcount_i.to_u64()
+            if buf_idx > buf_count || vcount > buf_count - buf_idx { fail Error.InvalidBatch }
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (v_off, v_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let views: Buffer = materialize_ipc_buffer_with_budget(body, v_off, v_len, comp, options, mut scratch, mut budget)?
+            if buf_idx > buf_count || vcount > buf_count - buf_idx { fail Error.InvalidBatch }
+            let data_bufs: Vec<Buffer> = Vec.with_capacity(std.num.min<u64>(vcount, MAX_SCHEMA_PREALLOC))
+            for _ in 0u64..vcount {
+                let (d_off, d_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+                let dbuf: Buffer = materialize_ipc_buffer_with_budget(body, d_off, d_len, comp, options, mut scratch, mut budget)?
+                data_bufs.push(move dbuf)
+            }
+            Array.BinaryView(BinaryViewArray.from_parts(is_utf8, move views, move data_bufs, move nulls, 0u64, len)?)
+        }
+        .FixedSizeBinary { byte_width } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let data: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(byte_width, move data, move nulls, 0u64, len)?)
+        }
+        .List { item } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let item_f: Field = item.get()
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.List(ListArray.from_parts(move item_f, false, move offsets, move child, move nulls, 0u64, len)?)
+        }
+        .LargeList { item } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let item_f: Field = item.get()
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.List(ListArray.from_parts(move item_f, true, move offsets, move child, move nulls, 0u64, len)?)
+        }
+        .ListView { item } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let (s_off, s_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let sizes: Buffer = materialize_ipc_buffer_with_budget(body, s_off, s_len, comp, options, mut scratch, mut budget)?
+            let item_f: Field = item.get()
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.ListView(ListViewArray.from_parts(move item_f, false, move offsets, move sizes, move child, move nulls, 0u64, len)?)
+        }
+        .LargeListView { item } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let (s_off, s_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let sizes: Buffer = materialize_ipc_buffer_with_budget(body, s_off, s_len, comp, options, mut scratch, mut budget)?
+            let item_f: Field = item.get()
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.ListView(ListViewArray.from_parts(move item_f, true, move offsets, move sizes, move child, move nulls, 0u64, len)?)
+        }
+        .FixedSizeList { item, list_size } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let item_f: Field = item.get()
+            let child: Array = decode_array_ipc(item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.FixedSizeList(FixedSizeListArray.from_parts(move item_f, list_size, move child, move nulls, 0u64, len)?)
+        }
+        .Map { entries, keys_sorted } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let offsets: Buffer = materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?
+            let entries_f: Field = entries.get()
+            let child: Array = decode_array_ipc(entries_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.Map(MapArray.from_parts(move entries_f, keys_sorted, move offsets, move child, move nulls, 0u64, len)?)
+        }
+        .Struct { fields } => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let cols: Vec<Array> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                let c: Array = decode_array_ipc(fields[i], body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+                cols.push(move c)
+            }
+            Array.Struct(StructArray.from_parts(fields.clone(), move cols, move nulls, len)?)
+        }
+        .Union { fields, type_ids, mode } => {
+            if declared_nulls != 0i64 { fail Error.InvalidBatch }
+            let (t_off, t_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let tid_buf: Buffer = materialize_ipc_buffer_with_budget(body, t_off, t_len, comp, options, mut scratch, mut budget)?
+            let off_buf: Option<Buffer> = match mode {
+                .Sparse => .None
+                .Dense => {
+                    let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+                    .Some(materialize_ipc_buffer_with_budget(body, o_off, o_len, comp, options, mut scratch, mut budget)?)
+                }
+            }
+            let children: Vec<Array> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                let c: Array = decode_array_ipc(fields[i], body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+                if mode is .Sparse && c.len() != len { fail Error.LengthMismatch }
+                children.push(move c)
+            }
+            Array.Union(UnionArray.from_parts(mode, fields.clone(), type_ids.clone(), move tid_buf, move off_buf, move children, 0u64, len)?)
+        }
+        .RunEndEncoded { run_ends, values } => {
+            if declared_nulls != 0i64 { fail Error.InvalidBatch }
+            let re_f: Field = run_ends.get()
+            let val_f: Field = values.get()
+            let re_arr: Array = decode_array_ipc(re_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            let val_arr: Array = decode_array_ipc(val_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx, variadic_counts, mut var_idx, comp, options, mut scratch, dicts, depth + 1u64, mut budget)?
+            Array.RunEndEncoded(RunEndEncodedArray.from_parts(move re_f, move val_f, move re_arr, move val_arr, 0u64, len)?)
+        }
+        .Dictionary { key_type, value_type, ordered } => {
+            let .Some(did) = field.dict_id else { fail Error.DictionaryNotFound }
+            let .Some(didx) = find_dict(dicts, did) else { fail Error.DictionaryNotFound }
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let kbuf: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            let keys: PrimitiveArray = PrimitiveArray.from_parts(key_type.to_data_type(), move kbuf, move nulls, 0u64, len)?
+            let dict_vals: Array = dicts[didx].values.slice(0u64, dicts[didx].values.len())?
+            if dict_vals.data_type() != value_type.view() { fail Error.TypeMismatch }
+            Array.Dictionary(DictionaryArray.from_parts(key_type, ordered, move keys, move dict_vals)?)
+        }
+        _ => {
+            let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, options, mut scratch, mut budget)?
+            if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
+            let (off, blen): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
+            let vals: Buffer = materialize_ipc_buffer_with_budget(body, off, blen, comp, options, mut scratch, mut budget)?
+            Array.Primitive(PrimitiveArray.from_parts(field.data_type.clone(), move vals, move nulls, 0u64, len)?)
+        }
+    }
+}
+
+/// Decode a `RecordBatch` table + body into an owned `RecordBatch`.
+pub fn decode_record_batch_ipc(
+    schema: Schema,
+    rb_tbl: FbTable,
+    body: [u8],
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    dicts: [DictEntry]
+) -> RecordBatch fails { Error } {
+    let no_budget: Option<u64> = .None
+    decode_record_batch_ipc_with_budget(
+        schema,
+        rb_tbl,
+        body,
+        options,
+        mut scratch,
+        dicts,
+        mut no_budget,
+    )?
+}
+
+priv fn decode_record_batch_ipc_with_budget(
+    schema: Schema,
+    rb_tbl: FbTable,
+    body: [u8],
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    dicts: [DictEntry],
+    mut budget: Option<u64>
+) -> RecordBatch fails { Error } {
+    let rows_i: i64 = rb_tbl.get_i64(4u64, 0i64)?
+    if rows_i < 0i64 { fail Error.InvalidBatch }
+    let num_rows: u64 = rows_i.to_u64()
+    let comp: IpcCompression = decode_body_compression(rb_tbl)?
+    let .Some((node_bytes, node_count)) = rb_tbl.get_struct_vec(6u64, 16u64)? else { fail Error.InvalidBatch }
+    let .Some((buf_bytes, buf_count)) = rb_tbl.get_struct_vec(8u64, 16u64)? else { fail Error.InvalidBatch }
+    let variadic_counts: Vec<i64> = rb_tbl.get_i64_vec(12u64)?
+
+    let node_idx: u64 = 0u64
+    let buf_idx: u64 = 0u64
+    let var_idx: u64 = 0u64
+    let cols: Vec<Array> = Vec.with_capacity(schema.fields.len())
+    for i in 0u64..schema.fields.len() {
+        let col: Array = decode_array_ipc(
+            schema.fields[i],
+            body,
+            node_bytes,
+            node_count,
+            mut node_idx,
+            buf_bytes,
+            buf_count,
+            mut buf_idx,
+            variadic_counts.view_of(),
+            mut var_idx,
+            comp,
+            options,
+            mut scratch,
+            dicts,
+            0u64,
+            mut budget,
+        )?
+        if col.len() != num_rows { fail Error.LengthMismatch }
+        cols.push(move col)
+    }
+    if node_idx != node_count || buf_idx != buf_count || var_idx != variadic_counts.len() {
+        fail Error.InvalidBatch
+    }
+    RecordBatch.with_row_count(schema.clone(), move cols, num_rows)?
+}
+
+priv const MAX_DELTA_DICT_ROWS: u64 = 16_777_216u64
+
+priv fn max_dict_rows_for_bytes(max_bytes: u64) -> u64 {
+    if max_bytes > MAX_DELTA_DICT_ROWS / 8u64 {
+        MAX_DELTA_DICT_ROWS
+    } else {
+        max_bytes * 8u64
+    }
+}
+
+priv fn array_dict_bytes(arr: Array) -> u64 fails { Error } {
+    array_dict_bytes_at(arr, 0u64)?
+}
+
+priv fn array_dict_bytes_at(arr: Array, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
+    match arr {
+        .Null(_) => 0u64
+        .Boolean(b) => {
+            let val_bytes: u64 = bit_ceil_bytes(b.len())
+            let null_bytes: u64 = if b.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(b.len()) }
+            checked_add_u64(val_bytes, null_bytes)?
+        }
+        .Primitive(p) => {
+            let data_bytes: u64 = checked_mul_u64(p.len(), p.byte_width())?
+            let null_bytes: u64 = if p.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(p.len()) }
+            checked_add_u64(data_bytes, null_bytes)?
+        }
+        .Binary(b) => {
+            let off_bytes: u64 = checked_mul_u64(
+                checked_add_u64(b.len(), 1u64)?,
+                if b.is_large() { 8u64 } else { 4u64 },
+            )?
+            let data_bytes: u64 = b.data_bytes().len()
+            let null_bytes: u64 = if b.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(b.len()) }
+            checked_add_u64(checked_add_u64(off_bytes, data_bytes)?, null_bytes)?
+        }
+        .BinaryView(bv) => {
+            let total: u64 = checked_mul_u64(bv.len(), 16u64)?
+            let null_bytes: u64 = if bv.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(bv.len()) }
+            total = checked_add_u64(total, null_bytes)?
+            for bi in 0u64..bv.num_data_buffers() {
+                total = checked_add_u64(total, bv.data_buffer_bytes(bi).len())?
+            }
+            total
+        }
+        .FixedSizeBinary(f) => {
+            let data_bytes: u64 = checked_mul_u64(f.len(), f.byte_width())?
+            let null_bytes: u64 = if f.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(f.len()) }
+            checked_add_u64(data_bytes, null_bytes)?
+        }
+        .List(l) => {
+            let off_bytes: u64 = checked_mul_u64(
+                checked_add_u64(l.len(), 1u64)?,
+                if l.is_large() { 8u64 } else { 4u64 },
+            )?
+            let null_bytes: u64 = if l.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(l.len()) }
+            let child_bytes: u64 = array_dict_bytes_at(l.values(), depth + 1u64)?
+            checked_add_u64(checked_add_u64(off_bytes, null_bytes)?, child_bytes)?
+        }
+        .ListView(lv) => {
+            let off_w: u64 = if lv.is_large() { 8u64 } else { 4u64 }
+            let off_bytes: u64 = checked_mul_u64(lv.len(), off_w)?
+            let null_bytes: u64 = if lv.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(lv.len()) }
+            let child_bytes: u64 = array_dict_bytes_at(lv.values_view(), depth + 1u64)?
+            checked_add_u64(checked_add_u64(checked_add_u64(off_bytes, off_bytes)?, null_bytes)?, child_bytes)?
+        }
+        .FixedSizeList(fl) => {
+            let null_bytes: u64 = if fl.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(fl.len()) }
+            let child_bytes: u64 = array_dict_bytes_at(fl.values(), depth + 1u64)?
+            checked_add_u64(null_bytes, child_bytes)?
+        }
+        .Map(m) => {
+            let off_bytes: u64 = checked_mul_u64(checked_add_u64(m.len(), 1u64)?, 4u64)?
+            let null_bytes: u64 = if m.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(m.len()) }
+            let child_bytes: u64 = array_dict_bytes_at(m.entries_view(), depth + 1u64)?
+            checked_add_u64(checked_add_u64(off_bytes, null_bytes)?, child_bytes)?
+        }
+        .Struct(st) => {
+            let total: u64 = if st.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(st.len()) }
+            for i in 0u64..st.num_fields() {
+                let col_bytes: u64 = array_dict_bytes_at(st.column(i), depth + 1u64)?
+                total = checked_add_u64(total, col_bytes)?
+            }
+            total
+        }
+        .Union(u) => {
+            let total: u64 = u.len()
+            if u.offsets_bytes() is .Some(_) {
+                total = checked_add_u64(total, checked_mul_u64(u.len(), 4u64)?)?
+            }
+            for i in 0u64..u.num_children() {
+                let col_bytes: u64 = array_dict_bytes_at(u.child(i), depth + 1u64)?
+                total = checked_add_u64(total, col_bytes)?
+            }
+            total
+        }
+        .RunEndEncoded(ree) => {
+            let re_bytes: u64 = array_dict_bytes_at(ree.run_ends_view(), depth + 1u64)?
+            let val_bytes: u64 = array_dict_bytes_at(ree.values_view(), depth + 1u64)?
+            checked_add_u64(re_bytes, val_bytes)?
+        }
+        .Dictionary(d) => {
+            let k: view PrimitiveArray = d.keys()
+            let key_bytes: u64 = checked_mul_u64(k.len(), k.byte_width())?
+            let key_nulls: u64 = if k.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(k.len()) }
+            let keys_bytes: u64 = checked_add_u64(key_bytes, key_nulls)?
+            let vals_bytes: u64 = array_dict_bytes_at(d.values(), depth + 1u64)?
+            checked_add_u64(keys_bytes, vals_bytes)?
+        }
+    }
+}
+
+/// Decode a `DictionaryBatch` message and install/replace the dictionary in `dicts`.
+/// For dictionary batches, `options.max_decompressed_bytes` also caps total retained dictionary
+/// bytes, cumulative delta-concatenation work, and cumulative materialized wire/decompressed
+/// buffer bytes during decode. Each batch's decode budget is drawn from the remaining
+/// dictionary/delta-work headroom after accounting for other retained dictionaries (and, for
+/// delta batches, the existing dictionary's minimum retained bytes minus merge slack), so
+/// explicit all-valid bitmaps, trailing `Buffer.length` padding, or null-slot payload bytes
+/// count against that remaining headroom. Cumulative delta-concatenation work starts at `0`
+/// per direct call (whereas `StreamReader` and `FileReader` accumulate it across batches).
+pub fn apply_dictionary_batch_ipc(
+    schema: Schema,
+    db_tbl: FbTable,
+    body: [u8],
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    mut dicts: Vec<DictEntry>
+) fails { Error } {
+    let delta_work: u64 = 0u64
+    apply_dictionary_batch_ipc_with(
+        schema,
+        db_tbl,
+        body,
+        options,
+        mut scratch,
+        mut dicts,
+        DictionaryPolicy.AllowReplacement,
+        mut delta_work,
+    )?
+}
+
+priv fn array_supports_delta(arr: Array) -> bool {
+    match arr {
+        .Binary(_) | .BinaryView(_) | .Primitive(_) | .FixedSizeBinary(_) | .Boolean(_) => true
+        _ => false
+    }
+}
+
+priv fn data_type_supports_delta(dt: DataType) -> bool {
+    match dt {
+        .Boolean | .Utf8 | .LargeUtf8 | .Binary | .LargeBinary | .BinaryView | .Utf8View | .FixedSizeBinary { .. } => true
+        _ => dt.primitive_byte_width() is .Some(_)
+    }
+}
+
+priv fn bitmap_merge_slack(cur_len: u64, in_rows: u64, total_rows: u64) -> u64 {
+    (bit_ceil_bytes(cur_len) + bit_ceil_bytes(in_rows)) - bit_ceil_bytes(total_rows)
+}
+
+priv fn delta_existing_data_span(arr: Array, limit: u64) -> u64 fails { Error } {
+    let span: u64 = 0u64
+    match arr {
+        .Binary(b) => {
+            let cur_len: u64 = b.len()
+            if cur_len > 0u64 {
+                if b.null_count() == 0u64 {
+                    let ob: [u8] = b.offsets_bytes()
+                    let s: u64 = b.offset()
+                    let e: u64 = s + cur_len
+                    let lo: u64 = if b.is_large() {
+                        std.bytes.load_i64_le(ob, s * 8u64).to_u64()
+                    } else {
+                        std.bytes.load_i32_le(ob, s * 4u64).to_u64()
+                    }
+                    let hi: u64 = if b.is_large() {
+                        std.bytes.load_i64_le(ob, e * 8u64).to_u64()
+                    } else {
+                        std.bytes.load_i32_le(ob, e * 4u64).to_u64()
+                    }
+                    span = if hi >= lo { hi - lo } else { 0u64 }
+                } else if b.null_count() < cur_len {
+                    let valid_bytes: u64 = 0u64
+                    for i in 0u64..cur_len {
+                        if b.is_valid(i) {
+                            valid_bytes = checked_add_u64(valid_bytes, b.bytes_at(i).len())?
+                            if valid_bytes > limit { fail Error.SizeLimit }
+                        }
+                    }
+                    span = valid_bytes
+                }
+            }
+        }
+        .BinaryView(bv) => {
+            let data_bytes: u64 = 0u64
+            for bi in 0u64..bv.num_data_buffers() {
+                data_bytes = checked_add_u64(data_bytes, bv.data_buffer_bytes(bi).len())?
+                if data_bytes > limit { fail Error.SizeLimit }
+            }
+            span = data_bytes
+        }
+        _ => ()
+    }
+    span
+}
+
+priv fn delta_decode_bounds(arr: Array, in_rows: u64, concat_budget: u64, data_span: u64) -> u64 fails { Error } {
+    let cur_len: u64 = arr.len()
+    let total_rows: u64 = checked_add_u64(cur_len, in_rows)?
+    let existing_min: u64 = 0u64
+    let merged_min: u64 = 0u64
+    let slack: u64 = 0u64
+    match arr {
+        .Binary(b) => {
+            let off_w: u64 = if b.is_large() { 8u64 } else { 4u64 }
+            let has_nulls: bool = b.null_count() > 0u64
+            let cur_off: u64 = checked_mul_u64(checked_add_u64(cur_len, 1u64)?, off_w)?
+            let tot_off: u64 = checked_mul_u64(checked_add_u64(total_rows, 1u64)?, off_w)?
+            let cur_null: u64 = if has_nulls { bit_ceil_bytes(cur_len) } else { 0u64 }
+            let tot_null: u64 = if has_nulls { bit_ceil_bytes(total_rows) } else { 0u64 }
+            existing_min = checked_add_u64(checked_add_u64(cur_off, cur_null)?, data_span)?
+            merged_min = checked_add_u64(checked_add_u64(tot_off, tot_null)?, data_span)?
+            slack = off_w + (if has_nulls { bitmap_merge_slack(cur_len, in_rows, total_rows) } else { 0u64 })
+        }
+        .BinaryView(bv) => {
+            let has_nulls: bool = bv.null_count() > 0u64
+            let cur_views: u64 = checked_mul_u64(cur_len, 16u64)?
+            let tot_views: u64 = checked_mul_u64(total_rows, 16u64)?
+            let cur_null: u64 = if has_nulls { bit_ceil_bytes(cur_len) } else { 0u64 }
+            let tot_null: u64 = if has_nulls { bit_ceil_bytes(total_rows) } else { 0u64 }
+            existing_min = checked_add_u64(checked_add_u64(cur_views, cur_null)?, data_span)?
+            merged_min = checked_add_u64(checked_add_u64(tot_views, tot_null)?, data_span)?
+            slack = if has_nulls { bitmap_merge_slack(cur_len, in_rows, total_rows) } else { 0u64 }
+        }
+        .Primitive(p) => {
+            let bw: u64 = p.byte_width()
+            let has_nulls: bool = p.null_count() > 0u64
+            let cur_null: u64 = if has_nulls { bit_ceil_bytes(cur_len) } else { 0u64 }
+            let tot_null: u64 = if has_nulls { bit_ceil_bytes(total_rows) } else { 0u64 }
+            existing_min = checked_add_u64(checked_mul_u64(cur_len, bw)?, cur_null)?
+            merged_min = checked_add_u64(checked_mul_u64(total_rows, bw)?, tot_null)?
+            slack = if has_nulls { bitmap_merge_slack(cur_len, in_rows, total_rows) } else { 0u64 }
+        }
+        .FixedSizeBinary(f) => {
+            let bw: u64 = f.byte_width()
+            let has_nulls: bool = f.null_count() > 0u64
+            let cur_null: u64 = if has_nulls { bit_ceil_bytes(cur_len) } else { 0u64 }
+            let tot_null: u64 = if has_nulls { bit_ceil_bytes(total_rows) } else { 0u64 }
+            existing_min = checked_add_u64(checked_mul_u64(cur_len, bw)?, cur_null)?
+            merged_min = checked_add_u64(checked_mul_u64(total_rows, bw)?, tot_null)?
+            slack = if has_nulls { bitmap_merge_slack(cur_len, in_rows, total_rows) } else { 0u64 }
+        }
+        .Boolean(b) => {
+            let mult: u64 = if b.null_count() > 0u64 { 2u64 } else { 1u64 }
+            existing_min = checked_mul_u64(bit_ceil_bytes(cur_len), mult)?
+            merged_min = checked_mul_u64(bit_ceil_bytes(total_rows), mult)?
+            slack = checked_mul_u64(bitmap_merge_slack(cur_len, in_rows, total_rows), mult)?
+        }
+        _ => fail Error.UnsupportedType
+    }
+    if merged_min > concat_budget { fail Error.SizeLimit }
+    if slack >= existing_min { concat_budget } else { concat_budget - (existing_min - slack) }
+}
+
+priv fn apply_dictionary_batch_ipc_with(
+    schema: Schema,
+    db_tbl: FbTable,
+    body: [u8],
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    mut dicts: Vec<DictEntry>,
+    policy: DictionaryPolicy,
+    mut delta_work: u64
+) fails { Error } {
+    let id: i64 = db_tbl.get_i64(4u64, 0i64)?
+    let is_delta: bool = db_tbl.get_bool(8u64, false)?
+    let .Some(rb_tbl) = db_tbl.get_table(6u64)? else { fail Error.InvalidBatch }
+
+    let val_type_opt: Option<DataType> = find_dict_value_type(schema.fields.view_of(), id)
+    let .Some(val_type) = val_type_opt else { fail Error.DictionaryNotFound }
+
+    let existing: Option<u64> = find_dict(dicts.view_of(), id)
+    if !is_delta && (policy is DictionaryPolicy.ForbidReplacement) && (existing is .Some(_)) {
+        fail Error.InvalidBatch
+    }
+
+    let other_bytes: u64 = 0u64
+    for j in 0u64..dicts.len() {
+        let skip: bool = match existing {
+            .Some(eidx) => j == eidx
+            .None => false
+        }
+        if !skip {
+            other_bytes = checked_add_u64(other_bytes, array_dict_bytes(dicts[j].values)?)?
+        }
+    }
+    if other_bytes > options.max_decompressed_bytes { fail Error.SizeLimit }
+    let rem_budget: u64 = options.max_decompressed_bytes - other_bytes
+
+    let concat_budget: u64 = 0u64
+    let decode_limit: u64 = rem_budget
+    if is_delta {
+        if existing is .Some(idx) {
+            if delta_work > options.max_decompressed_bytes { fail Error.SizeLimit }
+            let rem_work: u64 = options.max_decompressed_bytes - delta_work
+            if !array_supports_delta(dicts[idx].values) || !data_type_supports_delta(val_type) {
+                fail Error.UnsupportedType
+            }
+            concat_budget = if rem_budget < rem_work { rem_budget } else { rem_work }
+            let cur_len: u64 = dicts[idx].values.len()
+            let max_rows: u64 = max_dict_rows_for_bytes(concat_budget)
+            if cur_len > max_rows { fail Error.SizeLimit }
+            let existing_span: u64 = delta_existing_data_span(dicts[idx].values, concat_budget)?
+            let _ = delta_decode_bounds(dicts[idx].values, 0u64, concat_budget, existing_span)?
+            let in_rows_i: i64 = rb_tbl.get_i64(4u64, 0i64)?
+            if in_rows_i < 0i64 { fail Error.InvalidBatch }
+            let in_rows: u64 = in_rows_i.to_u64()
+            if in_rows > max_rows - cur_len { fail Error.SizeLimit }
+            decode_limit = delta_decode_bounds(dicts[idx].values, in_rows, concat_budget, existing_span)?
+        }
+    }
+
+    let single_field: Field = Field.new("dict", move val_type, true)
+    let single_schema: Schema = Schema.new([move single_field])
+    let empty_dicts: Vec<DictEntry> = []
+    let decode_budget: Option<u64> = .Some(decode_limit)
+    let dict_batch: RecordBatch = decode_record_batch_ipc_with_budget(
+        single_schema,
+        rb_tbl,
+        body,
+        options,
+        mut scratch,
+        empty_dicts.view_of(),
+        mut decode_budget,
+    )?
+    let new_vals: Array = dict_batch.column(0u64).slice(0u64, dict_batch.num_rows())?
+
+    if is_delta {
+        if existing is .Some(idx) {
+            let merged: Array = concat_two_arrays(dicts[idx].values, new_vals, concat_budget)?
+            let mbytes: u64 = array_dict_bytes(merged)?
+            let work_inc: u64 = std.num.max<u64>(mbytes, bit_ceil_bytes(merged.len()))
+            let next_work: u64 = checked_add_u64(delta_work, work_inc)?
+            if next_work > options.max_decompressed_bytes { fail Error.SizeLimit }
+            delta_work = next_work
+            dicts[idx] = DictEntry { id, values: move merged }
+            return
+        }
+    }
+
+    if existing is .Some(idx) {
+        let new_bytes: u64 = array_dict_bytes(new_vals)?
+        if new_bytes > rem_budget { fail Error.SizeLimit }
+        dicts[idx] = DictEntry { id, values: move new_vals }
+    } else {
+        let new_bytes: u64 = array_dict_bytes(new_vals)?
+        if new_bytes > rem_budget { fail Error.SizeLimit }
+        dicts.push(DictEntry { id, values: move new_vals })
+    }
+}
+
+priv fn find_dict_value_type(fields: [Field], target_id: i64) -> Option<DataType> {
+    for i in 0u64..fields.len() {
+        let f: view Field = fields[i]
+        if f.dict_id is .Some(did) {
+            if did == target_id {
+                if f.data_type is .Dictionary { value_type, .. } {
+                    return .Some(value_type.get())
+                }
+            }
+        }
+        match f.data_type {
+            .Struct { fields: cf } | .Union { fields: cf, .. } => {
+                if find_dict_value_type(cf.view_of(), target_id) is .Some(dt) { return .Some(move dt) }
+            }
+            .Map { entries, .. } => {
+                let single: [Field; 1] = [entries.get()]
+                if find_dict_value_type(single, target_id) is .Some(dt) { return .Some(move dt) }
+            }
+            .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } | .FixedSizeList { item, .. } => {
+                let single: [Field; 1] = [item.get()]
+                if find_dict_value_type(single, target_id) is .Some(dt) { return .Some(move dt) }
+            }
+            .RunEndEncoded { values, .. } => {
+                let single: [Field; 1] = [values.get()]
+                if find_dict_value_type(single, target_id) is .Some(dt) { return .Some(move dt) }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn concat_two_arrays(a: Array, b: Array, max_bytes: u64) -> Array fails { Error } {
+    let max_rows: u64 = max_dict_rows_for_bytes(max_bytes)
+    match (a, b) {
+        (.Binary(ba), .Binary(bb)) => {
+            if ba.is_utf8() != bb.is_utf8() || ba.is_large() != bb.is_large() { fail Error.TypeMismatch }
+            let total: u64 = checked_add_u64(ba.len(), bb.len())?
+            if total > max_rows { fail Error.SizeLimit }
+            let is_large: bool = ba.is_large()
+            let off_bytes: u64 = checked_mul_u64(
+                checked_add_u64(total, 1u64)?,
+                if is_large { 8u64 } else { 4u64 },
+            )?
+            let null_bytes: u64 = if ba.null_count() == 0u64 && bb.null_count() == 0u64 {
+                0u64
+            } else {
+                bit_ceil_bytes(total)
+            }
+            let fixed_bytes: u64 = checked_add_u64(off_bytes, null_bytes)?
+            if fixed_bytes > max_bytes { fail Error.SizeLimit }
+            let data_budget: u64 = max_bytes - fixed_bytes
+            let nb: NullBuilder = NullBuilder.with_capacity(if null_bytes == 0u64 { 0u64 } else { total })
+            let offs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(off_bytes)
+            if is_large { offs.push_u64_le(0u64) } else { offs.push_u32_le(0u32) }
+            let data: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0u64..ba.len() {
+                if ba.is_valid(i) {
+                    let item: [u8] = ba.bytes_at(i)
+                    if item.len() > data_budget - data.len() { fail Error.SizeLimit }
+                    data.push_bytes(item)
+                    nb.append_valid()
+                } else {
+                    nb.append_null()
+                }
+                if !is_large && data.len() > 2_147_483_647u64 { fail Error.IntegerOverflow }
+                if is_large { offs.push_u64_le(data.len()) } else { offs.push_u32_le(data.len().to_u32()) }
+            }
+            for i in 0u64..bb.len() {
+                if bb.is_valid(i) {
+                    let item: [u8] = bb.bytes_at(i)
+                    if item.len() > data_budget - data.len() { fail Error.SizeLimit }
+                    data.push_bytes(item)
+                    nb.append_valid()
+                } else {
+                    nb.append_null()
+                }
+                if !is_large && data.len() > 2_147_483_647u64 { fail Error.IntegerOverflow }
+                if is_large { offs.push_u64_le(data.len()) } else { offs.push_u32_le(data.len().to_u32()) }
+            }
+            let bkind: BinaryKind = if ba.is_utf8() {
+                if is_large { BinaryKind.LargeUtf8 } else { BinaryKind.Utf8 }
+            } else {
+                if is_large { BinaryKind.LargeBinary } else { BinaryKind.Binary }
+            }
+            Array.Binary(binary_from_validated(
+                bkind,
+                Buffer.from_bytes(move offs),
+                Buffer.from_bytes(move data),
+                nb.finish(),
+                total,
+            ))
+        }
+        (.BinaryView(ba), .BinaryView(bb)) => {
+            if ba.is_utf8() != bb.is_utf8() { fail Error.TypeMismatch }
+            let total: u64 = checked_add_u64(ba.len(), bb.len())?
+            if total > max_rows { fail Error.SizeLimit }
+            let buf_shift: u64 = ba.num_data_buffers()
+            let total_bufs: u64 = checked_add_u64(buf_shift, bb.num_data_buffers())?
+            if total_bufs > 2_147_483_647u64 { fail Error.IntegerOverflow }
+            let views_bytes: u64 = checked_mul_u64(total, 16u64)?
+            let null_bytes: u64 = if ba.null_count() == 0u64 && bb.null_count() == 0u64 {
+                0u64
+            } else {
+                bit_ceil_bytes(total)
+            }
+            let fixed_bytes: u64 = checked_add_u64(views_bytes, null_bytes)?
+            if fixed_bytes > max_bytes { fail Error.SizeLimit }
+            let data_bytes: u64 = 0u64
+            for bi in 0u64..buf_shift {
+                data_bytes = checked_add_u64(data_bytes, ba.data_buffer_bytes(bi).len())?
+            }
+            for bi in 0u64..bb.num_data_buffers() {
+                data_bytes = checked_add_u64(data_bytes, bb.data_buffer_bytes(bi).len())?
+            }
+            if data_bytes > max_bytes - fixed_bytes { fail Error.SizeLimit }
+
+            let out_views: std.bytes.Bytes = std.bytes.Bytes.with_capacity(views_bytes)
+            out_views.push_bytes(ba.views_bytes())
+            let bb_views: [u8] = bb.views_bytes()
+            let bb_has_nulls: bool = bb.null_count() > 0u64
+            for i in 0u64..bb.len() {
+                let slot_pos: u64 = i * 16u64
+                if bb_has_nulls && !bb.is_valid(i) {
+                    out_views.push_bytes(bb_views[slot_pos..slot_pos + 16u64])
+                    continue
+                }
+                let elem_len: i32 = std.bytes.load_i32_le(bb_views, slot_pos)
+                if elem_len <= 12i32 {
+                    out_views.push_bytes(bb_views[slot_pos..slot_pos + 16u64])
+                } else {
+                    let old_idx: u64 = std.bytes.load_i32_le(bb_views, slot_pos + 8u64).to_u64()
+                    let new_idx: u64 = old_idx + buf_shift
+                    let buf_off: u32 = std.bytes.load_u32_le(bb_views, slot_pos + 12u64)
+                    out_views.push_bytes(bb_views[slot_pos..slot_pos + 8u64])
+                    out_views.push_u32_le(new_idx.to_u32())
+                    out_views.push_u32_le(buf_off)
+                }
+            }
+            let out_bufs: Vec<Buffer> = Vec.with_capacity(total_bufs)
+            for bi in 0u64..buf_shift {
+                out_bufs.push(Buffer.from_slice(ba.data_buffer_bytes(bi)))
+            }
+            for bi in 0u64..bb.num_data_buffers() {
+                out_bufs.push(Buffer.from_slice(bb.data_buffer_bytes(bi)))
+            }
+            let nulls: NullBuffer = if null_bytes == 0u64 {
+                NullBuffer.none(total)
+            } else {
+                let nb: NullBuilder = NullBuilder.with_capacity(total)
+                if ba.null_count() == 0u64 {
+                    nb.append_n_valid(ba.len())
+                } else if ba.null_count() == ba.len() {
+                    nb.append_n_null(ba.len())
+                } else {
+                    for i in 0u64..ba.len() { if ba.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+                }
+                if bb.null_count() == 0u64 {
+                    nb.append_n_valid(bb.len())
+                } else if bb.null_count() == bb.len() {
+                    nb.append_n_null(bb.len())
+                } else {
+                    for i in 0u64..bb.len() { if bb.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+                }
+                nb.finish()
+            }
+            Array.BinaryView(BinaryViewArray.from_parts(
+                ba.is_utf8(),
+                Buffer.from_bytes(move out_views),
+                move out_bufs,
+                move nulls,
+                0u64,
+                total,
+            )?)
+        }
+        (.Primitive(pa), .Primitive(pb)) => {
+            if pa.data_type() != pb.data_type() { fail Error.TypeMismatch }
+            let total: u64 = checked_add_u64(pa.len(), pb.len())?
+            if total > max_rows { fail Error.SizeLimit }
+            let bw: u64 = pa.byte_width()
+            let val_bytes: u64 = checked_mul_u64(total, bw)?
+            let null_bytes: u64 = if pa.null_count() == 0u64 && pb.null_count() == 0u64 {
+                0u64
+            } else {
+                bit_ceil_bytes(total)
+            }
+            if checked_add_u64(val_bytes, null_bytes)? > max_bytes { fail Error.SizeLimit }
+            let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val_bytes)
+            vals.push_bytes(pa.raw_values())
+            vals.push_bytes(pb.raw_values())
+            if null_bytes == 0u64 {
+                Array.Primitive(PrimitiveArray.from_parts(pa.data_type().to_owned(), Buffer.from_bytes(move vals), NullBuffer.none(total), 0u64, total)?)
+            } else {
+                let nb: NullBuilder = NullBuilder.with_capacity(total)
+                if pa.null_count() == 0u64 {
+                    nb.append_n_valid(pa.len())
+                } else if pa.null_count() == pa.len() {
+                    nb.append_n_null(pa.len())
+                } else {
+                    for i in 0u64..pa.len() { if pa.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+                }
+                if pb.null_count() == 0u64 {
+                    nb.append_n_valid(pb.len())
+                } else if pb.null_count() == pb.len() {
+                    nb.append_n_null(pb.len())
+                } else {
+                    for i in 0u64..pb.len() { if pb.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+                }
+                Array.Primitive(PrimitiveArray.from_parts(pa.data_type().to_owned(), Buffer.from_bytes(move vals), nb.finish(), 0u64, total)?)
+            }
+        }
+        (.FixedSizeBinary(fa), .FixedSizeBinary(fb)) => {
+            if fa.byte_width() != fb.byte_width() { fail Error.TypeMismatch }
+            let total: u64 = checked_add_u64(fa.len(), fb.len())?
+            if total > max_rows { fail Error.SizeLimit }
+            let bw: u64 = fa.byte_width()
+            let val_bytes: u64 = checked_mul_u64(total, bw)?
+            let null_bytes: u64 = if fa.null_count() == 0u64 && fb.null_count() == 0u64 {
+                0u64
+            } else {
+                bit_ceil_bytes(total)
+            }
+            if checked_add_u64(val_bytes, null_bytes)? > max_bytes { fail Error.SizeLimit }
+            let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val_bytes)
+            vals.push_bytes(fa.raw_data())
+            vals.push_bytes(fb.raw_data())
+            let nulls: NullBuffer = if null_bytes == 0u64 {
+                NullBuffer.none(total)
+            } else {
+                let nb: NullBuilder = NullBuilder.with_capacity(total)
+                if fa.null_count() == 0u64 {
+                    nb.append_n_valid(fa.len())
+                } else if fa.null_count() == fa.len() {
+                    nb.append_n_null(fa.len())
+                } else {
+                    for i in 0u64..fa.len() { if fa.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+                }
+                if fb.null_count() == 0u64 {
+                    nb.append_n_valid(fb.len())
+                } else if fb.null_count() == fb.len() {
+                    nb.append_n_null(fb.len())
+                } else {
+                    for i in 0u64..fb.len() { if fb.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+                }
+                nb.finish()
+            }
+            Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(bw.to_i32(), Buffer.from_bytes(move vals), move nulls, 0u64, total)?)
+        }
+        (.Boolean(ba), .Boolean(bb)) => {
+            let total: u64 = checked_add_u64(ba.len(), bb.len())?
+            if total > max_rows { fail Error.SizeLimit }
+            let val_bytes: u64 = bit_ceil_bytes(total)
+            let null_bytes: u64 = if ba.null_count() == 0u64 && bb.null_count() == 0u64 {
+                0u64
+            } else {
+                bit_ceil_bytes(total)
+            }
+            if checked_add_u64(val_bytes, null_bytes)? > max_bytes { fail Error.SizeLimit }
+            let bld: BooleanBuilder = BooleanBuilder.with_capacity(total)
+            for i in 0u64..ba.len() { if ba.is_valid(i) { bld.append(ba.value(i)) } else { bld.append_null() } }
+            for i in 0u64..bb.len() { if bb.is_valid(i) { bld.append(bb.value(i)) } else { bld.append_null() } }
+            bld.finish()
+        }
+        _ => fail Error.UnsupportedType
+    }
+}
+
+priv fn parse_raw_message_fb(
+    header_fb: [u8],
+    body: [u8],
+    expected_type: u8,
+    options: IpcReadOptions
+) -> FbTable fails { Error } {
+    if header_fb.len() > options.max_message_bytes {
+        fail Error.SizeLimit
+    }
+    let root: FbTable = FbTable.root(header_fb)?
+    let ver: i16 = root.get_i16(4u64, 0i16)?
+    if ver < 0i16 || ver > 4i16 {
+        fail Error.UnsupportedType
+    }
+    let header_type: u8 = root.get_u8(6u64, 0u8)?
+    if header_type != expected_type {
+        fail Error.InvalidHeader
+    }
+    let body_len_i: i64 = root.get_i64(10u64, 0i64)?
+    if body_len_i < 0i64 || body_len_i.to_u64() != body.len() {
+        fail Error.InvalidHeader
+    }
+    root
+}
+
+/// Encode a `Schema` as a single encapsulated Arrow IPC Schema message (continuation token +
+/// padded length + FlatBuffer + padding). Used for Flight `FlightInfo.schema` and `SchemaResult`.
+pub fn encode_schema_ipc_message(
+    schema: Schema,
+    options: IpcWriteOptions
+) -> std.bytes.Bytes fails { Error } {
+    schema.validate()?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let _ = write_schema_message(mut out, schema, options)?
+    out
+}
+
+/// Encode a `Schema` as raw FlatBuffer `Message(Schema)` bytes WITHOUT continuation or length
+/// prefix. Used for Flight `FlightData.data_header`.
+pub fn encode_schema_raw_fb(
+    schema: Schema,
+    options: IpcWriteOptions
+) -> std.bytes.Bytes fails { Error } {
+    schema.validate()?
+    let fb: FbBuilder = FbBuilder.with_capacity(512u64)
+    let has_comp: bool = !(options.compression is .None)
+    let schema_off: u32 = encode_schema_fb(mut fb, schema, has_comp)?
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_SCHEMA)
+    fb.add_uoffset(2u64, schema_off)
+    fb.add_i64(3u64, 0i64)
+    let root: u32 = fb.end_table()
+    let fb_bytes: [u8] = fb.finish(root)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fb_bytes.len())
+    out.push_bytes(fb_bytes)
+    out
+}
+
+/// Encode a `RecordBatch` as `(data_header, data_body)` where `data_header` is the raw
+/// FlatBuffer `Message(RecordBatch)` (no continuation/length prefix) and `data_body` is the
+/// aligned, optionally compressed Arrow IPC body. Used for Flight `FlightData`.
+pub fn encode_record_batch_raw_fb(
+    batch: RecordBatch,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch
+) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let eff_align: u64 = if options.alignment == 64u64 { 64u64 } else { 8u64 }
+    let n_cols: u64 = batch.num_columns()
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_cols * 16u64)
+    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_cols * 48u64)
+    let variadic_counts: Vec<i64> = []
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if options.compression is .None {
+        let body_pos: u64 = 0u64
+        for i in 0u64..n_cols {
+            measure_array_uncompressed(batch.column(i), eff_align, mut body_pos, mut nodes, mut buf_descs, mut variadic_counts)?
+        }
+        let body_total: u64 = align_up(body_pos, eff_align)?
+        body.reserve(body_total)
+        for i in 0u64..n_cols {
+            write_array_direct(batch.column(i), eff_align, 0u64, mut body)?
+        }
+        let written: u64 = body.len()
+        if written < body_total {
+            body.resize(body_total, 0u8)
+        }
+    } else {
+        body.reserve(4096u64)
+        for i in 0u64..n_cols {
+            pack_array_buffers_compressed(batch.column(i), options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+        }
+        pad_bytes_to(mut body, eff_align)
+    }
+
+    let fb: FbBuilder = FbBuilder.with_capacity(256u64 + n_cols * 64u64)
+    let rb_off: u32 = build_record_batch_fb(mut fb, batch.num_rows(), nodes.view_of(), buf_descs.view_of(), options.compression, variadic_counts.view_of())
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_RECORD_BATCH)
+    fb.add_uoffset(2u64, rb_off)
+    fb.add_i64(3u64, body.len().to_i64())
+    let root: u32 = fb.end_table()
+    let fb_bytes: [u8] = fb.finish(root)
+    let header_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fb_bytes.len())
+    header_out.push_bytes(fb_bytes)
+    (move header_out, move body)
+}
+
+/// Encode a `DictionaryBatch` as `(data_header, data_body)` where `data_header` is the raw
+/// FlatBuffer `Message(DictionaryBatch)` (no continuation/length prefix) and `data_body` is the
+/// aligned, optionally compressed Arrow IPC body. Used for Flight `FlightData`.
+pub fn encode_dictionary_batch_raw_fb(
+    dict_id: i64,
+    values: Array,
+    is_delta: bool,
+    options: IpcWriteOptions,
+    mut scratch: IpcCompressScratch
+) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let eff_align: u64 = if options.alignment == 64u64 { 64u64 } else { 8u64 }
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let variadic_counts: Vec<i64> = []
+    pack_array_buffers_compressed(values, options, mut scratch, mut nodes, mut buf_descs, mut body, mut variadic_counts)?
+    pad_bytes_to(mut body, eff_align)
+
+    let fb: FbBuilder = FbBuilder.with_capacity(256u64)
+    let rb_off: u32 = build_record_batch_fb(mut fb, values.len(), nodes.view_of(), buf_descs.view_of(), options.compression, variadic_counts.view_of())
+    fb.start_table(3u64)
+    fb.add_i64(0u64, dict_id)
+    fb.add_uoffset(1u64, rb_off)
+    fb.add_bool(2u64, is_delta)
+    let db_off: u32 = fb.end_table()
+
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_DICT_BATCH)
+    fb.add_uoffset(2u64, db_off)
+    fb.add_i64(3u64, body.len().to_i64())
+    let root: u32 = fb.end_table()
+    let fb_bytes: [u8] = fb.finish(root)
+    let header_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fb_bytes.len())
+    header_out.push_bytes(fb_bytes)
+    (move header_out, move body)
+}
+
+/// Decode a single encapsulated Arrow IPC `Schema` message (used for Flight `FlightInfo.schema`
+/// and `SchemaResult`).
+pub fn decode_schema_ipc_message(
+    bytes: [u8],
+    options: IpcReadOptions
+) -> Schema fails { Error } {
+    let .Some(msg) = parse_encapsulated_message(bytes, 0u64, options)? else {
+        fail Error.UnexpectedEof
+    }
+    if msg.header_type != FB_MSG_SCHEMA { fail Error.InvalidHeader }
+    if msg.body_len != 0u64 { fail Error.InvalidHeader }
+    if msg.next_pos != bytes.len() { fail Error.InvalidHeader }
+    let root: FbTable = FbTable.root(bytes[msg.fb_start..msg.fb_start + msg.fb_len])?
+    let .Some(st) = root.get_table(8u64)? else { fail Error.InvalidSchema }
+    decode_schema_fb_with_limit(st, options.max_message_bytes)?
+}
+
+/// Decode raw FlatBuffer `Message(Schema)` bytes (no continuation/length prefix; Flight `data_header`).
+pub fn decode_schema_raw_fb(
+    header_fb: [u8],
+    options: IpcReadOptions
+) -> Schema fails { Error } {
+    let empty: [u8] = header_fb[0u64..0u64]
+    let root: FbTable = parse_raw_message_fb(header_fb, empty, FB_MSG_SCHEMA, options)?
+    let .Some(st) = root.get_table(8u64)? else { fail Error.InvalidSchema }
+    decode_schema_fb_with_limit(st, options.max_message_bytes)?
+}
+
+/// Decode a raw FlatBuffer `Message(RecordBatch)` header + `body` slice (Flight `FlightData`).
+pub fn decode_record_batch_raw_fb(
+    schema: Schema,
+    header_fb: [u8],
+    body: [u8],
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    dicts: [DictEntry]
+) -> RecordBatch fails { Error } {
+    let root: FbTable = parse_raw_message_fb(header_fb, body, FB_MSG_RECORD_BATCH, options)?
+    let .Some(rb) = root.get_table(8u64)? else { fail Error.InvalidBatch }
+    decode_record_batch_ipc(schema, rb, body, options, mut scratch, dicts)?
+}
+
+/// Decode and apply a raw FlatBuffer `Message(DictionaryBatch)` header + `body` slice (Flight `FlightData`).
+pub fn apply_dictionary_batch_raw_fb(
+    schema: Schema,
+    header_fb: [u8],
+    body: [u8],
+    options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch,
+    mut dicts: Vec<DictEntry>,
+    mut delta_work: u64
+) fails { Error } {
+    let root: FbTable = parse_raw_message_fb(header_fb, body, FB_MSG_DICT_BATCH, options)?
+    let .Some(db) = root.get_table(8u64)? else { fail Error.InvalidBatch }
+    apply_dictionary_batch_ipc_with(
+        schema,
+        db,
+        body,
+        options,
+        mut scratch,
+        mut dicts,
+        DictionaryPolicy.AllowReplacement,
+        mut delta_work,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy BatchLayout Decoding (Uncompressed Flat Batches)
+// ---------------------------------------------------------------------------
+
+pub fn decode_batch_layout_ipc(
+    schema: Schema,
+    rb_tbl: FbTable,
+    ipc_bytes: [u8],
+    body_start: u64,
+    body_len: u64
+) -> BatchLayout fails { Error } {
+    let rows_i: i64 = rb_tbl.get_i64(4u64, 0i64)?
+    if rows_i < 0i64 { fail Error.InvalidBatch }
+    let num_rows: u64 = rows_i.to_u64()
+    let comp: IpcCompression = decode_body_compression(rb_tbl)?
+    if !(comp is .None) {
+        fail Error.UnsupportedCompression
+    }
+    let .Some((node_bytes, node_count)) = rb_tbl.get_struct_vec(6u64, 16u64)? else { fail Error.InvalidBatch }
+    let .Some((buf_bytes, buf_count)) = rb_tbl.get_struct_vec(8u64, 16u64)? else { fail Error.InvalidBatch }
+
+    let node_idx: u64 = 0u64
+    let buf_idx: u64 = 0u64
+    let spans: Vec<ColumnSpan> = Vec.with_capacity(schema.fields.len())
+
+    for i in 0u64..schema.fields.len() {
+        let f: view Field = schema.fields[i]
+        let (len, declared_nulls): (u64, i64) = read_field_node(node_bytes, node_count, mut node_idx)?
+        if len != num_rows { fail Error.LengthMismatch }
+
+        match f.data_type {
+            .Null => {
+                if declared_nulls != -1i64 && declared_nulls.to_u64() != len { fail Error.InvalidBatch }
+                spans.push(ColumnSpan {
+                    null_start: body_start,
+                    null_len: 0u64,
+                    null_count: len,
+                    buf1_start: body_start,
+                    buf1_len: 0u64,
+                    buf2_start: body_start,
+                    buf2_len: 0u64,
+                })
+            }
+            .Boolean => {
+                let (n_off, n_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let (v_off, v_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let need_bits: u64 = bit_ceil_bytes(len)
+                if v_len < need_bits { fail Error.InvalidBuffer }
+                let nc: u64 = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
+                spans.push(ColumnSpan {
+                    null_start: body_start + n_off,
+                    null_len: n_len,
+                    null_count: nc,
+                    buf1_start: body_start + v_off,
+                    buf1_len: v_len,
+                    buf2_start: body_start,
+                    buf2_len: 0u64,
+                })
+            }
+            .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
+                let is_utf8: bool = f.data_type is .Utf8 | .LargeUtf8
+                let is_large: bool = f.data_type is .LargeUtf8 | .LargeBinary
+                let (n_off, n_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let (d_off, d_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let nc: u64 = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
+                let off_slice: [u8] = ipc_bytes[body_start + o_off..body_start + o_off + o_len]
+                let data_slice: [u8] = ipc_bytes[body_start + d_off..body_start + d_off + d_len]
+                if is_large {
+                    validate_offsets_i64(off_slice, 0u64, len, d_len)?
+                } else {
+                    validate_offsets_i32(off_slice, 0u64, len, d_len)?
+                }
+                if is_utf8 {
+                    validate_utf8_boundaries(off_slice, data_slice, is_large, 0u64, len)?
+                }
+                spans.push(ColumnSpan {
+                    null_start: body_start + n_off,
+                    null_len: n_len,
+                    null_count: nc,
+                    buf1_start: body_start + o_off,
+                    buf1_len: o_len,
+                    buf2_start: body_start + d_off,
+                    buf2_len: d_len,
+                })
+            }
+            .FixedSizeBinary { byte_width } => {
+                let (n_off, n_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let (v_off, v_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let need: u64 = checked_mul_u64(len, byte_width.to_u64())?
+                if v_len < need { fail Error.InvalidBuffer }
+                let nc: u64 = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
+                spans.push(ColumnSpan {
+                    null_start: body_start + n_off,
+                    null_len: n_len,
+                    null_count: nc,
+                    buf1_start: body_start + v_off,
+                    buf1_len: v_len,
+                    buf2_start: body_start,
+                    buf2_len: 0u64,
+                })
+            }
+            _ => {
+                let .Some(bw) = f.data_type.primitive_byte_width() else { fail Error.UnsupportedType }
+                let (n_off, n_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let (v_off, v_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
+                let need: u64 = checked_mul_u64(len, bw)?
+                if v_len < need { fail Error.InvalidBuffer }
+                let nc: u64 = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
+                spans.push(ColumnSpan {
+                    null_start: body_start + n_off,
+                    null_len: n_len,
+                    null_count: nc,
+                    buf1_start: body_start + v_off,
+                    buf1_len: v_len,
+                    buf2_start: body_start,
+                    buf2_len: 0u64,
+                })
+            }
+        }
+    }
+    if node_idx != node_count || buf_idx != buf_count {
+        fail Error.InvalidBatch
+    }
+    BatchLayout.from_parts(schema.clone(), move spans, num_rows)?
+}
+
+priv fn validate_layout_nulls(
+    ipc_bytes: [u8],
+    start: u64,
+    n_len: u64,
+    num_rows: u64,
+    declared_nulls: i64,
+    nullable: bool
+) -> u64 fails { Error } {
+    if n_len == 0u64 {
+        if declared_nulls > 0i64 { fail Error.InvalidBatch }
+        return 0u64
+    }
+    if n_len < bit_ceil_bytes(num_rows) { fail Error.InvalidBuffer }
+    let valid: u64 = count_set_bits(ipc_bytes[start..start + n_len], 0u64, num_rows)
+    let nc: u64 = num_rows - valid
+    if declared_nulls != -1i64 && nc != declared_nulls.to_u64() { fail Error.InvalidBatch }
+    if !nullable && nc > 0u64 { fail Error.NullabilityViolation }
+    nc
+}
