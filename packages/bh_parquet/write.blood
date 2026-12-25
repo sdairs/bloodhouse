@@ -1,0 +1,1220 @@
+/// Direct columnar Parquet writer shredding `bh_types.Block` into `parquet.LeafWriteInput`.
+namespace bh_parquet
+
+@derive(Eq, Show)
+pub struct ParquetWriteOptions {
+    pub codec: parquet.Compression = .Zstd,
+    pub use_data_page_v2: bool = false,
+    pub write_checksums: bool = true,
+    pub write_page_index: bool = true,
+    pub write_bloom_filter: bool = true,
+    pub bloom_filter_fpp: f64 = 0.01,
+    pub enable_dictionary: bool = true,
+    pub dictionary_page_size_limit: u64 = 1_048_576u64,
+    pub dictionary_entry_limit: u64 = 65_536u64,
+    pub data_page_size: u64 = 1_048_576u64,
+    pub max_row_group_rows: u64 = 131_072u64,
+    pub max_row_group_bytes: u64 = 67_108_864u64,
+    pub created_by: str = "BloodHouse 0.1",
+}
+
+priv fn to_parquet_writer_options(opts: ParquetWriteOptions) -> parquet.WriterOptions {
+    parquet.WriterOptions {
+        codec: opts.codec,
+        use_data_page_v2: opts.use_data_page_v2,
+        write_checksums: opts.write_checksums,
+        write_page_index: opts.write_page_index,
+        write_bloom_filter: opts.write_bloom_filter,
+        bloom_filter_fpp: opts.bloom_filter_fpp,
+        enable_dictionary: opts.enable_dictionary,
+        dictionary_page_size_limit: opts.dictionary_page_size_limit,
+        dictionary_entry_limit: opts.dictionary_entry_limit,
+        data_page_size: opts.data_page_size,
+        max_row_group_rows: opts.max_row_group_rows,
+        max_row_group_bytes: opts.max_row_group_bytes,
+        default_encoding: .Plain,
+        column_encodings: [],
+        created_by: opts.created_by.clone(),
+        key_value_metadata: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-order, timestamp, and enum helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn push_be32(v: u32, mut dst: Vec<u8>) {
+    dst.push(((v >> 24u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push((v & 0xffu32).to_u8())
+}
+
+@inline(always)
+priv fn push_be64(v: u64, mut dst: Vec<u8>) {
+    dst.push(((v >> 56u64) & 0xffu64).to_u8())
+    dst.push(((v >> 48u64) & 0xffu64).to_u8())
+    dst.push(((v >> 40u64) & 0xffu64).to_u8())
+    dst.push(((v >> 32u64) & 0xffu64).to_u8())
+    dst.push(((v >> 24u64) & 0xffu64).to_u8())
+    dst.push(((v >> 16u64) & 0xffu64).to_u8())
+    dst.push(((v >> 8u64) & 0xffu64).to_u8())
+    dst.push((v & 0xffu64).to_u8())
+}
+
+@inline(always)
+priv fn push_le64(v: u64, mut dst: Vec<u8>) {
+    dst.push((v & 0xffu64).to_u8())
+    dst.push(((v >> 8u64) & 0xffu64).to_u8())
+    dst.push(((v >> 16u64) & 0xffu64).to_u8())
+    dst.push(((v >> 24u64) & 0xffu64).to_u8())
+    dst.push(((v >> 32u64) & 0xffu64).to_u8())
+    dst.push(((v >> 40u64) & 0xffu64).to_u8())
+    dst.push(((v >> 48u64) & 0xffu64).to_u8())
+    dst.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+@inline(always)
+priv fn push_i128_be(v: bh_types.I128, mut dst: Vec<u8>) {
+    push_be64(v.bits.limbs[1u64], mut dst)
+    push_be64(v.bits.limbs[0u64], mut dst)
+}
+
+@inline(always)
+priv fn push_uuid_be(v: uint.U128, mut dst: Vec<u8>) {
+    // BloodHouse UUID layout: limbs[0] = hi, limbs[1] = lo -> RFC 4122 big-endian.
+    push_be64(v.limbs[0u64], mut dst)
+    push_be64(v.limbs[1u64], mut dst)
+}
+
+@inline(always)
+priv fn push_ipv6_be(v: uint.U128, mut dst: Vec<u8>) {
+    // BloodHouse IPv6 layout: limbs[1] = hi, limbs[0] = lo -> network-order big-endian.
+    push_be64(v.limbs[1u64], mut dst)
+    push_be64(v.limbs[0u64], mut dst)
+}
+
+@inline(always)
+priv fn push_u128_le(v: uint.U128, mut dst: Vec<u8>) {
+    push_le64(v.limbs[0u64], mut dst)
+    push_le64(v.limbs[1u64], mut dst)
+}
+
+priv fn dt64_upscale_factor(scale: u8) -> i64 fails { Error } {
+    match scale {
+        0u8 => 1000i64,
+        1u8 => 100i64,
+        2u8 => 10i64,
+        3u8 => 1i64,
+        4u8 => 100i64,
+        5u8 => 10i64,
+        6u8 => 1i64,
+        7u8 => 100i64,
+        8u8 => 10i64,
+        9u8 => 1i64,
+        _ => fail Error { msg: "DateTime64 scale > 9 is not supported for Parquet output" },
+    }
+}
+
+priv fn enum_name_for_value(entries: [bh_types.EnumEntry], v: i16) -> str fails { Error } {
+    for i in 0..entries.len() {
+        if entries[i].value == v {
+            return entries[i].name.clone()
+        }
+    }
+    fail Error { msg: "unknown Enum variant value in column data" }
+}
+
+priv fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if src.len() > 0u64 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn validate_nulls_len(nulls: [u8], rows: u64) fails { Error } {
+    if nulls.len() != rows {
+        fail Error { msg: "Nullable null bitmap length does not match row count" }
+    }
+}
+
+priv fn build_def_levels_from_nulls(nulls: [u8]) -> Vec<i16> {
+    let defs: Vec<i16> = Vec.with_capacity(nulls.len())
+    for i in 0..nulls.len() {
+        defs.push(if nulls[i] != 0u8 { 0i16 } else { 1i16 })
+    }
+    defs
+}
+
+priv fn make_ba_offsets(cap: u64) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.with_capacity(cap + 1u64)
+    offs.push(0u64)
+    offs
+}
+
+priv fn validate_fixed_string(fs: bh_types.FixedStringColumn, rows: u64) fails { Error } {
+    if fs.width == 0u64 {
+        fail Error { msg: "FixedString(0) is not supported for Parquet output" }
+    }
+    if fs.bytes.len() != rows * fs.width {
+        fail Error { msg: "FixedString byte buffer length does not match row count * width" }
+    }
+}
+
+priv fn validate_string_col(sc: bh_types.StringColumn, rows: u64) fails { Error } {
+    if sc.offsets.len() != rows + 1u64 {
+        fail Error { msg: "StringColumn offsets length does not match row count + 1" }
+    }
+    if sc.offsets[rows] > sc.bytes.len() {
+        fail Error { msg: "StringColumn final offset exceeds byte buffer length" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct unboxed leaf shredding accumulator (for flat and nested columns)
+// ---------------------------------------------------------------------------
+
+priv struct LeafShredBuf {
+    phys_type: parquet.PhysicalType,
+    type_length: u64,
+    max_def: i16,
+    max_rep: i16,
+    def_levels: Vec<i16>,
+    rep_levels: Vec<i16>,
+    bools: Vec<u8>,
+    i32s: Vec<i32>,
+    i64s: Vec<i64>,
+    f32s: Vec<f32>,
+    f64s: Vec<f64>,
+    ba_offsets: Vec<u64>,
+    ba_data: Vec<u8>,
+    flba_data: Vec<u8>,
+}
+
+priv fn new_leaf_shred_buf(leaf: parquet.LeafDescriptor, cap: u64) -> LeafShredBuf {
+    let type_length: u64 = if leaf.type_length > 0i32 { leaf.type_length.to_u64() } else { 0u64 }
+    let def_levels: Vec<i16> = if leaf.max_def_level > 0i16 { Vec.with_capacity(cap) } else { [] }
+    let rep_levels: Vec<i16> = if leaf.max_rep_level > 0i16 { Vec.with_capacity(cap) } else { [] }
+    let bools: Vec<u8> = if leaf.phys_type is .Boolean { Vec.with_capacity(cap) } else { [] }
+    let i32s: Vec<i32> = if leaf.phys_type is .Int32 { Vec.with_capacity(cap) } else { [] }
+    let i64s: Vec<i64> = if leaf.phys_type is .Int64 { Vec.with_capacity(cap) } else { [] }
+    let f32s: Vec<f32> = if leaf.phys_type is .Float { Vec.with_capacity(cap) } else { [] }
+    let f64s: Vec<f64> = if leaf.phys_type is .Double { Vec.with_capacity(cap) } else { [] }
+    let ba_offsets: Vec<u64> = if leaf.phys_type is .ByteArray { make_ba_offsets(cap) } else { [] }
+    let ba_data: Vec<u8> = []
+    let flba_data: Vec<u8> = if leaf.phys_type is .FixedLenByteArray { Vec.with_capacity(cap * type_length) } else { [] }
+    LeafShredBuf {
+        phys_type: leaf.phys_type,
+        type_length,
+        max_def: leaf.max_def_level,
+        max_rep: leaf.max_rep_level,
+        def_levels,
+        rep_levels,
+        bools,
+        i32s,
+        i64s,
+        f32s,
+        f64s,
+        ba_offsets,
+        ba_data,
+        flba_data,
+    }
+}
+
+priv fn push_levels(mut buf: LeafShredBuf, d: i16, r: i16) {
+    if buf.max_def > 0i16 {
+        buf.def_levels.push(d)
+    }
+    if buf.max_rep > 0i16 {
+        buf.rep_levels.push(r)
+    }
+}
+
+priv fn emit_empty_range(mut bufs: Vec<LeafShredBuf>, leaf_base: u64, leaf_count: u64, d: i16, r: i16) {
+    for k in 0..leaf_count {
+        push_levels(mut bufs[leaf_base + k], d, r)
+    }
+}
+
+priv fn finish_leaf_shred_buf(mut buf: LeafShredBuf) -> parquet.LeafWriteInput {
+    let values: parquet.PhysicalValues = match buf.phys_type {
+        .Boolean => .Boolean(std.mem.take(mut buf.bools)),
+        .Int32 => .Int32(std.mem.take(mut buf.i32s)),
+        .Int64 => .Int64(std.mem.take(mut buf.i64s)),
+        .Int96 => .Int96([]),
+        .Float => .Float(std.mem.take(mut buf.f32s)),
+        .Double => .Double(std.mem.take(mut buf.f64s)),
+        .ByteArray => .ByteArray {
+            offsets: std.mem.take(mut buf.ba_offsets),
+            data: std.mem.take(mut buf.ba_data),
+        },
+        .FixedLenByteArray => .FixedLenByteArray {
+            len: buf.type_length,
+            data: std.mem.take(mut buf.flba_data),
+        },
+    }
+    parquet.LeafWriteInput {
+        def_levels: std.mem.take(mut buf.def_levels),
+        rep_levels: std.mem.take(mut buf.rep_levels),
+        values,
+    }
+}
+
+priv fn column_leaf_count(cd: bh_types.ColumnData) -> u64 {
+    match cd {
+        .LowCardinality(lc) => column_leaf_count(std.Box.view(lc.dict)),
+        .Nullable { inner, .. } => column_leaf_count(std.Box.view(inner)),
+        .Array(arr) => column_leaf_count(std.Box.view(arr.elements)),
+        .Map(m) => column_leaf_count(std.Box.view(m.keys)) + column_leaf_count(std.Box.view(m.values)),
+        .Tuple(tup) => {
+            let total: u64 = 0u64
+            for i in 0..tup.fields.len() {
+                total += column_leaf_count(tup.fields[i])
+            }
+            total
+        }
+        _ => 1u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bulk flat fast-path shredder for non-nested columns (Required & Nullable)
+// ---------------------------------------------------------------------------
+
+priv fn shred_flat_values_required(cd: bh_types.ColumnData, rows: u64) -> Option<parquet.PhysicalValues> fails { Error } {
+    match cd {
+        .Bool(xs) => {
+            if xs.len() != rows { fail Error { msg: "Bool column length mismatch" } }
+            let out: Vec<u8> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                out.push(if xs[i] != 0u8 { 1u8 } else { 0u8 })
+            }
+            .Some(.Boolean(move out))
+        }
+        .UInt8(xs) => {
+            if xs.len() != rows { fail Error { msg: "UInt8 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .UInt16(xs) => {
+            if xs.len() != rows { fail Error { msg: "UInt16 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .UInt32(xs) => {
+            if xs.len() != rows { fail Error { msg: "UInt32 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .UInt64(xs) => {
+            if xs.len() != rows { fail Error { msg: "UInt64 column length mismatch" } }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i64()) }
+            .Some(.Int64(move out))
+        }
+        .Int8(xs) => {
+            if xs.len() != rows { fail Error { msg: "Int8 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .Int16(xs) => {
+            if xs.len() != rows { fail Error { msg: "Int16 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .Int32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Int32 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i]) }
+            .Some(.Int32(move out))
+        }
+        .Int64(xs) => {
+            if xs.len() != rows { fail Error { msg: "Int64 column length mismatch" } }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i]) }
+            .Some(.Int64(move out))
+        }
+        .Float32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Float32 column length mismatch" } }
+            let out: Vec<f32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i]) }
+            .Some(.Float(move out))
+        }
+        .Float64(xs) => {
+            if xs.len() != rows { fail Error { msg: "Float64 column length mismatch" } }
+            let out: Vec<f64> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i]) }
+            .Some(.Double(move out))
+        }
+        .String(sc) => {
+            validate_string_col(sc, rows)?
+            let base: u64 = sc.offsets[0u64]
+            let end: u64 = sc.offsets[rows]
+            let offs: Vec<u64> = Vec.with_capacity(rows + 1u64)
+            if base == 0u64 {
+                for i in 0..=rows { offs.push(sc.offsets[i]) }
+            } else {
+                for i in 0..=rows {
+                    let o: u64 = sc.offsets[i]
+                    if o < base || o > end {
+                        fail Error { msg: "StringColumn offset out of order" }
+                    }
+                    offs.push(o - base)
+                }
+            }
+            let data: Vec<u8> = copy_bytes_vec(sc.bytes.view_of()[base..end])
+            .Some(.ByteArray { offsets: move offs, data: move data })
+        }
+        .FixedString(fs) => {
+            validate_fixed_string(fs, rows)?
+            .Some(.FixedLenByteArray { len: fs.width, data: copy_bytes_vec(fs.bytes.view_of()) })
+        }
+        .Date(xs) => {
+            if xs.len() != rows { fail Error { msg: "Date column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .Date32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Date32 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i]) }
+            .Some(.Int32(move out))
+        }
+        .DateTime(xs) => {
+            if xs.len() != rows { fail Error { msg: "DateTime column length mismatch" } }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i64() * 1000i64) }
+            .Some(.Int64(move out))
+        }
+        .DateTime64 { values, scale, .. } => {
+            if values.len() != rows { fail Error { msg: "DateTime64 column length mismatch" } }
+            let factor: i64 = dt64_upscale_factor(scale)?
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            if factor == 1i64 {
+                for i in 0..rows { out.push(values[i]) }
+            } else {
+                for i in 0..rows { out.push(checked_mul_i64(values[i], factor)?) }
+            }
+            .Some(.Int64(move out))
+        }
+        .Decimal32 { values, .. } => {
+            if values.len() != rows { fail Error { msg: "Decimal32 column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 4u64)
+            for i in 0..rows { push_be32(values[i].to_u32(), mut data) }
+            .Some(.FixedLenByteArray { len: 4u64, data: move data })
+        }
+        .Decimal64 { values, .. } => {
+            if values.len() != rows { fail Error { msg: "Decimal64 column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 8u64)
+            for i in 0..rows { push_be64(values[i].to_u64(), mut data) }
+            .Some(.FixedLenByteArray { len: 8u64, data: move data })
+        }
+        .Decimal128 { values, .. } => {
+            if values.len() != rows { fail Error { msg: "Decimal128 column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows { push_i128_be(values[i], mut data) }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .UUID(xs) => {
+            if xs.len() != rows { fail Error { msg: "UUID column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows { push_uuid_be(xs[i], mut data) }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .IPv4(xs) => {
+            if xs.len() != rows { fail Error { msg: "IPv4 column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows { out.push(xs[i].to_i32()) }
+            .Some(.Int32(move out))
+        }
+        .IPv6(xs) => {
+            if xs.len() != rows { fail Error { msg: "IPv6 column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows { push_ipv6_be(xs[i], mut data) }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .Int128(xs) => {
+            if xs.len() != rows { fail Error { msg: "Int128 column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows { push_u128_le(xs[i].bits, mut data) }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .UInt128(xs) => {
+            if xs.len() != rows { fail Error { msg: "UInt128 column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows { push_u128_le(xs[i], mut data) }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .Enum8 { values, entries } => {
+            if values.len() != rows { fail Error { msg: "Enum8 column length mismatch" } }
+            let offs: Vec<u64> = make_ba_offsets(rows)
+            let data: Vec<u8> = []
+            for i in 0..rows {
+                let name: str = enum_name_for_value(entries.view_of(), values[i].to_i16())?
+                let nb: [u8] = std.bytes.of_str(name)
+                if nb.len() > 0u64 { data.push_bytes(nb) }
+                offs.push(data.len())
+            }
+            .Some(.ByteArray { offsets: move offs, data: move data })
+        }
+        .Enum16 { values, entries } => {
+            if values.len() != rows { fail Error { msg: "Enum16 column length mismatch" } }
+            let offs: Vec<u64> = make_ba_offsets(rows)
+            let data: Vec<u8> = []
+            for i in 0..rows {
+                let name: str = enum_name_for_value(entries.view_of(), values[i])?
+                let nb: [u8] = std.bytes.of_str(name)
+                if nb.len() > 0u64 { data.push_bytes(nb) }
+                offs.push(data.len())
+            }
+            .Some(.ByteArray { offsets: move offs, data: move data })
+        }
+        _ => .None,
+    }
+}
+
+priv fn shred_flat_values_nullable(cd: bh_types.ColumnData, nulls: [u8], rows: u64) -> Option<parquet.PhysicalValues> fails { Error } {
+    validate_nulls_len(nulls, rows)?
+    match cd {
+        .Bool(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Bool) column length mismatch" } }
+            let out: Vec<u8> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(if xs[i] != 0u8 { 1u8 } else { 0u8 }) }
+            }
+            .Some(.Boolean(move out))
+        }
+        .UInt8(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(UInt8) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .UInt16(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(UInt16) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .UInt32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(UInt32) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .UInt64(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(UInt64) column length mismatch" } }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i64()) }
+            }
+            .Some(.Int64(move out))
+        }
+        .Int8(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Int8) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .Int16(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Int16) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .Int32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Int32) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i]) }
+            }
+            .Some(.Int32(move out))
+        }
+        .Int64(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Int64) column length mismatch" } }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i]) }
+            }
+            .Some(.Int64(move out))
+        }
+        .Float32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Float32) column length mismatch" } }
+            let out: Vec<f32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i]) }
+            }
+            .Some(.Float(move out))
+        }
+        .Float64(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Float64) column length mismatch" } }
+            let out: Vec<f64> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i]) }
+            }
+            .Some(.Double(move out))
+        }
+        .String(sc) => {
+            validate_string_col(sc, rows)?
+            let offs: Vec<u64> = make_ba_offsets(rows)
+            let data: Vec<u8> = []
+            for i in 0..rows {
+                if nulls[i] == 0u8 {
+                    let s: u64 = sc.offsets[i]
+                    let e: u64 = sc.offsets[i + 1u64]
+                    if e < s || e > sc.bytes.len() {
+                        fail Error { msg: "StringColumn slice out of bounds" }
+                    }
+                    if e > s { data.push_bytes(sc.bytes.view_of()[s..e]) }
+                    offs.push(data.len())
+                }
+            }
+            .Some(.ByteArray { offsets: move offs, data: move data })
+        }
+        .FixedString(fs) => {
+            validate_fixed_string(fs, rows)?
+            let w: u64 = fs.width
+            let data: Vec<u8> = Vec.with_capacity(rows * w)
+            for i in 0..rows {
+                if nulls[i] == 0u8 {
+                    let s: u64 = i * w
+                    data.push_bytes(fs.bytes.view_of()[s..s + w])
+                }
+            }
+            .Some(.FixedLenByteArray { len: w, data: move data })
+        }
+        .Date(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Date) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .Date32(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Date32) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i]) }
+            }
+            .Some(.Int32(move out))
+        }
+        .DateTime(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(DateTime) column length mismatch" } }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i64() * 1000i64) }
+            }
+            .Some(.Int64(move out))
+        }
+        .DateTime64 { values, scale, .. } => {
+            if values.len() != rows { fail Error { msg: "Nullable(DateTime64) column length mismatch" } }
+            let factor: i64 = dt64_upscale_factor(scale)?
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            if factor == 1i64 {
+                for i in 0..rows {
+                    if nulls[i] == 0u8 { out.push(values[i]) }
+                }
+            } else {
+                for i in 0..rows {
+                    if nulls[i] == 0u8 { out.push(checked_mul_i64(values[i], factor)?) }
+                }
+            }
+            .Some(.Int64(move out))
+        }
+        .Decimal32 { values, .. } => {
+            if values.len() != rows { fail Error { msg: "Nullable(Decimal32) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 4u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_be32(values[i].to_u32(), mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 4u64, data: move data })
+        }
+        .Decimal64 { values, .. } => {
+            if values.len() != rows { fail Error { msg: "Nullable(Decimal64) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 8u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_be64(values[i].to_u64(), mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 8u64, data: move data })
+        }
+        .Decimal128 { values, .. } => {
+            if values.len() != rows { fail Error { msg: "Nullable(Decimal128) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_i128_be(values[i], mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .UUID(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(UUID) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_uuid_be(xs[i], mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .IPv4(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(IPv4) column length mismatch" } }
+            let out: Vec<i32> = Vec.with_capacity(rows)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { out.push(xs[i].to_i32()) }
+            }
+            .Some(.Int32(move out))
+        }
+        .IPv6(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(IPv6) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_ipv6_be(xs[i], mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .Int128(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(Int128) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_u128_le(xs[i].bits, mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .UInt128(xs) => {
+            if xs.len() != rows { fail Error { msg: "Nullable(UInt128) column length mismatch" } }
+            let data: Vec<u8> = Vec.with_capacity(rows * 16u64)
+            for i in 0..rows {
+                if nulls[i] == 0u8 { push_u128_le(xs[i], mut data) }
+            }
+            .Some(.FixedLenByteArray { len: 16u64, data: move data })
+        }
+        .Enum8 { values, entries } => {
+            if values.len() != rows { fail Error { msg: "Nullable(Enum8) column length mismatch" } }
+            let offs: Vec<u64> = make_ba_offsets(rows)
+            let data: Vec<u8> = []
+            for i in 0..rows {
+                if nulls[i] == 0u8 {
+                    let name: str = enum_name_for_value(entries.view_of(), values[i].to_i16())?
+                    let nb: [u8] = std.bytes.of_str(name)
+                    if nb.len() > 0u64 { data.push_bytes(nb) }
+                    offs.push(data.len())
+                }
+            }
+            .Some(.ByteArray { offsets: move offs, data: move data })
+        }
+        .Enum16 { values, entries } => {
+            if values.len() != rows { fail Error { msg: "Nullable(Enum16) column length mismatch" } }
+            let offs: Vec<u64> = make_ba_offsets(rows)
+            let data: Vec<u8> = []
+            for i in 0..rows {
+                if nulls[i] == 0u8 {
+                    let name: str = enum_name_for_value(entries.view_of(), values[i])?
+                    let nb: [u8] = std.bytes.of_str(name)
+                    if nb.len() > 0u64 { data.push_bytes(nb) }
+                    offs.push(data.len())
+                }
+            }
+            .Some(.ByteArray { offsets: move offs, data: move data })
+        }
+        _ => .None,
+    }
+}
+
+priv fn try_shred_flat_column(cd: bh_types.ColumnData, rows: u64) -> Option<parquet.LeafWriteInput> fails { Error } {
+    match cd {
+        .Nullable { inner, nulls } => {
+            if shred_flat_values_nullable(std.Box.view(inner), nulls.view_of(), rows)? is .Some(vals) {
+                return .Some(parquet.LeafWriteInput {
+                    def_levels: build_def_levels_from_nulls(nulls.view_of()),
+                    rep_levels: [],
+                    values: move vals,
+                })
+            }
+            .None
+        }
+        other => {
+            if shred_flat_values_required(other, rows)? is .Some(vals) {
+                return .Some(parquet.LeafWriteInput {
+                    def_levels: [],
+                    rep_levels: [],
+                    values: move vals,
+                })
+            }
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive Dremel shredder for nested, LowCardinality, and arbitrary combos
+// ---------------------------------------------------------------------------
+
+priv fn push_leaf_scalar_at(
+    cd: bh_types.ColumnData,
+    idx: u64,
+    mut buf: LeafShredBuf,
+) fails { Error } {
+    match cd {
+        .Bool(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Bool index out of bounds" } }
+            buf.bools.push(if xs[idx] != 0u8 { 1u8 } else { 0u8 })
+        }
+        .UInt8(xs) => {
+            if idx >= xs.len() { fail Error { msg: "UInt8 index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .UInt16(xs) => {
+            if idx >= xs.len() { fail Error { msg: "UInt16 index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .UInt32(xs) => {
+            if idx >= xs.len() { fail Error { msg: "UInt32 index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .UInt64(xs) => {
+            if idx >= xs.len() { fail Error { msg: "UInt64 index out of bounds" } }
+            buf.i64s.push(xs[idx].to_i64())
+        }
+        .Int8(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Int8 index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .Int16(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Int16 index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .Int32(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Int32 index out of bounds" } }
+            buf.i32s.push(xs[idx])
+        }
+        .Int64(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Int64 index out of bounds" } }
+            buf.i64s.push(xs[idx])
+        }
+        .Float32(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Float32 index out of bounds" } }
+            buf.f32s.push(xs[idx])
+        }
+        .Float64(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Float64 index out of bounds" } }
+            buf.f64s.push(xs[idx])
+        }
+        .String(sc) => {
+            if idx + 1u64 >= sc.offsets.len() { fail Error { msg: "String index out of bounds" } }
+            let s: u64 = sc.offsets[idx]
+            let e: u64 = sc.offsets[idx + 1u64]
+            if e < s || e > sc.bytes.len() { fail Error { msg: "String slice out of bounds" } }
+            if e > s { buf.ba_data.push_bytes(sc.bytes.view_of()[s..e]) }
+            buf.ba_offsets.push(buf.ba_data.len())
+        }
+        .FixedString(fs) => {
+            let w: u64 = fs.width
+            if w == 0u64 { fail Error { msg: "FixedString(0) is not supported for Parquet output" } }
+            let s: u64 = idx * w
+            if s > fs.bytes.len() || w > fs.bytes.len() - s {
+                fail Error { msg: "FixedString index out of bounds" }
+            }
+            buf.flba_data.push_bytes(fs.bytes.view_of()[s..s + w])
+        }
+        .Date(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Date index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .Date32(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Date32 index out of bounds" } }
+            buf.i32s.push(xs[idx])
+        }
+        .DateTime(xs) => {
+            if idx >= xs.len() { fail Error { msg: "DateTime index out of bounds" } }
+            buf.i64s.push(xs[idx].to_i64() * 1000i64)
+        }
+        .DateTime64 { values, scale, .. } => {
+            if idx >= values.len() { fail Error { msg: "DateTime64 index out of bounds" } }
+            let factor: i64 = dt64_upscale_factor(scale)?
+            buf.i64s.push(checked_mul_i64(values[idx], factor)?)
+        }
+        .Decimal32 { values, .. } => {
+            if idx >= values.len() { fail Error { msg: "Decimal32 index out of bounds" } }
+            push_be32(values[idx].to_u32(), mut buf.flba_data)
+        }
+        .Decimal64 { values, .. } => {
+            if idx >= values.len() { fail Error { msg: "Decimal64 index out of bounds" } }
+            push_be64(values[idx].to_u64(), mut buf.flba_data)
+        }
+        .Decimal128 { values, .. } => {
+            if idx >= values.len() { fail Error { msg: "Decimal128 index out of bounds" } }
+            push_i128_be(values[idx], mut buf.flba_data)
+        }
+        .UUID(xs) => {
+            if idx >= xs.len() { fail Error { msg: "UUID index out of bounds" } }
+            push_uuid_be(xs[idx], mut buf.flba_data)
+        }
+        .IPv4(xs) => {
+            if idx >= xs.len() { fail Error { msg: "IPv4 index out of bounds" } }
+            buf.i32s.push(xs[idx].to_i32())
+        }
+        .IPv6(xs) => {
+            if idx >= xs.len() { fail Error { msg: "IPv6 index out of bounds" } }
+            push_ipv6_be(xs[idx], mut buf.flba_data)
+        }
+        .Int128(xs) => {
+            if idx >= xs.len() { fail Error { msg: "Int128 index out of bounds" } }
+            push_u128_le(xs[idx].bits, mut buf.flba_data)
+        }
+        .UInt128(xs) => {
+            if idx >= xs.len() { fail Error { msg: "UInt128 index out of bounds" } }
+            push_u128_le(xs[idx], mut buf.flba_data)
+        }
+        .Enum8 { values, entries } => {
+            if idx >= values.len() { fail Error { msg: "Enum8 index out of bounds" } }
+            let name: str = enum_name_for_value(entries.view_of(), values[idx].to_i16())?
+            let nb: [u8] = std.bytes.of_str(name)
+            if nb.len() > 0u64 { buf.ba_data.push_bytes(nb) }
+            buf.ba_offsets.push(buf.ba_data.len())
+        }
+        .Enum16 { values, entries } => {
+            if idx >= values.len() { fail Error { msg: "Enum16 index out of bounds" } }
+            let name: str = enum_name_for_value(entries.view_of(), values[idx])?
+            let nb: [u8] = std.bytes.of_str(name)
+            if nb.len() > 0u64 { buf.ba_data.push_bytes(nb) }
+            buf.ba_offsets.push(buf.ba_data.len())
+        }
+        _ => fail Error { msg: "expected scalar column data during Parquet shredding" },
+    }
+}
+
+priv fn shred_node_row(
+    cd: bh_types.ColumnData,
+    idx: u64,
+    d_cur: i16,
+    r_cur: i16,
+    r_entry: i16,
+    force_required: bool,
+    mut bufs: Vec<LeafShredBuf>,
+    leaf_base: u64,
+) fails { Error } {
+    match cd {
+        .LowCardinality(lc) => {
+            if idx >= lc.indices.len() {
+                fail Error { msg: "LowCardinality index out of bounds" }
+            }
+            let di: u64 = lc.indices[idx].to_u64()
+            let dict = std.Box.view(lc.dict)
+            if lc.is_nullable {
+                if di == 0u64 {
+                    if force_required {
+                        fail Error { msg: "Parquet MAP key cannot be null" }
+                    }
+                    let lc_leaves: u64 = column_leaf_count(dict)
+                    emit_empty_range(mut bufs, leaf_base, lc_leaves, d_cur, r_entry)
+                    return
+                }
+                let next_d: i16 = if force_required { d_cur } else { d_cur + 1i16 }
+                shred_node_row(dict, di, next_d, r_cur, r_entry, false, mut bufs, leaf_base)?
+            } else {
+                shred_node_row(dict, di, d_cur, r_cur, r_entry, force_required, mut bufs, leaf_base)?
+            }
+        }
+        .Nullable { inner, nulls } => {
+            if idx >= nulls.len() {
+                fail Error { msg: "Nullable index out of bounds" }
+            }
+            let inner_v = std.Box.view(inner)
+            if nulls[idx] != 0u8 {
+                if force_required {
+                    fail Error { msg: "Parquet MAP key cannot be null" }
+                }
+                let n_leaves: u64 = column_leaf_count(inner_v)
+                emit_empty_range(mut bufs, leaf_base, n_leaves, d_cur, r_entry)
+                return
+            }
+            let next_d: i16 = if force_required { d_cur } else { d_cur + 1i16 }
+            shred_node_row(inner_v, idx, next_d, r_cur, r_entry, false, mut bufs, leaf_base)?
+        }
+        .Array(arr) => {
+            if idx + 1u64 >= arr.offsets.len() {
+                fail Error { msg: "Array offsets index out of bounds" }
+            }
+            let start: u64 = arr.offsets[idx]
+            let end: u64 = arr.offsets[idx + 1u64]
+            let elems = std.Box.view(arr.elements)
+            if end < start {
+                fail Error { msg: "Array offsets are not monotonic" }
+            }
+            if start == end {
+                let n_leaves: u64 = column_leaf_count(elems)
+                emit_empty_range(mut bufs, leaf_base, n_leaves, d_cur, r_entry)
+                return
+            }
+            let next_d: i16 = d_cur + 1i16
+            let next_r: i16 = r_cur + 1i16
+            for j in start..end {
+                let re: i16 = if j == start { r_entry } else { next_r }
+                shred_node_row(elems, j, next_d, next_r, re, false, mut bufs, leaf_base)?
+            }
+        }
+        .Map(m) => {
+            if idx + 1u64 >= m.offsets.len() {
+                fail Error { msg: "Map offsets index out of bounds" }
+            }
+            let start: u64 = m.offsets[idx]
+            let end: u64 = m.offsets[idx + 1u64]
+            let keys = std.Box.view(m.keys)
+            let vals = std.Box.view(m.values)
+            let k_leaves: u64 = column_leaf_count(keys)
+            let v_leaves: u64 = column_leaf_count(vals)
+            if end < start {
+                fail Error { msg: "Map offsets are not monotonic" }
+            }
+            if start == end {
+                emit_empty_range(mut bufs, leaf_base, k_leaves + v_leaves, d_cur, r_entry)
+                return
+            }
+            let next_d: i16 = d_cur + 1i16
+            let next_r: i16 = r_cur + 1i16
+            for j in start..end {
+                let re: i16 = if j == start { r_entry } else { next_r }
+                shred_node_row(keys, j, next_d, next_r, re, true, mut bufs, leaf_base)?
+                shred_node_row(vals, j, next_d, next_r, re, false, mut bufs, leaf_base + k_leaves)?
+            }
+        }
+        .Tuple(tup) => {
+            let off: u64 = leaf_base
+            for fi in 0..tup.fields.len() {
+                let fl: u64 = column_leaf_count(tup.fields[fi])
+                shred_node_row(tup.fields[fi], idx, d_cur, r_cur, r_entry, false, mut bufs, off)?
+                off += fl
+            }
+        }
+        scalar => {
+            push_levels(mut bufs[leaf_base], d_cur, r_entry)
+            push_leaf_scalar_at(scalar, idx, mut bufs[leaf_base])?
+        }
+    }
+}
+
+priv fn shred_column_into_leaves(
+    cd: bh_types.ColumnData,
+    rows: u64,
+    leaves: [parquet.LeafDescriptor],
+    leaf_base: u64,
+    leaf_count: u64,
+    mut out: Vec<parquet.LeafWriteInput>,
+) fails { Error } {
+    if leaf_count == 1u64 {
+        if try_shred_flat_column(cd, rows)? is .Some(flat) {
+            out.push(move flat)
+            return
+        }
+    }
+    let bufs: Vec<LeafShredBuf> = Vec.with_capacity(leaf_count)
+    for k in 0..leaf_count {
+        bufs.push(new_leaf_shred_buf(leaves[leaf_base + k], rows))
+    }
+    for r in 0..rows {
+        shred_node_row(cd, r, 0i16, 0i16, 0i16, false, mut bufs, 0u64)?
+    }
+    for k in 0..leaf_count {
+        let b = std.mem.replace(mut bufs[k], new_leaf_shred_buf(leaves[leaf_base + k], 0u64))
+        out.push(finish_leaf_shred_buf(mut b))
+    }
+}
+
+priv fn shred_block_to_leaves(
+    block: bh_types.Block,
+    pq_schema: parquet.SchemaDescriptor,
+) -> Vec<parquet.LeafWriteInput> fails { Error } {
+    let num_leaves: u64 = pq_schema.leaves.len()
+    let out: Vec<parquet.LeafWriteInput> = Vec.with_capacity(num_leaves)
+    let leaf_base: u64 = 0u64
+    for ci in 0..block.columns.len() {
+        let col = block.columns[ci]
+        let actual_rows: u64 = col.data.len()
+        if actual_rows != block.rows {
+            fail Error { msg: "column row count does not match Block.rows: ${col.name}" }
+        }
+        let lc: u64 = pq_schema.root_children[ci].leaf_count()
+        let data_lc: u64 = column_leaf_count(col.data)
+        if data_lc != lc {
+            fail Error { msg: "column data leaf count does not match Parquet schema: ${col.name}" }
+        }
+        shred_column_into_leaves(col.data, block.rows, pq_schema.leaves.view_of(), leaf_base, lc, mut out)?
+        leaf_base += lc
+    }
+    if out.len() != num_leaves {
+        fail Error { msg: "shredded Parquet leaf count does not match schema" }
+    }
+    out
+}
+
+priv fn estimate_leaves_bytes(leaves: [parquet.LeafWriteInput]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..leaves.len() {
+        let inp = leaves[i]
+        total += (inp.def_levels.len() + inp.rep_levels.len()) * 2u64
+        total += match inp.values {
+            .Boolean(xs) => (xs.len() + 7u64) / 8u64,
+            .Int32(xs) => xs.len() * 4u64,
+            .Int64(xs) => xs.len() * 8u64,
+            .Int96(xs) => xs.len() * 12u64,
+            .Float(xs) => xs.len() * 4u64,
+            .Double(xs) => xs.len() * 8u64,
+            .ByteArray { offsets, data } => {
+                let n: u64 = if offsets.len() > 0u64 { offsets.len() - 1u64 } else { 0u64 }
+                n * 4u64 + data.len()
+            }
+            .FixedLenByteArray { data, .. } => data.len(),
+        }
+    }
+    total
+}
+
+priv fn validate_block_schema(expected: [bh_types.Column], actual: [bh_types.Column]) fails { Error } {
+    if expected.len() != actual.len() {
+        fail Error { msg: "Parquet batch column count does not match writer schema" }
+    }
+    for i in 0..expected.len() {
+        if expected[i].name != actual[i].name {
+            fail Error { msg: "Parquet batch column name mismatch: ${actual[i].name}" }
+        }
+        if expected[i].dtype != actual[i].dtype {
+            fail Error { msg: "Parquet batch column type mismatch: ${actual[i].name}" }
+        }
+    }
+}
+
+priv fn write_block_slice_recursive(
+    mut inner: parquet.FileWriter,
+    pq_schema: parquet.SchemaDescriptor,
+    block: bh_types.Block,
+    max_rg_rows: u64,
+    max_rg_bytes: u64,
+) fails { Error } {
+    if block.rows == 0u64 {
+        return
+    }
+    if block.rows > max_rg_rows {
+        let start: u64 = 0u64
+        while start < block.rows {
+            let rem: u64 = block.rows - start
+            let step: u64 = if rem < max_rg_rows { rem } else { max_rg_rows }
+            let sub: bh_types.Block = bh_types.Block.slice(block, start, start + step)
+            write_block_slice_recursive(mut inner, pq_schema, sub, max_rg_rows, max_rg_bytes)?
+            start += step
+        }
+        return
+    }
+    let leaves: Vec<parquet.LeafWriteInput> = shred_block_to_leaves(block, pq_schema)?
+    let est_bytes: u64 = estimate_leaves_bytes(leaves.view_of())
+    if est_bytes <= max_rg_bytes || block.rows <= 1u64 {
+        inner.write_row_group(leaves, block.rows) catch {
+            e => fail pq_err("failed to write Parquet row group", e),
+        }
+        return
+    }
+    // Split oversized row group proportionally by estimated byte size.
+    let by_bytes: u64 = if est_bytes == 0u64 { block.rows } else { (block.rows * max_rg_bytes) / est_bytes }
+    let target_rows: u64 = if by_bytes == 0u64 { 1u64 } else if by_bytes >= block.rows { block.rows / 2u64 } else { by_bytes }
+    let start: u64 = 0u64
+    while start < block.rows {
+        let rem: u64 = block.rows - start
+        let step: u64 = if rem < target_rows { rem } else { target_rows }
+        let sub: bh_types.Block = bh_types.Block.slice(block, start, start + step)
+        write_block_slice_recursive(mut inner, pq_schema, sub, max_rg_rows, max_rg_bytes)?
+        start += step
+    }
+}
+
+priv fn clone_schema_columns(cols: [bh_types.Column]) -> Vec<bh_types.Column> {
+    let out: Vec<bh_types.Column> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        out.push(empty_column(cols[i].name, cols[i].dtype))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public writer API
+// ---------------------------------------------------------------------------
+
+pub struct ParquetBlockWriter {
+    priv schema: Vec<bh_types.Column>,
+    priv pq_schema: parquet.SchemaDescriptor,
+    priv opts: ParquetWriteOptions,
+    priv inner: parquet.FileWriter,
+}
+
+/// Create an incremental Parquet file writer for the given BloodHouse schema.
+pub fn ParquetBlockWriter.new(schema: Vec<bh_types.Column>, opts: ParquetWriteOptions) -> ParquetBlockWriter fails { Error } {
+    if opts.max_row_group_rows == 0u64 {
+        fail Error { msg: "max_row_group_rows must be > 0" }
+    }
+    if opts.max_row_group_bytes == 0u64 {
+        fail Error { msg: "max_row_group_bytes must be > 0" }
+    }
+    let schema_copy: Vec<bh_types.Column> = clone_schema_columns(schema.view_of())
+    let pq_schema: parquet.SchemaDescriptor = block_schema_to_descriptor(schema)?
+    let inner: parquet.FileWriter = parquet.FileWriter.new(pq_schema, to_parquet_writer_options(opts)) catch {
+        e => fail pq_err("failed to initialize Parquet writer", e),
+    }
+    ParquetBlockWriter {
+        schema: schema_copy,
+        pq_schema,
+        opts: opts.clone(),
+        inner,
+    }
+}
+
+/// Shred and write a batch as one or more row groups respecting row/byte limits.
+pub fn ParquetBlockWriter.write_batch(mut w: ParquetBlockWriter, block: bh_types.Block) fails { Error } {
+    validate_block_schema(w.schema.view_of(), block.columns.view_of())?
+    if block.rows == 0u64 {
+        for ci in 0..block.columns.len() {
+            if block.columns[ci].data.len() != 0u64 {
+                fail Error { msg: "column row count does not match Block.rows: ${block.columns[ci].name}" }
+            }
+        }
+        return
+    }
+    write_block_slice_recursive(
+        mut w.inner,
+        w.pq_schema,
+        block,
+        w.opts.max_row_group_rows,
+        w.opts.max_row_group_bytes,
+    )?
+}
+
+/// Finalize the Parquet file (bloom filters, page indexes, Thrift footer, `PAR1` magic).
+pub fn ParquetBlockWriter.finish(move w: ParquetBlockWriter) -> Vec<u8> fails { Error } {
+    w.inner.finish() catch {
+        e => fail pq_err("failed to finalize Parquet file", e),
+    }
+}
+
+/// Encode a single `bh_types.Block` directly to Parquet format and append bytes to `out`.
+pub fn write_block(block: bh_types.Block, opts: ParquetWriteOptions, mut out: std.bytes.Bytes) fails { Error } {
+    let schema: Vec<bh_types.Column> = clone_schema_columns(block.columns.view_of())
+    let w: ParquetBlockWriter = ParquetBlockWriter.new(schema, opts)?
+    w.write_batch(block)?
+    let encoded: Vec<u8> = w.finish()?
+    if encoded.len() > 0u64 {
+        out.push_bytes(encoded.view_of())
+    }
+}

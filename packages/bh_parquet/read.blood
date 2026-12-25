@@ -1,0 +1,1443 @@
+/// Direct column-wise positioned decoding from `parquet.DecodedLeafChunk` into `bh_types.ColumnData`.
+namespace bh_parquet
+
+// ---------------------------------------------------------------------------
+// Byte-order, Float16, INT96, Decimal, and Timestamp conversion helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn load_u64_be(src: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_be(src, off)
+}
+
+@inline(always)
+priv fn load_u64_le(src: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(src, off)
+}
+
+@inline(always)
+priv fn load_i64_le(src: [u8], off: u64) -> i64 {
+    std.bytes.load_u64_le(src, off).to_i64()
+}
+
+@inline(always)
+priv fn load_i32_le(src: [u8], off: u64) -> i32 {
+    std.bytes.load_u32_le(src, off).to_i32()
+}
+
+/// Convert IEEE 754 binary16 (little-endian 2 bytes) into `f32`.
+@overflow(wrap)
+priv fn f16_le_to_f32(b: [u8]) -> f32 fails { Error } {
+    if b.len() != 2u64 {
+        fail Error { msg: "Float16 value must be 2 bytes" }
+    }
+    let h: u32 = b[0].to_u32() | (b[1].to_u32() << 8u32)
+    let sign: u32 = (h & 0x8000u32) << 16u32
+    let exp: u32 = (h >> 10u32) & 0x1fu32
+    let mant: u32 = h & 0x03ffu32
+    let bits: u32 = if exp == 0u32 {
+        if mant == 0u32 {
+            sign
+        } else {
+            let e: i32 = -14i32
+            let m: u32 = mant
+            while (m & 0x0400u32) == 0u32 {
+                m = m << 1u32
+                e -= 1i32
+            }
+            m = m & 0x03ffu32
+            let fexp: u32 = (e + 127i32).to_u32()
+            sign | (fexp << 23u32) | (m << 13u32)
+        }
+    } else if exp == 31u32 {
+        let fmant: u32 = if mant != 0u32 { (mant << 13u32) | 0x00400000u32 } else { 0u32 }
+        sign | 0x7f800000u32 | fmant
+    } else {
+        let fexp: u32 = exp + 112u32
+        sign | (fexp << 23u32) | (mant << 13u32)
+    }
+    std.f32.from_bits(bits)
+}
+
+/// Decode legacy Parquet INT96 timestamp (12 bytes: low 8B nanos since midnight LE, high 4B Julian day LE)
+/// into `(unix_seconds, nanos_remainder)`.
+@overflow(wrap)
+priv fn int96_to_unix_sec_nanos(b: [u8; 12]) -> (i64, i64) {
+    let nanos: i64 = (b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)).to_i64()
+    let julian_day: i64 = (b[8].to_u32()
+        | (b[9].to_u32() << 8u32)
+        | (b[10].to_u32() << 16u32)
+        | (b[11].to_u32() << 24u32)).to_i32().to_i64()
+    let days_since_epoch: i64 = julian_day - 2440588i64
+    let extra_sec: i64 = nanos / 1000000000i64
+    let rem_nanos: i64 = nanos % 1000000000i64
+    (days_since_epoch * 86400i64 + extra_sec, rem_nanos)
+}
+
+priv fn int96_to_unix_seconds(b: [u8; 12]) -> i64 {
+    let (sec, _) = int96_to_unix_sec_nanos(b)
+    sec
+}
+
+priv fn pow10_i64_checked(exp: u8) -> i64 fails { Error } {
+    if exp > 18u8 {
+        fail Error { msg: "power-of-10 exponent overflow for i64" }
+    }
+    let acc: i64 = 1i64
+    let i: u8 = 0u8
+    while i < exp {
+        acc = acc * 10i64
+        i += 1u8
+    }
+    acc
+}
+
+priv fn pow10_u128_checked(exp: u8) -> uint.U128 fails { Error } {
+    if exp > 38u8 {
+        fail Error { msg: "power-of-10 exponent overflow for Decimal128" }
+    }
+    let ten: uint.U128 = uint.U128.from_u64(10u64)
+    let acc: uint.U128 = uint.U128.ONE
+    let i: u8 = 0u8
+    while i < exp {
+        let (m, ovf) = uint.U128.overflowing_mul(acc, ten)
+        if ovf {
+            fail Error { msg: "power-of-10 overflow for Decimal128" }
+        }
+        acc = m
+        i += 1u8
+    }
+    acc
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> i64 fails { Error } {
+    if b == 1i64 || a == 0i64 {
+        return a
+    }
+    if a > std.i64.MAX / b || a < std.i64.MIN / b {
+        fail Error { msg: "timestamp overflow during scale conversion" }
+    }
+    a * b
+}
+
+priv fn rescale_i64_pow10(v: i64, src_scale: u8, dst_scale: u8) -> i64 fails { Error } {
+    if src_scale == dst_scale {
+        return v
+    }
+    if dst_scale > src_scale {
+        let factor: i64 = pow10_i64_checked(dst_scale - src_scale)?
+        return checked_mul_i64(v, factor)?
+    }
+    let divisor: i64 = pow10_i64_checked(src_scale - dst_scale)?
+    v / divisor
+}
+
+priv fn int96_to_dt64(b: [u8; 12], dst_scale: u8) -> i64 fails { Error } {
+    let (sec, rem_nanos) = int96_to_unix_sec_nanos(b)
+    if dst_scale == 0u8 {
+        return sec
+    }
+    let sec_scaled: i64 = checked_mul_i64(sec, pow10_i64_checked(dst_scale)?)?
+    let sub: i64 = if dst_scale == 9u8 {
+        rem_nanos
+    } else if dst_scale < 9u8 {
+        rem_nanos / pow10_i64_checked(9u8 - dst_scale)?
+    } else {
+        checked_mul_i64(rem_nanos, pow10_i64_checked(dst_scale - 9u8)?)?
+    }
+    if sub > 0i64 && sec_scaled > std.i64.MAX - sub {
+        fail Error { msg: "INT96 timestamp overflow for DateTime64" }
+    }
+    if sub < 0i64 && sec_scaled < std.i64.MIN - sub {
+        fail Error { msg: "INT96 timestamp underflow for DateTime64" }
+    }
+    sec_scaled + sub
+}
+
+/// Source timestamp scale in decimal digits (0 = seconds, 3 = millis, 6 = micros, 9 = nanos).
+priv fn leaf_ts_scale(desc: parquet.LeafDescriptor) -> Option<u8> {
+    if desc.logical_type is .Some(.Timestamp { unit, .. }) {
+        return .Some(timestamp_scale_for_unit(unit))
+    }
+    match desc.converted_type {
+        .Some(.TimestampMillis) => .Some(3u8),
+        .Some(.TimestampMicros) => .Some(6u8),
+        _ => .None,
+    }
+}
+
+priv fn leaf_is_unsigned(desc: parquet.LeafDescriptor) -> bool {
+    if desc.logical_type is .Some(.Integer { is_signed, .. }) {
+        return !is_signed
+    }
+    match desc.converted_type {
+        .Some(.Uint8) => true,
+        .Some(.Uint16) => true,
+        .Some(.Uint32) => true,
+        .Some(.Uint64) => true,
+        _ => false,
+    }
+}
+
+priv fn leaf_is_float16(desc: parquet.LeafDescriptor) -> bool {
+    desc.phys_type is .FixedLenByteArray
+        && desc.type_length == 2i32
+        && (desc.logical_type is .Some(.Float16))
+}
+
+priv fn leaf_decimal_scale(desc: parquet.LeafDescriptor) -> i32 {
+    match desc.logical_type {
+        .Some(.Decimal { scale, .. }) => scale,
+        _ => {
+            if desc.converted_type is .Some(.Decimal) {
+                desc.scale ?? 0i32
+            } else {
+                -1i32
+            }
+        }
+    }
+}
+
+/// Decode a big-endian two's-complement byte slice (1..=16 bytes) into `bh_types.I128`.
+@overflow(wrap)
+priv fn decode_be_twos_comp_i128(b: [u8]) -> bh_types.I128 fails { Error } {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return bh_types.I128.ZERO
+    }
+    if n > 16u64 {
+        fail Error { msg: "Decimal byte length exceeds 16 bytes for Decimal128" }
+    }
+    let neg: bool = (b[0] & 0x80u8) != 0u8
+    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
+    let full: [u8; 16] = [pad; 16]
+    let start: u64 = 16u64 - n
+    for i in 0..n {
+        full[start + i] = b[i]
+    }
+    let hi: u64 = load_u64_be(full[..], 0u64)
+    let lo: u64 = load_u64_be(full[..], 8u64)
+    bh_types.I128 { bits: uint.U128 { limbs: [lo, hi] } }
+}
+
+priv fn checked_i128_mul_pow10(v: bh_types.I128, exp: u8) -> bh_types.I128 fails { Error } {
+    if exp == 0u8 || uint.U128.is_zero(v.bits) {
+        return v
+    }
+    let factor: uint.U128 = pow10_u128_checked(exp)?
+    let neg: bool = v.is_neg()
+    let mag: uint.U128 = if neg { uint.U128.wrapping_neg(v.bits) } else { v.bits }
+    let (prod, ovf) = uint.U128.overflowing_mul(mag, factor)
+    if ovf {
+        fail Error { msg: "Decimal128 overflow during scale-up" }
+    }
+    if neg {
+        let min_mag: uint.U128 = uint.U128 { limbs: [0u64, 0x8000000000000000u64] }
+        if uint.U128.cmp(prod, min_mag) == .Greater {
+            fail Error { msg: "Decimal128 underflow during scale-up" }
+        }
+        bh_types.I128 { bits: uint.U128.wrapping_neg(prod) }
+    } else {
+        if uint.U128.cmp(prod, bh_types.I128.MAX.bits) == .Greater {
+            fail Error { msg: "Decimal128 overflow during scale-up" }
+        }
+        bh_types.I128 { bits: prod }
+    }
+}
+
+priv fn i128_div_pow10(v: bh_types.I128, exp: u8) -> bh_types.I128 fails { Error } {
+    if exp == 0u8 || uint.U128.is_zero(v.bits) {
+        return v
+    }
+    if exp > 38u8 {
+        return bh_types.I128.ZERO
+    }
+    let divisor: uint.U128 = pow10_u128_checked(exp)?
+    let neg: bool = v.is_neg()
+    let mag: uint.U128 = if neg { uint.U128.wrapping_neg(v.bits) } else { v.bits }
+    let (q, _r) = uint.U128.div_rem(mag, divisor) catch {
+        _ => fail Error { msg: "Decimal128 division error during scale-down" },
+    }
+    if uint.U128.is_zero(q) {
+        return bh_types.I128.ZERO
+    }
+    if neg {
+        bh_types.I128 { bits: uint.U128.wrapping_neg(q) }
+    } else {
+        bh_types.I128 { bits: q }
+    }
+}
+
+priv fn rescale_i128(v: bh_types.I128, src_scale: i32, dst_scale: u8) -> bh_types.I128 fails { Error } {
+    if src_scale < 0i32 {
+        return v
+    }
+    let diff: i32 = dst_scale.to_i32() - src_scale
+    if diff == 0i32 {
+        return v
+    }
+    if diff > 0i32 {
+        if diff > 38i32 {
+            if uint.U128.is_zero(v.bits) {
+                return bh_types.I128.ZERO
+            }
+            fail Error { msg: "Decimal overflow during scale-up" }
+        }
+        return checked_i128_mul_pow10(v, diff.to_u8())?
+    }
+    let down: i32 = -diff
+    if down > 38i32 {
+        return bh_types.I128.ZERO
+    }
+    i128_div_pow10(v, down.to_u8())?
+}
+
+@inline(always)
+priv fn checked_i128_to_i64(v: bh_types.I128) -> i64 fails { Error } {
+    let neg: bool = v.is_neg()
+    let lo: u64 = v.bits.limbs[0u64]
+    let hi: u64 = v.bits.limbs[1u64]
+    if neg {
+        if hi != std.u64.MAX || lo < 0x8000000000000000u64 {
+            fail Error { msg: "Decimal value out of Decimal64 range" }
+        }
+        lo.to_i64()
+    } else {
+        if hi != 0u64 || lo > std.i64.MAX.to_u64() {
+            fail Error { msg: "Decimal value out of Decimal64 range" }
+        }
+        lo.to_i64()
+    }
+}
+
+@inline(always)
+priv fn checked_i128_to_i32(v: bh_types.I128) -> i32 fails { Error } {
+    let x: i64 = checked_i128_to_i64(v)?
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() {
+        fail Error { msg: "Decimal value out of Decimal32 range" }
+    }
+    x.to_i32()
+}
+
+priv fn bytes_to_uuid(b: [u8]) -> uint.U128 fails { Error } {
+    if b.len() != 16u64 {
+        fail Error { msg: "UUID value must be 16 bytes" }
+    }
+    // RFC 4122 big-endian -> BloodHouse layout: limbs[0] = hi, limbs[1] = lo.
+    uint.U128 { limbs: [load_u64_be(b, 0u64), load_u64_be(b, 8u64)] }
+}
+
+priv fn bytes_to_ipv6(b: [u8]) -> uint.U128 fails { Error } {
+    if b.len() != 16u64 {
+        fail Error { msg: "IPv6 value must be 16 bytes" }
+    }
+    // Big-endian network order -> BloodHouse layout: limbs[1] = hi, limbs[0] = lo.
+    uint.U128 { limbs: [load_u64_be(b, 8u64), load_u64_be(b, 0u64)] }
+}
+
+priv fn bytes_to_le_u128(b: [u8]) -> uint.U128 fails { Error } {
+    if b.len() != 16u64 {
+        fail Error { msg: "Int128/UInt128 byte value must be 16 bytes" }
+    }
+    uint.U128 { limbs: [load_u64_le(b, 0u64), load_u64_le(b, 8u64)] }
+}
+
+priv fn enum_bytes_to_i16(entries: [bh_types.EnumEntry], data: [u8]) -> i16 fails { Error } {
+    for i in 0..entries.len() {
+        if std.bytes.eq(data, std.bytes.of_str(entries[i].name)) {
+            return entries[i].value
+        }
+    }
+    fail Error { msg: "unknown Enum variant label in Parquet column" }
+}
+
+priv fn enum_code_to_i16(entries: [bh_types.EnumEntry], code: i64, is16: bool) -> i16 fails { Error } {
+    if is16 {
+        if code < -32768i64 || code > 32767i64 {
+            fail Error { msg: "Enum16 code out of range" }
+        }
+    } else if code < -128i64 || code > 127i64 {
+        fail Error { msg: "Enum8 code out of range" }
+    }
+    let v: i16 = code.to_i16()
+    if !bh_types.enum_has_value(entries, v) {
+        fail Error { msg: "unknown Enum variant code in Parquet column" }
+    }
+    v
+}
+
+priv fn int_to_str(v: i64, unsigned: bool) -> str {
+    let s: str = ""
+    if unsigned {
+        std.text.push_u64(mut s, v.to_u64())
+    } else {
+        std.text.push_i64(mut s, v)
+    }
+    s
+}
+
+priv fn f64_clamped_i64(x: f64) -> i64 {
+    if std.f64.is_nan(x) {
+        0i64
+    } else if x >= 9223372036854774784.0 {
+        std.i64.MAX
+    } else if x <= -9223372036854775808.0 {
+        std.i64.MIN
+    } else {
+        x.to_i64()
+    }
+}
+
+priv fn decode_decimal_from_bytes_to_i128(b: [u8], src_scale: i32, dst_scale: u8) -> bh_types.I128 fails { Error } {
+    let raw = decode_be_twos_comp_i128(b)?
+    rescale_i128(raw, src_scale, dst_scale)?
+}
+
+// ---------------------------------------------------------------------------
+// Columnar leaf builder (unboxed bulk vectors)
+// ---------------------------------------------------------------------------
+
+priv struct LeafBuilder {
+    base: bh_types.DataType,
+    nullable: bool,
+    nulls: Vec<u8>,
+    u8s: Vec<u8>,
+    u16s: Vec<u16>,
+    u32s: Vec<u32>,
+    u64s: Vec<u64>,
+    i8s: Vec<i8>,
+    i16s: Vec<i16>,
+    i32s: Vec<i32>,
+    i64s: Vec<i64>,
+    f32s: Vec<f32>,
+    f64s: Vec<f64>,
+    strs: bh_types.StringColumn,
+    i128s: Vec<bh_types.I128>,
+    u128s: Vec<uint.U128>,
+    fixed: bh_types.FixedStringColumn,
+}
+
+priv fn fixed_width_of(dt: bh_types.DataType) -> u64 {
+    match dt {
+        .FixedString(n) => n,
+        _ => 0u64,
+    }
+}
+
+priv fn new_leaf_builder(target_dt: bh_types.DataType, cap: u64) -> LeafBuilder {
+    let nullable: bool = target_dt is .Nullable(_)
+    let base: bh_types.DataType = match target_dt {
+        .Nullable(inner) => inner.get().clone(),
+        other => other.clone(),
+    }
+    let fw: u64 = fixed_width_of(base)
+    let nulls: Vec<u8> = if nullable { Vec.with_capacity(cap) } else { [] }
+    let u8s: Vec<u8> = if (base is .UInt8) || (base is .Bool) { Vec.with_capacity(cap) } else { [] }
+    let u16s: Vec<u16> = if (base is .UInt16) || (base is .Date) { Vec.with_capacity(cap) } else { [] }
+    let u32s: Vec<u32> = if (base is .UInt32) || (base is .DateTime) || (base is .IPv4) { Vec.with_capacity(cap) } else { [] }
+    let u64s: Vec<u64> = if base is .UInt64 { Vec.with_capacity(cap) } else { [] }
+    let i8s: Vec<i8> = if (base is .Int8) || (base is .Enum8(_)) { Vec.with_capacity(cap) } else { [] }
+    let i16s: Vec<i16> = if (base is .Int16) || (base is .Enum16(_)) { Vec.with_capacity(cap) } else { [] }
+    let i32s: Vec<i32> = if (base is .Int32) || (base is .Date32) || (base is .Decimal32 { .. }) { Vec.with_capacity(cap) } else { [] }
+    let i64s: Vec<i64> = if (base is .Int64) || (base is .DateTime64 { .. }) || (base is .Decimal64 { .. }) { Vec.with_capacity(cap) } else { [] }
+    let f32s: Vec<f32> = if base is .Float32 { Vec.with_capacity(cap) } else { [] }
+    let f64s: Vec<f64> = if base is .Float64 { Vec.with_capacity(cap) } else { [] }
+    let strs: bh_types.StringColumn = if base is .String { bh_types.StringColumn.with_capacity(cap, cap * 8u64) } else { bh_types.StringColumn.new() }
+    let i128s: Vec<bh_types.I128> = if (base is .Int128) || (base is .Decimal128 { .. }) { Vec.with_capacity(cap) } else { [] }
+    let u128s: Vec<uint.U128> = if (base is .UInt128) || (base is .UUID) || (base is .IPv6) { Vec.with_capacity(cap) } else { [] }
+    let fixed: bh_types.FixedStringColumn = if base is .FixedString(_) { bh_types.FixedStringColumn.with_capacity(fw, cap) } else { bh_types.FixedStringColumn.new(0u64) }
+    LeafBuilder {
+        base,
+        nullable,
+        nulls,
+        u8s,
+        u16s,
+        u32s,
+        u64s,
+        i8s,
+        i16s,
+        i32s,
+        i64s,
+        f32s,
+        f64s,
+        strs,
+        i128s,
+        u128s,
+        fixed,
+    }
+}
+
+priv fn push_default(mut b: LeafBuilder) {
+    match b.base {
+        .UInt8 => b.u8s.push(0u8),
+        .UInt16 => b.u16s.push(0u16),
+        .UInt32 => b.u32s.push(0u32),
+        .UInt64 => b.u64s.push(0u64),
+        .Int8 => b.i8s.push(0i8),
+        .Int16 => b.i16s.push(0i16),
+        .Int32 => b.i32s.push(0i32),
+        .Int64 => b.i64s.push(0i64),
+        .Float32 => b.f32s.push(0.0f32),
+        .Float64 => b.f64s.push(0.0f64),
+        .String => b.strs.push_bytes([]),
+        .Date => b.u16s.push(0u16),
+        .DateTime => b.u32s.push(0u32),
+        .Bool => b.u8s.push(0u8),
+        .Date32 => b.i32s.push(0i32),
+        .DateTime64 { .. } => b.i64s.push(0i64),
+        .Decimal32 { .. } => b.i32s.push(0i32),
+        .Decimal64 { .. } => b.i64s.push(0i64),
+        .Decimal128 { .. } => b.i128s.push(bh_types.I128.ZERO),
+        .Int128 => b.i128s.push(bh_types.I128.ZERO),
+        .UInt128 => b.u128s.push(uint.U128.ZERO),
+        .UUID => b.u128s.push(uint.U128.ZERO),
+        .IPv4 => b.u32s.push(0u32),
+        .IPv6 => b.u128s.push(uint.U128.ZERO),
+        .Enum8(entries) => {
+            let v: i8 = if entries.len() > 0u64 { entries[0].value.to_i8() } else { 0i8 }
+            b.i8s.push(v)
+        }
+        .Enum16(entries) => {
+            let v: i16 = if entries.len() > 0u64 { entries[0].value } else { 0i16 }
+            b.i16s.push(v)
+        }
+        .FixedString(_) => {
+            let w: u64 = b.fixed.width
+            for _ in 0..w {
+                b.fixed.bytes.push(0u8)
+            }
+        }
+        _ => {},
+    }
+}
+
+priv fn push_null(mut b: LeafBuilder) {
+    if b.nullable {
+        b.nulls.push(1u8)
+    }
+    push_default(mut b)
+}
+
+priv fn push_int_value(
+    mut b: LeafBuilder,
+    v: i64,
+    unsigned: bool,
+    ts_scale_opt: Option<u8>,
+    dec_scale: i32,
+) fails { Error } {
+    if b.nullable {
+        b.nulls.push(0u8)
+    }
+    match b.base {
+        .UInt8 => b.u8s.push(v.to_u8()),
+        .UInt16 => b.u16s.push(v.to_u16()),
+        .UInt32 => b.u32s.push(v.to_u32()),
+        .UInt64 => b.u64s.push(v.to_u64()),
+        .Int8 => b.i8s.push(v.to_i8()),
+        .Int16 => b.i16s.push(v.to_i16()),
+        .Int32 => b.i32s.push(v.to_i32()),
+        .Int64 => b.i64s.push(v),
+        .Float32 => {
+            let f: f32 = if unsigned { v.to_u64().to_f32() } else { v.to_f32() }
+            b.f32s.push(f)
+        }
+        .Float64 => {
+            let f: f64 = if unsigned { v.to_u64().to_f64() } else { v.to_f64() }
+            b.f64s.push(f)
+        }
+        .String => b.strs.push_str(int_to_str(v, unsigned)),
+        .Date => b.u16s.push(v.to_u16()),
+        .Date32 => b.i32s.push(v.to_i32()),
+        .DateTime => {
+            let secs: i64 = match ts_scale_opt {
+                .Some(sc) => rescale_i64_pow10(v, sc, 0u8)?,
+                .None => v,
+            }
+            b.u32s.push(secs.to_u32())
+        }
+        .DateTime64 { scale, .. } => {
+            let src_sc: u8 = ts_scale_opt ?? 0u8
+            b.i64s.push(rescale_i64_pow10(v, src_sc, scale)?)
+        }
+        .Bool => b.u8s.push(if v != 0i64 { 1u8 } else { 0u8 }),
+        .Decimal32 { scale, .. } => {
+            let raw = bh_types.I128.from_i64(v)
+            let scaled = rescale_i128(raw, dec_scale, scale)?
+            b.i32s.push(checked_i128_to_i32(scaled)?)
+        }
+        .Decimal64 { scale, .. } => {
+            let raw = bh_types.I128.from_i64(v)
+            let scaled = rescale_i128(raw, dec_scale, scale)?
+            b.i64s.push(checked_i128_to_i64(scaled)?)
+        }
+        .Decimal128 { scale, .. } => {
+            let raw = if unsigned { bh_types.I128.from_u64(v.to_u64()) } else { bh_types.I128.from_i64(v) }
+            b.i128s.push(rescale_i128(raw, dec_scale, scale)?)
+        }
+        .Int128 => {
+            let raw = if unsigned { bh_types.I128.from_u64(v.to_u64()) } else { bh_types.I128.from_i64(v) }
+            b.i128s.push(raw)
+        }
+        .UInt128 => b.u128s.push(uint.U128.from_u64(v.to_u64())),
+        .IPv4 => b.u32s.push(v.to_u32()),
+        .Enum8(entries) => b.i8s.push(enum_code_to_i16(entries.view_of(), v, false)?.to_i8()),
+        .Enum16(entries) => b.i16s.push(enum_code_to_i16(entries.view_of(), v, true)?),
+        _ => fail Error { msg: "incompatible integer Parquet column for target type" },
+    }
+}
+
+priv fn push_float_value(mut b: LeafBuilder, x: f64) fails { Error } {
+    if b.nullable {
+        b.nulls.push(0u8)
+    }
+    match b.base {
+        .Float32 => b.f32s.push(x.to_f32()),
+        .Float64 => b.f64s.push(x),
+        .UInt8 => b.u8s.push(f64_clamped_i64(x).to_u8()),
+        .UInt16 => b.u16s.push(f64_clamped_i64(x).to_u16()),
+        .UInt32 => b.u32s.push(f64_clamped_i64(x).to_u32()),
+        .UInt64 => b.u64s.push(x.to_u64()),
+        .Int8 => b.i8s.push(f64_clamped_i64(x).to_i8()),
+        .Int16 => b.i16s.push(f64_clamped_i64(x).to_i16()),
+        .Int32 => b.i32s.push(f64_clamped_i64(x).to_i32()),
+        .Int64 => b.i64s.push(f64_clamped_i64(x)),
+        .Bool => b.u8s.push(if x != 0.0f64 { 1u8 } else { 0u8 }),
+        .Date => b.u16s.push(f64_clamped_i64(x).to_u16()),
+        .Date32 => b.i32s.push(f64_clamped_i64(x).to_i32()),
+        .DateTime => b.u32s.push(f64_clamped_i64(x).to_u32()),
+        .DateTime64 { scale, .. } => {
+            let factor: f64 = pow10_i64_checked(scale)?.to_f64()
+            b.i64s.push(f64_clamped_i64(x * factor))
+        }
+        .Decimal32 { scale, .. } => {
+            let factor: f64 = pow10_i64_checked(scale)?.to_f64()
+            b.i32s.push(f64_clamped_i64(x * factor).to_i32())
+        }
+        .Decimal64 { scale, .. } => {
+            let factor: f64 = pow10_i64_checked(scale)?.to_f64()
+            b.i64s.push(f64_clamped_i64(x * factor))
+        }
+        .Decimal128 { scale, .. } => {
+            let factor: f64 = pow10_i64_checked(scale)?.to_f64()
+            b.i128s.push(bh_types.I128.from_i64(f64_clamped_i64(x * factor)))
+        }
+        .String => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, x)
+            b.strs.push_str(s)
+        }
+        _ => fail Error { msg: "incompatible floating-point Parquet column for target type" },
+    }
+}
+
+priv fn push_bytes_value(
+    mut b: LeafBuilder,
+    data: [u8],
+    is_f16: bool,
+    dec_scale: i32,
+) fails { Error } {
+    if b.nullable {
+        b.nulls.push(0u8)
+    }
+    if is_f16 {
+        let f: f32 = f16_le_to_f32(data)?
+        if b.base is .Float32 {
+            b.f32s.push(f)
+            return
+        }
+        if b.base is .Float64 {
+            b.f64s.push(f.to_f64())
+            return
+        }
+    }
+    match b.base {
+        .String => b.strs.push_bytes(data),
+        .FixedString(_) => {
+            b.fixed.push_bytes_padded(data) catch {
+                _ => fail Error { msg: "Parquet byte value exceeds FixedString target width" },
+            }
+        }
+        .UUID => b.u128s.push(bytes_to_uuid(data)?),
+        .IPv6 => b.u128s.push(bytes_to_ipv6(data)?),
+        .Int128 => b.i128s.push(bh_types.I128 { bits: bytes_to_le_u128(data)? }),
+        .UInt128 => b.u128s.push(bytes_to_le_u128(data)?),
+        .Decimal32 { scale, .. } => {
+            let scaled = decode_decimal_from_bytes_to_i128(data, dec_scale, scale)?
+            b.i32s.push(checked_i128_to_i32(scaled)?)
+        }
+        .Decimal64 { scale, .. } => {
+            let scaled = decode_decimal_from_bytes_to_i128(data, dec_scale, scale)?
+            b.i64s.push(checked_i128_to_i64(scaled)?)
+        }
+        .Decimal128 { scale, .. } => {
+            b.i128s.push(decode_decimal_from_bytes_to_i128(data, dec_scale, scale)?)
+        }
+        .Enum8(entries) => b.i8s.push(enum_bytes_to_i16(entries.view_of(), data)?.to_i8()),
+        .Enum16(entries) => b.i16s.push(enum_bytes_to_i16(entries.view_of(), data)?),
+        .Float32 => b.f32s.push(f16_le_to_f32(data)?),
+        .Float64 => b.f64s.push(f16_le_to_f32(data)?.to_f64()),
+        _ => fail Error { msg: "incompatible byte/binary Parquet column for target type" },
+    }
+}
+
+priv fn push_int96_value(mut b: LeafBuilder, raw: [u8; 12]) fails { Error } {
+    if b.nullable {
+        b.nulls.push(0u8)
+    }
+    match b.base {
+        .DateTime => b.u32s.push(int96_to_unix_seconds(raw).to_u32()),
+        .DateTime64 { scale, .. } => b.i64s.push(int96_to_dt64(raw, scale)?),
+        .Int64 => b.i64s.push(int96_to_dt64(raw, 9u8)?),
+        _ => fail Error { msg: "incompatible INT96 Parquet column for target type" },
+    }
+}
+
+priv fn finish_leaf_inner(mut b: LeafBuilder) -> bh_types.ColumnData {
+    match b.base {
+        .UInt8 => bh_types.ColumnData.UInt8(std.mem.take(mut b.u8s)),
+        .UInt16 => bh_types.ColumnData.UInt16(std.mem.take(mut b.u16s)),
+        .UInt32 => bh_types.ColumnData.UInt32(std.mem.take(mut b.u32s)),
+        .UInt64 => bh_types.ColumnData.UInt64(std.mem.take(mut b.u64s)),
+        .Int8 => bh_types.ColumnData.Int8(std.mem.take(mut b.i8s)),
+        .Int16 => bh_types.ColumnData.Int16(std.mem.take(mut b.i16s)),
+        .Int32 => bh_types.ColumnData.Int32(std.mem.take(mut b.i32s)),
+        .Int64 => bh_types.ColumnData.Int64(std.mem.take(mut b.i64s)),
+        .Float32 => bh_types.ColumnData.Float32(std.mem.take(mut b.f32s)),
+        .Float64 => bh_types.ColumnData.Float64(std.mem.take(mut b.f64s)),
+        .String => bh_types.ColumnData.String(std.mem.replace(mut b.strs, bh_types.StringColumn.new())),
+        .Date => bh_types.ColumnData.Date(std.mem.take(mut b.u16s)),
+        .DateTime => bh_types.ColumnData.DateTime(std.mem.take(mut b.u32s)),
+        .Bool => bh_types.ColumnData.Bool(std.mem.take(mut b.u8s)),
+        .Date32 => bh_types.ColumnData.Date32(std.mem.take(mut b.i32s)),
+        .DateTime64 { scale, tz } => bh_types.ColumnData.DateTime64 {
+            values: std.mem.take(mut b.i64s),
+            scale,
+            tz: tz.clone(),
+        },
+        .Decimal32 { precision, scale } => bh_types.ColumnData.Decimal32 {
+            values: std.mem.take(mut b.i32s),
+            precision,
+            scale,
+        },
+        .Decimal64 { precision, scale } => bh_types.ColumnData.Decimal64 {
+            values: std.mem.take(mut b.i64s),
+            precision,
+            scale,
+        },
+        .Decimal128 { precision, scale } => bh_types.ColumnData.Decimal128 {
+            values: std.mem.take(mut b.i128s),
+            precision,
+            scale,
+        },
+        .Int128 => bh_types.ColumnData.Int128(std.mem.take(mut b.i128s)),
+        .UInt128 => bh_types.ColumnData.UInt128(std.mem.take(mut b.u128s)),
+        .UUID => bh_types.ColumnData.UUID(std.mem.take(mut b.u128s)),
+        .IPv4 => bh_types.ColumnData.IPv4(std.mem.take(mut b.u32s)),
+        .IPv6 => bh_types.ColumnData.IPv6(std.mem.take(mut b.u128s)),
+        .Enum8(entries) => bh_types.ColumnData.Enum8 {
+            values: std.mem.take(mut b.i8s),
+            entries: entries.clone(),
+        },
+        .Enum16(entries) => bh_types.ColumnData.Enum16 {
+            values: std.mem.take(mut b.i16s),
+            entries: entries.clone(),
+        },
+        .FixedString(_) => bh_types.ColumnData.FixedString(std.mem.replace(mut b.fixed, bh_types.FixedStringColumn.new(0u64))),
+        _ => bh_types.ColumnData.UInt8([]),
+    }
+}
+
+priv fn finish_leaf(mut b: LeafBuilder) -> bh_types.ColumnData {
+    if b.nullable {
+        let inner = finish_leaf_inner(mut b)
+        let nulls = std.mem.take(mut b.nulls)
+        bh_types.ColumnData.Nullable { inner: std.Box.new(move inner), nulls }
+    } else {
+        finish_leaf_inner(mut b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast bulk flat path for required leaves (max_def_level == 0, max_rep_level == 0)
+// ---------------------------------------------------------------------------
+
+priv fn try_decode_flat_required_fast(
+    desc: parquet.LeafDescriptor,
+    values: parquet.PhysicalValues,
+    base_dt: bh_types.DataType,
+) -> Option<bh_types.ColumnData> {
+    let unsigned: bool = leaf_is_unsigned(desc)
+    let ts_opt: Option<u8> = leaf_ts_scale(desc)
+    match (values, base_dt) {
+        (.Boolean(xs), .Bool) => {
+            let out: Vec<u8> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(if xs[i] != 0u8 { 1u8 } else { 0u8 })
+            }
+            .Some(bh_types.ColumnData.Bool(move out))
+        }
+        (.Int32(xs), .Int32) => {
+            let out: Vec<i32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i]) }
+            .Some(bh_types.ColumnData.Int32(move out))
+        }
+        (.Int32(xs), .Date32) => {
+            let out: Vec<i32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i]) }
+            .Some(bh_types.ColumnData.Date32(move out))
+        }
+        (.Int32(xs), .Date) => {
+            let out: Vec<u16> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_u16()) }
+            .Some(bh_types.ColumnData.Date(move out))
+        }
+        (.Int32(xs), .UInt8) => {
+            let out: Vec<u8> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_u8()) }
+            .Some(bh_types.ColumnData.UInt8(move out))
+        }
+        (.Int32(xs), .UInt16) => {
+            let out: Vec<u16> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_u16()) }
+            .Some(bh_types.ColumnData.UInt16(move out))
+        }
+        (.Int32(xs), .UInt32) => {
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_u32()) }
+            .Some(bh_types.ColumnData.UInt32(move out))
+        }
+        (.Int32(xs), .IPv4) => {
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_u32()) }
+            .Some(bh_types.ColumnData.IPv4(move out))
+        }
+        (.Int32(xs), .Int8) => {
+            let out: Vec<i8> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_i8()) }
+            .Some(bh_types.ColumnData.Int8(move out))
+        }
+        (.Int32(xs), .Int16) => {
+            let out: Vec<i16> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_i16()) }
+            .Some(bh_types.ColumnData.Int16(move out))
+        }
+        (.Int32(xs), .Int64) => {
+            let out: Vec<i64> = Vec.with_capacity(xs.len())
+            if unsigned {
+                for i in 0..xs.len() { out.push(xs[i].to_u32().to_i64()) }
+            } else {
+                for i in 0..xs.len() { out.push(xs[i].to_i64()) }
+            }
+            .Some(bh_types.ColumnData.Int64(move out))
+        }
+        (.Int64(xs), .Int64) => {
+            let out: Vec<i64> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i]) }
+            .Some(bh_types.ColumnData.Int64(move out))
+        }
+        (.Int64(xs), .UInt64) => {
+            let out: Vec<u64> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i].to_u64()) }
+            .Some(bh_types.ColumnData.UInt64(move out))
+        }
+        (.Int64(xs), .DateTime) => {
+            if ts_opt is .None {
+                let out: Vec<u32> = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() { out.push(xs[i].to_u32()) }
+                .Some(bh_types.ColumnData.DateTime(move out))
+            } else {
+                .None
+            }
+        }
+        (.Float(xs), .Float32) => {
+            let out: Vec<f32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i]) }
+            .Some(bh_types.ColumnData.Float32(move out))
+        }
+        (.Double(xs), .Float64) => {
+            let out: Vec<f64> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(xs[i]) }
+            .Some(bh_types.ColumnData.Float64(move out))
+        }
+        (.ByteArray { offsets, data }, .String) => {
+            if leaf_is_float16(desc) {
+                return .None
+            }
+            let offs: Vec<u64> = Vec.with_capacity(offsets.len())
+            for i in 0..offsets.len() { offs.push(offsets[i]) }
+            let buf: Vec<u8> = Vec.with_capacity(data.len())
+            if data.len() > 0u64 {
+                buf.push_bytes(data.view_of())
+            }
+            .Some(bh_types.ColumnData.String(bh_types.StringColumn { offsets: offs, bytes: buf }))
+        }
+        (.FixedLenByteArray { len, data }, .FixedString(w)) => {
+            if len == w && !leaf_is_float16(desc) {
+                let buf: Vec<u8> = Vec.with_capacity(data.len())
+                if data.len() > 0u64 {
+                    buf.push_bytes(data.view_of())
+                }
+                .Some(bh_types.ColumnData.FixedString(bh_types.FixedStringColumn { width: w, bytes: buf }))
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn push_physical_at(
+    mut b: LeafBuilder,
+    values: parquet.PhysicalValues,
+    vi: u64,
+    unsigned: bool,
+    ts_opt: Option<u8>,
+    dec_scale: i32,
+    is_f16: bool,
+) fails { Error } {
+    match values {
+        .Boolean(xs) => {
+            let v: i64 = if xs[vi] != 0u8 { 1i64 } else { 0i64 }
+            push_int_value(mut b, v, true, .None, -1i32)?
+        }
+        .Int32(xs) => {
+            let v: i64 = if unsigned { xs[vi].to_u32().to_i64() } else { xs[vi].to_i64() }
+            push_int_value(mut b, v, unsigned, ts_opt, dec_scale)?
+        }
+        .Int64(xs) => push_int_value(mut b, xs[vi], unsigned, ts_opt, dec_scale)?,
+        .Int96(xs) => push_int96_value(mut b, xs[vi])?,
+        .Float(xs) => push_float_value(mut b, xs[vi].to_f64())?,
+        .Double(xs) => push_float_value(mut b, xs[vi])?,
+        .ByteArray { offsets, data } => {
+            let s: u64 = offsets[vi]
+            let e: u64 = offsets[vi + 1u64]
+            if e < s || e > data.len() {
+                fail Error { msg: "Parquet ByteArray offset out of bounds" }
+            }
+            push_bytes_value(mut b, data.view_of()[s..e], is_f16, dec_scale)?
+        }
+        .FixedLenByteArray { len, data } => {
+            let s: u64 = vi * len
+            if len > 0u64 && (s > data.len() || len > data.len() - s) {
+                fail Error { msg: "Parquet FixedLenByteArray slice out of bounds" }
+            }
+            push_bytes_value(mut b, data.view_of()[s..(s + len)], is_f16, dec_scale)?
+        }
+    }
+}
+
+priv fn decode_leaf_from_chunk(
+    desc: parquet.LeafDescriptor,
+    chunk: parquet.DecodedLeafChunk,
+    parent_def: i16,
+    target_dt: bh_types.DataType,
+) -> bh_types.ColumnData fails { Error } {
+    let wrapped_lc: bool = target_dt is .LowCardinality(_)
+    let build_dt: bh_types.DataType = if wrapped_lc {
+        bh_types.unwrap_low_cardinality_type(target_dt)
+    } else {
+        target_dt.clone()
+    }
+    let nullable: bool = build_dt is .Nullable(_)
+    let base_dt: bh_types.DataType = match build_dt {
+        .Nullable(inner) => inner.get(),
+        other => other,
+    }
+
+    // Ultra-fast flat required path (zero per-element dispatch overhead).
+    if desc.max_def_level == 0i16 && desc.max_rep_level == 0i16 && parent_def == 0i16 {
+        if try_decode_flat_required_fast(desc, chunk.values, base_dt) is .Some(fast_data) {
+            let final_data: bh_types.ColumnData = if nullable {
+                let n: u64 = chunk.values.len()
+                let nulls: Vec<u8> = Vec.with_capacity(n)
+                for _ in 0..n { nulls.push(0u8) }
+                bh_types.ColumnData.Nullable { inner: std.Box.new(move fast_data), nulls }
+            } else {
+                fast_data
+            }
+            return if wrapped_lc {
+                bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn.from_column(final_data))
+            } else {
+                final_data
+            }
+        }
+    }
+
+    let unsigned: bool = leaf_is_unsigned(desc)
+    let ts_opt: Option<u8> = leaf_ts_scale(desc)
+    let dec_scale: i32 = leaf_decimal_scale(desc)
+    let is_f16: bool = leaf_is_float16(desc)
+    let total_vals: u64 = chunk.values.len()
+
+    let b = new_leaf_builder(build_dt, chunk.num_values)
+    let vi: u64 = 0u64
+
+    if desc.max_def_level == 0i16 {
+        for r in 0..chunk.num_values {
+            if vi >= total_vals {
+                fail Error { msg: "Parquet value buffer shorter than num_values" }
+            }
+            push_physical_at(mut b, chunk.values, vi, unsigned, ts_opt, dec_scale, is_f16)?
+            vi += 1u64
+        }
+    } else {
+        if chunk.def_levels.len() != chunk.num_values {
+            fail Error { msg: "Parquet def_levels length does not match num_values" }
+        }
+        for i in 0..chunk.num_values {
+            let d: i16 = chunk.def_levels[i]
+            if d < parent_def {
+                continue
+            }
+            if d == desc.max_def_level {
+                if vi >= total_vals {
+                    fail Error { msg: "Parquet value buffer shorter than non-null definition count" }
+                }
+                push_physical_at(mut b, chunk.values, vi, unsigned, ts_opt, dec_scale, is_f16)?
+                vi += 1u64
+            } else {
+                push_null(mut b)
+            }
+        }
+    }
+
+    if vi != total_vals {
+        fail Error { msg: "Parquet value buffer contains unconsumed values" }
+    }
+
+    let built = finish_leaf(mut b)
+    if wrapped_lc {
+        bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn.from_column(built))
+    } else {
+        built
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive Dremel assembly directly from DecodedLeafChunk slices
+// ---------------------------------------------------------------------------
+
+priv fn compute_repeated_offsets(
+    chunk: parquet.DecodedLeafChunk,
+    parent_def: i16,
+    parent_rep: i16,
+    d_rep: i16,
+    r_rep: i16,
+) -> Vec<u64> fails { Error } {
+    let offsets: Vec<u64> = [0u64]
+    if chunk.num_values == 0u64 {
+        return offsets
+    }
+    let has_def: bool = chunk.def_levels.len() > 0u64
+    let has_rep: bool = chunk.rep_levels.len() > 0u64
+    if has_def && chunk.def_levels.len() != chunk.num_values {
+        fail Error { msg: "Parquet def_levels length mismatch in repeated column" }
+    }
+    if has_rep && chunk.rep_levels.len() != chunk.num_values {
+        fail Error { msg: "Parquet rep_levels length mismatch in repeated column" }
+    }
+    let elem_count: u64 = 0u64
+    let seen_first: bool = false
+    for i in 0..chunk.num_values {
+        let d: i16 = if has_def { chunk.def_levels[i] } else { d_rep }
+        if d < parent_def {
+            continue
+        }
+        let r: i16 = if has_rep { chunk.rep_levels[i] } else { 0i16 }
+        if r <= parent_rep {
+            if seen_first {
+                offsets.push(elem_count)
+            }
+            seen_first = true
+        }
+        if d >= d_rep && r <= r_rep {
+            elem_count += 1u64
+        }
+    }
+    if seen_first {
+        offsets.push(elem_count)
+    }
+    offsets
+}
+
+priv fn make_empty_column_data(dt: bh_types.DataType) -> bh_types.ColumnData {
+    bh_types.ColumnData.new_empty(dt)
+}
+
+priv fn assemble_list_node(
+    elem_node: parquet.SchemaNode,
+    d_rep: i16,
+    r_rep: i16,
+    leaves: [parquet.LeafDescriptor],
+    chunks: [parquet.DecodedLeafChunk],
+    leaf_offset: u64,
+    parent_def: i16,
+    parent_rep: i16,
+    elem_dt: bh_types.DataType,
+    wrap_nullable: bool,
+) -> bh_types.ColumnData fails { Error } {
+    if leaf_offset >= chunks.len() {
+        fail Error { msg: "Parquet LIST leaf chunk index out of bounds" }
+    }
+    let offsets = compute_repeated_offsets(chunks[leaf_offset], parent_def, parent_rep, d_rep, r_rep)?
+    let elems = assemble_node_direct(elem_node, leaves, chunks, leaf_offset, d_rep, r_rep, elem_dt)?
+    let arr = bh_types.ColumnData.Array(bh_types.ArrayColumn {
+        offsets,
+        elements: std.Box.new(move elems),
+    })
+    if wrap_nullable {
+        let rows: u64 = if arr is .Array(a) { a.len() } else { 0u64 }
+        let nulls: Vec<u8> = Vec.with_capacity(rows)
+        for _ in 0..rows { nulls.push(0u8) }
+        bh_types.ColumnData.Nullable { inner: std.Box.new(move arr), nulls }
+    } else {
+        arr
+    }
+}
+
+priv fn assemble_map_node(
+    key_node: parquet.SchemaNode,
+    val_node: parquet.SchemaNode,
+    d_rep: i16,
+    r_rep: i16,
+    leaves: [parquet.LeafDescriptor],
+    chunks: [parquet.DecodedLeafChunk],
+    leaf_offset: u64,
+    parent_def: i16,
+    parent_rep: i16,
+    key_dt: bh_types.DataType,
+    val_dt: bh_types.DataType,
+    wrap_nullable: bool,
+) -> bh_types.ColumnData fails { Error } {
+    if leaf_offset >= chunks.len() {
+        fail Error { msg: "Parquet MAP leaf chunk index out of bounds" }
+    }
+    let offsets = compute_repeated_offsets(chunks[leaf_offset], parent_def, parent_rep, d_rep, r_rep)?
+    let key_leaf_count: u64 = key_node.leaf_count()
+    let keys = assemble_node_direct(key_node, leaves, chunks, leaf_offset, d_rep, r_rep, key_dt)?
+    let vals = assemble_node_direct(val_node, leaves, chunks, leaf_offset + key_leaf_count, d_rep, r_rep, val_dt)?
+    let map_col = bh_types.ColumnData.Map(bh_types.MapColumn {
+        offsets,
+        keys: std.Box.new(move keys),
+        values: std.Box.new(move vals),
+    })
+    if wrap_nullable {
+        let rows: u64 = if map_col is .Map(m) { m.len() } else { 0u64 }
+        let nulls: Vec<u8> = Vec.with_capacity(rows)
+        for _ in 0..rows { nulls.push(0u8) }
+        bh_types.ColumnData.Nullable { inner: std.Box.new(move map_col), nulls }
+    } else {
+        map_col
+    }
+}
+
+priv fn match_struct_children(
+    pq_children: [parquet.SchemaNode],
+    target_fields: [bh_types.TupleFieldType],
+) -> Vec<u64> fails { Error } {
+    let n: u64 = target_fields.len()
+    if n == 0u64 {
+        return []
+    }
+    let all_named: bool = for i in 0..n {
+        if std.text.len(target_fields[i].name) == 0u64 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_named {
+        let idxs: Vec<u64> = Vec.with_capacity(n)
+        let ok: bool = for t in 0..n {
+            let found: Option<u64> = .None
+            for s in 0..pq_children.len() {
+                if pq_children[s].name() == target_fields[t].name {
+                    found = .Some(s)
+                    break
+                }
+            }
+            match found {
+                .Some(idx) => idxs.push(idx),
+                .None => break false,
+            }
+        } else {
+            true
+        }
+        if ok {
+            return idxs
+        }
+    }
+    if pq_children.len() != n {
+        fail Error { msg: "Parquet struct field count does not match Tuple target" }
+    }
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        idxs.push(i)
+    }
+    idxs
+}
+
+priv fn assemble_struct_node(
+    pq_children: [parquet.SchemaNode],
+    leaves: [parquet.LeafDescriptor],
+    chunks: [parquet.DecodedLeafChunk],
+    leaf_offset: u64,
+    parent_def: i16,
+    parent_rep: i16,
+    target_fields: [bh_types.TupleFieldType],
+    wrap_nullable: bool,
+) -> bh_types.ColumnData fails { Error } {
+    // Precompute relative leaf offset of every Parquet struct child.
+    let child_offs: Vec<u64> = Vec.with_capacity(pq_children.len())
+    let cur_off: u64 = leaf_offset
+    for i in 0..pq_children.len() {
+        child_offs.push(cur_off)
+        cur_off += pq_children[i].leaf_count()
+    }
+    let mapping = match_struct_children(pq_children, target_fields)?
+    let field_names: Vec<str> = Vec.with_capacity(target_fields.len())
+    let field_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(target_fields.len())
+    for t in 0..target_fields.len() {
+        let s: u64 = mapping[t]
+        let tf = target_fields[t]
+        field_names.push(tf.name.clone())
+        let col = assemble_node_direct(
+            pq_children[s],
+            leaves,
+            chunks,
+            child_offs[s],
+            parent_def,
+            parent_rep,
+            tf.dtype,
+        )?
+        field_cols.push(move col)
+    }
+    let tup = bh_types.ColumnData.Tuple(bh_types.TupleColumn {
+        field_names,
+        fields: field_cols,
+    })
+    if wrap_nullable {
+        let rows: u64 = if tup is .Tuple(tc) { tc.len() } else { 0u64 }
+        let nulls: Vec<u8> = Vec.with_capacity(rows)
+        for _ in 0..rows { nulls.push(0u8) }
+        bh_types.ColumnData.Nullable { inner: std.Box.new(move tup), nulls }
+    } else {
+        tup
+    }
+}
+
+priv fn assemble_node_direct(
+    node: parquet.SchemaNode,
+    leaves: [parquet.LeafDescriptor],
+    chunks: [parquet.DecodedLeafChunk],
+    leaf_offset: u64,
+    parent_def: i16,
+    parent_rep: i16,
+    target_dt: bh_types.DataType,
+) -> bh_types.ColumnData fails { Error } {
+    // Unwrap LowCardinality if placed around a composite node.
+    if target_dt is .LowCardinality(_) {
+        let inner_dt = bh_types.unwrap_low_cardinality_type(target_dt)
+        let built = assemble_node_direct(node, leaves, chunks, leaf_offset, parent_def, parent_rep, inner_dt)?
+        return bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn.from_column(built))
+    }
+
+    match node {
+        .Leaf { descriptor } => {
+            if leaf_offset >= chunks.len() {
+                fail Error { msg: "Parquet leaf chunk index out of bounds" }
+            }
+            if descriptor.repetition is .Repeated && descriptor.max_rep_level > parent_rep {
+                let (wrap_n, unwrapped) = match target_dt {
+                    .Nullable(inner) => (true, inner.get().clone()),
+                    other => (false, other.clone()),
+                }
+                match unwrapped {
+                    .Array(elem_dt) => {
+                        let req_node = set_node_repetition(node, .Required)
+                        return assemble_list_node(
+                            req_node,
+                            descriptor.max_def_level,
+                            descriptor.max_rep_level,
+                            leaves,
+                            chunks,
+                            leaf_offset,
+                            parent_def,
+                            parent_rep,
+                            elem_dt.get(),
+                            wrap_n,
+                        )?
+                    }
+                    _ => fail Error { msg: "repeated Parquet leaf requires Array target type" },
+                }
+            }
+            decode_leaf_from_chunk(descriptor, chunks[leaf_offset], parent_def, target_dt)?
+        }
+        .Group { repetition, logical_type, converted_type, children, is_legacy_list, is_legacy_map, max_def_level, max_rep_level, .. } => {
+            let is_list: bool = (logical_type is .Some(.List)) || (converted_type is .Some(.List))
+            let is_map: bool = (logical_type is .Some(.Map)) || (converted_type is .Some(.Map))
+            let is_map_kv: bool = converted_type is .Some(.MapKeyValue)
+            let (wrap_n, unwrapped) = match target_dt {
+                .Nullable(inner) => (true, inner.get().clone()),
+                other => (false, other.clone()),
+            }
+
+            if is_list {
+                let elem_dt: bh_types.DataType = match unwrapped {
+                    .Array(inner) => inner.get(),
+                    _ => fail Error { msg: "Parquet LIST column requires Array target type" },
+                }
+                if children.len() != 1u64 {
+                    fail Error { msg: "Parquet LIST group must have exactly 1 child" }
+                }
+                if !is_legacy_list {
+                    match children[0] {
+                        .Group { children: inner, max_def_level: d_rep, max_rep_level: r_rep, .. } => {
+                            if inner.len() != 1u64 {
+                                fail Error { msg: "compliant Parquet LIST repeated group must have 1 child" }
+                            }
+                            return assemble_list_node(
+                                inner[0], d_rep, r_rep, leaves, chunks, leaf_offset, parent_def, parent_rep, elem_dt, wrap_n,
+                            )?
+                        }
+                        .Leaf { .. } => fail Error { msg: "compliant Parquet LIST child must be a group" },
+                    }
+                } else {
+                    match children[0] {
+                        .Leaf { descriptor } => {
+                            let req_node = set_node_repetition(children[0], .Required)
+                            return assemble_list_node(
+                                req_node, descriptor.max_def_level, descriptor.max_rep_level, leaves, chunks, leaf_offset, parent_def, parent_rep, elem_dt, wrap_n,
+                            )?
+                        }
+                        .Group { children: inner, max_def_level: d_rep, max_rep_level: r_rep, .. } => {
+                            if inner.len() == 1u64 {
+                                return assemble_list_node(
+                                    inner[0], d_rep, r_rep, leaves, chunks, leaf_offset, parent_def, parent_rep, elem_dt, wrap_n,
+                                )?
+                            }
+                            match elem_dt {
+                                .Tuple(tfields) => {
+                                    let offsets = compute_repeated_offsets(chunks[leaf_offset], parent_def, parent_rep, d_rep, r_rep)?
+                                    let elems = assemble_struct_node(
+                                        inner.view_of(), leaves, chunks, leaf_offset, d_rep, r_rep, tfields.view_of(), false,
+                                    )?
+                                    let arr = bh_types.ColumnData.Array(bh_types.ArrayColumn {
+                                        offsets,
+                                        elements: std.Box.new(move elems),
+                                    })
+                                    return if wrap_n {
+                                        let rows: u64 = if arr is .Array(a) { a.len() } else { 0u64 }
+                                        let nulls: Vec<u8> = Vec.with_capacity(rows)
+                                        for _ in 0..rows { nulls.push(0u8) }
+                                        bh_types.ColumnData.Nullable { inner: std.Box.new(move arr), nulls }
+                                    } else {
+                                        arr
+                                    }
+                                }
+                                _ => fail Error { msg: "legacy 2-level Parquet LIST of group requires Array(Tuple(...)) target" },
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_map || is_map_kv {
+                let (key_dt, val_dt) = match unwrapped {
+                    .Map { key, value } => (key.get(), value.get()),
+                    _ => fail Error { msg: "Parquet MAP column requires Map target type" },
+                }
+                if children.len() == 1u64 {
+                    match children[0] {
+                        .Group { children: kv, max_def_level: d_rep, max_rep_level: r_rep, .. } => {
+                            if kv.len() != 2u64 {
+                                fail Error { msg: "Parquet MAP entry group must have 2 children" }
+                            }
+                            return assemble_map_node(
+                                kv[0], kv[1], d_rep, r_rep, leaves, chunks, leaf_offset, parent_def, parent_rep, key_dt, val_dt, wrap_n,
+                            )?
+                        }
+                        .Leaf { .. } => fail Error { msg: "Parquet MAP child must be a group" },
+                    }
+                }
+                if is_legacy_map && children.len() == 2u64 {
+                    return assemble_map_node(
+                        children[0], children[1], max_def_level, max_rep_level, leaves, chunks, leaf_offset, parent_def, parent_rep, key_dt, val_dt, wrap_n,
+                    )?
+                }
+                fail Error { msg: "invalid Parquet MAP schema layout" }
+            }
+
+            // Bare repeated group (without LIST annotation) -> Array(Tuple(...)).
+            if repetition is .Repeated && max_rep_level > parent_rep {
+                match unwrapped {
+                    .Array(elem_dt) => {
+                        match elem_dt.get() {
+                            .Tuple(tfields) => {
+                                let offsets = compute_repeated_offsets(chunks[leaf_offset], parent_def, parent_rep, max_def_level, max_rep_level)?
+                                let elems = assemble_struct_node(
+                                    children.view_of(), leaves, chunks, leaf_offset, max_def_level, max_rep_level, tfields.view_of(), false,
+                                )?
+                                let arr = bh_types.ColumnData.Array(bh_types.ArrayColumn {
+                                    offsets,
+                                    elements: std.Box.new(move elems),
+                                })
+                                return if wrap_n {
+                                    let rows: u64 = if arr is .Array(a) { a.len() } else { 0u64 }
+                                    let nulls: Vec<u8> = Vec.with_capacity(rows)
+                                    for _ in 0..rows { nulls.push(0u8) }
+                                    bh_types.ColumnData.Nullable { inner: std.Box.new(move arr), nulls }
+                                } else {
+                                    arr
+                                }
+                            }
+                            _ => fail Error { msg: "bare repeated Parquet group requires Array(Tuple(...)) target" },
+                        }
+                    }
+                    _ => fail Error { msg: "bare repeated Parquet group requires Array target" },
+                }
+            }
+
+            // Plain struct group -> Tuple(...).
+            match unwrapped {
+                .Tuple(tfields) => {
+                    assemble_struct_node(
+                        children.view_of(), leaves, chunks, leaf_offset, parent_def, parent_rep, tfields.view_of(), wrap_n,
+                    )?
+                }
+                _ => fail Error { msg: "Parquet struct column requires Tuple target type" },
+            }
+        }
+    }
+}
+
+/// Assemble a top-level Parquet column directly from its decoded leaf chunks into a `bh_types.Column`.
+pub fn assemble_top_level_column(
+    name: str,
+    node: parquet.SchemaNode,
+    leaves: [parquet.LeafDescriptor],
+    chunks: [parquet.DecodedLeafChunk],
+    target_dtype: bh_types.DataType,
+    rows: u64,
+) -> bh_types.Column fails { Error } {
+    if rows == 0u64 {
+        return bh_types.Column {
+            name: name.clone(),
+            dtype: target_dtype.clone(),
+            data: make_empty_column_data(target_dtype),
+        }
+    }
+    let data = assemble_node_direct(node, leaves, chunks, 0u64, 0i16, 0i16, target_dtype)?
+    bh_types.Column {
+        name: name.clone(),
+        dtype: target_dtype.clone(),
+        data,
+    }
+}
