@@ -17,6 +17,15 @@ window functions/LIMIT BY/ARRAY JOIN, minimal settings, Wave 6.5 functions and
 combinators) while strictly excluding deferred items from
 ``docs/phase6_sql_types_plan.md`` section 2.4, and writes ``in_scope_v3.txt``.
 
+With ``--v4``, uses the honest Phase 12 scope (clean v3 plus implemented Phase
+12 syntax/functions/system tables, with permanent non-goals and unimplemented
+Phase 15/18/19 DDL/SQL clauses excluded) and writes ``in_scope_v4.txt``.
+
+All tiers exclude permanent non-goals (unimplemented formats and engines) and
+unimplemented Phase 15/18/19 DDL/SQL clauses (DEFAULT/MATERIALIZED/ALIAS/
+EPHEMERAL/TTL/INDEX/PROJECTION/CONSTRAINT, LIMIT AFTER/UNTIL, OPTIMIZE
+DEDUPLICATE BY, GLOBAL JOIN/IN, BACKUP/RESTORE, Object('json')).
+
 Optionally verifies the selected tests against the stock ClickHouse oracle
 (``clickhouse local``) to confirm they pass cleanly in single-node mode.
 """
@@ -194,7 +203,93 @@ TYPE_PAT = re.compile(
     re.I,
 )
 
-ENGINE_PAT = re.compile(r"\bENGINE\s*=\s*([A-Za-z_][A-Za-z0-9_]*)", re.I)
+ALLOWED_ENGINES = {"mergetree", "memory", "null"}
+ENGINE_PAT = re.compile(
+    r"\bENGINE\s*=\s*([A-Za-z_][A-Za-z0-9_]*)"
+    r"|\)\s*\bENGINE\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.I,
+)
+
+# Permanent non-goal / unimplemented SQL clauses (all tiers).
+_FMT_CLAUSE_PAT = re.compile(r"\bFORMAT\s+([A-Za-z_][A-Za-z0-9_]*)", re.I)
+_FMT_FUNC_PAT = re.compile(
+    r"\bformat\s*\(\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][A-Za-z0-9_]*))",
+    re.I,
+)
+# Exact list accepted by packages/bh_formats/bh_formats.blood parse_format().
+ALLOWED_FORMATS = {
+    "tabseparated",
+    "tsv",
+    "tabseparatedwithnames",
+    "tsvwithnames",
+    "csv",
+    "jsoneachrow",
+    "rowbinary",
+    "parquet",
+    "arrow",
+    "arrowstream",
+    "native",
+}
+_DDL_SCHEMA_CLAUSE_PAT = re.compile(
+    r"(?<![A-Za-z0-9_`'\"])(?:DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL|TTL|INDEX|"
+    r"PROJECTION|CONSTRAINT)(?![A-Za-z0-9_`'\"])",
+    re.I,
+)
+_DDL_TABLE_TTL_PAT = re.compile(
+    r"(?<![A-Za-z0-9_`'\"])TTL(?![A-Za-z0-9_`'\"])",
+    re.I,
+)
+_LIMIT_AFTER_UNTIL_PAT = re.compile(
+    r"\bLIMIT\b[^;]*?\b(?:AFTER|UNTIL)\b", re.I
+)
+_OPTIMIZE_DEDUP_BY_PAT = re.compile(
+    r"\bOPTIMIZE\b[^;]*?\bDEDUPLICATE\s+BY\b", re.I
+)
+_GLOBAL_JOIN_IN_PAT = re.compile(
+    r"\bGLOBAL\s+(?:(?:ANY|ALL|INNER|LEFT|RIGHT|FULL|CROSS|OUTER)\s+)*"
+    r"(?:JOIN|IN)\b",
+    re.I,
+)
+_BACKUP_RESTORE_PAT = re.compile(r"\b(?:BACKUP|RESTORE)\b", re.I)
+_OBJECT_JSON_PAT = re.compile(r"\bObject\s*\(\s*'json'\s*\)", re.I)
+
+
+def iter_engine_names(sql: str):
+    for m in ENGINE_PAT.finditer(sql):
+        name = m.group(1) or m.group(2)
+        if name:
+            yield name.lower()
+
+
+def has_disallowed_format(sql: str, sql_nc: str) -> bool:
+    for m in _FMT_CLAUSE_PAT.finditer(sql):
+        if m.group(1).lower() not in ALLOWED_FORMATS:
+            return True
+    for m in _FMT_FUNC_PAT.finditer(sql_nc):
+        name = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if name.lower() not in ALLOWED_FORMATS:
+            return True
+    return False
+
+
+def has_unsupported_ddl_clauses(sql: str) -> bool:
+    for stmt in sql.split(";"):
+        if not re.search(
+            r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\b",
+            stmt,
+            re.I,
+        ):
+            continue
+        for m in CREATE_RE.finditer(stmt):
+            open_idx = m.end() - 1
+            end = skip_paren(stmt, open_idx)
+            body = stmt[open_idx + 1 : max(open_idx + 1, end - 1)]
+            if _DDL_SCHEMA_CLAUSE_PAT.search(body):
+                return True
+            tail = stmt[end:]
+            if _DDL_TABLE_TTL_PAT.search(tail):
+                return True
+    return False
 
 NONV1_PATS = [
     ("settings", re.compile(r"\bSETTINGS\b", re.I)),
@@ -216,17 +311,7 @@ NONV1_PATS = [
     ("exists_subquery", re.compile(r"\bEXISTS\s*\(", re.I)),
 ]
 
-FORMAT_PAT = re.compile(r"\bFORMAT\s+([A-Za-z_][A-Za-z0-9_]*)", re.I)
-ALLOWED_FORMATS = {
-    "tabseparated",
-    "tsv",
-    "tabseparatedwithnames",
-    "tsvwithnames",
-    "csv",
-    "jsoneachrow",
-    "rowbinary",
-    "null",
-}
+FORMAT_PAT = _FMT_CLAUSE_PAT
 
 ALLOWED_FUNCS = {
     x.lower()
@@ -296,6 +381,25 @@ V3_EXTRA_FUNCS = {
     """.split()
 }
 V3_ALLOWED_FUNCS = V2_ALLOWED_FUNCS | V3_EXTRA_FUNCS
+
+# Phase 12 (v4) implemented functions on top of honest v3.
+V4_EXTRA_FUNCS = {
+    x.lower()
+    for x in """
+    toIntervalNanosecond toIntervalMicrosecond toIntervalMillisecond
+    toIntervalSecond toIntervalMinute toIntervalHour toIntervalDay
+    toIntervalWeek toIntervalMonth toIntervalQuarter toIntervalYear
+    toStartOfInterval
+    toYYYYMM toUnixTimestamp
+    toDecimal32OrZero toDecimal32OrNull
+    toDecimal64OrZero toDecimal64OrNull
+    toDecimal128OrZero toDecimal128OrNull
+    toDateTime64OrDefault toDateTime64OrNull toDateTime64OrZero
+    JSONExtractKeys JSONExtractStringCaseInsensitive
+    left right trimLeft trimRight pow power sqrt exp ln log
+    """.split()
+}
+V4_ALLOWED_FUNCS = V3_ALLOWED_FUNCS | V4_EXTRA_FUNCS
 V3_FUNC_RE = re.compile(
     r"^(?:"
     r"to(?:interval[a-z0-9]*|bool|date32|datetime64|decimal(?:32|64|128)|"
@@ -396,9 +500,24 @@ V3_NONV1_PATS = [
     ("format_form", re.compile(r"\bFORMAT\s+Form\b", re.I)),
     ("log_engine", re.compile(r"\bENGINE\s*=\s*Log\b", re.I)),
 ]
+# v4 allows what Phase 12 implemented (PREWHERE, GROUP BY ALL, deterministic
+# system tables, PARTITION BY on MergeTree); TTL/format/engine non-goals are
+# handled by the universal honesty checks above.
+_V4_ALLOWED_NONV1_KEYS = {"prewhere", "group_by_all", "ttl", "format_pcap", "format_form", "log_engine"}
+V4_NONV1_PATS = [
+    (key, pat) for key, pat in V3_NONV1_PATS if key not in _V4_ALLOWED_NONV1_KEYS
+]
 
 ALLOWED_SYSTABLES = {"one", "numbers", "tables", "parts"}
 V3_ALLOWED_SYSTABLES = ALLOWED_SYSTABLES | {"databases"}
+V4_ALLOWED_SYSTABLES = V3_ALLOWED_SYSTABLES | {
+    "columns",
+    "functions",
+    "formats",
+    "settings",
+    "merges",
+    "build_options",
+}
 
 STRUCTURAL = {
     x.lower()
@@ -525,6 +644,7 @@ def classify_test(
         return "distributed_env"
 
     sql = strip_comments_strings(raw)
+    sql_nc = strip_comments_only(raw)
 
     if DIST_PAT.search(sql):
         return "distributed_env"
@@ -534,13 +654,23 @@ def classify_test(
     ddl_pat = DDL_PAT_V2 if v2 else DDL_PAT
     if ddl_pat.search(sql):
         return "ddl_out_of_scope"
+    if (
+        has_unsupported_ddl_clauses(sql)
+        or _BACKUP_RESTORE_PAT.search(sql)
+        or _GLOBAL_JOIN_IN_PAT.search(sql)
+        or _LIMIT_AFTER_UNTIL_PAT.search(sql)
+        or _OPTIMIZE_DEDUP_BY_PAT.search(sql)
+    ):
+        return "ddl_out_of_scope"
     if TYPE_PAT.search(sql):
+        return "type_out_of_scope"
+    if _OBJECT_JSON_PAT.search(sql_nc):
         return "type_out_of_scope"
     if "[" in sql or "]" in sql:
         return "type_out_of_scope"
 
-    for m in ENGINE_PAT.finditer(sql):
-        if m.group(1).lower() not in ("mergetree", "memory", "null"):
+    for eng in iter_engine_names(sql):
+        if eng not in ALLOWED_ENGINES:
             return "engine_out_of_scope"
 
     for _key, pat in NONV1_PATS:
@@ -555,9 +685,8 @@ def classify_test(
         if re.search(r"\bFINAL\b", sql2, re.I):
             return "non_v1_syntax"
 
-    for m in FORMAT_PAT.finditer(sql):
-        if m.group(1).lower() not in ALLOWED_FORMATS:
-            return "non_v1_syntax"
+    if has_disallowed_format(sql, sql_nc):
+        return "non_v1_syntax"
 
     # Non-deterministic or huge-row patterns.
     if re.search(r"\bnumbers\s*\(\s*\d{7,}", sql, re.I):
@@ -708,7 +837,7 @@ def _settings_clause_end(sql: str, start: int) -> int:
 
 def v3_settings_ok(sql: str) -> bool:
     """Allow SETTINGS clauses only with the minimal Phase 6 implemented keys."""
-    for m in re.finditer(r"\bSETTINGS\b", sql, re.I):
+    for m in re.finditer(r"(?<![A-Za-z0-9_.])SETTINGS\b", sql, re.I):
         end = _settings_clause_end(sql, m.end())
         chunk = sql[m.end() : end]
         keys = re.findall(r"(?:^|,)\s*([A-Za-z_]\w*)\s*=", chunk)
@@ -736,8 +865,10 @@ def has_top_level_partition_by(sql: str) -> bool:
     return False
 
 
-def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
-    """Classify one stateless test against the Phase 6 (v3) scope."""
+def classify_test_v3(
+    path: str, reference_index: set[str], v4: bool = False
+) -> str | None:
+    """Classify one stateless test against the Phase 6 (v3) or Phase 12 (v4) scope."""
     name = os.path.basename(path)
     base = name[:-4]
 
@@ -769,6 +900,7 @@ def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
         return "distributed_env"
 
     sql = strip_comments_strings(raw)
+    sql_nc = strip_comments_only(raw)
 
     if DIST_PAT.search(sql):
         return "distributed_env"
@@ -776,19 +908,32 @@ def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
         return "mutation"
     if DDL_PAT_V3.search(sql):
         return "ddl_out_of_scope"
-    if V3_TYPE_PAT.search(sql):
+    if (
+        has_unsupported_ddl_clauses(sql)
+        or _BACKUP_RESTORE_PAT.search(sql)
+        or _GLOBAL_JOIN_IN_PAT.search(sql)
+        or _LIMIT_AFTER_UNTIL_PAT.search(sql)
+        or _OPTIMIZE_DEDUP_BY_PAT.search(sql)
+    ):
+        return "ddl_out_of_scope"
+    if V3_TYPE_PAT.search(sql) or _OBJECT_JSON_PAT.search(sql_nc):
         return "type_out_of_scope"
     if V3_STRING_TYPE_PAT.search(strip_comments_only(raw)):
         return "type_out_of_scope"
 
-    for m in ENGINE_PAT.finditer(sql):
-        if m.group(1).lower() not in ("mergetree", "memory", "null"):
+    engines = list(iter_engine_names(sql))
+    for eng in engines:
+        if eng not in ALLOWED_ENGINES:
             return "engine_out_of_scope"
 
     if has_top_level_partition_by(sql):
-        return "non_v1_syntax"
+        if not v4:
+            return "non_v1_syntax"
+        if "mergetree" not in engines:
+            return "non_v1_syntax"
 
-    for _key, pat in V3_NONV1_PATS:
+    nonv1_pats = V4_NONV1_PATS if v4 else V3_NONV1_PATS
+    for _key, pat in nonv1_pats:
         if pat.search(sql):
             return "non_v1_syntax"
 
@@ -803,9 +948,8 @@ def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
         if re.search(r"\bFINAL\b", sql2, re.I):
             return "non_v1_syntax"
 
-    for m in FORMAT_PAT.finditer(sql):
-        if m.group(1).lower() not in ALLOWED_FORMATS:
-            return "non_v1_syntax"
+    if has_disallowed_format(sql, sql_nc):
+        return "non_v1_syntax"
 
     if re.search(r"\bnumbers\s*\(\s*\d{7,}", sql, re.I):
         return "non_deterministic"
@@ -819,11 +963,13 @@ def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
     ):
         return "non_v1_syntax"
 
+    allowed_systables = V4_ALLOWED_SYSTABLES if v4 else V3_ALLOWED_SYSTABLES
     for m in re.finditer(r"\bsystem\s*\.\s*([A-Za-z_]\w*)", sql, re.I):
-        if m.group(1).lower() not in V3_ALLOWED_SYSTABLES:
+        if m.group(1).lower() not in allowed_systables:
             return "unsupported_table"
 
     func_sql = remove_schema_lists(sql)
+    allowed_funcs = V4_ALLOWED_FUNCS if v4 else V3_ALLOWED_FUNCS
     for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", func_sql):
         fn = m.group(1)
         low = fn.lower()
@@ -835,7 +981,7 @@ def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
             or V3_LAMBDA_FUNC_RE.match(low)
         ):
             return "unsupported_fn"
-        if low in V3_ALLOWED_FUNCS:
+        if low in allowed_funcs:
             continue
         if ALLOWED_FUNC_RE.match(low):
             continue
@@ -989,7 +1135,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--out-dir",
         default=SCRIPT_DIR,
-        help="directory for in_scope_v1/v2/v3.txt and classification_summary.json",
+        help="directory for in_scope_v1/v2/v3/v4.txt and classification_summary.json",
     )
     p.add_argument(
         "--v2",
@@ -1009,11 +1155,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--v4",
+        action="store_true",
+        help=(
+            "use the Phase 12 honest scope (clean v3 plus implemented Phase 12 "
+            "functions/system tables/PREWHERE/PARTITION BY) and write "
+            "in_scope_v4.txt (leaves in_scope_v1/v2/v3.txt untouched)"
+        ),
+    )
+    p.add_argument(
         "--summary-out",
         default=None,
         help=(
             "classification summary JSON path (default: classification_summary.json "
-            "for v1; no summary file for v2/v3 unless this flag is given)"
+            "for v1; no summary file for v2/v3/v4 unless this flag is given)"
         ),
     )
     p.add_argument(
@@ -1056,7 +1211,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             f"cap on selected tests (default: {DEFAULT_MAX_IN_SCOPE} for "
-            f"v1/v2, {DEFAULT_MAX_IN_SCOPE_V3} for v3)"
+            f"v1/v2, {DEFAULT_MAX_IN_SCOPE_V3} for v3/v4)"
         ),
     )
     return p
@@ -1064,8 +1219,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.v2 and args.v3:
-        print("error: --v2 and --v3 are mutually exclusive", file=sys.stderr)
+    if sum(bool(x) for x in (args.v2, args.v3, args.v4)) > 1:
+        print("error: --v2, --v3 and --v4 are mutually exclusive", file=sys.stderr)
         return 2
     tests_dir = os.path.abspath(args.tests_dir)
     if not os.path.isdir(tests_dir):
@@ -1082,7 +1237,9 @@ def main(argv: list[str] | None = None) -> int:
     counts: Counter[str] = Counter()
     candidates: list[str] = []
     for path in sql_paths:
-        if args.v3:
+        if args.v4:
+            reason = classify_test_v3(path, reference_index, v4=True)
+        elif args.v3:
             reason = classify_test_v3(path, reference_index)
         else:
             reason = classify_test(path, reference_index, v2=args.v2)
@@ -1094,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
     candidates.sort()
     selected = candidates
     if args.max_in_scope is None:
-        cap = DEFAULT_MAX_IN_SCOPE_V3 if args.v3 else DEFAULT_MAX_IN_SCOPE
+        cap = DEFAULT_MAX_IN_SCOPE_V3 if (args.v3 or args.v4) else DEFAULT_MAX_IN_SCOPE
     else:
         cap = max(1, args.max_in_scope)
     cap = max(1, cap)
@@ -1105,7 +1262,9 @@ def main(argv: list[str] | None = None) -> int:
         dropped = len(candidates) - len(selected)
         counts["selection_cap"] += dropped
 
-    if args.v3:
+    if args.v4:
+        in_scope_name = "in_scope_v4.txt"
+    elif args.v3:
         in_scope_name = "in_scope_v3.txt"
     elif args.v2:
         in_scope_name = "in_scope_v2.txt"
@@ -1158,7 +1317,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.summary_out is not None:
         summary_path = args.summary_out
-    elif not (args.v2 or args.v3):
+    elif not (args.v2 or args.v3 or args.v4):
         summary_path = os.path.join(args.out_dir, "classification_summary.json")
     else:
         summary_path = None
