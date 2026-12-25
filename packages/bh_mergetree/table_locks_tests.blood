@@ -1,0 +1,257 @@
+/// Unit and concurrency tests for `TableLocks` and lock-free MergeTree disk I/O.
+namespace bh_mergetree
+
+priv fn tl_spec(db: str, name: str, wide: bool) -> bh_storage.TableSpec {
+    let min_wide: u64 = if wide { 0u64 } else { 10_485_760u64 }
+    bh_storage.TableSpec {
+        database: db.clone()
+        name: name.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "val", dtype: .UInt64, codec: "LZ4" },
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+        min_bytes_for_wide_part: min_wide
+    }
+}
+
+priv fn tl_part_spec(name: str, wide: bool) -> bh_storage.TableSpec {
+    let min_wide: u64 = if wide { 0u64 } else { 10_485_760u64 }
+    bh_storage.TableSpec {
+        database: "default"
+        name: name.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "d", dtype: .Date, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "val", dtype: .UInt64, codec: "LZ4" },
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+        min_bytes_for_wide_part: min_wide
+        partition_by: .Some("toYYYYMM(d)")
+    }
+}
+
+priv fn tl_block(start: u64, rows: u64) -> bh_types.Block {
+    let ids = bh_types.ColumnData.new_empty(.UInt64)
+    let vals = bh_types.ColumnData.new_empty(.UInt64)
+    let i: u64 = 0
+    while i < rows {
+        ids.push_field(.UInt64(start + i))
+        vals.push_field(.UInt64((start + i) * 3u64))
+        i += 1u64
+    }
+    bh_types.Block.new([
+        bh_types.Column { name: "id", dtype: .UInt64, data: ids },
+        bh_types.Column { name: "val", dtype: .UInt64, data: vals },
+    ])
+}
+
+priv fn tl_part_block(date: u16, start: u64, rows: u64) -> bh_types.Block {
+    let ids = bh_types.ColumnData.new_empty(.UInt64)
+    let dates = bh_types.ColumnData.new_empty(.Date)
+    let vals = bh_types.ColumnData.new_empty(.UInt64)
+    let i: u64 = 0
+    while i < rows {
+        ids.push_field(.UInt64(start + i))
+        dates.push_field(.Date(date))
+        vals.push_field(.UInt64((start + i) * 5u64))
+        i += 1u64
+    }
+    bh_types.Block.new([
+        bh_types.Column { name: "id", dtype: .UInt64, data: ids },
+        bh_types.Column { name: "d", dtype: .Date, data: dates },
+        bh_types.Column { name: "val", dtype: .UInt64, data: vals },
+    ])
+}
+
+priv fn tl_has_prefix_dir(dir: str, prefix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        return false
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir && e.name.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+test "TableLocks.lock_for maps same table to same slot and distinct db/table to independent slots" {
+    let locks = TableLocks.new()
+    defer TableLocks.release(move locks)
+
+    let a1 = TableLocks.lock_for(locks, "default", "events")
+    defer std.sync.Shared.release_mutex(move a1)
+    let a2 = TableLocks.lock_for(locks, "default", "events")
+    defer std.sync.Shared.release_mutex(move a2)
+    let b = TableLocks.lock_for(locks, "default", "metrics")
+    defer std.sync.Shared.release_mutex(move b)
+    let c = TableLocks.lock_for(locks, "analytics", "events")
+    defer std.sync.Shared.release_mutex(move c)
+
+    std.sync.Shared.with_mutex<u8, ()>(a1, |mut g: u8| {
+        g = 11u8
+    })
+    std.sync.Shared.with_mutex<u8, ()>(b, |mut g: u8| {
+        g = 22u8
+    })
+    std.sync.Shared.with_mutex<u8, ()>(c, |mut g: u8| {
+        g = 33u8
+    })
+
+    let v_a2 = std.sync.Shared.with_mutex<u8, u8>(a2, |mut g: u8| -> u8 { g })
+    let v_b = std.sync.Shared.with_mutex<u8, u8>(b, |mut g: u8| -> u8 { g })
+    let v_c = std.sync.Shared.with_mutex<u8, u8>(c, |mut g: u8| -> u8 { g })
+    assert v_a2 == 11u8
+    assert v_b == 22u8
+    assert v_c == 33u8
+
+    let slot_count = std.sync.Shared.with_mutex<TableLocksState, u64>(
+        locks.state,
+        |mut st: TableLocksState| -> u64 { st.slots.len_linear() },
+    )
+    assert slot_count == 3u64
+}
+
+test "TableLocks concurrent inserts into two independent tables leave no tmp_insert dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_tbllocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let workers: u64 = 8u64
+        let inserts_per_worker: u64 = 4u64
+        let rows_per_insert: u64 = 16u64
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { MergeTreeLayerPooled(cfg) } {
+                bh_storage.TableStore.create_table(tl_spec("default", "tbl_a", false))?
+                bh_storage.TableStore.create_table(tl_spec("default", "tbl_b", true))?
+
+                let errs = std.tasks.for_n_bounded<Option<str>>(
+                    workers,
+                    workers,
+                    |w: u64| -> Option<str> {
+                        let target = if w % 2u64 == 0u64 { "tbl_a" } else { "tbl_b" }
+                        let i: u64 = 0
+                        while i < inserts_per_worker {
+                            let base_id = w * 1000u64 + i * rows_per_insert
+                            let blk = tl_block(base_id, rows_per_insert)
+                            let res: Option<str> = try {
+                                bh_storage.TableStore.insert("default", target, blk)?
+                                .None
+                            } catch {
+                                bh_storage.Error { msg, .. } => .Some(msg),
+                            }
+                            match res {
+                                .Some(m) => return .Some(m),
+                                .None => (),
+                            }
+                            i += 1u64
+                        }
+                        .None
+                    },
+                )
+                for err in errs {
+                    match err {
+                        .Some(m) => {
+                            let _ = m
+                            assert false
+                        },
+                        .None => (),
+                    }
+                }
+
+                let expected_per_table = (workers / 2u64) * inserts_per_worker * rows_per_insert
+                assert bh_storage.TableStore.count_rows("default", "tbl_a")? == expected_per_table
+                assert bh_storage.TableStore.count_rows("default", "tbl_b")? == expected_per_table
+                assert bh_storage.TableStore.check_table("default", "tbl_a")?
+                assert bh_storage.TableStore.check_table("default", "tbl_b")?
+
+                assert !tl_has_prefix_dir("$base/data/default/tbl_a", "tmp_insert_")?
+                assert !tl_has_prefix_dir("$base/data/default/tbl_b", "tmp_insert_")?
+            }
+        }
+    }
+}
+
+test "check_table and detach_partition with lock-free I/O leave no tmp_detach dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_detach_lf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let d_jan = bh_types.parse_date("2024-01-15")
+        let d_feb = bh_types.parse_date("2024-02-15")
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { MergeTreeLayerPooled(cfg) } {
+                bh_storage.TableStore.create_table(tl_part_spec("p_tbl", false))?
+                bh_storage.TableStore.insert_partitioned(
+                    "default",
+                    "p_tbl",
+                    "202401",
+                    [.Date(d_jan)],
+                    [.Date],
+                    ["d"],
+                    tl_part_block(d_jan, 0u64, 10u64),
+                )?
+                bh_storage.TableStore.insert_partitioned(
+                    "default",
+                    "p_tbl",
+                    "202401",
+                    [.Date(d_jan)],
+                    [.Date],
+                    ["d"],
+                    tl_part_block(d_jan, 100u64, 8u64),
+                )?
+                bh_storage.TableStore.insert_partitioned(
+                    "default",
+                    "p_tbl",
+                    "202402",
+                    [.Date(d_feb)],
+                    [.Date],
+                    ["d"],
+                    tl_part_block(d_feb, 200u64, 6u64),
+                )?
+
+                assert bh_storage.TableStore.count_rows("default", "p_tbl")? == 24u64
+                assert bh_storage.TableStore.check_table("default", "p_tbl")?
+
+                bh_storage.TableStore.detach_partition("default", "p_tbl", "202401")?
+                assert bh_storage.TableStore.count_rows("default", "p_tbl")? == 6u64
+                assert bh_storage.TableStore.check_table("default", "p_tbl")?
+
+                let detached_dir = "$base/data/default/p_tbl/detached"
+                assert std.sys.Fs.exists(detached_dir)?
+                assert !tl_has_prefix_dir(detached_dir, "tmp_detach_")?
+                assert !tl_has_prefix_dir("$base/data/default/p_tbl", "tmp_insert_")?
+
+                bh_storage.TableStore.attach_partition("default", "p_tbl", "202401")?
+                assert bh_storage.TableStore.count_rows("default", "p_tbl")? == 24u64
+                assert bh_storage.TableStore.check_table("default", "p_tbl")?
+            }
+        }
+        // Also verify single-threaded MergeTreeLayer check_table + detach_partition.
+        provide { MergeTreeLayer(cfg) } {
+            assert bh_storage.TableStore.check_table("default", "p_tbl")?
+            bh_storage.TableStore.detach_partition("default", "p_tbl", "202402")?
+            assert bh_storage.TableStore.count_rows("default", "p_tbl")? == 18u64
+            assert !tl_has_prefix_dir("$base/data/default/p_tbl/detached", "tmp_detach_")?
+            assert bh_storage.TableStore.check_table("default", "p_tbl")?
+        }
+    }
+}

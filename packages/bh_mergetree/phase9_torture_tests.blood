@@ -1,0 +1,1631 @@
+/// Phase 9E-1: Concurrency, durability, crash-recovery, and ClickHouse 27.1
+/// 5-component mutated-part torture suite.
+namespace bh_mergetree
+
+const P9_INSERT_ROWS: u64 = 4u64
+const P9_WRITER_TASKS: u64 = 2u64
+const P9_WRITER_ITERS: u64 = 16u64
+const P9_DDL_TASKS: u64 = 4u64
+const P9_TAIL_MS: u64 = 150u64
+
+priv struct P9Stats {
+    pub errors: u64
+    pub enoents: u64
+    pub cache_vanished: u64
+    pub reads: u64
+    pub read_rows: u64
+    pub writes: u64
+    pub written_rows_per_table: u64
+    pub merges: u64
+    pub checks: u64
+    pub ddl_ops: u64
+    pub writers_done: u64
+    pub ddl_done: u64
+    pub first_error: str
+}
+
+priv fn P9Stats.new() -> P9Stats {
+    P9Stats {
+        errors: 0u64
+        enoents: 0u64
+        cache_vanished: 0u64
+        reads: 0u64
+        read_rows: 0u64
+        writes: 0u64
+        written_rows_per_table: 0u64
+        merges: 0u64
+        checks: 0u64
+        ddl_ops: 0u64
+        writers_done: 0u64
+        ddl_done: 0u64
+        first_error: ""
+    }
+}
+
+priv fn p9_record_error(stats: std.sync.Shared<std.sync.Mutex<P9Stats>>, msg: str) {
+    let is_enoent = msg.contains("ENOENT")
+        || msg.contains("No such file")
+    let is_vanished = msg.contains("part metadata entry vanished")
+    std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+        st.errors += 1u64
+        if is_enoent {
+            st.enoents += 1u64
+        }
+        if is_vanished {
+            st.cache_vanished += 1u64
+        }
+        if st.first_error.len() == 0u64 {
+            st.first_error = msg.clone()
+        }
+    })
+}
+
+priv fn p9_should_stop(
+    stats: std.sync.Shared<std.sync.Mutex<P9Stats>>,
+    start_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let now = clock_ms()
+    if now >= start_ms && now - start_ms < P9_TAIL_MS {
+        return false
+    }
+    std.sync.Shared.with_mutex<P9Stats, bool>(stats, |mut st: P9Stats| -> bool {
+        st.writers_done >= P9_WRITER_TASKS && st.ddl_done >= P9_DDL_TASKS
+    })
+}
+
+priv fn p9_table_spec(
+    db: str,
+    name: str,
+    min_wide: u64,
+    partition_by: Option<str>,
+    gran: u64,
+) -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: db.clone()
+        name: name.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "p", dtype: .UInt64, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "val", dtype: .String, codec: "LZ4" },
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: gran
+        default_codec: "LZ4"
+        create_sql: ""
+        min_bytes_for_wide_part: min_wide
+        partition_by: partition_by.clone()
+    }
+}
+
+priv fn p9_make_block(base_id: u64, pval: u64, count: u64) -> bh_types.Block {
+    let ids = bh_types.ColumnData.new_empty(.UInt64)
+    let ps = bh_types.ColumnData.new_empty(.UInt64)
+    let vals = bh_types.ColumnData.new_empty(.String)
+    let i: u64 = 0u64
+    while i < count {
+        let id = base_id + i
+        ids.push_field(.UInt64(id))
+        ps.push_field(.UInt64(pval))
+        vals.push_field(.String("v_$id"))
+        i += 1u64
+    }
+    bh_types.Block.new([
+        bh_types.Column { name: "id", dtype: .UInt64, data: ids },
+        bh_types.Column { name: "p", dtype: .UInt64, data: ps },
+        bh_types.Column { name: "val", dtype: .String, data: vals },
+    ])
+}
+
+priv fn p9_is_tmp_dir_name(name: str) -> bool {
+    name.starts_with("tmp_insert_")
+        || name.starts_with("tmp_merge_")
+        || name.starts_with("tmp_dedup_")
+        || name.starts_with("tmp_fetch_")
+        || name.starts_with("tmp_detach_")
+}
+
+priv fn p9_assert_no_leaked_tmp(dir: str) needs { std.sys.Fs } fails { bh_storage.Error } {
+    if !fs_exists(dir)? {
+        return ()
+    }
+    let entries = fs_list(dir)?
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir {
+            if p9_is_tmp_dir_name(e.name) {
+                fail table_err("leaked temp dir in $dir: ${e.name}")
+            }
+        }
+    }
+    let det = "$dir/detached"
+    if fs_exists(det)? {
+        let det_entries = fs_list(det)?
+        for e in det_entries {
+            if e.kind is std.sys.FileKind.Dir {
+                if p9_is_tmp_dir_name(e.name) {
+                    fail table_err("leaked temp dir in $det: ${e.name}")
+                }
+            }
+        }
+    }
+    ()
+}
+
+priv fn p9_scan_table_once(db: str, table: str) -> std.Result<u64, bh_storage.Error> needs { bh_storage.TableStore } {
+    let req = bh_storage.ScanRequest {
+        projected_columns: ["id", "val"]
+        key_bounds: []
+        in_sets: []
+        limit: .None
+    }
+    let plan_res: std.Result<bh_storage.ScanPlan, bh_storage.Error> = try {
+        .Ok(bh_storage.TableStore.plan_scan(db, table, req)?)
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    let plan = match plan_res {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let read_res: std.Result<u64, bh_storage.Error> = try {
+        let rows = 0u64
+        let ci: u64 = 0u64
+        while ci < plan.chunks.len() {
+            let ck = bh_storage.ScanChunkRef {
+                part_name: plan.chunks[ci].part_name.clone()
+                mark_start: plan.chunks[ci].mark_start
+                mark_end: plan.chunks[ci].mark_end
+            }
+            let res = bh_storage.TableStore.read_chunk(db, table, ck, ["id", "val"])?
+            for b in res.blocks {
+                rows += b.rows
+            }
+            ci += 1u64
+        }
+        .Ok(rows)
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    let release_res: std.Result<(), bh_storage.Error> = try {
+        bh_storage.TableStore.release_scan(db, table, plan.snapshot_id)?
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    match read_res {
+        .Err(e) => .Err(e),
+        .Ok(rows) => match release_res {
+            .Err(e) => .Err(e),
+            .Ok(_) => .Ok(rows),
+        },
+    }
+}
+
+priv fn p9_writer_task(
+    worker_id: u64,
+    stats: std.sync.Shared<std.sync.Mutex<P9Stats>>,
+) -> () needs { bh_storage.TableStore, std.sys.Clock } {
+    let seq: u64 = 0u64
+    while seq < P9_WRITER_ITERS {
+        let base_id = (worker_id + 1u64) * 100_000u64 + seq * P9_INSERT_ROWS
+        let pval = if (seq % 2u64) == 0u64 { 202601u64 } else { 202602u64 }
+        let pid = "$pval"
+
+        let r1: std.Result<(), bh_storage.Error> = try {
+            bh_storage.TableStore.insert("default", "data_compact", p9_make_block(base_id, pval, P9_INSERT_ROWS))?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        match r1 {
+            .Ok(_) => (),
+            .Err(e) => p9_record_error(stats, "insert default.data_compact: ${e.msg}"),
+        }
+
+        let r2: std.Result<(), bh_storage.Error> = try {
+            bh_storage.TableStore.insert("analytics", "data_wide", p9_make_block(base_id, pval, P9_INSERT_ROWS))?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        match r2 {
+            .Ok(_) => (),
+            .Err(e) => p9_record_error(stats, "insert analytics.data_wide: ${e.msg}"),
+        }
+
+        let r3: std.Result<(), bh_storage.Error> = try {
+            bh_storage.TableStore.insert_partitioned(
+                "metrics",
+                "data_part",
+                pid,
+                [.UInt64(pval)],
+                [.UInt64],
+                ["p"],
+                p9_make_block(base_id, pval, P9_INSERT_ROWS),
+            )?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        match r3 {
+            .Ok(_) => (),
+            .Err(e) => p9_record_error(stats, "insert metrics.data_part: ${e.msg}"),
+        }
+
+        std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+            st.writes += 3u64
+            st.written_rows_per_table += P9_INSERT_ROWS
+        })
+        seq += 1u64
+        std.sys.Clock.sleep(std.time.nanos(2_000_000u64))
+    }
+    std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+        st.writers_done += 1u64
+    })
+}
+
+priv fn p9_reader_task(
+    stats: std.sync.Shared<std.sync.Mutex<P9Stats>>,
+) -> () needs { bh_storage.TableStore, std.sys.Clock } {
+    let targets: [(str, str)] = [
+        ("default", "data_compact"),
+        ("analytics", "data_wide"),
+        ("metrics", "data_part"),
+    ]
+    let start_ms = clock_ms()
+    let ti: u64 = 0u64
+    while !p9_should_stop(stats, start_ms) {
+        let tgt = targets[ti % targets.len()]
+        ti += 1u64
+        match p9_scan_table_once(tgt.0, tgt.1) {
+            .Ok(rows) => {
+                std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+                    st.reads += 1u64
+                    st.read_rows += rows
+                })
+            },
+            .Err(e) => p9_record_error(stats, "scan ${tgt.0}.${tgt.1}: ${e.msg}"),
+        }
+        let cnt_res: std.Result<u64, bh_storage.Error> = try {
+            .Ok(bh_storage.TableStore.count_rows(tgt.0, tgt.1)?)
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        match cnt_res {
+            .Ok(_) => (),
+            .Err(e) => p9_record_error(stats, "count_rows ${tgt.0}.${tgt.1}: ${e.msg}"),
+        }
+    }
+}
+
+priv fn p9_merger_task(
+    stats: std.sync.Shared<std.sync.Mutex<P9Stats>>,
+) -> () needs { bh_storage.TableStore, std.sys.Clock } {
+    let targets: [(str, str)] = [
+        ("default", "data_compact"),
+        ("analytics", "data_wide"),
+        ("metrics", "data_part"),
+    ]
+    let start_ms = clock_ms()
+    while !p9_should_stop(stats, start_ms) {
+        for tgt in targets {
+            let mres: std.Result<bool, bh_storage.Error> = try {
+                .Ok(bh_storage.TableStore.merge_step(tgt.0, tgt.1)?)
+            } catch {
+                bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+            }
+            match mres {
+                .Ok(merged) => {
+                    if merged {
+                        std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+                            st.merges += 1u64
+                        })
+                    }
+                },
+                .Err(e) => p9_record_error(stats, "merge_step ${tgt.0}.${tgt.1}: ${e.msg}"),
+            }
+            let gres: std.Result<u64, bh_storage.Error> = try {
+                .Ok(bh_storage.TableStore.gc_outdated(tgt.0, tgt.1)?)
+            } catch {
+                bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+            }
+            match gres {
+                .Ok(_) => (),
+                .Err(e) => p9_record_error(stats, "gc_outdated ${tgt.0}.${tgt.1}: ${e.msg}"),
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000u64))
+    }
+}
+
+priv fn p9_checker_task(
+    stats: std.sync.Shared<std.sync.Mutex<P9Stats>>,
+) -> () needs { bh_storage.TableStore, std.sys.Clock } {
+    let targets: [(str, str)] = [
+        ("default", "data_compact"),
+        ("analytics", "data_wide"),
+        ("metrics", "data_part"),
+    ]
+    let start_ms = clock_ms()
+    while !p9_should_stop(stats, start_ms) {
+        for tgt in targets {
+            let cres: std.Result<bool, bh_storage.Error> = try {
+                .Ok(bh_storage.TableStore.check_table(tgt.0, tgt.1)?)
+            } catch {
+                bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+            }
+            match cres {
+                .Ok(ok) => {
+                    if !ok {
+                        p9_record_error(stats, "check_table returned false for ${tgt.0}.${tgt.1}")
+                    } else {
+                        std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+                            st.checks += 1u64
+                        })
+                    }
+                },
+                .Err(e) => p9_record_error(stats, "check_table ${tgt.0}.${tgt.1}: ${e.msg}"),
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(2_000_000u64))
+    }
+}
+
+priv fn p9_ddl_worker(
+    ddl_kind: u64,
+    stats: std.sync.Shared<std.sync.Mutex<P9Stats>>,
+) -> () needs { bh_storage.TableStore, std.sys.Clock } {
+    let iter: u64 = 0u64
+    let iters: u64 = 6u64
+    while iter < iters {
+        let base_id = (ddl_kind + 10u64) * 100_000u64 + iter * 10u64
+        let res: std.Result<(), bh_storage.Error> = try {
+            if ddl_kind == 0u64 {
+                // TRUNCATE loop on default.ddl_trunc
+                bh_storage.TableStore.insert("default", "ddl_trunc", p9_make_block(base_id, 1u64, 4u64))?
+                bh_storage.TableStore.truncate_table("default", "ddl_trunc", false)?
+                bh_storage.TableStore.insert("default", "ddl_trunc", p9_make_block(base_id + 4u64, 1u64, 2u64))?
+                let ok = bh_storage.TableStore.check_table("default", "ddl_trunc")?
+                if !ok {
+                    fail table_err("check_table failed on default.ddl_trunc")
+                }
+            } else if ddl_kind == 1u64 {
+                // DROP PARTITION loop on analytics.ddl_part
+                bh_storage.TableStore.insert_partitioned(
+                    "analytics",
+                    "ddl_part",
+                    "202601",
+                    [.UInt64(202601u64)],
+                    [.UInt64],
+                    ["p"],
+                    p9_make_block(base_id, 202601u64, 3u64),
+                )?
+                bh_storage.TableStore.insert_partitioned(
+                    "analytics",
+                    "ddl_part",
+                    "202602",
+                    [.UInt64(202602u64)],
+                    [.UInt64],
+                    ["p"],
+                    p9_make_block(base_id + 3u64, 202602u64, 3u64),
+                )?
+                bh_storage.TableStore.drop_partition("analytics", "ddl_part", "202601")?
+                let ok = bh_storage.TableStore.check_table("analytics", "ddl_part")?
+                if !ok {
+                    fail table_err("check_table failed on analytics.ddl_part")
+                }
+            } else if ddl_kind == 2u64 {
+                // DETACH PART + ATTACH PART loop on metrics.ddl_detach
+                bh_storage.TableStore.insert("metrics", "ddl_detach", p9_make_block(base_id, 1u64, 3u64))?
+                let parts = bh_storage.TableStore.list_parts("metrics", "ddl_detach")?
+                let active_name = ""
+                for p in parts {
+                    if p.active {
+                        active_name = p.name.clone()
+                        break
+                    }
+                }
+                if active_name.len() > 0u64 {
+                    bh_storage.TableStore.detach_part("metrics", "ddl_detach", active_name)?
+                    bh_storage.TableStore.attach_part("metrics", "ddl_detach", active_name)?
+                }
+                let ok = bh_storage.TableStore.check_table("metrics", "ddl_detach")?
+                if !ok {
+                    fail table_err("check_table failed on metrics.ddl_detach")
+                }
+            } else {
+                // DROP TABLE (+ recreate) on default.ddl_drop and REPLACE TABLE on analytics.ddl_replace
+                bh_storage.TableStore.insert("default", "ddl_drop", p9_make_block(base_id, 1u64, 2u64))?
+                bh_storage.TableStore.drop_table("default", "ddl_drop", false)?
+                bh_storage.TableStore.create_table(p9_table_spec("default", "ddl_drop", 100_000_000u64, .None, 4u64))?
+                bh_storage.TableStore.insert("default", "ddl_drop", p9_make_block(base_id + 2u64, 1u64, 2u64))?
+
+                bh_storage.TableStore.insert("analytics", "ddl_replace", p9_make_block(base_id, 1u64, 2u64))?
+                let rep_wide = if (iter % 2u64) == 0u64 { 0u64 } else { 100_000_000u64 }
+                bh_storage.TableStore.replace_table(p9_table_spec("analytics", "ddl_replace", rep_wide, .None, 4u64))?
+                bh_storage.TableStore.insert("analytics", "ddl_replace", p9_make_block(base_id + 5u64, 1u64, 2u64))?
+            }
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        match res {
+            .Ok(_) => {
+                std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+                    st.ddl_ops += 1u64
+                })
+            },
+            .Err(e) => p9_record_error(stats, "ddl_kind=$ddl_kind iter=$iter: ${e.msg}"),
+        }
+        iter += 1u64
+        std.sys.Clock.sleep(std.time.nanos(2_000_000u64))
+    }
+    std.sync.Shared.with_mutex<P9Stats, ()>(stats, |mut st: P9Stats| -> () {
+        st.ddl_done += 1u64
+    })
+}
+
+test "phase9 multi-db concurrent reader writer merge check and DDL torture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_p9_torture")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+            max_parts_to_merge_at_once: 8u64
+        }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { MergeTreeLayerPooled(cfg) } {
+                bh_storage.TableStore.create_database("analytics", true)?
+                bh_storage.TableStore.create_database("metrics", true)?
+
+                // Surviving deterministic data tables
+                bh_storage.TableStore.create_table(p9_table_spec("default", "data_compact", 100_000_000u64, .None, 4u64))?
+                bh_storage.TableStore.create_table(p9_table_spec("analytics", "data_wide", 0u64, .None, 4u64))?
+                bh_storage.TableStore.create_table(p9_table_spec("metrics", "data_part", 100_000_000u64, .Some("p"), 4u64))?
+
+                // Dedicated DDL target tables
+                bh_storage.TableStore.create_table(p9_table_spec("default", "ddl_trunc", 100_000_000u64, .None, 4u64))?
+                bh_storage.TableStore.create_table(p9_table_spec("analytics", "ddl_part", 100_000_000u64, .Some("p"), 4u64))?
+                bh_storage.TableStore.create_table(p9_table_spec("metrics", "ddl_detach", 100_000_000u64, .None, 4u64))?
+                bh_storage.TableStore.create_table(p9_table_spec("default", "ddl_drop", 100_000_000u64, .None, 4u64))?
+                bh_storage.TableStore.create_table(p9_table_spec("analytics", "ddl_replace", 100_000_000u64, .None, 4u64))?
+
+                let stats = std.sync.Shared.new_mutex<P9Stats>(P9Stats.new())
+                defer std.sync.Shared.release_mutex(move stats)
+
+                // 12 concurrent tasks: 2 writers, 3 readers, 2 mergers, 1 checker, 4 DDL workers
+                std.tasks.for_n_unordered(12u64, 12u64, |role: u64| -> () {
+                    let st = stats.share()
+                    if role < 2u64 {
+                        p9_writer_task(role, st)
+                    } else if role < 5u64 {
+                        p9_reader_task(st)
+                    } else if role < 7u64 {
+                        p9_merger_task(st)
+                    } else if role == 7u64 {
+                        p9_checker_task(st)
+                    } else {
+                        p9_ddl_worker(role - 8u64, st)
+                    }
+                    std.sync.Shared.release_mutex(move st)
+                })
+
+                let data_tables: [(str, str)] = [
+                    ("default", "data_compact"),
+                    ("analytics", "data_wide"),
+                    ("metrics", "data_part"),
+                ]
+                for tgt in data_tables {
+                    bh_storage.TableStore.wait_for_merges(tgt.0, tgt.1)?
+                    let drain: u64 = 0u64
+                    while drain < 200u64 {
+                        let merged = bh_storage.TableStore.merge_step(tgt.0, tgt.1)?
+                        let removed = bh_storage.TableStore.gc_outdated(tgt.0, tgt.1)?
+                        if !merged && removed == 0u64 {
+                            break
+                        }
+                        drain += 1u64
+                    }
+                }
+
+                let snap = std.sync.Shared.with_mutex<P9Stats, P9Stats>(stats, |mut st: P9Stats| -> P9Stats {
+                    P9Stats {
+                        errors: st.errors
+                        enoents: st.enoents
+                        cache_vanished: st.cache_vanished
+                        reads: st.reads
+                        read_rows: st.read_rows
+                        writes: st.writes
+                        written_rows_per_table: st.written_rows_per_table
+                        merges: st.merges
+                        checks: st.checks
+                        ddl_ops: st.ddl_ops
+                        writers_done: st.writers_done
+                        ddl_done: st.ddl_done
+                        first_error: st.first_error.clone()
+                    }
+                })
+                if snap.errors > 0u64 {
+                    fail table_err("phase9 torture errors=${snap.errors} enoents=${snap.enoents} vanished=${snap.cache_vanished} first=${snap.first_error}")
+                }
+                assert snap.enoents == 0u64
+                assert snap.cache_vanished == 0u64
+                assert snap.reads > 0u64
+                assert snap.checks > 0u64
+                assert snap.ddl_ops == P9_DDL_TASKS * 6u64
+                let expected_rows = P9_WRITER_TASKS * P9_WRITER_ITERS * P9_INSERT_ROWS
+                assert snap.written_rows_per_table == expected_rows
+
+                for tgt in data_tables {
+                    let rows = bh_storage.TableStore.count_rows(tgt.0, tgt.1)?
+                    assert rows == expected_rows
+                    assert bh_storage.TableStore.check_table(tgt.0, tgt.1)?
+                }
+
+                let all_tables: [(str, str)] = [
+                    ("default", "data_compact"),
+                    ("analytics", "data_wide"),
+                    ("metrics", "data_part"),
+                    ("default", "ddl_trunc"),
+                    ("analytics", "ddl_part"),
+                    ("metrics", "ddl_detach"),
+                    ("default", "ddl_drop"),
+                    ("analytics", "ddl_replace"),
+                ]
+                for tgt in all_tables {
+                    assert bh_storage.TableStore.check_table(tgt.0, tgt.1)?
+                    p9_assert_no_leaked_tmp("$base/data/${tgt.0}/${tgt.1}")?
+                }
+            }
+        }
+    }
+}
+
+test "phase9 cross-table invalidate_table preserves unrelated db schema cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_p9_cache_iso")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config { data_dir: base.clone() }
+        let spec_a = bh_storage.TableSpec {
+            database: "default"
+            name: "t_a"
+            columns: [
+                bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "s", dtype: .String, codec: "LZ4" },
+            ]
+            order_by: ["id"]
+            engine: .MergeTree
+            index_granularity: 2u64
+            default_codec: "LZ4"
+            create_sql: ""
+        }
+        let spec_b = bh_storage.TableSpec {
+            database: "analytics"
+            name: "t_b"
+            columns: [
+                bh_storage.ColumnDef { name: "k", dtype: .Int64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "score", dtype: .Float64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "tag", dtype: .String, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "flag", dtype: .Bool, codec: "LZ4" },
+            ]
+            order_by: ["k"]
+            engine: .MergeTree
+            index_granularity: 2u64
+            default_codec: "LZ4"
+            create_sql: ""
+        }
+        let id_col = bh_types.ColumnData.new_empty(.UInt64)
+        let s_col = bh_types.ColumnData.new_empty(.String)
+        id_col.push_field(.UInt64(1u64))
+        s_col.push_field(.String("one"))
+        id_col.push_field(.UInt64(2u64))
+        s_col.push_field(.String("two"))
+        let block_a = bh_types.Block.new([
+            bh_types.Column { name: "id", dtype: .UInt64, data: id_col },
+            bh_types.Column { name: "s", dtype: .String, data: s_col },
+        ])
+
+        let k_col = bh_types.ColumnData.new_empty(.Int64)
+        let score_col = bh_types.ColumnData.new_empty(.Float64)
+        let tag_col = bh_types.ColumnData.new_empty(.String)
+        let flag_col = bh_types.ColumnData.new_empty(.Bool)
+        k_col.push_field(.Int64(10i64))
+        score_col.push_field(.Float64(1.5))
+        tag_col.push_field(.String("alpha"))
+        flag_col.push_field(.Bool(true))
+        k_col.push_field(.Int64(20i64))
+        score_col.push_field(.Float64(2.5))
+        tag_col.push_field(.String("beta"))
+        flag_col.push_field(.Bool(false))
+        k_col.push_field(.Int64(30i64))
+        score_col.push_field(.Float64(3.5))
+        tag_col.push_field(.String("gamma"))
+        flag_col.push_field(.Bool(true))
+        let block_b = bh_types.Block.new([
+            bh_types.Column { name: "k", dtype: .Int64, data: k_col },
+            bh_types.Column { name: "score", dtype: .Float64, data: score_col },
+            bh_types.Column { name: "tag", dtype: .String, data: tag_col },
+            bh_types.Column { name: "flag", dtype: .Bool, data: flag_col },
+        ])
+
+        let pdir_a = ""
+        let pdir_b = ""
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_database("analytics", true)?
+            bh_storage.TableStore.create_table(spec_a)?
+            bh_storage.TableStore.insert("default", "t_a", block_a)?
+            let pa = bh_storage.TableStore.list_parts("default", "t_a")?
+            assert pa.len() == 1u64
+            pdir_a = "$base/data/default/t_a/${pa[0].name}"
+
+            bh_storage.TableStore.create_table(spec_b)?
+            bh_storage.TableStore.insert("analytics", "t_b", block_b)?
+            let pb = bh_storage.TableStore.list_parts("analytics", "t_b")?
+            assert pb.len() == 1u64
+            pdir_b = "$base/data/analytics/t_b/${pb[0].name}"
+        }
+
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let _ = cached_plan_marks(cache, pdir_a, spec_a, true)?
+        let part_a = cached_part_for_chunk(cache, pdir_a, ["id", "s"])?
+        assert part_a.columns.len() == 2u64
+
+        let _ = cached_plan_marks(cache, pdir_b, spec_b, true)?
+        let part_b0 = cached_part_for_chunk(cache, pdir_b, ["k", "score", "tag", "flag"])?
+        assert part_b0.columns.len() == 4u64
+
+        let before = std.sync.Shared.with_mutex<PartCacheData, (u64, u64)>(
+            cache.data,
+            |mut d: PartCacheData| -> (u64, u64) {
+                (d.schemas.len(), d.schema_key_to_id.len())
+            },
+        )
+        assert before.0 == 2u64
+        assert before.1 == 2u64
+
+        // Delete analytics.t_b's metadata files on disk so a cache hit is strictly proven.
+        std.sys.Fs.remove_tree("$pdir_b/columns.txt")?
+        std.sys.Fs.remove_tree("$pdir_b/columns_substreams.txt")?
+        std.sys.Fs.remove_tree("$pdir_b/serialization.json")?
+
+        invalidate_table(cache, "default", "t_a", base)
+
+        let after = std.sync.Shared.with_mutex<PartCacheData, (u64, u64)>(
+            cache.data,
+            |mut d: PartCacheData| -> (u64, u64) {
+                (d.schemas.len(), d.schema_key_to_id.len())
+            },
+        )
+        assert after.0 == before.0
+        assert after.1 == before.1
+
+        let part_b = cached_part_for_chunk(cache, pdir_b, ["k", "score", "tag", "flag"])?
+        assert part_b.rows == 3u64
+        assert part_b.columns.len() == 4u64
+        assert part_b.columns[0].name == "k"
+        assert part_b.col_dtypes[0] is .Int64
+        assert part_b.columns[1].name == "score"
+        assert part_b.col_dtypes[1] is .Float64
+        assert part_b.columns[2].name == "tag"
+        assert part_b.col_dtypes[2] is .String
+        assert part_b.columns[3].name == "flag"
+        assert part_b.col_dtypes[3] is .Bool
+    }
+}
+
+priv struct P9LiveMergeState {
+    pub worker_done: bool
+    pub saw_active: bool
+    pub last_rows_read: u64
+    pub last_rows_written: u64
+    pub progress_bad: bool
+    pub monotonic_bad: bool
+    pub merge_err: str
+}
+
+priv fn P9LiveMergeState.new() -> P9LiveMergeState {
+    P9LiveMergeState {
+        worker_done: false
+        saw_active: false
+        last_rows_read: 0u64
+        last_rows_written: 0u64
+        progress_bad: false
+        monotonic_bad: false
+        merge_err: ""
+    }
+}
+
+priv fn p9_live_merge_worker(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    live_names: Vec<str>,
+    obs: std.sync.Shared<std.sync.Mutex<P9LiveMergeState>>,
+) -> () needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } {
+    let res: std.Result<Option<str>, bh_storage.Error> = try {
+        .Ok(merge_part_subset_impl(
+            cfg,
+            cache,
+            registry,
+            "default",
+            "live_m",
+            "all",
+            live_names,
+            false,
+        )?)
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    std.sync.Shared.with_mutex<P9LiveMergeState, ()>(obs, |mut st: P9LiveMergeState| -> () {
+        st.worker_done = true
+        match res {
+            .Ok(_) => (),
+            .Err(e) => st.merge_err = e.msg,
+        }
+    })
+}
+
+priv fn p9_live_merge_observer(
+    registry: PartRegistry,
+    obs: std.sync.Shared<std.sync.Mutex<P9LiveMergeState>>,
+) -> () needs { std.sys.Clock } {
+    loop {
+        let active = list_merges_impl(registry)
+        if active.len() > 0u64 {
+            let m = active[0]
+            std.sync.Shared.with_mutex<P9LiveMergeState, ()>(obs, |mut st: P9LiveMergeState| -> () {
+                st.saw_active = true
+                if m.progress < 0.0f64 || m.progress > 1.0f64 {
+                    st.progress_bad = true
+                }
+                if m.rows_read < st.last_rows_read || m.rows_written < st.last_rows_written {
+                    st.monotonic_bad = true
+                }
+                st.last_rows_read = m.rows_read
+                st.last_rows_written = m.rows_written
+            })
+        }
+        let done = std.sync.Shared.with_mutex<P9LiveMergeState, bool>(obs, |mut st: P9LiveMergeState| -> bool {
+            st.worker_done
+        })
+        if done {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(500_000u64))
+    }
+}
+
+test "phase9 live merge cancellation and monotonic system.merges progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_p9_live_merge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+            max_parts_to_merge_at_once: 8u64
+        }
+        let spec_live = p9_table_spec("default", "live_m", 100_000_000u64, .None, 16u64)
+        let spec_cancel = p9_table_spec("default", "cancel_m", 100_000_000u64, .None, 16u64)
+        let rows_per_part: u64 = 2048u64
+        let num_parts: u64 = 4u64
+        let total_rows = rows_per_part * num_parts
+        let live_names: Vec<str> = []
+        let cancel_names: Vec<str> = []
+
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_table(spec_live)?
+            bh_storage.TableStore.create_table(spec_cancel)?
+            let p: u64 = 0u64
+            while p < num_parts {
+                bh_storage.TableStore.insert("default", "live_m", p9_make_block(p * rows_per_part, 1u64, rows_per_part))?
+                bh_storage.TableStore.insert("default", "cancel_m", p9_make_block(p * rows_per_part, 1u64, rows_per_part))?
+                p += 1u64
+            }
+            for pi in bh_storage.TableStore.list_parts("default", "live_m")? {
+                if pi.active {
+                    live_names.push(pi.name.clone())
+                }
+            }
+            for pi in bh_storage.TableStore.list_parts("default", "cancel_m")? {
+                if pi.active {
+                    cancel_names.push(pi.name.clone())
+                }
+            }
+        }
+        assert live_names.len() == num_parts
+        assert cancel_names.len() == num_parts
+
+        // Part A: Live merge progress polling over a real merge_part_subset_impl call.
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let registry = PartRegistry.new()
+        defer PartRegistry.release(move registry)
+        let obs = std.sync.Shared.new_mutex<P9LiveMergeState>(P9LiveMergeState.new())
+        defer std.sync.Shared.release_mutex(move obs)
+
+        PartRegistry.sync_active_parts(registry, "default/live_m", live_names, clock_ms())
+        PartRegistry.sync_active_parts(registry, "default/cancel_m", cancel_names, clock_ms())
+
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.for_n_unordered(2u64, 2u64, |role: u64| -> () {
+                if role == 0u64 {
+                    p9_live_merge_worker(cfg, cache, registry, live_names, obs)
+                } else {
+                    p9_live_merge_observer(registry, obs)
+                }
+            })
+        }
+
+        let live_st = std.sync.Shared.with_mutex<P9LiveMergeState, (bool, bool, str)>(obs, |mut st: P9LiveMergeState| -> (bool, bool, str) {
+            (st.progress_bad, st.monotonic_bad, st.merge_err.clone())
+        })
+        assert live_st.2 == ""
+        assert !live_st.0
+        assert !live_st.1
+        assert list_merges_impl(registry).len() == 0u64
+
+        // Part B: Deterministic live cancellation via PartRegistry.cancel_table_merges
+        // driving stream_merge_parts_to_dir_tracked (plus abort & cleanup verification).
+        let cancel_dir = "$base/data/default/cancel_m"
+        let merge_id_opt = PartRegistry.reserve_merge(
+            registry,
+            "default",
+            "cancel_m",
+            "all",
+            cancel_names,
+            "all_1_4_1",
+            65536u64,
+            total_rows,
+            clock_ms(),
+        )
+        let merge_id = match merge_id_opt {
+            .Some(id) => id,
+            .None => fail table_err("failed to reserve merge for cancel test"),
+        }
+        let tmp_dir = "$cancel_dir/tmp_merge_all_1_4_1"
+        fs_make_dir_all(tmp_dir)?
+        let ctrl_opt: Option<MergeLiveControl> = PartRegistry.get_merge_control(registry, merge_id)
+        let ctrl_opt2: Option<MergeLiveControl> = match move ctrl_opt {
+            .Some(c) => {
+                let c2 = MergeLiveControl.share(c)
+                // Advance progress partway and confirm monotonic [0.0, 1.0] reporting in list_merges_impl.
+                MergeLiveControl.add_progress(c2, 1024u64, 1024u64)
+                let m1 = list_merges_impl(registry)
+                assert m1.len() == 1u64
+                assert m1[0].progress >= 0.0f64 && m1[0].progress <= 1.0f64
+                assert m1[0].rows_read == 1024u64
+
+                // Cancel via PartRegistry.cancel_table_merges and verify tracked merge aborts cleanly.
+                PartRegistry.cancel_table_merges(registry, "default", "cancel_m")
+                assert MergeLiveControl.is_cancelled(c2)
+                MergeLiveControl.release(move c2)
+                .Some(c)
+            },
+            .None => fail table_err("missing MergeLiveControl"),
+        }
+
+        let cancel_res: std.Result<(), bh_storage.Error> = try {
+            stream_merge_parts_to_dir_tracked(
+                cancel_dir,
+                cancel_names,
+                tmp_dir,
+                spec_cancel,
+                .Lz4,
+                16u64,
+                false,
+                ctrl_opt2,
+            )?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        let cancelled_msg = match cancel_res {
+            .Ok(_) => "",
+            .Err(e) => e.msg,
+        }
+        match move ctrl_opt2 {
+            .Some(c) => MergeLiveControl.release(move c),
+            .None => (),
+        }
+        assert cancelled_msg.contains("cancelled")
+        cleanup_tmp_quiet(tmp_dir)
+        PartRegistry.abort_merge(registry, "default", "cancel_m", merge_id, cancel_names)
+        assert list_merges_impl(registry).len() == 0u64
+        p9_assert_no_leaked_tmp(cancel_dir)?
+        p9_assert_no_leaked_tmp("$base/data/default/live_m")?
+
+        provide { MergeTreeLayer(cfg) } {
+            assert bh_storage.TableStore.check_table("default", "live_m")?
+            assert bh_storage.TableStore.count_rows("default", "live_m")? == total_rows
+            assert bh_storage.TableStore.check_table("default", "cancel_m")?
+            assert bh_storage.TableStore.count_rows("default", "cancel_m")? == total_rows
+            let cparts = bh_storage.TableStore.list_parts("default", "cancel_m")?
+            let cactive = 0u64
+            for p in cparts {
+                if p.active {
+                    cactive += 1u64
+                }
+            }
+            assert cactive == num_parts
+        }
+    }
+}
+
+test "phase9 crash recovery and durable block_seq torture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_p9_crash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config { data_dir: base.clone() }
+        let spec_a = p9_table_spec("default", "cr_a", 100_000_000u64, .None, 4u64)
+        let spec_b = p9_table_spec("analytics", "cr_b", 100_000_000u64, .None, 4u64)
+        let spec_seq = p9_table_spec("default", "seq_t", 100_000_000u64, .Some("p"), 4u64)
+
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_database("analytics", true)?
+            bh_storage.TableStore.create_table(spec_a)?
+            bh_storage.TableStore.create_table(spec_b)?
+            bh_storage.TableStore.insert("default", "cr_a", p9_make_block(1u64, 1u64, 4u64))?
+            bh_storage.TableStore.insert("default", "cr_a", p9_make_block(5u64, 1u64, 4u64))?
+            bh_storage.TableStore.optimize("default", "cr_a", true)?
+            let _ = bh_storage.TableStore.gc_outdated("default", "cr_a")?
+
+            bh_storage.TableStore.insert("analytics", "cr_b", p9_make_block(10u64, 1u64, 4u64))?
+            bh_storage.TableStore.insert("analytics", "cr_b", p9_make_block(14u64, 1u64, 4u64))?
+            bh_storage.TableStore.optimize("analytics", "cr_b", true)?
+            let _ = bh_storage.TableStore.gc_outdated("analytics", "cr_b")?
+        }
+
+        // Inject orphaned temp dirs, superseded covered parts, and orphaned *.tmp metadata files across both DBs.
+        let dirs: [str] = ["$base/data/default/cr_a", "$base/data/analytics/cr_b"]
+        for d in dirs {
+            assert fs_exists("$d/all_1_2_1")?
+            fs_make_dir_all("$d/tmp_insert_999")?
+            fs_make_dir_all("$d/tmp_merge_all_1_9_1")?
+            fs_make_dir_all("$d/tmp_dedup_all_1_9_1")?
+            fs_make_dir_all("$d/tmp_fetch_all_5_5_0")?
+            // Superseded parts covered by active all_1_2_1
+            fs_make_dir_all("$d/all_1_1_0")?
+            fs_make_dir_all("$d/all_2_2_0")?
+        }
+        std.sys.Fs.write("$base/metadata/orphan_root.tmp", std.bytes.of_str("junk"))?
+        std.sys.Fs.write("$base/metadata/default/orphan_default.tmp", std.bytes.of_str("junk"))?
+        std.sys.Fs.write("$base/metadata/analytics/orphan_analytics.tmp", std.bytes.of_str("junk"))?
+
+        // Restart MergeTreeLayer and check filesystem IMMEDIATELY before issuing any query.
+        provide { MergeTreeLayer(cfg) } {
+            for d in dirs {
+                assert !fs_exists("$d/tmp_insert_999")?
+                assert !fs_exists("$d/tmp_merge_all_1_9_1")?
+                assert !fs_exists("$d/tmp_dedup_all_1_9_1")?
+                assert !fs_exists("$d/tmp_fetch_all_5_5_0")?
+                assert !fs_exists("$d/all_1_1_0")?
+                assert !fs_exists("$d/all_2_2_0")?
+                assert fs_exists("$d/all_1_2_1")?
+            }
+            assert !fs_exists("$base/metadata/orphan_root.tmp")?
+            assert !fs_exists("$base/metadata/default/orphan_default.tmp")?
+            assert !fs_exists("$base/metadata/analytics/orphan_analytics.tmp")?
+
+            assert bh_storage.TableStore.check_table("default", "cr_a")?
+            assert bh_storage.TableStore.count_rows("default", "cr_a")? == 8u64
+            assert bh_storage.TableStore.check_table("analytics", "cr_b")?
+            assert bh_storage.TableStore.count_rows("analytics", "cr_b")? == 8u64
+        }
+
+        // Durable .block_seq monotonicity across TRUNCATE, DETACH PART, DROP PARTITION, and restarts.
+        let b2_name = ""
+        let b3: u64 = 0u64
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_table(spec_seq)?
+            bh_storage.TableStore.insert_partitioned("default", "seq_t", "p1", [.UInt64(1u64)], [.UInt64], ["p"], p9_make_block(1u64, 1u64, 2u64))?
+            bh_storage.TableStore.insert_partitioned("default", "seq_t", "p1", [.UInt64(1u64)], [.UInt64], ["p"], p9_make_block(3u64, 1u64, 2u64))?
+            let parts0 = bh_storage.TableStore.list_parts("default", "seq_t")?
+            assert parts0.len() == 2u64
+            b2_name = parts0[1].name.clone()
+            let pn2 = try {
+                bh_part_format.parse_part_name(b2_name)?
+            } catch {
+                bh_part_format.Error { msg } => fail format_err(msg),
+            }
+            assert pn2.max_block == 2u64
+
+            bh_storage.TableStore.detach_part("default", "seq_t", b2_name)?
+            bh_storage.TableStore.truncate_table("default", "seq_t", false)?
+            bh_storage.TableStore.insert_partitioned("default", "seq_t", "p1", [.UInt64(1u64)], [.UInt64], ["p"], p9_make_block(5u64, 1u64, 2u64))?
+            let parts1 = bh_storage.TableStore.list_parts("default", "seq_t")?
+            assert parts1.len() == 1u64
+            let pn3 = try {
+                bh_part_format.parse_part_name(parts1[0].name)?
+            } catch {
+                bh_part_format.Error { msg } => fail format_err(msg),
+            }
+            b3 = pn3.min_block
+            assert b3 > pn2.max_block
+        }
+
+        let b4: u64 = 0u64
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.insert_partitioned("default", "seq_t", "p1", [.UInt64(1u64)], [.UInt64], ["p"], p9_make_block(7u64, 1u64, 2u64))?
+            let parts2 = bh_storage.TableStore.list_parts("default", "seq_t")?
+            for p in parts2 {
+                if p.max_block_number > b4 {
+                    b4 = p.max_block_number
+                }
+            }
+            assert b4 > b3
+            bh_storage.TableStore.drop_partition("default", "seq_t", "p1")?
+        }
+
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.insert_partitioned("default", "seq_t", "p1", [.UInt64(1u64)], [.UInt64], ["p"], p9_make_block(9u64, 1u64, 2u64))?
+            let parts3 = bh_storage.TableStore.list_parts("default", "seq_t")?
+            assert parts3.len() == 1u64
+            assert parts3[0].min_block_number > b4
+
+            // Re-attaching earlier detached part must succeed with zero block-number collision.
+            bh_storage.TableStore.attach_part("default", "seq_t", b2_name)?
+            assert bh_storage.TableStore.check_table("default", "seq_t")?
+            assert bh_storage.TableStore.count_rows("default", "seq_t")? == 4u64
+        }
+    }
+}
+
+priv fn p9_oracle_bin() -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "oracle/bin/clickhouse",
+        "../oracle/bin/clickhouse",
+        "../../oracle/bin/clickhouse",
+        "../../../oracle/bin/clickhouse",
+        "../../../../oracle/bin/clickhouse",
+        "/home/al/bloodhouse/oracle/bin/clickhouse",
+    ]
+    for c in candidates {
+        let exists = try {
+            std.sys.Fs.exists(c)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn p9_ch_local(
+    bin: str,
+    state: str,
+    args: Vec<str>,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "local")
+    std.sys.arg(mut cmd, "--path")
+    std.sys.arg(mut cmd, state)
+    let i: u64 = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1u64
+    }
+    std.sys.Process.run(cmd)?
+}
+
+priv fn p9_copy_dir_files(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        if e.kind is std.sys.FileKind.File {
+            let name = e.name.clone()
+            let raw = std.sys.Fs.read("$src/$name")?
+            std.sys.Fs.write("$dst/$name", raw)?
+        }
+    }
+}
+
+priv fn p9_ch_spec(table: str) -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: table.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "val", dtype: .String, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "num", dtype: .Int64, codec: "LZ4" },
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 16u64
+        default_codec: "LZ4"
+        create_sql: ""
+        min_bytes_for_wide_part: 0u64
+    }
+}
+
+test "phase9 bidirectional ClickHouse 27.1 5-component mutated part interop" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        bh_codec.DefaultCodecs,
+        std.sys.SystemProcess,
+    } {
+        try {
+            let bin = match p9_oracle_bin() {
+                .Some(b) => b,
+                .None => fail table_err("ClickHouse 27.1 oracle binary not found at oracle/bin/clickhouse"),
+            }
+            let td = std.r#test.TempDir.with_prefix("bh_p9_ch_mut")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let base = std.r#test.TempDir.path(td)
+
+            // Direction 1: ClickHouse 27.1 mutated 5-component part -> BloodHouse ATTACH PART.
+            let ch_src = "$base/ch_src"
+            let n: u64 = 32u64
+            let ins_vals = ""
+            let i: u64 = 1u64
+            while i <= n {
+                if i > 1u64 {
+                    std.text.push(mut ins_vals, ", ")
+                }
+                let num = i.to_i64() * 10i64
+                std.text.push(mut ins_vals, "($i, 'orig_$i', $num)")
+                i += 1u64
+            }
+            let setup_sql = "CREATE DATABASE IF NOT EXISTS default;\n"
+            std.text.push(mut setup_sql, "CREATE TABLE default.t (id UInt64, val String, num Int64) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 16, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;\n")
+            std.text.push(mut setup_sql, "INSERT INTO default.t VALUES $ins_vals;\n")
+            std.text.push(mut setup_sql, "ALTER TABLE default.t UPDATE val = 'mutated' WHERE id % 2 = 0 SETTINGS mutations_sync = 1;\n")
+            let setup_path = "$base/ch_setup.sql"
+            std.sys.Fs.write(setup_path, std.bytes.of_str(setup_sql))?
+            let _ = p9_ch_local(bin, ch_src, ["--multiquery", "--queries-file", setup_path])?
+
+            let part_out = p9_ch_local(
+                bin,
+                ch_src,
+                ["-q", "SELECT name FROM system.parts WHERE database = 'default' AND table = 't' AND active = 1"],
+            )?
+            let mut_part_name = std.text.trim(part_out.stdout)
+            let parsed = try {
+                bh_part_format.parse_part_name(mut_part_name)?
+            } catch {
+                bh_part_format.Error { msg } => fail format_err("CH generated invalid part name '$mut_part_name': $msg"),
+            }
+            assert parsed.mutation > 0u64
+
+            let bh_dir = "$base/bh_dst"
+            let bh_cfg = Config { data_dir: bh_dir.clone() }
+            provide { MergeTreeLayer(bh_cfg) } {
+                bh_storage.TableStore.create_table(p9_ch_spec("t"))?
+                let dst_det = "$bh_dir/data/default/t/detached/$mut_part_name"
+                p9_copy_dir_files("$ch_src/data/default/t/$mut_part_name", dst_det)?
+                bh_storage.TableStore.attach_part("default", "t", mut_part_name)?
+
+                assert bh_storage.TableStore.check_table("default", "t")?
+                let parts = bh_storage.TableStore.list_parts("default", "t")?
+                let found_active = false
+                for p in parts {
+                    if p.name == mut_part_name && p.active {
+                        found_active = true
+                    }
+                }
+                assert found_active
+
+                let scan_res = bh_storage.TableStore.scan(
+                    "default",
+                    "t",
+                    bh_storage.ScanRequest {
+                        projected_columns: ["id", "val", "num"]
+                        key_bounds: []
+                        in_sets: []
+                        limit: .None
+                    },
+                )?
+                let got_rows: u64 = 0u64
+                let seen_ids: Set<u64> = Set.new<u64>()
+                for b in scan_res.blocks {
+                    let r: u64 = 0u64
+                    while r < b.rows {
+                        let id = match b.columns[0].data.get_field(r) {
+                            .UInt64(v) => v,
+                            _ => fail table_err("expected UInt64 id"),
+                        }
+                        let val = match b.columns[1].data.get_field(r) {
+                            .String(s) => s,
+                            _ => fail table_err("expected String val"),
+                        }
+                        let num = match b.columns[2].data.get_field(r) {
+                            .Int64(v) => v,
+                            _ => fail table_err("expected Int64 num"),
+                        }
+                        let expected_val = if (id % 2u64) == 0u64 { "mutated" } else { "orig_$id" }
+                        assert val == expected_val
+                        assert num == id.to_i64() * 10i64
+                        seen_ids.insert(id)
+                        got_rows += 1u64
+                        r += 1u64
+                    }
+                }
+                assert got_rows == n
+                assert seen_ids.len() == n
+            }
+
+            // Direction 2: BloodHouse Wide part attached into ClickHouse 27.1 under 5-component name.
+            let bh_ids = bh_types.ColumnData.new_empty(.UInt64)
+            let bh_vals = bh_types.ColumnData.new_empty(.String)
+            let bh_nums = bh_types.ColumnData.new_empty(.Int64)
+            let expected_tsv = ""
+            let j: u64 = 101u64
+            while j <= 132u64 {
+                let v = "bh_mut_$j"
+                let nm = 0i64 - j.to_i64()
+                bh_ids.push_field(.UInt64(j))
+                bh_vals.push_field(.String(v.clone()))
+                bh_nums.push_field(.Int64(nm))
+                std.text.push(mut expected_tsv, "$j\t$v\t$nm\n")
+                j += 1u64
+            }
+            let bh_blk = bh_types.Block.new([
+                bh_types.Column { name: "id", dtype: .UInt64, data: bh_ids },
+                bh_types.Column { name: "val", dtype: .String, data: bh_vals },
+                bh_types.Column { name: "num", dtype: .Int64, data: bh_nums },
+            ])
+            let bh_part_dir = "$base/bh_out_part"
+            write_wide_part(p9_ch_spec("t_bh"), bh_blk, .Lz4, 16u64, bh_part_dir)?
+
+            let ch_dst = "$base/ch_dst"
+            let dst_create = "CREATE DATABASE IF NOT EXISTS default;\n"
+            std.text.push(mut dst_create, "CREATE TABLE default.t_bh (id UInt64, val String, num Int64) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 16, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;\n")
+            let dst_create_path = "$base/ch_dst_create.sql"
+            std.sys.Fs.write(dst_create_path, std.bytes.of_str(dst_create))?
+            let _ = p9_ch_local(bin, ch_dst, ["--multiquery", "--queries-file", dst_create_path])?
+
+            let ch_mut_name = "all_1_1_0_2"
+            p9_copy_dir_files(bh_part_dir, "$ch_dst/data/default/t_bh/detached/$ch_mut_name")?
+            let attach_out = p9_ch_local(
+                bin,
+                ch_dst,
+                [
+                    "--multiquery",
+                    "-q",
+                    "ALTER TABLE default.t_bh ATTACH PART '$ch_mut_name'; CHECK TABLE default.t_bh SETTINGS check_query_single_value_result = 1",
+                ],
+            )?
+            assert std.text.trim(attach_out.stdout) == "1"
+
+            // ClickHouse 27.1 assigns a fresh block/mutation-free name (all_1_1_0) when attaching
+            // a detached 5-component part name into an empty table with no mutation log.
+            let ch_parts = p9_ch_local(
+                bin,
+                ch_dst,
+                ["-q", "SELECT name, active FROM system.parts WHERE database = 'default' AND table = 't_bh' AND active = 1"],
+            )?
+            assert std.text.trim(ch_parts.stdout) == "all_1_1_0\t1"
+
+            let sel_out = p9_ch_local(
+                bin,
+                ch_dst,
+                ["-q", "SELECT id, val, num FROM default.t_bh ORDER BY id FORMAT TSV"],
+            )?
+            assert sel_out.stdout == expected_tsv
+        } catch {
+            bh_storage.Error { code, msg } => {
+                provide { std.sys.SystemStdio } {
+                    std.sys.Stdio.eprintln("phase9 CH interop error code=$code msg=$msg")
+                }
+                fail bh_storage.Error { code, msg }
+            },
+            std.sys.IoError { .. } => {
+                provide { std.sys.SystemStdio } {
+                    std.sys.Stdio.eprintln("phase9 CH interop IoError")
+                }
+                fail table_err("phase9 CH interop IoError")
+            },
+            std.sys.Nonzero { .. } => {
+                provide { std.sys.SystemStdio } {
+                    std.sys.Stdio.eprintln("phase9 CH interop Nonzero")
+                }
+                fail table_err("phase9 CH interop Nonzero")
+            },
+        }
+    }
+}
+
+priv fn p9_ch_compact_spec(table: str) -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: table.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+            bh_storage.ColumnDef { name: "val", dtype: .String, codec: "LZ4" },
+            bh_storage.ColumnDef {
+                name: "opt"
+                dtype: .Nullable(std.Box.new(.String))
+                codec: "LZ4"
+            },
+            bh_storage.ColumnDef {
+                name: "tags"
+                dtype: .Array(std.Box.new(.String))
+                codec: "LZ4"
+            },
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 16u64
+        default_codec: "LZ4"
+        create_sql: ""
+        min_bytes_for_wide_part: 100_000_000u64
+    }
+}
+
+test "phase9 bidirectional ClickHouse 27.1 5-component Compact mutated part interop" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        bh_codec.DefaultCodecs,
+        std.sys.SystemProcess,
+    } {
+        try {
+            let bin = match p9_oracle_bin() {
+                .Some(b) => b,
+                .None => fail table_err("ClickHouse 27.1 oracle binary not found at oracle/bin/clickhouse"),
+            }
+            let td = std.r#test.TempDir.with_prefix("bh_p9_ch_cmut")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let base = std.r#test.TempDir.path(td)
+
+            // Direction 1: ClickHouse 27.1 Compact mutated 5-component part -> BloodHouse ATTACH PART.
+            let ch_src = "$base/ch_src"
+            let n: u64 = 32u64
+            let ins_vals = ""
+            let i: u64 = 1u64
+            while i <= n {
+                if i > 1u64 {
+                    std.text.push(mut ins_vals, ", ")
+                }
+                let opt_sql = if (i % 3u64) == 0u64 {
+                    "NULL"
+                } else {
+                    "'opt_$i'"
+                }
+                let tags_sql = if (i % 4u64) == 0u64 {
+                    "[]"
+                } else {
+                    let g = i % 3u64
+                    "['t_$i', 'g_$g']"
+                }
+                std.text.push(mut ins_vals, "($i, 'orig_$i', $opt_sql, $tags_sql)")
+                i += 1u64
+            }
+            let setup_sql = "CREATE DATABASE IF NOT EXISTS default;\n"
+            std.text.push(mut setup_sql, "CREATE TABLE default.t_compact (id UInt64, val String, opt Nullable(String), tags Array(String)) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 16, min_bytes_for_wide_part = 100000000, min_rows_for_wide_part = 1000000;\n")
+            std.text.push(mut setup_sql, "INSERT INTO default.t_compact VALUES $ins_vals;\n")
+            std.text.push(mut setup_sql, "ALTER TABLE default.t_compact UPDATE val = 'mutated', opt = 'set' WHERE id % 2 = 0 SETTINGS mutations_sync = 1;\n")
+            let setup_path = "$base/ch_compact_setup.sql"
+            std.sys.Fs.write(setup_path, std.bytes.of_str(setup_sql))?
+            let _ = p9_ch_local(bin, ch_src, ["--multiquery", "--queries-file", setup_path])?
+
+            let part_type_out = p9_ch_local(
+                bin,
+                ch_src,
+                ["-q", "SELECT part_type FROM system.parts WHERE database = 'default' AND table = 't_compact' AND active = 1"],
+            )?
+            assert std.text.trim(part_type_out.stdout) == "Compact"
+
+            let part_out = p9_ch_local(
+                bin,
+                ch_src,
+                ["-q", "SELECT name FROM system.parts WHERE database = 'default' AND table = 't_compact' AND active = 1"],
+            )?
+            let mut_part_name = std.text.trim(part_out.stdout)
+            let parsed = try {
+                bh_part_format.parse_part_name(mut_part_name)?
+            } catch {
+                bh_part_format.Error { msg } => fail format_err("CH generated invalid compact part name '$mut_part_name': $msg"),
+            }
+            assert parsed.mutation > 0u64
+
+            let bh_dir = "$base/bh_dst"
+            let bh_cfg = Config { data_dir: bh_dir.clone() }
+            provide { MergeTreeLayer(bh_cfg) } {
+                bh_storage.TableStore.create_table(p9_ch_compact_spec("t_compact"))?
+                let dst_det = "$bh_dir/data/default/t_compact/detached/$mut_part_name"
+                p9_copy_dir_files("$ch_src/data/default/t_compact/$mut_part_name", dst_det)?
+                bh_storage.TableStore.attach_part("default", "t_compact", mut_part_name)?
+
+                assert bh_storage.TableStore.check_table("default", "t_compact")?
+                let parts = bh_storage.TableStore.list_parts("default", "t_compact")?
+                let found_active = false
+                for p in parts {
+                    if p.name == mut_part_name && p.active {
+                        found_active = true
+                    }
+                }
+                assert found_active
+
+                let scan_res = bh_storage.TableStore.scan(
+                    "default",
+                    "t_compact",
+                    bh_storage.ScanRequest {
+                        projected_columns: ["id", "val", "opt", "tags"]
+                        key_bounds: []
+                        in_sets: []
+                        limit: .None
+                    },
+                )?
+                let got_rows: u64 = 0u64
+                let seen_ids: Set<u64> = Set.new<u64>()
+                for b in scan_res.blocks {
+                    let r: u64 = 0u64
+                    while r < b.rows {
+                        let id = match b.columns[0].data.get_field(r) {
+                            .UInt64(v) => v,
+                            _ => fail table_err("expected UInt64 id"),
+                        }
+                        let val = match b.columns[1].data.get_field(r) {
+                            .String(s) => s,
+                            _ => fail table_err("expected String val"),
+                        }
+                        let opt_f = b.columns[2].data.get_field(r)
+                        let tags_f = b.columns[3].data.get_field(r)
+                        let expected_val = if (id % 2u64) == 0u64 { "mutated" } else { "orig_$id" }
+                        assert val == expected_val
+                        if (id % 2u64) == 0u64 {
+                            match opt_f {
+                                .String(s) => assert s == "set",
+                                _ => fail table_err("expected String 'set' for opt on even id"),
+                            }
+                        } else if (id % 3u64) == 0u64 {
+                            assert opt_f is .Null
+                        } else {
+                            match opt_f {
+                                .String(s) => assert s == "opt_$id",
+                                _ => fail table_err("expected String opt_$id on odd id"),
+                            }
+                        }
+                        match tags_f {
+                            .Array(items) => {
+                                if (id % 4u64) == 0u64 {
+                                    assert items.len() == 0u64
+                                } else {
+                                    assert items.len() == 2u64
+                                    match items[0] {
+                                        .String(s0) => assert s0 == "t_$id",
+                                        _ => fail table_err("expected String tags[0]"),
+                                    }
+                                    let g = id % 3u64
+                                    match items[1] {
+                                        .String(s1) => assert s1 == "g_$g",
+                                        _ => fail table_err("expected String tags[1]"),
+                                    }
+                                }
+                            },
+                            _ => fail table_err("expected Array tags"),
+                        }
+                        seen_ids.insert(id)
+                        got_rows += 1u64
+                        r += 1u64
+                    }
+                }
+                assert got_rows == n
+                assert seen_ids.len() == n
+            }
+
+            // Direction 2: BloodHouse Compact part attached into ClickHouse 27.1 under 5-component name.
+            let bh_ids = bh_types.ColumnData.new_empty(.UInt64)
+            let bh_vals = bh_types.ColumnData.new_empty(.String)
+            let bh_opts = bh_types.ColumnData.new_empty(.Nullable(std.Box.new(.String)))
+            let bh_tags = bh_types.ColumnData.new_empty(.Array(std.Box.new(.String)))
+            let expected_tsv = ""
+            let j: u64 = 101u64
+            while j <= 132u64 {
+                let v = "bh_cmut_$j"
+                bh_ids.push_field(.UInt64(j))
+                bh_vals.push_field(.String(v.clone()))
+                let opt_tsv = if (j % 3u64) == 0u64 {
+                    bh_opts.push_field(.Null)
+                    "\\N"
+                } else {
+                    let ov = "o_$j"
+                    bh_opts.push_field(.String(ov.clone()))
+                    ov
+                }
+                let tags_tsv = if (j % 4u64) == 0u64 {
+                    bh_tags.push_field(.Array([]))
+                    "[]"
+                } else {
+                    let g = j % 3u64
+                    bh_tags.push_field(.Array([.String("a_$j"), .String("b_$g")]))
+                    "['a_$j','b_$g']"
+                }
+                std.text.push(mut expected_tsv, "$j\t$v\t$opt_tsv\t$tags_tsv\n")
+                j += 1u64
+            }
+            let bh_blk = bh_types.Block.new([
+                bh_types.Column { name: "id", dtype: .UInt64, data: bh_ids },
+                bh_types.Column { name: "val", dtype: .String, data: bh_vals },
+                bh_types.Column {
+                    name: "opt"
+                    dtype: .Nullable(std.Box.new(.String))
+                    data: bh_opts
+                },
+                bh_types.Column {
+                    name: "tags"
+                    dtype: .Array(std.Box.new(.String))
+                    data: bh_tags
+                },
+            ])
+
+            let bh_src_dir = "$base/bh_src_compact"
+            let bh_src_cfg = Config { data_dir: bh_src_dir.clone() }
+            let bh_part_name = ""
+            provide { MergeTreeLayer(bh_src_cfg) } {
+                bh_storage.TableStore.create_table(p9_ch_compact_spec("t_compact_bh"))?
+                bh_storage.TableStore.insert("default", "t_compact_bh", bh_blk)?
+                let bparts = bh_storage.TableStore.list_parts("default", "t_compact_bh")?
+                assert bparts.len() == 1u64
+                bh_part_name = bparts[0].name.clone()
+                assert bh_storage.TableStore.check_table("default", "t_compact_bh")?
+            }
+            let bh_part_dir = "$bh_src_dir/data/default/t_compact_bh/$bh_part_name"
+            assert fs_exists("$bh_part_dir/data.bin")?
+
+            let ch_dst = "$base/ch_dst"
+            let dst_create = "CREATE DATABASE IF NOT EXISTS default;\n"
+            std.text.push(mut dst_create, "CREATE TABLE default.t_compact_bh (id UInt64, val String, opt Nullable(String), tags Array(String)) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 16, min_bytes_for_wide_part = 100000000, min_rows_for_wide_part = 1000000;\n")
+            let dst_create_path = "$base/ch_compact_dst_create.sql"
+            std.sys.Fs.write(dst_create_path, std.bytes.of_str(dst_create))?
+            let _ = p9_ch_local(bin, ch_dst, ["--multiquery", "--queries-file", dst_create_path])?
+
+            let ch_mut_name = "all_1_1_0_2"
+            p9_copy_dir_files(bh_part_dir, "$ch_dst/data/default/t_compact_bh/detached/$ch_mut_name")?
+            let attach_out = p9_ch_local(
+                bin,
+                ch_dst,
+                [
+                    "--multiquery",
+                    "-q",
+                    "ALTER TABLE default.t_compact_bh ATTACH PART '$ch_mut_name'; CHECK TABLE default.t_compact_bh SETTINGS check_query_single_value_result = 1",
+                ],
+            )?
+            assert std.text.trim(attach_out.stdout) == "1"
+
+            let ch_parts = p9_ch_local(
+                bin,
+                ch_dst,
+                ["-q", "SELECT name, part_type, active FROM system.parts WHERE database = 'default' AND table = 't_compact_bh' AND active = 1"],
+            )?
+            assert std.text.trim(ch_parts.stdout) == "all_1_1_0\tCompact\t1"
+
+            let sel_out = p9_ch_local(
+                bin,
+                ch_dst,
+                ["-q", "SELECT id, val, opt, tags FROM default.t_compact_bh ORDER BY id FORMAT TSV"],
+            )?
+            assert sel_out.stdout == expected_tsv
+        } catch {
+            bh_storage.Error { code, msg } => {
+                provide { std.sys.SystemStdio } {
+                    std.sys.Stdio.eprintln("phase9 CH compact interop error code=$code msg=$msg")
+                }
+                fail bh_storage.Error { code, msg }
+            },
+            std.sys.IoError { .. } => {
+                provide { std.sys.SystemStdio } {
+                    std.sys.Stdio.eprintln("phase9 CH compact interop IoError")
+                }
+                fail table_err("phase9 CH compact interop IoError")
+            },
+            std.sys.Nonzero { .. } => {
+                provide { std.sys.SystemStdio } {
+                    std.sys.Stdio.eprintln("phase9 CH compact interop Nonzero")
+                }
+                fail table_err("phase9 CH compact interop Nonzero")
+            },
+        }
+    }
+}

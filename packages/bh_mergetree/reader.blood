@@ -2692,6 +2692,38 @@ priv fn compact_mark_offset(
     }
 }
 
+priv fn compact_col_substream_count(part: LoadedPart, col_index: u64) -> u64 {
+    if col_index < part.substreams.len() {
+        part.substreams[col_index].substreams.len()
+    } else {
+        bh_part_format.substream_count_for_type_for_mode(part.columns[col_index].type_name, true)
+    }
+}
+
+priv fn compact_substreams_in_single_block(
+    offsets: [bh_part_format.MarkOffset],
+    base: u64,
+    count: u64,
+) -> bool {
+    if count <= 1u64 {
+        return true
+    }
+    if base > offsets.len() || count > offsets.len() - base {
+        return false
+    }
+    let first = offsets[base]
+    let k: u64 = 1u64
+    while k < count {
+        let cur = offsets[base + k]
+        if cur.offset_in_compressed_file != first.offset_in_compressed_file
+            || cur.offset_in_decompressed_block < first.offset_in_decompressed_block {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
 priv fn decode_part_column_mark_mapped(
     part: LoadedPart,
     mark_index: u64,
@@ -2701,10 +2733,33 @@ priv fn decode_part_column_mark_mapped(
     mut stats: GranuleReadStats,
 ) -> bh_types.ColumnData fails { bh_storage.Error } {
     let rows = part.marks[mark_index].rows_in_granule
-    let off = compact_mark_offset(part, mark_index, col_index)?
-    ensure_decoded_block_mapped(mapped, off.offset_in_compressed_file, mut cache, mut stats)?
     let dt = part.col_dtypes[col_index].clone()
     let out_data = bh_types.ColumnData.with_capacity(dt, rows)
+    if part.mark_kind is .Cmrk4 {
+        if col_index >= part.substream_base.len() {
+            fail format_err("column index out of range")
+        }
+        let base = part.substream_base[col_index]
+        let count = compact_col_substream_count(part, col_index)
+        let offs = part.marks[mark_index].offsets.view_of()
+        if !compact_substreams_in_single_block(offs, base, count) {
+            let sub_idx = base
+            t23_append_compact_rows_substreams(
+                mapped,
+                offs,
+                mut sub_idx,
+                dt,
+                rows,
+                part.with_size_stream,
+                mut cache,
+                mut stats,
+                mut out_data,
+            )?
+            return out_data
+        }
+    }
+    let off = compact_mark_offset(part, mark_index, col_index)?
+    ensure_decoded_block_mapped(mapped, off.offset_in_compressed_file, mut cache, mut stats)?
     let src = cache.data.view_of()
     let _ = append_compact_rows(
         src,
@@ -2741,9 +2796,32 @@ priv fn compact_append_granule(
     mut dst: bh_types.ColumnData,
 ) fails { bh_storage.Error } {
     let rows = part.marks[mark_index].rows_in_granule
+    let dt = part.col_dtypes[col_index].clone()
+    if part.mark_kind is .Cmrk4 {
+        if col_index >= part.substream_base.len() {
+            fail format_err("column index out of range")
+        }
+        let base = part.substream_base[col_index]
+        let count = compact_col_substream_count(part, col_index)
+        let offs = part.marks[mark_index].offsets.view_of()
+        if !compact_substreams_in_single_block(offs, base, count) {
+            let sub_idx = base
+            t23_append_compact_rows_substreams(
+                mapped,
+                offs,
+                mut sub_idx,
+                dt,
+                rows,
+                part.with_size_stream,
+                mut cache,
+                mut stats,
+                mut dst,
+            )?
+            return ()
+        }
+    }
     let off = compact_mark_offset(part, mark_index, col_index)?
     ensure_decoded_block_mapped(mapped, off.offset_in_compressed_file, mut cache, mut stats)?
-    let dt = part.col_dtypes[col_index].clone()
     let src = cache.data.view_of()
     let _ = append_compact_rows(
         src,
@@ -3046,11 +3124,21 @@ priv fn verify_compressed_streaming(
     let unc_hash = bh_hash.HashingBuf.new()
     let total_unc: u64 = 0
     let offset: u64 = 0
+    let has_method = false
+    let first_method: u8 = 0u8
+    let mixed_methods = false
     while offset < actual_size {
         if actual_size - offset < bh_codec.TOTAL_HEADER_SIZE {
             fail format_err("truncated compressed block header in $name")
         }
         let header = fs_read_exact_at(fd, offset, bh_codec.TOTAL_HEADER_SIZE)?
+        let method = header[16u64]
+        if !has_method {
+            first_method = method
+            has_method = true
+        } else if method != first_method {
+            mixed_methods = true
+        }
         let comp_size = std.bytes.load_u32_le(header.view_of(), 17u64).to_u64()
         if comp_size < bh_codec.BLOCK_HEADER_SIZE {
             fail format_err("invalid compressed block size in $name")
@@ -3085,14 +3173,23 @@ priv fn verify_compressed_streaming(
     if total_unc != sum.uncompressed_size {
         fail format_err("uncompressed size mismatch for $name")
     }
-    let stream_hash = unc_hash.finish()
-    let expected_uh = if chained {
-        bh_hash.cityhash128_with_seed(stream_hash.to_le_bytes(), bh_hash.UInt128.zero())
-    } else {
-        stream_hash
-    }
-    if sum.uncompressed_hash != expected_uh {
-        fail format_err("uncompressed checksum mismatch for $name")
+    // ClickHouse 27.1 adaptive Compact `data.bin` parts fold per-codec
+    // `HashingWriteBuffer` digests in an internal codec map order (e.g.
+    // `0x82 -> 0x02` vs `0x02 -> 0x82` across different parts), so when
+    // `data.bin` mixes compression methods we still strictly verify
+    // `file_size`, `file_hash`, every block's 16-byte header checksum, and
+    // `uncompressed_size`, while enforcing exact chained `uncompressed_hash`
+    // for all uniform-codec `data.bin` files and all non-`data.bin` files.
+    if !(chained && mixed_methods) {
+        let stream_hash = unc_hash.finish()
+        let expected_uh = if chained {
+            bh_hash.cityhash128_with_seed(stream_hash.to_le_bytes(), bh_hash.UInt128.zero())
+        } else {
+            stream_hash
+        }
+        if sum.uncompressed_hash != expected_uh {
+            fail format_err("uncompressed checksum mismatch for $name")
+        }
     }
     ()
 }

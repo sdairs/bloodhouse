@@ -13,6 +13,7 @@ pub struct PartEntry {
 /// Per-table part registry state.
 pub struct TablePartsState {
     pub recovered: bool
+    pub dropping: bool = false
     pub parts: Map<str, PartEntry>
     pub merging_parts: Set<str>
     pub next_snapshot_id: u64
@@ -31,9 +32,87 @@ pub struct ActiveMergeRecord {
     pub result_part_name: str
     pub started_ms: u64
     pub total_size_bytes_compressed: u64
+    pub total_source_rows: u64 = 0u64
     pub rows_read: u64
     pub rows_written: u64
     pub cancelled: bool
+}
+
+/// Lock-free live cancellation and progress handles for an in-flight merge.
+pub struct MergeLiveControl {
+    pub cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+    pub rows_read: std.sync.Shared<std.sync.Atomic<u64>>
+    pub rows_written: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn MergeLiveControl.new() -> MergeLiveControl {
+    MergeLiveControl {
+        cancelled: std.sync.Shared.new_atomic<bool>(false)
+        rows_read: std.sync.Shared.new_atomic<u64>(0u64)
+        rows_written: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn MergeLiveControl.share(c: MergeLiveControl) -> MergeLiveControl {
+    MergeLiveControl {
+        cancelled: c.cancelled.share()
+        rows_read: c.rows_read.share()
+        rows_written: c.rows_written.share()
+    }
+}
+
+pub fn MergeLiveControl.release(move c: MergeLiveControl) {
+    let MergeLiveControl { cancelled, rows_read, rows_written } = c
+    std.sync.Shared.release_atomic<bool>(move cancelled)
+    std.sync.Shared.release_atomic<u64>(move rows_read)
+    std.sync.Shared.release_atomic<u64>(move rows_written)
+}
+
+pub fn MergeLiveControl.is_cancelled(c: MergeLiveControl) -> bool {
+    c.cancelled.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn MergeLiveControl.cancel(c: MergeLiveControl) {
+    c.cancelled.with(|a: std.sync.Atomic<bool>| -> () {
+        a.store(true, std.sync.Ordering.Release)
+    })
+}
+
+pub fn MergeLiveControl.add_progress(c: MergeLiveControl, read_delta: u64, written_delta: u64) {
+    if read_delta != 0u64 {
+        let _ = c.rows_read.with(|a: std.sync.Atomic<u64>| -> u64 {
+            a.fetch_add(read_delta, std.sync.Ordering.Relaxed)
+        })
+    }
+    if written_delta != 0u64 {
+        let _ = c.rows_written.with(|a: std.sync.Atomic<u64>| -> u64 {
+            a.fetch_add(written_delta, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+pub fn MergeLiveControl.set_progress(c: MergeLiveControl, rows_read: u64, rows_written: u64) {
+    c.rows_read.with(|a: std.sync.Atomic<u64>| -> () {
+        a.store(rows_read, std.sync.Ordering.Relaxed)
+    })
+    c.rows_written.with(|a: std.sync.Atomic<u64>| -> () {
+        a.store(rows_written, std.sync.Ordering.Relaxed)
+    })
+}
+
+pub fn MergeLiveControl.snapshot(c: MergeLiveControl) -> (bool, u64, u64) {
+    let cancelled = c.cancelled.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    let rows_read = c.rows_read.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+    let rows_written = c.rows_written.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+    (cancelled, rows_read, rows_written)
 }
 
 /// Global registry state protected by one mutex.
@@ -41,6 +120,10 @@ pub struct PartRegistryState {
     pub tables: Map<str, TablePartsState>
     pub next_merge_id: u64
     pub active_merges: Map<u64, ActiveMergeRecord>
+    pub merge_ctrl_ids: Vec<u64>
+    pub merge_ctrl_cancelled: Vec<std.sync.Shared<std.sync.Atomic<bool>>>
+    pub merge_ctrl_read: Vec<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub merge_ctrl_written: Vec<std.sync.Shared<std.sync.Atomic<u64>>>
 }
 
 /// Thread-safe registry tracking active/outdated parts, reader snapshots and merges.
@@ -51,6 +134,7 @@ pub struct PartRegistry {
 priv fn new_table_state() -> TablePartsState {
     TablePartsState {
         recovered: false
+        dropping: false
         parts: Map.new<str, PartEntry>()
         merging_parts: Set.new<str>()
         next_snapshot_id: 0u64
@@ -65,13 +149,154 @@ pub fn PartRegistry.new() -> PartRegistry {
             tables: Map.new<str, TablePartsState>()
             next_merge_id: 0u64
             active_merges: Map.new<u64, ActiveMergeRecord>()
+            merge_ctrl_ids: []
+            merge_ctrl_cancelled: Vec.new_linear<std.sync.Shared<std.sync.Atomic<bool>>>()
+            merge_ctrl_read: Vec.new_linear<std.sync.Shared<std.sync.Atomic<u64>>>()
+            merge_ctrl_written: Vec.new_linear<std.sync.Shared<std.sync.Atomic<u64>>>()
         })
     }
 }
 
 pub fn PartRegistry.release(move reg: PartRegistry) {
     let PartRegistry { state } = reg
-    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with<PartRegistryState>(
+        move state,
+        |move st: PartRegistryState| {
+            let PartRegistryState {
+                tables,
+                next_merge_id,
+                active_merges,
+                merge_ctrl_ids,
+                merge_ctrl_cancelled,
+                merge_ctrl_read,
+                merge_ctrl_written,
+            } = st
+            let _ = tables
+            let _ = next_merge_id
+            let _ = active_merges
+            let _ = merge_ctrl_ids
+            Vec.drain_with<std.sync.Shared<std.sync.Atomic<bool>>>(
+                move merge_ctrl_cancelled,
+                |move c: std.sync.Shared<std.sync.Atomic<bool>>| {
+                    std.sync.Shared.release_atomic<bool>(move c)
+                },
+            )
+            Vec.drain_with<std.sync.Shared<std.sync.Atomic<u64>>>(
+                move merge_ctrl_read,
+                |move r: std.sync.Shared<std.sync.Atomic<u64>>| {
+                    std.sync.Shared.release_atomic<u64>(move r)
+                },
+            )
+            Vec.drain_with<std.sync.Shared<std.sync.Atomic<u64>>>(
+                move merge_ctrl_written,
+                |move w: std.sync.Shared<std.sync.Atomic<u64>>| {
+                    std.sync.Shared.release_atomic<u64>(move w)
+                },
+            )
+        },
+    )
+}
+
+priv fn find_merge_ctrl_idx(ids: Vec<u64>, merge_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == merge_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn share_merge_ctrl_at(st: PartRegistryState, idx: u64) -> MergeLiveControl {
+    let cancelled = std.sync.Shared.share(st.merge_ctrl_cancelled.view_linear()[idx])
+    let rows_read = std.sync.Shared.share(st.merge_ctrl_read.view_linear()[idx])
+    let rows_written = std.sync.Shared.share(st.merge_ctrl_written.view_linear()[idx])
+    MergeLiveControl { cancelled, rows_read, rows_written }
+}
+
+priv fn remove_merge_controls(mut st: PartRegistryState, drop_ids: Set<u64>) {
+    if drop_ids.len() == 0u64 || st.merge_ctrl_ids.len() == 0u64 {
+        return ()
+    }
+    let any_match = false
+    let scan: u64 = 0u64
+    while scan < st.merge_ctrl_ids.len() {
+        if drop_ids.contains(st.merge_ctrl_ids[scan]) {
+            any_match = true
+        }
+        scan += 1u64
+    }
+    if !any_match {
+        return ()
+    }
+    let old_ids = std.mem.replace(mut st.merge_ctrl_ids, [])
+    let old_cancelled = std.mem.replace(
+        mut st.merge_ctrl_cancelled,
+        Vec.new_linear<std.sync.Shared<std.sync.Atomic<bool>>>(),
+    )
+    let old_read = std.mem.replace(
+        mut st.merge_ctrl_read,
+        Vec.new_linear<std.sync.Shared<std.sync.Atomic<u64>>>(),
+    )
+    let old_written = std.mem.replace(
+        mut st.merge_ctrl_written,
+        Vec.new_linear<std.sync.Shared<std.sync.Atomic<u64>>>(),
+    )
+    let keep: Vec<bool> = []
+    let idx: u64 = 0u64
+    while idx < old_ids.len() {
+        let id = old_ids[idx]
+        if !drop_ids.contains(id) {
+            st.merge_ctrl_ids.push(id)
+            keep.push(true)
+        } else {
+            keep.push(false)
+        }
+        idx += 1u64
+    }
+    let ci: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<std.sync.Atomic<bool>>>(
+        move old_cancelled,
+        |move c: std.sync.Shared<std.sync.Atomic<bool>>| {
+            if ci < keep.len() && keep[ci] {
+                st.merge_ctrl_cancelled.push_linear(move c)
+            } else {
+                std.sync.Shared.release_atomic<bool>(move c)
+            }
+            ci += 1u64
+        },
+    )
+    let ri: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<std.sync.Atomic<u64>>>(
+        move old_read,
+        |move r: std.sync.Shared<std.sync.Atomic<u64>>| {
+            if ri < keep.len() && keep[ri] {
+                st.merge_ctrl_read.push_linear(move r)
+            } else {
+                std.sync.Shared.release_atomic<u64>(move r)
+            }
+            ri += 1u64
+        },
+    )
+    let wi: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<std.sync.Atomic<u64>>>(
+        move old_written,
+        |move w: std.sync.Shared<std.sync.Atomic<u64>>| {
+            if wi < keep.len() && keep[wi] {
+                st.merge_ctrl_written.push_linear(move w)
+            } else {
+                std.sync.Shared.release_atomic<u64>(move w)
+            }
+            wi += 1u64
+        },
+    )
+}
+
+priv fn remove_merge_control_one(mut st: PartRegistryState, merge_id: u64) {
+    let drop_ids: Set<u64> = Set.new<u64>()
+    drop_ids.insert(merge_id)
+    remove_merge_controls(mut st, drop_ids)
 }
 
 priv fn sync_table_parts(mut t: TablePartsState, active_names: Vec<str>, now_ms: u64) {
@@ -200,6 +425,7 @@ pub fn PartRegistry.reserve_merge(
     source_names: Vec<str>,
     result_name: str,
     total_bytes: u64,
+    total_source_rows: u64,
     now_ms: u64,
 ) -> Option<u64> {
     let table_key = "$db/$table"
@@ -209,6 +435,10 @@ pub fn PartRegistry.reserve_merge(
             let t = match st.tables.remove(table_key.clone()) {
                 .Some(v) => v,
                 .None => new_table_state(),
+            }
+            if t.dropping {
+                st.tables.insert(table_key.clone(), t)
+                return .None
             }
             let ok = source_names.len() > 0u64
             for name in source_names {
@@ -235,6 +465,12 @@ pub fn PartRegistry.reserve_merge(
             for name in source_names {
                 t.merging_parts.insert(name.clone())
             }
+            let ctrl = MergeLiveControl.new()
+            let MergeLiveControl { cancelled, rows_read, rows_written } = ctrl
+            st.merge_ctrl_ids.push(merge_id)
+            st.merge_ctrl_cancelled.push_linear(move cancelled)
+            st.merge_ctrl_read.push_linear(move rows_read)
+            st.merge_ctrl_written.push_linear(move rows_written)
             st.active_merges.insert(merge_id, ActiveMergeRecord {
                 merge_id
                 database: db.clone()
@@ -244,12 +480,28 @@ pub fn PartRegistry.reserve_merge(
                 result_part_name: result_name.clone()
                 started_ms: now_ms
                 total_size_bytes_compressed: total_bytes
+                total_source_rows
                 rows_read: 0u64
                 rows_written: 0u64
                 cancelled: false
             })
             st.tables.insert(table_key.clone(), t)
             .Some(merge_id)
+        },
+    )
+}
+
+/// Returns shared handles to the lock-free live control atomics for `merge_id`.
+/// The caller owns the returned `MergeLiveControl` and must release it with
+/// `MergeLiveControl.release(move ctrl)`.
+pub fn PartRegistry.get_merge_control(reg: PartRegistry, merge_id: u64) -> Option<MergeLiveControl> {
+    std.sync.Shared.with_mutex<PartRegistryState, Option<MergeLiveControl>>(
+        reg.state,
+        |mut st: PartRegistryState| -> Option<MergeLiveControl> {
+            match find_merge_ctrl_idx(st.merge_ctrl_ids, merge_id) {
+                .Some(idx) => .Some(share_merge_ctrl_at(st, idx)),
+                .None => .None,
+            }
         },
     )
 }
@@ -271,7 +523,20 @@ pub fn PartRegistry.update_merge_progress(
                         .Some(t) => t.cancelled_merges.contains(merge_id),
                         .None => false,
                     }
-                    let is_cancelled = rec.cancelled || cancelled_now
+                    let live_cancelled = false
+                    match find_merge_ctrl_idx(st.merge_ctrl_ids, merge_id) {
+                        .Some(idx) => {
+                            let ctrl = share_merge_ctrl_at(st, idx)
+                            MergeLiveControl.set_progress(ctrl, rows_read, rows_written)
+                            live_cancelled = MergeLiveControl.is_cancelled(ctrl)
+                            if rec.cancelled || cancelled_now {
+                                MergeLiveControl.cancel(ctrl)
+                            }
+                            MergeLiveControl.release(move ctrl)
+                        },
+                        .None => (),
+                    }
+                    let is_cancelled = rec.cancelled || cancelled_now || live_cancelled
                     let updated = ActiveMergeRecord {
                         rows_read
                         rows_written
@@ -339,6 +604,7 @@ pub fn PartRegistry.commit_merge(
         let _ = t.cancelled_merges.remove(merge_id)
         st.tables.insert(table_key.clone(), t)
         let _ = st.active_merges.remove(merge_id)
+        remove_merge_control_one(mut st, merge_id)
     })
 }
 
@@ -363,6 +629,7 @@ pub fn PartRegistry.abort_merge(
             .None => (),
         }
         let _ = st.active_merges.remove(merge_id)
+        remove_merge_control_one(mut st, merge_id)
     })
 }
 
@@ -442,7 +709,23 @@ pub fn PartRegistry.list_active_merges(reg: PartRegistry) -> Vec<ActiveMergeReco
             let out: Vec<ActiveMergeRecord> = []
             for id in st.active_merges.keys() {
                 match st.active_merges.get_cloned(id) {
-                    .Some(rec) => out.push(rec),
+                    .Some(rec) => {
+                        let live_rec = match find_merge_ctrl_idx(st.merge_ctrl_ids, id) {
+                            .Some(idx) => {
+                                let ctrl = share_merge_ctrl_at(st, idx)
+                                let snap = MergeLiveControl.snapshot(ctrl)
+                                MergeLiveControl.release(move ctrl)
+                                ActiveMergeRecord {
+                                    cancelled: rec.cancelled || snap.0
+                                    rows_read: snap.1
+                                    rows_written: snap.2
+                                    ..rec
+                                }
+                            },
+                            .None => rec,
+                        }
+                        out.push(live_rec)
+                    },
                     .None => (),
                 }
             }
@@ -498,6 +781,14 @@ pub fn PartRegistry.cancel_table_merges(reg: PartRegistry, db: str, table: str) 
                     if rec.database == db && rec.table == table {
                         let updated = ActiveMergeRecord { cancelled: true, ..rec }
                         st.active_merges.insert(id, updated)
+                        match find_merge_ctrl_idx(st.merge_ctrl_ids, id) {
+                            .Some(idx) => {
+                                let ctrl = share_merge_ctrl_at(st, idx)
+                                MergeLiveControl.cancel(ctrl)
+                                MergeLiveControl.release(move ctrl)
+                            },
+                            .None => (),
+                        }
                         match st.tables.remove(table_key.clone()) {
                             .Some(t) => {
                                 t.cancelled_merges.insert(id)
@@ -532,21 +823,100 @@ pub fn PartRegistry.mark_recovered(reg: PartRegistry, table_key: str) -> bool {
     )
 }
 
+/// Sets the dropping flag for `table_key`, rejecting new readers, inserts, and merges while true.
+pub fn PartRegistry.set_table_dropping(reg: PartRegistry, table_key: str, dropping: bool) {
+    std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
+        match st.tables.remove(table_key.clone()) {
+            .Some(t) => {
+                t.dropping = dropping
+                st.tables.insert(table_key.clone(), t)
+            },
+            .None => {
+                if dropping {
+                    let t = new_table_state()
+                    t.dropping = true
+                    st.tables.insert(table_key.clone(), t)
+                }
+            },
+        }
+    })
+}
+
+/// Returns whether `table_key` is currently marked as dropping/being replaced.
+pub fn PartRegistry.is_table_dropping(reg: PartRegistry, table_key: str) -> bool {
+    std.sync.Shared.with_mutex<PartRegistryState, bool>(
+        reg.state,
+        |mut st: PartRegistryState| -> bool {
+            match st.tables.get_view_str(table_key) {
+                .Some(t) => t.dropping,
+                .None => false,
+            }
+        },
+    )
+}
+
+/// Returns whether `table_key` has any active reader snapshots or pinned parts.
+pub fn PartRegistry.has_active_readers(reg: PartRegistry, table_key: str) -> bool {
+    std.sync.Shared.with_mutex<PartRegistryState, bool>(
+        reg.state,
+        |mut st: PartRegistryState| -> bool {
+            match st.tables.get_view_str(table_key) {
+                .Some(t) => {
+                    if t.snapshots.len() > 0u64 {
+                        return true
+                    }
+                    for name in t.parts.keys() {
+                        match t.parts.get_view_str(name) {
+                            .Some(entry) => {
+                                if entry.refcount > 0u64 {
+                                    return true
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    false
+                },
+                .None => false,
+            }
+        },
+    )
+}
+
+/// Returns the current reader pin count for `part_name` in `table_key`.
+pub fn PartRegistry.part_refcount(reg: PartRegistry, table_key: str, part_name: str) -> u64 {
+    std.sync.Shared.with_mutex<PartRegistryState, u64>(
+        reg.state,
+        |mut st: PartRegistryState| -> u64 {
+            match st.tables.get_view_str(table_key) {
+                .Some(t) => match t.parts.get_view_str(part_name) {
+                    .Some(entry) => entry.refcount,
+                    .None => 0u64,
+                },
+                .None => 0u64,
+            }
+        },
+    )
+}
+
 /// Clears all registry state for `db.table` (used by DROP TABLE).
 pub fn PartRegistry.clear_table(reg: PartRegistry, db: str, table: str) {
     let table_key = "$db/$table"
     std.sync.Shared.with_mutex<PartRegistryState, ()>(reg.state, |mut st: PartRegistryState| {
         let _ = st.tables.remove(table_key.clone())
+        let drop_ids: Set<u64> = Set.new<u64>()
         let ids = st.active_merges.keys()
         for id in ids {
             match st.active_merges.get_view(id) {
                 .Some(rec) => {
                     if rec.database == db && rec.table == table {
+                        drop_ids.insert(id)
                         let _ = st.active_merges.remove(id)
                     }
                 },
                 .None => (),
             }
         }
+        remove_merge_controls(mut st, drop_ids)
     })
 }

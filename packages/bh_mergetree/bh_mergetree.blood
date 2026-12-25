@@ -4,6 +4,8 @@ namespace bh_mergetree
 /// Default tail chunk width for large scans (also used for mid-sized scans).
 pub const CHUNK_MARKS: u64 = 8u64
 
+const BLOCK_SEQ_FILE: str = ".block_seq"
+
 /// Dynamic scan chunk width based on the total number of selected marks for the scan.
 /// Small scans use fine-grained morsels so all workers stay busy.
 pub fn chunk_marks_for(marks_selected: u64) -> u64 {
@@ -40,10 +42,6 @@ priv fn table_dir(base: str, db: str, table: str) -> str {
     "$base/data/$db/$table"
 }
 
-priv fn db_metadata_dir(base: str, db: str) -> str {
-    "$base/metadata/$db"
-}
-
 priv fn db_data_dir(base: str, db: str) -> str {
     "$base/data/$db"
 }
@@ -58,18 +56,20 @@ priv fn validate_database_name(db: str) -> () fails { bh_storage.Error } {
     ()
 }
 
-priv fn spec_path(dir: str) -> str {
-    "$dir/.table_spec"
-}
-
 priv fn load_spec(base: str, db: str, table: str) -> bh_storage.TableSpec needs { std.sys.Fs } fails { bh_storage.Error } {
-    let dir = table_dir(base, db, table)
-    let path = spec_path(dir)
-    if !fs_exists(path)? {
+    let exists: bool = try {
+        bh_catalog.table_metadata_exists(base, db, table)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
+    }
+    if !exists {
         fail table_not_found_err("table not found: $db.$table")
     }
-    let text = fs_read_text(path)?
-    parse_table_spec_text(text)?
+    try {
+        bh_catalog.load_table_metadata(base, db, table)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
+    }
 }
 
 priv fn active_part_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { bh_storage.Error } {
@@ -125,6 +125,18 @@ priv fn parse_part_name_loose(name: str) -> bh_part_format.PartName {
             level: 0u32
         },
     }
+}
+
+priv fn count_parts_in_partition(names: Vec<str>, partition_id: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        if parse_part_name_loose(names[i]).partition_id == partition_id {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
 }
 
 priv fn registry_active_part_names(reg: PartRegistry, table_key: str) -> Vec<str> {
@@ -249,11 +261,13 @@ priv fn part_tracking_info(
 priv fn recover_table_if_needed(
     cfg: Config,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
         let key = "$db/$table"
         if !PartRegistry.mark_recovered(registry, key) {
             return ()
@@ -262,6 +276,7 @@ priv fn recover_table_if_needed(
         if !fs_exists(dir)? {
             return ()
         }
+        let removed_any = false
         let entries = fs_list(dir)?
         for e in entries {
             if e.kind is std.sys.FileKind.Dir {
@@ -269,8 +284,10 @@ priv fn recover_table_if_needed(
                 if name.starts_with("tmp_insert_")
                     || name.starts_with("tmp_merge_")
                     || name.starts_with("tmp_dedup_")
+                    || name.starts_with("tmp_fetch_")
                 {
                     fs_remove_tree("$dir/$name")?
+                    removed_any = true
                 }
             }
         }
@@ -291,27 +308,88 @@ priv fn recover_table_if_needed(
                 }
                 if valid && !active_set.contains_str(name) {
                     fs_remove_tree("$dir/$name")?
+                    removed_any = true
                 }
             }
         }
+        if removed_any {
+            fs_sync_dir(dir)?
+        }
         PartRegistry.sync_active_parts(registry, key, active, clock_ms())
+        let max_disk = max_table_disk_block(dir)?
+        let max_needed = if max_disk >= 18446744073709551615u64 {
+            max_disk
+        } else {
+            max_disk + 1u64
+        }
+        let persisted = read_block_seq_file(dir)?
+        if persisted < max_needed {
+            persist_block_seq(dir, max_needed)?
+        }
     })
 }
 
+/// Eager startup crash recovery across all user databases and catalog metadata.
+pub fn recover_all_databases(
+    cfg: Config,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    if !fs_exists(cfg.data_dir)? {
+        return ()
+    }
+    try {
+        let _ = bh_catalog.clean_orphaned_tmp_metadata(cfg.data_dir)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
+    }
+    let dbs = list_databases_impl(cfg)?
+    for db in dbs {
+        if db == "system" {
+            continue
+        }
+        let specs = list_tables_impl(cfg, db)?
+        for spec in specs {
+            if spec.engine == .MergeTree {
+                recover_table_if_needed(cfg, registry, table_locks, db, spec.name)?
+            }
+        }
+    }
+    ()
+}
+
+priv fn recover_all_databases_on_startup(
+    cfg: Config,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        recover_all_databases(cfg, registry, table_locks)?
+        true
+    } catch {
+        bh_storage.Error { .. } => false,
+    }
+}
+
 /// Acquires a reader snapshot on the current active part set while holding the
-/// layer sync lock so publication/commit transitions are atomic with pinning.
+/// per-table lock so publication/commit transitions are atomic with pinning.
 priv fn acquire_scan_snapshot_locked(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> (Vec<str>, u64) needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
     std.sync.Shared.with_mutex<u8, (Vec<str>, u64)>(
-        sync_lock,
+        lk,
         |mut _guard: u8| -> (Vec<str>, u64) {
             let key = "$db/$table"
+            if PartRegistry.is_table_dropping(registry, key) {
+                fail table_not_found_err("table is being dropped: $db.$table")
+            }
             let disk = cached_active_parts(cache, cfg.data_dir, db, table)?
             let canonical = canonical_part_union(registry, key, disk)
             let now = clock_ms()
@@ -325,51 +403,45 @@ priv fn build_part_candidates(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
     db: str,
     table: str,
     names: Vec<str>,
 ) -> Vec<PartCandidate> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
-    std.sync.Shared.with_mutex<u8, Vec<PartCandidate>>(
-        sync_lock,
-        |mut _guard: u8| -> Vec<PartCandidate> {
-            let dir = table_dir(cfg.data_dir, db, table)
-            let key = "$db/$table"
-            let now = clock_ms()
-            let out: Vec<PartCandidate> = []
-            let i: u64 = 0
-            while i < names.len() {
-                let name = names[i].clone()
-                let pn = parse_part_name_loose(name)
-                let part_dir = "$dir/$name"
-                let meta = cached_part_meta(cache, part_dir, [], false, false)?
-                let bytes = dir_size_bytes("$dir/$name")?
-                let info = part_tracking_info(registry, key, name)
-                let created_ms = match info {
-                    .Some(v) => v.0,
-                    .None => now,
-                }
-                let merging = match info {
-                    .Some(v) => v.1,
-                    .None => PartRegistry.is_merging(registry, key, name),
-                }
-                let age_secs = if now > created_ms { (now - created_ms) / 1000u64 } else { 0u64 }
-                out.push(PartCandidate {
-                    name: name.clone()
-                    partition_id: pn.partition_id
-                    min_block: pn.min_block
-                    max_block: pn.max_block
-                    level: pn.level
-                    bytes_on_disk: bytes
-                    rows: meta.part.rows
-                    age_secs
-                    is_merging: merging
-                })
-                i += 1u64
-            }
-            out
-        },
-    )
+    let dir = table_dir(cfg.data_dir, db, table)
+    let key = "$db/$table"
+    let now = clock_ms()
+    let out: Vec<PartCandidate> = []
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        let pn = parse_part_name_loose(name)
+        let part_dir = "$dir/$name"
+        let meta = cached_part_meta(cache, part_dir, [], false, false)?
+        let bytes = dir_size_bytes("$dir/$name")?
+        let info = part_tracking_info(registry, key, name)
+        let created_ms = match info {
+            .Some(v) => v.0,
+            .None => now,
+        }
+        let merging = match info {
+            .Some(v) => v.1,
+            .None => PartRegistry.is_merging(registry, key, name),
+        }
+        let age_secs = if now > created_ms { (now - created_ms) / 1000u64 } else { 0u64 }
+        out.push(PartCandidate {
+            name: name.clone()
+            partition_id: pn.partition_id
+            min_block: pn.min_block
+            max_block: pn.max_block
+            level: pn.level
+            bytes_on_disk: bytes
+            rows: meta.part.rows
+            age_secs
+            is_merging: merging
+        })
+        i += 1u64
+    }
+    out
 }
 
 priv fn next_block_number(dir: str) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
@@ -386,6 +458,95 @@ priv fn next_block_number(dir: str) -> u64 needs { std.sys.Fs } fails { bh_stora
         }
     }
     max_b + 1u64
+}
+
+priv fn max_block_in_dir(dir: str) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    if !fs_exists(dir)? {
+        return 0u64
+    }
+    let entries = fs_list(dir)?
+    let max_b: u64 = 0u64
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir {
+            let parsed = try {
+                bh_part_format.parse_part_name(e.name)?
+            } catch {
+                bh_part_format.Error { .. } => continue,
+            }
+            if parsed.max_block > max_b {
+                max_b = parsed.max_block
+            }
+        }
+    }
+    max_b
+}
+
+priv fn max_table_disk_block(dir: str) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    let a = max_block_in_dir(dir)?
+    let b = max_block_in_dir("$dir/detached")?
+    if a > b { a } else { b }
+}
+
+priv fn read_block_seq_file(dir: str) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    let path = "$dir/$BLOCK_SEQ_FILE"
+    if !fs_exists(path)? {
+        return 0u64
+    }
+    let text = try {
+        fs_read_text(path)?
+    } catch {
+        bh_storage.Error { code, msg } => {
+            if code == ERR_FORMAT {
+                return 0u64
+            }
+            fail bh_storage.Error { code, msg }
+        },
+    }
+    let trimmed = std.text.trim(text)
+    std.num.parse_u64(trimmed) ?? 0u64
+}
+
+priv fn persist_block_seq(dir: str, next_seq: u64) needs { std.sys.Fs } fails { bh_storage.Error } {
+    fs_write_text_durable("$dir/$BLOCK_SEQ_FILE", "${next_seq}\n")?
+}
+
+priv fn alloc_durable_block_number(
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    db: str,
+    table: str,
+    dir: str,
+) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    let max_disk = max_table_disk_block(dir)?
+    let disk_min_next = if max_disk >= 18446744073709551615u64 {
+        max_disk
+    } else {
+        max_disk + 1u64
+    }
+    let persisted = read_block_seq_file(dir)?
+    let seq_key = "$db.$table"
+    let base = if persisted > disk_min_next { persisted } else { disk_min_next }
+    let base_clamped = if base < 1u64 { 1u64 } else { base }
+    let cur = std.sync.Shared.with_mutex<MemState, u64>(mem_state, |mut st: MemState| -> u64 {
+        let mem_next = match st.next_block_seq.lookup(seq_key.clone()) {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        let chosen = if mem_next > base_clamped { mem_next } else { base_clamped }
+        let next_val = if chosen >= 18446744073709551615u64 {
+            chosen
+        } else {
+            chosen + 1u64
+        }
+        st.next_block_seq.insert(seq_key.clone(), next_val)
+        chosen
+    })
+    let persist_next = if cur >= 18446744073709551615u64 {
+        cur
+    } else {
+        cur + 1u64
+    }
+    persist_block_seq(dir, persist_next)?
+    cur
 }
 
 priv fn part_name_extent(names: Vec<str>) -> (u64, u64, u32) fails { bh_storage.Error } {
@@ -413,20 +574,155 @@ priv fn part_name_extent(names: Vec<str>) -> (u64, u64, u32) fails { bh_storage.
     (min_block, max_block, max_level)
 }
 
-priv fn write_part_files_atomic(parent_dir: str, tmp_name: str, final_name: str, files: Vec<PartFile>) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let tmp = "$parent_dir/$tmp_name"
-    if fs_exists(tmp)? {
-        fs_remove_tree(tmp)?
+priv fn cleanup_tmp_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if fs_exists(path)? {
+            fs_remove_tree(path)?
+        }
+        true
+    } catch {
+        bh_storage.Error { .. } => false,
     }
-    fs_make_dir_all(tmp)?
-    for f in files {
-        fs_write("$tmp/${f.name}", f.data.view_of())?
+}
+
+@derive(Copy)
+priv enum ReserveOutcome {
+    Reserved(u64),
+    Delay(u64),
+}
+
+priv fn insert_reserve_tmp_once_locked(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    db: str,
+    table: str,
+    partition_id: str,
+    allow_delay: bool,
+) -> ReserveOutcome needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let dir = table_dir(cfg.data_dir, db, table)
+    let key = "$db/$table"
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ReserveOutcome>(lk, |mut _guard: u8| -> ReserveOutcome {
+        if PartRegistry.is_table_dropping(registry, key) {
+            fail table_not_found_err("table is being dropped: $db.$table")
+        }
+        let disk_before = active_part_names(dir)?
+        let active_before = sync_active_union(registry, key, disk_before, clock_ms())
+        let pcount = count_parts_in_partition(active_before, partition_id)
+        if cfg.parts_to_throw_insert > 0u64 && pcount >= cfg.parts_to_throw_insert {
+            fail table_err("Too many parts ($pcount) in partition '$partition_id'. Merges are processing significantly slower than inserts.")
+        }
+        if allow_delay && cfg.parts_to_delay_insert > 0u64 && pcount >= cfg.parts_to_delay_insert {
+            let excess = pcount - cfg.parts_to_delay_insert + 1u64
+            let delay_ms = if excess >= 50u64 { 500u64 } else { excess * 10u64 }
+            return .Delay(delay_ms)
+        }
+        let disk_next = next_block_number(dir)?
+        let tmp_seq_key = "$db.$table#tmp"
+        let tmp_id = alloc_block_number(mem_state, tmp_seq_key, disk_next)
+        fs_make_dir_all(dir)?
+        .Reserved(tmp_id)
+    })
+}
+
+priv fn insert_reserve_tmp_locked(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    db: str,
+    table: str,
+    partition_id: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let first = insert_reserve_tmp_once_locked(
+        cfg,
+        mem_state,
+        registry,
+        table_locks,
+        db,
+        table,
+        partition_id,
+        true,
+    )?
+    match first {
+        .Reserved(tmp_id) => tmp_id,
+        .Delay(delay_ms) => {
+            std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+            let second = insert_reserve_tmp_once_locked(
+                cfg,
+                mem_state,
+                registry,
+                table_locks,
+                db,
+                table,
+                partition_id,
+                false,
+            )?
+            match second {
+                .Reserved(tmp_id) => tmp_id,
+                .Delay(_) => fail table_err("insert reservation retry unexpectedly requested delay"),
+            }
+        },
     }
-    let target = "$parent_dir/$final_name"
-    if fs_exists(target)? {
-        fail table_err("part already exists: $final_name")
+}
+
+priv struct CommitPartTarget {
+    pub db: str
+    pub table: str
+    pub partition_id: str
+    pub tmp_path: str
+}
+
+priv fn insert_commit_part_locked(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    target: CommitPartTarget,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let dir = table_dir(cfg.data_dir, target.db, target.table)
+    let key = "${target.db}/${target.table}"
+    let commit_res: std.Result<(), bh_storage.Error> = try {
+        let lk = TableLocks.lock_for(table_locks, target.db, target.table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+            if PartRegistry.is_table_dropping(registry, key) {
+                fail table_not_found_err("table is being dropped: ${target.db}.${target.table}")
+            }
+            if !table_exists_impl(cfg, target.db, target.table)? {
+                fail table_not_found_err("table not found: ${target.db}.${target.table}")
+            }
+            // Allocate the final block number at commit time under the per-table lock so a
+            // concurrent merge can never create a merged part whose [min, max] range spans
+            // an in-flight insert and causes ActiveDataPartSet to swallow it.
+            let block_no = alloc_durable_block_number(mem_state, target.db, target.table, dir)?
+            let part_name = "${target.partition_id}_${block_no}_${block_no}_0"
+            let dest = "$dir/$part_name"
+            if fs_exists(dest)? {
+                fail table_err("part already exists: $part_name")
+            }
+            fs_rename(target.tmp_path, dest)?
+            fs_sync_dir(dir)?
+            let disk_after = active_part_names(dir)?
+            let _ = sync_active_union(registry, key, disk_after, clock_ms())
+            invalidate_parts_surgical(cache, target.db, target.table, cfg.data_dir, [])
+            ()
+        })
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
-    fs_rename(tmp, target)?
+    match commit_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = cleanup_tmp_quiet(target.tmp_path)
+            fail e
+        },
+    }
 }
 
 priv fn effective_granularity(spec: bh_storage.TableSpec, cfg: Config) -> u64 {
@@ -449,7 +745,6 @@ priv struct PartPlanResult {
 
 priv fn plan_one_part(
     cache: PartCache,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
     part_dir: str,
     name: str,
     spec: bh_storage.TableSpec,
@@ -499,12 +794,7 @@ priv fn plan_one_part(
         }
     }
     let need_primary = has_filters && spec.order_by.len() > 0u64
-    let plan = std.sync.Shared.with_mutex<u8, CachedPlanMarks>(
-        sync_lock,
-        |mut _guard: u8| -> CachedPlanMarks {
-            cached_plan_marks(cache, part_dir, spec, need_primary)?
-        },
-    )
+    let plan = cached_plan_marks(cache, part_dir, spec, need_primary)?
     let num_g: u64 = 0
     let data_marks: Vec<u64> = []
     let all_mark_rows: Vec<u64> = Vec.with_capacity(plan.marks.len())
@@ -651,7 +941,7 @@ priv fn plan_scan_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     req: bh_storage.ScanRequest,
@@ -687,13 +977,13 @@ priv fn plan_scan_impl(
             marks_selected: nblocks
         }
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     let dir = table_dir(cfg.data_dir, db, table)
     let (names, snapshot_id) = acquire_scan_snapshot_locked(
         cfg,
         cache,
         registry,
-        sync_lock,
+        table_locks,
         db,
         table,
     )?
@@ -706,7 +996,6 @@ priv fn plan_scan_impl(
         for name in names {
             results.push(plan_one_part(
                 cache,
-                sync_lock,
                 "$dir/$name",
                 name,
                 spec,
@@ -737,7 +1026,7 @@ priv fn plan_scan_pooled_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     req: bh_storage.ScanRequest,
@@ -773,13 +1062,13 @@ priv fn plan_scan_pooled_impl(
             marks_selected: nblocks
         }
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     let dir = table_dir(cfg.data_dir, db, table)
     let (names, snapshot_id) = acquire_scan_snapshot_locked(
         cfg,
         cache,
         registry,
-        sync_lock,
+        table_locks,
         db,
         table,
     )?
@@ -806,7 +1095,6 @@ priv fn plan_scan_pooled_impl(
                             let part_dir = "$dir/$name"
                             out.push(plan_one_part(
                                 cache,
-                                sync_lock,
                                 part_dir,
                                 name,
                                 spec,
@@ -852,7 +1140,6 @@ priv fn plan_scan_pooled_impl(
             for name in names {
                 out.push(plan_one_part(
                     cache,
-                    sync_lock,
                     "$dir/$name",
                     name,
                     spec,
@@ -884,7 +1171,6 @@ priv fn read_chunk_impl(
     cfg: Config,
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
     db: str,
     table: str,
     chunk: bh_storage.ScanChunkRef,
@@ -924,12 +1210,8 @@ priv fn read_chunk_impl(
         return bh_storage.ScanResult { blocks: out_blocks, stats }
     }
     let dir = table_dir(cfg.data_dir, db, table)
-    let part = std.sync.Shared.with_mutex<u8, LoadedPart>(
-        sync_lock,
-        |mut _guard: u8| -> LoadedPart {
-            cached_part_for_chunk(cache, "$dir/${chunk.part_name}", projected_columns)?
-        },
-    )
+    let part_dir = "$dir/${chunk.part_name}"
+    let part = cached_part_for_chunk(cache, part_dir, projected_columns)?
     let (block, rstats) = read_part_range_cached(part, chunk.mark_start, chunk.mark_end, projected_columns, cache.marks_cache)?
     if block.rows > 0u64 {
         out_blocks.push(block)
@@ -948,22 +1230,133 @@ priv fn read_chunk_impl(
 priv fn create_table_impl(
     cfg: Config,
     cache: PartCache,
+    table_locks: TableLocks,
     spec: bh_storage.TableSpec,
 ) -> () needs { std.sys.Fs } fails { bh_storage.Error } {
+    validate_database_name(spec.database)?
+    let lk = TableLocks.lock_for(table_locks, spec.database, spec.name)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+        if !database_exists_impl(cfg, spec.database)? {
+            fail table_not_found_err("database not found: ${spec.database}")
+        }
+        if table_exists_impl(cfg, spec.database, spec.name)? {
+            fail table_err("table already exists: ${spec.database}.${spec.name}")
+        }
+        try {
+            bh_catalog.save_table_metadata(cfg.data_dir, spec)?
+        } catch {
+            bh_catalog.Error { msg } => fail format_err(msg),
+        }
+        let db_dir = db_data_dir(cfg.data_dir, spec.database)
+        let dir = table_dir(cfg.data_dir, spec.database, spec.name)
+        fs_make_dir_all(db_dir)?
+        fs_make_dir_all(dir)?
+        fs_sync_dir(db_dir)?
+        fs_sync_dir("${cfg.data_dir}/data")?
+        invalidate_table(cache, spec.database, spec.name, cfg.data_dir)
+        ()
+    })
+}
+
+priv fn wait_for_readers_drained(
+    registry: PartRegistry,
+    db: str,
+    table: str,
+    timeout_ms: u64,
+) -> () needs { std.sys.Clock } fails { bh_storage.Error } {
+    let key = "$db/$table"
+    let deadline = clock_ms() + timeout_ms
+    let max_iters = (timeout_ms / 5u64) + 1u64
+    let i: u64 = 0u64
+    while i < max_iters {
+        if !PartRegistry.has_active_readers(registry, key) {
+            return ()
+        }
+        if clock_ms() >= deadline {
+            fail table_err("timed out waiting for active readers on $db.$table")
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        i += 1u64
+    }
+    if PartRegistry.has_active_readers(registry, key) {
+        fail table_err("timed out waiting for active readers on $db.$table")
+    }
+    ()
+}
+
+priv fn replace_table_impl(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    spec: bh_storage.TableSpec,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     validate_database_name(spec.database)?
     if !database_exists_impl(cfg, spec.database)? {
         fail table_not_found_err("database not found: ${spec.database}")
     }
-    let dir = table_dir(cfg.data_dir, spec.database, spec.name)
-    let sp = spec_path(dir)
-    if fs_exists(sp)? {
-        fail table_err("table already exists: ${spec.database}.${spec.name}")
+    let _ = try {
+        bh_catalog.validate_table_spec(spec)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
     }
-    fs_make_dir_all(db_data_dir(cfg.data_dir, spec.database))?
-    fs_make_dir_all(dir)?
-    fs_write_text(sp, write_table_spec_text(spec))?
-    invalidate_table(cache, spec.database, spec.name, cfg.data_dir)
-    ()
+    if !table_exists_impl(cfg, spec.database, spec.name)? {
+        create_table_impl(cfg, cache, table_locks, spec)?
+        return ()
+    }
+    let key = "${spec.database}/${spec.name}"
+    let exists = {
+        let lk = TableLocks.lock_for(table_locks, spec.database, spec.name)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, bool>(lk, |mut _guard: u8| -> bool {
+            if !table_exists_impl(cfg, spec.database, spec.name)? {
+                return false
+            }
+            PartRegistry.set_table_dropping(registry, key, true)
+            PartRegistry.cancel_table_merges(registry, spec.database, spec.name)
+            true
+        })
+    }
+    if !exists {
+        create_table_impl(cfg, cache, table_locks, spec)?
+        return ()
+    }
+    errdefer PartRegistry.set_table_dropping(registry, key, false)
+    wait_for_merges_impl(registry, spec.database, spec.name)?
+    wait_for_readers_drained(registry, spec.database, spec.name, 30_000u64)?
+    let lk = TableLocks.lock_for(table_locks, spec.database, spec.name)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+        try {
+            bh_catalog.replace_table_metadata(cfg.data_dir, spec)?
+        } catch {
+            bh_catalog.Error { msg } => fail format_err(msg),
+        }
+        let dir = table_dir(cfg.data_dir, spec.database, spec.name)
+        if fs_exists(dir)? {
+            fs_remove_tree(dir)?
+        }
+        let db_dir = db_data_dir(cfg.data_dir, spec.database)
+        fs_make_dir_all(dir)?
+        fs_sync_dir(dir)?
+        fs_sync_dir(db_dir)?
+        let seq_key = "${spec.database}.${spec.name}"
+        let tmp_seq_key = "${spec.database}.${spec.name}#tmp"
+        std.sync.Shared.with_mutex<MemState, ()>(mem_state, |mut st: MemState| {
+            let gone = st.tables.remove(key.clone())
+            match gone {
+                .Some(_) => (),
+                .None => (),
+            }
+            let _ = st.next_block_seq.remove(seq_key.clone())
+            let _ = st.next_block_seq.remove(tmp_seq_key.clone())
+        })
+        PartRegistry.clear_table(registry, spec.database, spec.name)
+        invalidate_table(cache, spec.database, spec.name, cfg.data_dir)
+        ()
+    })
 }
 
 priv fn drop_table_impl(
@@ -971,103 +1364,117 @@ priv fn drop_table_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
+    table_locks: TableLocks,
     db: str,
     table: str,
     if_exists: bool,
-) -> () needs { std.sys.Fs } fails { bh_storage.Error } {
-    let dir = table_dir(cfg.data_dir, db, table)
-    let sp = spec_path(dir)
-    if !fs_exists(sp)? {
-        if if_exists {
-            PartRegistry.cancel_table_merges(registry, db, table)
-            PartRegistry.clear_table(registry, db, table)
-            invalidate_table(cache, db, table, cfg.data_dir)
-            return ()
-        }
-        fail table_not_found_err("table not found: $db.$table")
-    }
-    PartRegistry.cancel_table_merges(registry, db, table)
-    PartRegistry.clear_table(registry, db, table)
-    fs_remove_tree(dir)?
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     let key = "$db/$table"
-    std.sync.Shared.with_mutex<MemState, ()>(mem_state, |mut st: MemState| {
-        let gone = st.tables.remove(key.clone())
-        match gone {
-            .Some(_) => (),
-            .None => (),
+    let exists = {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, bool>(lk, |mut _guard: u8| -> bool {
+            if !table_exists_impl(cfg, db, table)? {
+                if if_exists {
+                    PartRegistry.cancel_table_merges(registry, db, table)
+                    PartRegistry.clear_table(registry, db, table)
+                    invalidate_table(cache, db, table, cfg.data_dir)
+                    return false
+                }
+                fail table_not_found_err("table not found: $db.$table")
+            }
+            PartRegistry.set_table_dropping(registry, key, true)
+            PartRegistry.cancel_table_merges(registry, db, table)
+            true
+        })
+    }
+    if !exists {
+        return ()
+    }
+    errdefer PartRegistry.set_table_dropping(registry, key, false)
+    wait_for_merges_impl(registry, db, table)?
+    wait_for_readers_drained(registry, db, table, 30_000u64)?
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+        let dir = table_dir(cfg.data_dir, db, table)
+        try {
+            bh_catalog.delete_table_metadata(cfg.data_dir, db, table)?
+        } catch {
+            bh_catalog.Error { msg } => {
+                if !(if_exists && msg.starts_with("table metadata not found:")) {
+                    fail format_err(msg)
+                }
+            },
         }
+        if fs_exists(dir)? {
+            fs_remove_tree(dir)?
+            let db_dir = db_data_dir(cfg.data_dir, db)
+            if fs_exists(db_dir)? {
+                fs_sync_dir(db_dir)?
+            }
+        }
+        let seq_key = "$db.$table"
+        let tmp_seq_key = "$db.$table#tmp"
+        std.sync.Shared.with_mutex<MemState, ()>(mem_state, |mut st: MemState| {
+            let gone = st.tables.remove(key.clone())
+            match gone {
+                .Some(_) => (),
+                .None => (),
+            }
+            let _ = st.next_block_seq.remove(seq_key.clone())
+            let _ = st.next_block_seq.remove(tmp_seq_key.clone())
+        })
+        PartRegistry.clear_table(registry, db, table)
+        invalidate_table(cache, db, table, cfg.data_dir)
+        ()
     })
-    invalidate_table(cache, db, table, cfg.data_dir)
-    ()
 }
 
 priv fn table_exists_impl(cfg: Config, db: str, table: str) -> bool needs { std.sys.Fs } fails { bh_storage.Error } {
-    let dir = table_dir(cfg.data_dir, db, table)
-    fs_exists(spec_path(dir))?
+    try {
+        bh_catalog.table_metadata_exists(cfg.data_dir, db, table)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
+    }
 }
 
 priv fn database_exists_impl(cfg: Config, db: str) -> bool needs { std.sys.Fs } fails { bh_storage.Error } {
     if db.len() == 0 {
         return false
     }
-    if db == "default" || db == "system" {
-        return true
+    try {
+        bh_catalog.database_exists_on_disk(cfg.data_dir, db)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
     }
-    if fs_exists(db_metadata_dir(cfg.data_dir, db))? {
-        return true
-    }
-    fs_exists(db_data_dir(cfg.data_dir, db))?
 }
 
 priv fn create_database_impl(cfg: Config, db: str, if_not_exists: bool) -> () needs { std.sys.Fs } fails { bh_storage.Error } {
     validate_database_name(db)?
-    let meta_dir = db_metadata_dir(cfg.data_dir, db)
-    let data_dir = db_data_dir(cfg.data_dir, db)
-    if db == "default" || db == "system" || fs_exists(meta_dir)? || fs_exists(data_dir)? {
+    if db == "default" || db == "system" || database_exists_impl(cfg, db)? {
         if if_not_exists {
             return ()
         }
         fail table_err("database already exists: $db")
     }
-    fs_make_dir_all(meta_dir)?
+    try {
+        bh_catalog.create_database_dir(cfg.data_dir, db)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
+    }
+    let data_dir = db_data_dir(cfg.data_dir, db)
     fs_make_dir_all(data_dir)?
+    fs_sync_dir("${cfg.data_dir}/data")?
     ()
 }
 
 priv fn list_databases_impl(cfg: Config) -> Vec<str> needs { std.sys.Fs } fails { bh_storage.Error } {
-    let out: Vec<str> = []
-    let meta_root = "${cfg.data_dir}/metadata"
-    if fs_exists(meta_root)? {
-        let entries = fs_list(meta_root)?
-        for e in entries {
-            if e.kind is std.sys.FileKind.Dir {
-                let name = e.name.clone()
-                if name.len() > 0 && !out.contains(name.clone()) {
-                    out.push(name)
-                }
-            }
-        }
+    try {
+        bh_catalog.list_database_names(cfg.data_dir)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
     }
-    let data_root = "${cfg.data_dir}/data"
-    if fs_exists(data_root)? {
-        let entries = fs_list(data_root)?
-        for e in entries {
-            if e.kind is std.sys.FileKind.Dir {
-                let name = e.name.clone()
-                if name.len() > 0 && !out.contains(name.clone()) {
-                    out.push(name)
-                }
-            }
-        }
-    }
-    if !out.contains("default") {
-        out.push("default")
-    }
-    if !out.contains("system") {
-        out.push("system")
-    }
-    out.sort()
-    out
 }
 
 priv fn drop_database_impl(
@@ -1075,16 +1482,15 @@ priv fn drop_database_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
+    table_locks: TableLocks,
     db: str,
     if_exists: bool,
-) -> () needs { std.sys.Fs } fails { bh_storage.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     validate_database_name(db)?
     if db == "default" || db == "system" {
         fail table_err("cannot drop database: $db")
     }
-    let meta_dir = db_metadata_dir(cfg.data_dir, db)
-    let data_dir = db_data_dir(cfg.data_dir, db)
-    if !fs_exists(meta_dir)? && !fs_exists(data_dir)? {
+    if !database_exists_impl(cfg, db)? {
         if if_exists {
             return ()
         }
@@ -1092,13 +1498,19 @@ priv fn drop_database_impl(
     }
     let specs = list_tables_impl(cfg, db)?
     for spec in specs {
-        drop_table_impl(cfg, mem_state, cache, registry, db, spec.name, true)?
+        drop_table_impl(cfg, mem_state, cache, registry, table_locks, db, spec.name, true)?
     }
-    if fs_exists(meta_dir)? {
-        fs_remove_tree(meta_dir)?
+    try {
+        bh_catalog.drop_database_dir(cfg.data_dir, db)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
     }
+    let data_dir = db_data_dir(cfg.data_dir, db)
     if fs_exists(data_dir)? {
         fs_remove_tree(data_dir)?
+        if fs_exists("${cfg.data_dir}/data")? {
+            fs_sync_dir("${cfg.data_dir}/data")?
+        }
     }
     ()
 }
@@ -1113,30 +1525,18 @@ priv fn table_spec_impl(
 }
 
 priv fn list_tables_impl(cfg: Config, db: str) -> Vec<bh_storage.TableSpec> needs { std.sys.Fs } fails { bh_storage.Error } {
-    let db_dir = "${cfg.data_dir}/data/$db"
-    let specs: Vec<bh_storage.TableSpec> = []
-    if !fs_exists(db_dir)? {
-        return specs
+    try {
+        bh_catalog.list_table_metadata(cfg.data_dir, db)?
+    } catch {
+        bh_catalog.Error { msg } => fail format_err(msg),
     }
-    let entries = fs_list(db_dir)?
-    for e in entries {
-        if e.kind is std.sys.FileKind.Dir {
-            let sp = "$db_dir/${e.name}/.table_spec"
-            if fs_exists(sp)? {
-                let text = fs_read_text(sp)?
-                specs.push(parse_table_spec_text(text)?)
-            }
-        }
-    }
-    specs.sort_by { a, b => a.name.cmp(b.name) }
-    specs
 }
 
 priv fn list_parts_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> Vec<bh_storage.PartInfo> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
@@ -1145,9 +1545,11 @@ priv fn list_parts_impl(
     if spec.engine != .MergeTree {
         return out
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
     std.sync.Shared.with_mutex<u8, Vec<bh_storage.PartInfo>>(
-        sync_lock,
+        lk,
         |mut _guard: u8| -> Vec<bh_storage.PartInfo> {
             let dir = table_dir(cfg.data_dir, db, table)
             let key = "$db/$table"
@@ -1241,7 +1643,7 @@ priv fn insert_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     block: bh_types.Block,
@@ -1276,47 +1678,56 @@ priv fn insert_impl(
     if sorted.rows == 0 {
         return ()
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
-        let dir = table_dir(cfg.data_dir, db, table)
-        let key = "$db/$table"
-        let disk_before = active_part_names(dir)?
-        let active_before = sync_active_union(registry, key, disk_before, clock_ms())
-        if cfg.parts_to_throw_insert > 0u64 {
-            let active_count = active_before.len()
-            if active_count >= cfg.parts_to_throw_insert {
-                fail table_err("Too many parts ($active_count). Merges are processing significantly slower than inserts.")
-            }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let dir = table_dir(cfg.data_dir, db, table)
+    // Phase 1 (brief per-table lock): threshold check, allocate temp dir id, ensure dir.
+    let tmp_id = insert_reserve_tmp_locked(cfg, mem_state, registry, table_locks, db, table, "all")?
+    // Phase 2 (lock-free): encode/compress and write + fsync temp part directory.
+    let codec = resolve_codec(spec, cfg)
+    let gran = effective_granularity(spec, cfg)
+    let tmp_name = "tmp_insert_${tmp_id}"
+    let tmp_path = "$dir/$tmp_name"
+    let use_wide = estimate_block_wide_bytes(sorted) >= spec.min_bytes_for_wide_part
+    let write_res: std.Result<(), bh_storage.Error> = try {
+        if fs_exists(tmp_path)? {
+            fs_remove_tree(tmp_path)?
         }
-        let codec = resolve_codec(spec, cfg)
-        let gran = effective_granularity(spec, cfg)
-        let disk_next = next_block_number(dir)?
-        let seq_key = "$db.$table"
-        let block_no = alloc_block_number(mem_state, seq_key, disk_next)
-        let part_name = "all_${block_no}_${block_no}_0"
-        let tmp_name = "tmp_insert_${block_no}"
-        let use_wide = estimate_block_wide_bytes(sorted) >= spec.min_bytes_for_wide_part
+        fs_make_dir_all(tmp_path)?
         if use_wide {
-            let tmp_path = "$dir/$tmp_name"
-            if fs_exists(tmp_path)? {
-                fs_remove_tree(tmp_path)?
-            }
-            fs_make_dir_all(tmp_path)?
             write_wide_part(spec, sorted, codec, gran, tmp_path)?
-            let target = "$dir/$part_name"
-            if fs_exists(target)? {
-                fail table_err("part already exists: $part_name")
-            }
-            fs_rename(tmp_path, target)?
         } else {
             let files = build_part_files(spec, sorted, codec, gran, true)?
-            write_part_files_atomic(dir, tmp_name, part_name, files)?
+            for f in files {
+                fs_write("$tmp_path/${f.name}", f.data.view_of())?
+            }
         }
-        let disk_after = active_part_names(dir)?
-        let _ = sync_active_union(registry, key, disk_after, clock_ms())
-        invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
-        ()
-    })
+        fs_sync_tree(tmp_path)?
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = cleanup_tmp_quiet(tmp_path)
+            fail e
+        },
+    }
+    // Phase 3 (brief per-table lock): verify table exists, allocate commit block_no,
+    // rename, sync dir, update registry & cache.
+    insert_commit_part_locked(
+        cfg,
+        mem_state,
+        cache,
+        registry,
+        table_locks,
+        CommitPartTarget {
+            db: db.clone()
+            table: table.clone()
+            partition_id: "all"
+            tmp_path: tmp_path
+        },
+    )?
 }
 /// Inserts one sorted block into a specific MergeTree partition, writing
 /// `partition.dat` and every requested `minmax_<col>.idx` header file.
@@ -1325,7 +1736,7 @@ priv fn insert_partitioned_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     partition_id: str,
@@ -1346,7 +1757,7 @@ priv fn insert_partitioned_impl(
         return ()
     }
     if spec.engine is .Memory {
-        insert_impl(cfg, mem_state, cache, registry, sync_lock, db, table, sorted)?
+        insert_impl(cfg, mem_state, cache, registry, table_locks, db, table, sorted)?
         return ()
     }
     if sorted.rows == 0u64 {
@@ -1397,47 +1808,56 @@ priv fn insert_partitioned_impl(
         mi += 1u64
     }
     let extra = PartitionPartFiles { partition_dat, minmax_files }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
-        let dir = table_dir(cfg.data_dir, db, table)
-        let key = "$db/$table"
-        let disk_before = active_part_names(dir)?
-        let active_before = sync_active_union(registry, key, disk_before, clock_ms())
-        if cfg.parts_to_throw_insert > 0u64 {
-            let active_count = active_before.len()
-            if active_count >= cfg.parts_to_throw_insert {
-                fail table_err("Too many parts ($active_count). Merges are processing significantly slower than inserts.")
-            }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let dir = table_dir(cfg.data_dir, db, table)
+    // Phase 1 (brief per-table lock): threshold check, allocate temp dir id, ensure dir.
+    let tmp_id = insert_reserve_tmp_locked(cfg, mem_state, registry, table_locks, db, table, partition_id)?
+    // Phase 2 (lock-free): encode/compress and write + fsync temp part directory.
+    let codec = resolve_codec(spec, cfg)
+    let gran = effective_granularity(spec, cfg)
+    let tmp_name = "tmp_insert_${tmp_id}"
+    let tmp_path = "$dir/$tmp_name"
+    let use_wide = estimate_block_wide_bytes(sorted) >= spec.min_bytes_for_wide_part
+    let write_res: std.Result<(), bh_storage.Error> = try {
+        if fs_exists(tmp_path)? {
+            fs_remove_tree(tmp_path)?
         }
-        let codec = resolve_codec(spec, cfg)
-        let gran = effective_granularity(spec, cfg)
-        let disk_next = next_block_number(dir)?
-        let seq_key = "$db.$table"
-        let block_no = alloc_block_number(mem_state, seq_key, disk_next)
-        let part_name = "${partition_id}_${block_no}_${block_no}_0"
-        let tmp_name = "tmp_insert_${block_no}"
-        let use_wide = estimate_block_wide_bytes(sorted) >= spec.min_bytes_for_wide_part
+        fs_make_dir_all(tmp_path)?
         if use_wide {
-            let tmp_path = "$dir/$tmp_name"
-            if fs_exists(tmp_path)? {
-                fs_remove_tree(tmp_path)?
-            }
-            fs_make_dir_all(tmp_path)?
             write_wide_part_with_partition(spec, sorted, codec, gran, tmp_path, extra)?
-            let target = "$dir/$part_name"
-            if fs_exists(target)? {
-                fail table_err("part already exists: $part_name")
-            }
-            fs_rename(tmp_path, target)?
         } else {
             let files = build_part_files_with_partition(spec, sorted, codec, gran, true, extra)?
-            write_part_files_atomic(dir, tmp_name, part_name, files)?
+            for f in files {
+                fs_write("$tmp_path/${f.name}", f.data.view_of())?
+            }
         }
-        let disk_after = active_part_names(dir)?
-        let _ = sync_active_union(registry, key, disk_after, clock_ms())
-        invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
-        ()
-    })
+        fs_sync_tree(tmp_path)?
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = cleanup_tmp_quiet(tmp_path)
+            fail e
+        },
+    }
+    // Phase 3 (brief per-table lock): verify table exists, allocate commit block_no,
+    // rename, sync dir, update registry & cache.
+    insert_commit_part_locked(
+        cfg,
+        mem_state,
+        cache,
+        registry,
+        table_locks,
+        CommitPartTarget {
+            db: db.clone()
+            table: table.clone()
+            partition_id: partition_id.clone()
+            tmp_path: tmp_path
+        },
+    )?
 }
 
 /// Reads only `$part_dir/count.txt` and parses the row count.
@@ -1455,9 +1875,10 @@ priv fn count_rows_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
+    table_locks: TableLocks,
     db: str,
     table: str,
-) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     let engine = cached_table_engine(cache, cfg.data_dir, db, table)?
     if engine is .Null {
         return 0u64
@@ -1477,9 +1898,18 @@ priv fn count_rows_impl(
             }
         })
     }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let key = "$db/$table"
+    let (names, snapshot_id) = acquire_scan_snapshot_locked(
+        cfg,
+        cache,
+        registry,
+        table_locks,
+        db,
+        table,
+    )?
+    defer PartRegistry.release_snapshot(registry, key, snapshot_id)
     let dir = table_dir(cfg.data_dir, db, table)
-    let disk = cached_active_parts(cache, cfg.data_dir, db, table)?
-    let names = filter_retired_part_names(registry, "$db/$table", disk)
     let total: u64 = 0
     for name in names {
         total += read_part_row_count("$dir/$name")?
@@ -1492,9 +1922,10 @@ priv fn count_rows_pooled_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
+    table_locks: TableLocks,
     db: str,
     table: str,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bh_storage.Error } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bh_storage.Error } {
     let engine = cached_table_engine(cache, cfg.data_dir, db, table)?
     if engine is .Null {
         return 0u64
@@ -1514,9 +1945,18 @@ priv fn count_rows_pooled_impl(
             }
         })
     }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let key = "$db/$table"
+    let (names, snapshot_id) = acquire_scan_snapshot_locked(
+        cfg,
+        cache,
+        registry,
+        table_locks,
+        db,
+        table,
+    )?
+    defer PartRegistry.release_snapshot(registry, key, snapshot_id)
     let dir = table_dir(cfg.data_dir, db, table)
-    let disk = cached_active_parts(cache, cfg.data_dir, db, table)?
-    let names = filter_retired_part_names(registry, "$db/$table", disk)
     if names.len() < 16u64 {
         let total: u64 = 0
         for name in names {
@@ -1566,7 +2006,7 @@ priv fn scan_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     req: bh_storage.ScanRequest,
@@ -1578,7 +2018,7 @@ priv fn scan_impl(
         return bh_storage.ScanResult { blocks: empty_blocks, stats: bh_storage.ScanStats.zero() }
     }
     if spec.engine is .Memory {
-        let plan = plan_scan_impl(cfg, mem_state, cache, registry, sync_lock, db, table, req)?
+        let plan = plan_scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
         let metas = metas_from_spec(spec)
         let kidx = order_key_indices(metas, spec.order_by)?
         let all_schema: Vec<str> = []
@@ -1594,7 +2034,7 @@ priv fn scan_impl(
                 mark_start: plan.chunks[ci].mark_start
                 mark_end: plan.chunks[ci].mark_end
             }
-            let res = read_chunk_impl(cfg, mem_state, cache, sync_lock, db, table, ck, all_schema)?
+            let res = read_chunk_impl(cfg, mem_state, cache, db, table, ck, all_schema)?
             input_rows += res.stats.rows_read
             for b in move res.blocks {
                 combined_blocks.push(b)
@@ -1641,7 +2081,7 @@ priv fn scan_impl(
             },
         }
     }
-    let plan = plan_scan_impl(cfg, mem_state, cache, registry, sync_lock, db, table, req)?
+    let plan = plan_scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     defer PartRegistry.release_snapshot(registry, "$db/$table", plan.snapshot_id)
     let read_cols: Vec<str> = []
     for name in req.projected_columns {
@@ -1671,7 +2111,7 @@ priv fn scan_impl(
             mark_start: cstart
             mark_end: cend
         }
-        let res = read_chunk_impl(cfg, mem_state, cache, sync_lock, db, table, chunk, read_cols)?
+        let res = read_chunk_impl(cfg, mem_state, cache, db, table, chunk, read_cols)?
         if !have_part || last_part != cname {
             stats.parts_read += 1u64
             last_part = cname.clone()
@@ -1736,13 +2176,15 @@ priv fn registry_part_is_protected(
 
 priv fn abort_merge_locked(
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     merge_id: u64,
     source_names: Vec<str>,
 ) {
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
         PartRegistry.abort_merge(registry, db, table, merge_id, source_names)
         ()
     })
@@ -1751,12 +2193,14 @@ priv fn abort_merge_locked(
 priv fn gc_outdated_parts_locked(
     cfg: Config,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
     std.sync.Shared.with_mutex<u8, u64>(
-        sync_lock,
+        lk,
         |mut _guard: u8| -> u64 {
             let key = "$db/$table"
             let dir = table_dir(cfg.data_dir, db, table)
@@ -1785,16 +2229,16 @@ pub fn gc_outdated_parts_impl(
     db: str,
     table: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
-    let sync_lock: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8)
-    defer release_sync_lock(move sync_lock)
-    gc_outdated_parts_locked(cfg, registry, sync_lock, db, table)?
+    let table_locks: TableLocks = TableLocks.new()
+    defer TableLocks.release(move table_locks)
+    gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
 }
 
 priv fn commit_merge_locked(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     merge_id: u64,
@@ -1803,11 +2247,15 @@ priv fn commit_merge_locked(
     tmp_path: str,
     target: str,
 ) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
         if fs_exists(target)? {
             fail table_err("part already exists: $new_name")
         }
+        let dir = table_dir(cfg.data_dir, db, table)
         fs_rename(tmp_path, target)?
+        fs_sync_dir(dir)?
         PartRegistry.commit_merge(
             registry,
             db,
@@ -1826,7 +2274,7 @@ priv fn merge_part_subset_locked(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     partition_id: str,
@@ -1837,7 +2285,7 @@ priv fn merge_part_subset_locked(
         return .None
     }
     let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     let dir = table_dir(cfg.data_dir, db, table)
     let key = "$db/$table"
     let (min_block, max_block, max_level) = part_name_extent(source_names)?
@@ -1848,38 +2296,45 @@ priv fn merge_part_subset_locked(
         max_block
         level: new_level
     })
-    let reserved: Option<u64> = std.sync.Shared.with_mutex<u8, Option<u64>>(
-        sync_lock,
-        |mut _guard: u8| -> Option<u64> {
-            let now = clock_ms()
-            let disk = active_part_names(dir)?
-            let canonical = canonical_part_union(registry, key, disk)
-            PartRegistry.sync_active_parts(registry, key, canonical, now)
-            let total_bytes: u64 = 0u64
-            let all_present = true
-            for name in source_names {
-                let path = "$dir/$name"
-                if !fs_exists(path)? {
-                    all_present = false
-                } else {
-                    total_bytes += dir_size_bytes(path)?
+    let reserved: Option<u64> = {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, Option<u64>>(
+            lk,
+            |mut _guard: u8| -> Option<u64> {
+                let now = clock_ms()
+                let disk = active_part_names(dir)?
+                let canonical = canonical_part_union(registry, key, disk)
+                PartRegistry.sync_active_parts(registry, key, canonical, now)
+                let total_bytes: u64 = 0u64
+                let total_source_rows: u64 = 0u64
+                let all_present = true
+                for name in source_names {
+                    let path = "$dir/$name"
+                    if !fs_exists(path)? {
+                        all_present = false
+                    } else {
+                        total_bytes += dir_size_bytes(path)?
+                        total_source_rows += read_part_row_count(path)?
+                    }
                 }
-            }
-            if !all_present {
-                return .None
-            }
-            PartRegistry.reserve_merge(
-                registry,
-                db,
-                table,
-                partition_id,
-                source_names,
-                new_name.clone(),
-                total_bytes,
-                now,
-            )
-        },
-    )
+                if !all_present {
+                    return .None
+                }
+                PartRegistry.reserve_merge(
+                    registry,
+                    db,
+                    table,
+                    partition_id,
+                    source_names,
+                    new_name.clone(),
+                    total_bytes,
+                    total_source_rows,
+                    now,
+                )
+            },
+        )
+    }
     let merge_id = match reserved {
         .Some(id) => id,
         .None => return .None,
@@ -1892,20 +2347,8 @@ priv fn merge_part_subset_locked(
     fs_make_dir_all(tmp_path)?
     let codec = resolve_codec(spec, cfg)
     let gran = effective_granularity(spec, cfg)
-    let initial_cancelled = PartRegistry.update_merge_progress(registry, merge_id, 0u64, 0u64)
-    let progress = std.sync.Shared.new_mutex<MergeProgress>(MergeProgress {
-        cancelled: initial_cancelled
-        rows_read: 0u64
-        rows_written: 0u64
-    })
-    defer std.sync.Shared.release_mutex(move progress)
-    let progress_opt: Option<std.sync.Shared<std.sync.Mutex<MergeProgress>>> = .Some(progress.share())
-    defer {
-        match move progress_opt {
-            .Some(h) => std.sync.Shared.release_mutex(move h),
-            .None => (),
-        }
-    }
+    let _ = PartRegistry.update_merge_progress(registry, merge_id, 0u64, 0u64)
+    let ctrl_opt: Option<MergeLiveControl> = PartRegistry.get_merge_control(registry, merge_id)
     let merge_result: std.Result<(), bh_storage.Error> = try {
         stream_merge_parts_to_dir_tracked(
             dir,
@@ -1915,47 +2358,49 @@ priv fn merge_part_subset_locked(
             codec,
             gran,
             dedup,
-            progress_opt,
+            ctrl_opt,
         )?
         .Ok(())
     } catch {
         bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
-    let counts = std.sync.Shared.with_mutex<MergeProgress, (u64, u64)>(
-        progress,
-        |mut p: MergeProgress| -> (u64, u64) { (p.rows_read, p.rows_written) },
-    )
-    let cancelled_after = PartRegistry.update_merge_progress(
+    let snap: (bool, u64, u64) = match move ctrl_opt {
+        .Some(c) => {
+            let s = MergeLiveControl.snapshot(c)
+            MergeLiveControl.release(move c)
+            s
+        },
+        .None => (false, 0u64, 0u64),
+    }
+    let reg_cancelled = PartRegistry.update_merge_progress(
         registry,
         merge_id,
-        counts.0,
-        counts.1,
+        snap.1,
+        snap.2,
     )
+    let cancelled_after = snap.0 || reg_cancelled
     match merge_result {
         .Err(e) => {
-            abort_merge_locked(registry, sync_lock, db, table, merge_id, source_names)
-            if fs_exists(tmp_path)? {
-                fs_remove_tree(tmp_path)?
-            }
+            abort_merge_locked(registry, table_locks, db, table, merge_id, source_names)
+            let _ = cleanup_tmp_quiet(tmp_path)
             fail e
         },
         .Ok(_) => {
             if cancelled_after {
-                abort_merge_locked(registry, sync_lock, db, table, merge_id, source_names)
-                if fs_exists(tmp_path)? {
-                    fs_remove_tree(tmp_path)?
-                }
+                abort_merge_locked(registry, table_locks, db, table, merge_id, source_names)
+                let _ = cleanup_tmp_quiet(tmp_path)
                 fail table_err("merge cancelled")
             }
         },
     }
     let target = "$dir/$new_name"
     let commit_result: std.Result<(), bh_storage.Error> = try {
+        fs_sync_tree(tmp_path)?
         commit_merge_locked(
             cfg,
             cache,
             registry,
-            sync_lock,
+            table_locks,
             db,
             table,
             merge_id,
@@ -1970,15 +2415,13 @@ priv fn merge_part_subset_locked(
     }
     match commit_result {
         .Err(e) => {
-            abort_merge_locked(registry, sync_lock, db, table, merge_id, source_names)
-            if fs_exists(tmp_path)? {
-                fs_remove_tree(tmp_path)?
-            }
+            abort_merge_locked(registry, table_locks, db, table, merge_id, source_names)
+            let _ = cleanup_tmp_quiet(tmp_path)
             fail e
         },
         .Ok(_) => (),
     }
-    let _ = gc_outdated_parts_locked(cfg, registry, sync_lock, db, table)?
+    let _ = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
     return .Some(new_name)
 }
 
@@ -1993,13 +2436,13 @@ pub fn merge_part_subset_impl(
     source_names: Vec<str>,
     dedup: bool,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
-    let sync_lock: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8)
-    defer release_sync_lock(move sync_lock)
+    let table_locks: TableLocks = TableLocks.new()
+    defer TableLocks.release(move table_locks)
     merge_part_subset_locked(
         cfg,
         cache,
         registry,
-        sync_lock,
+        table_locks,
         db,
         table,
         partition_id,
@@ -2012,7 +2455,7 @@ priv fn optimize_run_batches(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     dedup: bool,
@@ -2025,7 +2468,7 @@ priv fn optimize_run_batches(
             cfg,
             cache,
             registry,
-            sync_lock,
+            table_locks,
             db,
             table,
         )?
@@ -2034,7 +2477,7 @@ priv fn optimize_run_batches(
             break
         }
         let build_res: std.Result<Vec<PartCandidate>, bh_storage.Error> = try {
-            .Ok(build_part_candidates(cfg, cache, registry, sync_lock, db, table, names)?)
+            .Ok(build_part_candidates(cfg, cache, registry, db, table, names)?)
         } catch {
             bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
         }
@@ -2064,7 +2507,7 @@ priv fn optimize_run_batches(
                 cfg,
                 cache,
                 registry,
-                sync_lock,
+                table_locks,
                 db,
                 table,
                 s.partition_id,
@@ -2106,7 +2549,7 @@ priv fn optimize_run_batches(
                         cfg,
                         cache,
                         registry,
-                        sync_lock,
+                        table_locks,
                         db,
                         table,
                         sel.partition_id,
@@ -2125,7 +2568,7 @@ priv fn optimize_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     is_final: bool,
@@ -2134,8 +2577,8 @@ priv fn optimize_impl(
     if spec.engine != .MergeTree {
         return ()
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-    optimize_run_batches(cfg, cache, registry, sync_lock, db, table, false, is_final, .None)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    optimize_run_batches(cfg, cache, registry, table_locks, db, table, false, is_final, .None)?
     ()
 }
 
@@ -2144,7 +2587,7 @@ priv fn optimize_partition_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     partition_id: str,
@@ -2154,12 +2597,12 @@ priv fn optimize_partition_impl(
     if spec.engine != .MergeTree {
         return ()
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     optimize_run_batches(
         cfg,
         cache,
         registry,
-        sync_lock,
+        table_locks,
         db,
         table,
         false,
@@ -2173,54 +2616,69 @@ priv fn truncate_table_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     if_exists: bool,
 ) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     let dir = table_dir(cfg.data_dir, db, table)
-    let sp = spec_path(dir)
-    if !fs_exists(sp)? {
-        if if_exists {
-            invalidate_table(cache, db, table, cfg.data_dir)
-            return ()
-        }
-        fail table_not_found_err("table not found: $db.$table")
-    }
-    let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
-    if spec.engine is .Memory {
-        let key = "$db/$table"
-        std.sync.Shared.with_mutex<MemState, ()>(mem_state, |mut st: MemState| {
-            let gone = st.tables.remove(key.clone())
-            match gone {
-                .Some(_) => (),
-                .None => (),
+    let key = "$db/$table"
+    let is_mt = {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, bool>(lk, |mut _guard: u8| -> bool {
+            if !table_exists_impl(cfg, db, table)? {
+                if if_exists {
+                    invalidate_table(cache, db, table, cfg.data_dir)
+                    return false
+                }
+                fail table_not_found_err("table not found: $db.$table")
             }
+            let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
+            if spec.engine is .Memory {
+                let seq_key = "$db.$table"
+                let tmp_seq_key = "$db.$table#tmp"
+                std.sync.Shared.with_mutex<MemState, ()>(mem_state, |mut st: MemState| {
+                    let gone = st.tables.remove(key.clone())
+                    match gone {
+                        .Some(_) => (),
+                        .None => (),
+                    }
+                    let _ = st.next_block_seq.remove(seq_key.clone())
+                    let _ = st.next_block_seq.remove(tmp_seq_key.clone())
+                })
+                invalidate_table(cache, db, table, cfg.data_dir)
+                return false
+            }
+            if spec.engine is .MergeTree {
+                PartRegistry.cancel_table_merges(registry, db, table)
+                return true
+            }
+            invalidate_table(cache, db, table, cfg.data_dir)
+            false
         })
-        invalidate_table(cache, db, table, cfg.data_dir)
+    }
+    if !is_mt {
         return ()
     }
-    if spec.engine is .MergeTree {
-        recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-        std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
-            let key = "$db/$table"
+    wait_for_merges_impl(registry, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
             let now = clock_ms()
-            PartRegistry.cancel_table_merges(registry, db, table)
-            let names = active_part_names(dir)?
-            PartRegistry.sync_active_parts(registry, key, names, now)
-            PartRegistry.retire_parts(registry, key, names, now)
-            let candidates = PartRegistry.take_gc_candidates(registry, key, now, 0u64)
-            for name in candidates {
-                let part_path = "$dir/$name"
-                if fs_exists(part_path)? {
-                    fs_remove_tree(part_path)?
-                }
-            }
-            invalidate_table(cache, db, table, cfg.data_dir)
+            let disk = active_part_names(dir)?
+            let active = sync_active_union(registry, key, disk, now)
+            PartRegistry.retire_parts(registry, key, active, now)
+            invalidate_parts_surgical(cache, db, table, cfg.data_dir, active)
             ()
         })
     }
-    invalidate_table(cache, db, table, cfg.data_dir)
+    let removed = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
+    if removed > 0u64 {
+        invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
+    }
     ()
 }
 
@@ -2229,7 +2687,7 @@ priv fn optimize_deduplicate_impl(
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     is_final: bool,
@@ -2286,8 +2744,8 @@ priv fn optimize_deduplicate_impl(
     if spec.engine != .MergeTree {
         return ()
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-    optimize_run_batches(cfg, cache, registry, sync_lock, db, table, true, is_final, .None)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    optimize_run_batches(cfg, cache, registry, table_locks, db, table, true, is_final, .None)?
     ()
 }
 
@@ -2295,7 +2753,7 @@ priv fn check_table_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
@@ -2303,26 +2761,31 @@ priv fn check_table_impl(
     if spec.engine != .MergeTree {
         return true
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-    std.sync.Shared.with_mutex<u8, bool>(sync_lock, |mut _guard: u8| -> bool {
-        let dir = table_dir(cfg.data_dir, db, table)
-        let key = "$db/$table"
-        let disk = cached_active_parts(cache, cfg.data_dir, db, table)?
-        let names = sync_active_union(registry, key, disk, clock_ms())
-        for name in names {
-            if !validate_part_dir("$dir/$name") {
-                return false
-            }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let key = "$db/$table"
+    let (names, snapshot_id) = acquire_scan_snapshot_locked(
+        cfg,
+        cache,
+        registry,
+        table_locks,
+        db,
+        table,
+    )?
+    defer PartRegistry.release_snapshot(registry, key, snapshot_id)
+    let dir = table_dir(cfg.data_dir, db, table)
+    for name in names {
+        if !validate_part_dir("$dir/$name") {
+            return false
         }
-        true
-    })
+    }
+    true
 }
 
 priv fn check_table_impl_pooled(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs, std.tasks.Tasks } fails { bh_storage.Error } {
@@ -2330,13 +2793,13 @@ priv fn check_table_impl_pooled(
     if spec.engine != .MergeTree {
         return true
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     let key = "$db/$table"
     let (names, snapshot_id) = acquire_scan_snapshot_locked(
         cfg,
         cache,
         registry,
-        sync_lock,
+        table_locks,
         db,
         table,
     )?
@@ -2401,7 +2864,7 @@ priv fn attach_part_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     part_name: str,
@@ -2427,8 +2890,18 @@ priv fn attach_part_impl(
     if !validate_part_dir(source) {
         fail format_err("detached part failed checksum validation: $part_name")
     }
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+        if !fs_exists(source)? {
+            fail table_err("detached part not found: $part_name")
+        }
+        if fs_exists(target)? {
+            fail table_err("part already attached: $part_name")
+        }
         fs_rename(source, target)?
+        fs_sync_dir(dir)?
+        fs_sync_dir("$dir/detached")?
         let key = "$db/$table"
         let names = active_part_names(dir)?
         let canonical = canonical_part_union(registry, key, names)
@@ -2446,7 +2919,7 @@ priv fn detach_part_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     part_name: str,
@@ -2460,27 +2933,100 @@ priv fn detach_part_impl(
     } catch {
         bh_part_format.Error { msg } => fail format_err(msg),
     }
+    let key = "$db/$table"
     let dir = table_dir(cfg.data_dir, db, table)
     let source = "$dir/$part_name"
     let detached_dir = "$dir/detached"
     let target = "$detached_dir/$part_name"
-    if !fs_exists(source)? {
-        fail table_err("part not found: $part_name")
+    let snap_id = {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, u64>(lk, |mut _guard: u8| -> u64 {
+            if !fs_exists(source)? {
+                fail table_err("part not found: $part_name")
+            }
+            if PartRegistry.is_merging(registry, key, part_name) {
+                fail table_err("cannot detach part while merge is in progress: $part_name")
+            }
+            if fs_exists(target)? {
+                fail table_err("part already detached: $part_name")
+            }
+            if !fs_exists(detached_dir)? {
+                fs_make_dir_all(detached_dir)?
+            }
+            let rc = PartRegistry.part_refcount(registry, key, part_name)
+            if rc == 0u64 {
+                fs_rename(source, target)?
+                fs_sync_dir(dir)?
+                fs_sync_dir(detached_dir)?
+                let names = active_part_names(dir)?
+                PartRegistry.sync_active_parts(registry, key, names, clock_ms())
+                invalidate_parts_surgical(cache, db, table, cfg.data_dir, [part_name.clone()])
+                return 0u64
+            }
+            let now = clock_ms()
+            let disk = active_part_names(dir)?
+            let active_with_part = sync_active_union(registry, key, disk, now)
+            let has_part = false
+            for nm in active_with_part {
+                if nm == part_name {
+                    has_part = true
+                }
+            }
+            if !has_part {
+                active_with_part.push(part_name.clone())
+            }
+            PartRegistry.acquire_snapshot(registry, key, active_with_part, now)
+        })
     }
-    if !fs_exists(detached_dir)? {
-        fs_make_dir_all(detached_dir)?
+    if snap_id == 0u64 {
+        return ()
     }
-    if fs_exists(target)? {
-        fail table_err("part already detached: $part_name")
+    let detach_res: std.Result<(), bh_storage.Error> = try {
+        let tmp_target = "$detached_dir/tmp_detach_$part_name"
+        let copy_res: std.Result<(), bh_storage.Error> = try {
+            if fs_exists(tmp_target)? {
+                fs_remove_tree(tmp_target)?
+            }
+            copy_file_tree(source, tmp_target)?
+            if fs_exists(target)? {
+                fail table_err("part already detached: $part_name")
+            }
+            fs_sync_tree_and_rename(tmp_target, target, detached_dir)?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        match copy_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = cleanup_tmp_quiet(tmp_target)
+                fail e
+            },
+        }
+        {
+            let lk = TableLocks.lock_for(table_locks, db, table)
+            defer std.sync.Shared.release_mutex(move lk)
+            std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+                PartRegistry.retire_parts(registry, key, [part_name.clone()], clock_ms())
+                invalidate_parts_surgical(cache, db, table, cfg.data_dir, [part_name.clone()])
+                ()
+            })
+        }
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
-        fs_rename(source, target)?
-        let key = "$db/$table"
-        let names = active_part_names(dir)?
-        PartRegistry.sync_active_parts(registry, key, names, clock_ms())
-        invalidate_table(cache, db, table, cfg.data_dir)
-        ()
-    })
+    PartRegistry.release_snapshot(registry, key, snap_id)
+    match detach_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    let removed = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
+    if removed > 0u64 {
+        invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
+    }
+    ()
 }
 
 priv fn copy_file_tree(src: str, dst: str) needs { std.sys.Fs } fails { bh_storage.Error } {
@@ -2504,7 +3050,7 @@ priv fn drop_partition_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     partition_id: str,
@@ -2513,30 +3059,34 @@ priv fn drop_partition_impl(
     if spec.engine != .MergeTree {
         fail table_err("drop_partition requires MergeTree engine")
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     PartRegistry.cancel_table_merges(registry, db, table)
-    wait_for_merges_impl(registry, db, table)
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
-        let key = "$db/$table"
-        let dir = table_dir(cfg.data_dir, db, table)
-        let now = clock_ms()
-        let disk = active_part_names(dir)?
-        let current = sync_active_union(registry, key, disk, now)
-        let matching: Vec<str> = []
-        let i: u64 = 0
-        while i < current.len() {
-            let name = current[i].clone()
-            let pn = parse_part_name_loose(name)
-            if pn.partition_id == partition_id {
-                matching.push(name)
+    wait_for_merges_impl(registry, db, table)?
+    {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+            let key = "$db/$table"
+            let dir = table_dir(cfg.data_dir, db, table)
+            let now = clock_ms()
+            let disk = active_part_names(dir)?
+            let current = sync_active_union(registry, key, disk, now)
+            let matching: Vec<str> = []
+            let i: u64 = 0
+            while i < current.len() {
+                let name = current[i].clone()
+                let pn = parse_part_name_loose(name)
+                if pn.partition_id == partition_id {
+                    matching.push(name)
+                }
+                i += 1u64
             }
-            i += 1u64
-        }
-        PartRegistry.retire_parts(registry, key, matching, now)
-        invalidate_parts_surgical(cache, db, table, cfg.data_dir, matching)
-        ()
-    })
-    let removed = gc_outdated_parts_locked(cfg, registry, sync_lock, db, table)?
+            PartRegistry.retire_parts(registry, key, matching, now)
+            invalidate_parts_surgical(cache, db, table, cfg.data_dir, matching)
+            ()
+        })
+    }
+    let removed = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
     if removed > 0u64 {
         invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
     }
@@ -2544,12 +3094,13 @@ priv fn drop_partition_impl(
 }
 
 /// Reader-safe `DETACH PARTITION`: copies matching active parts into `detached/`
-/// and retires the originals so pinned readers can finish from the table dir.
+/// outside the per-table lock (pinned by a reader snapshot), then retires the
+/// originals so pinned readers can finish from the table dir.
 priv fn detach_partition_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     partition_id: str,
@@ -2558,25 +3109,34 @@ priv fn detach_partition_impl(
     if spec.engine != .MergeTree {
         fail table_err("detach_partition requires MergeTree engine")
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     PartRegistry.cancel_table_merges(registry, db, table)
-    wait_for_merges_impl(registry, db, table)
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
-        let key = "$db/$table"
-        let dir = table_dir(cfg.data_dir, db, table)
-        let now = clock_ms()
-        let disk = active_part_names(dir)?
-        let current = sync_active_union(registry, key, disk, now)
-        let matching: Vec<str> = []
-        let i: u64 = 0
-        while i < current.len() {
-            let name = current[i].clone()
-            let pn = parse_part_name_loose(name)
-            if pn.partition_id == partition_id {
-                matching.push(name)
+    wait_for_merges_impl(registry, db, table)?
+    let key = "$db/$table"
+    let dir = table_dir(cfg.data_dir, db, table)
+    let (matching, snapshot_id) = {
+        let lk = TableLocks.lock_for(table_locks, db, table)
+        defer std.sync.Shared.release_mutex(move lk)
+        std.sync.Shared.with_mutex<u8, (Vec<str>, u64)>(lk, |mut _guard: u8| -> (Vec<str>, u64) {
+            let now = clock_ms()
+            let disk = active_part_names(dir)?
+            let current = sync_active_union(registry, key, disk, now)
+            let snap_id = PartRegistry.acquire_snapshot(registry, key, current, now)
+            let found: Vec<str> = []
+            let i: u64 = 0
+            while i < current.len() {
+                let name = current[i].clone()
+                let pn = parse_part_name_loose(name)
+                if pn.partition_id == partition_id {
+                    found.push(name)
+                }
+                i += 1u64
             }
-            i += 1u64
-        }
+            (found, snap_id)
+        })
+    }
+    defer PartRegistry.release_snapshot(registry, key, snapshot_id)
+    let detach_res: std.Result<(), bh_storage.Error> = try {
         if matching.len() > 0u64 {
             let detached_dir = "$dir/detached"
             if !fs_exists(detached_dir)? {
@@ -2589,15 +3149,50 @@ priv fn detach_partition_impl(
                 if fs_exists(target)? {
                     fail table_err("part already detached: $name")
                 }
-                copy_file_tree("$dir/$name", target)?
+                let tmp_target = "$detached_dir/tmp_detach_$name"
+                let copy_res: std.Result<(), bh_storage.Error> = try {
+                    if fs_exists(tmp_target)? {
+                        fs_remove_tree(tmp_target)?
+                    }
+                    copy_file_tree("$dir/$name", tmp_target)?
+                    if fs_exists(target)? {
+                        fail table_err("part already detached: $name")
+                    }
+                    fs_sync_tree_and_rename(tmp_target, target, detached_dir)?
+                    .Ok(())
+                } catch {
+                    bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+                }
+                match copy_res {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        let _ = cleanup_tmp_quiet(tmp_target)
+                        fail e
+                    },
+                }
                 ci += 1u64
             }
         }
-        PartRegistry.retire_parts(registry, key, matching, now)
-        invalidate_parts_surgical(cache, db, table, cfg.data_dir, matching)
-        ()
-    })
-    let removed = gc_outdated_parts_locked(cfg, registry, sync_lock, db, table)?
+        {
+            let lk = TableLocks.lock_for(table_locks, db, table)
+            defer std.sync.Shared.release_mutex(move lk)
+            std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+                PartRegistry.retire_parts(registry, key, matching, clock_ms())
+                invalidate_parts_surgical(cache, db, table, cfg.data_dir, matching)
+                ()
+            })
+        }
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+    }
+    // Release snapshot before GC so unpinned parts can be deleted immediately.
+    PartRegistry.release_snapshot(registry, key, snapshot_id)
+    match detach_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    let removed = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
     if removed > 0u64 {
         invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
     }
@@ -2608,9 +3203,10 @@ priv fn detach_partition_impl(
 /// back into the table directory, assigning fresh block numbers on conflicts.
 priv fn attach_partition_impl(
     cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
     partition_id: str,
@@ -2619,8 +3215,10 @@ priv fn attach_partition_impl(
     if spec.engine != .MergeTree {
         fail table_err("attach_partition requires MergeTree engine")
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
-    std.sync.Shared.with_mutex<u8, ()>(sync_lock, |mut _guard: u8| -> () {
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
         let key = "$db/$table"
         let dir = table_dir(cfg.data_dir, db, table)
         let detached_dir = "$dir/detached"
@@ -2676,7 +3274,7 @@ priv fn attach_partition_impl(
                 xi += 1u64
             }
             let target_name = if conflict {
-                let seq = next_block_number(dir)?
+                let seq = alloc_durable_block_number(mem_state, db, table, dir)?
                 bh_part_format.format_part_name(bh_part_format.PartName {
                     partition_id: partition_id.clone()
                     min_block: seq
@@ -2691,6 +3289,8 @@ priv fn attach_partition_impl(
                 fail table_err("part already exists: $target_name")
             }
             fs_rename(source, target)?
+            fs_sync_dir(dir)?
+            fs_sync_dir(detached_dir)?
             moved.push(target_name)
             ci += 1u64
         }
@@ -2715,10 +3315,6 @@ priv fn attach_partition_impl(
     })
 }
 
-priv fn release_sync_lock(move sync_lock: std.sync.Shared<std.sync.Mutex<u8>>) {
-    std.sync.Shared.release_mutex(move sync_lock)
-}
-
 priv fn release_scan_impl(
     registry: PartRegistry,
     db: str,
@@ -2738,8 +3334,8 @@ priv fn list_merges_impl(registry: PartRegistry) -> Vec<bh_storage.MergeInfo> ne
     for rec in records {
         let elapsed_ms = if now > rec.started_ms { now - rec.started_ms } else { 0u64 }
         let elapsed = elapsed_ms.to_f64() / 1000.0f64
-        let ratio = if rec.rows_read > 0u64 {
-            rec.rows_written.to_f64() / rec.rows_read.to_f64()
+        let ratio = if rec.total_source_rows > 0u64 {
+            rec.rows_read.to_f64() / rec.total_source_rows.to_f64()
         } else {
             0.0f64
         }
@@ -2767,14 +3363,16 @@ priv fn list_merges_impl(registry: PartRegistry) -> Vec<bh_storage.MergeInfo> ne
     out
 }
 
-priv fn wait_for_merges_impl(
+pub fn wait_for_merges_with_timeout(
     registry: PartRegistry,
     db: str,
     table: str,
-) -> () needs { std.sys.Clock } {
-    let deadline = clock_ms() + 60_000u64
-    let i: u64 = 0
-    while i < 6000u64 {
+    timeout_ms: u64,
+) -> () needs { std.sys.Clock } fails { bh_storage.Error } {
+    let deadline = clock_ms() + timeout_ms
+    let max_iters = (timeout_ms / 10u64) + 1u64
+    let i: u64 = 0u64
+    while i < max_iters {
         let active = PartRegistry.list_active_merges(registry)
         let any = false
         for rec in active {
@@ -2786,19 +3384,33 @@ priv fn wait_for_merges_impl(
             return ()
         }
         if clock_ms() >= deadline {
-            return ()
+            fail table_err("timed out waiting for merges on $db.$table")
         }
         std.sys.Clock.sleep(std.time.millis(10i64))
         i += 1u64
     }
+    let active = PartRegistry.list_active_merges(registry)
+    for rec in active {
+        if rec.database == db && rec.table == table {
+            fail table_err("timed out waiting for merges on $db.$table")
+        }
+    }
     ()
+}
+
+priv fn wait_for_merges_impl(
+    registry: PartRegistry,
+    db: str,
+    table: str,
+) -> () needs { std.sys.Clock } fails { bh_storage.Error } {
+    wait_for_merges_with_timeout(registry, db, table, 60_000u64)?
 }
 
 priv fn merge_step_impl(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
-    sync_lock: std.sync.Shared<std.sync.Mutex<u8>>,
+    table_locks: TableLocks,
     db: str,
     table: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
@@ -2806,19 +3418,19 @@ priv fn merge_step_impl(
     if spec.engine != .MergeTree {
         return false
     }
-    recover_table_if_needed(cfg, registry, sync_lock, db, table)?
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
     let (names, snapshot_id) = acquire_scan_snapshot_locked(
         cfg,
         cache,
         registry,
-        sync_lock,
+        table_locks,
         db,
         table,
     )?
     let build_res: std.Result<Vec<PartCandidate>, bh_storage.Error> = try {
-        .Ok(build_part_candidates(cfg, cache, registry, sync_lock, db, table, names)?)
+        .Ok(build_part_candidates(cfg, cache, registry, db, table, names)?)
     } catch {
-        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code: code, msg: msg }),
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
     PartRegistry.release_snapshot(registry, "$db/$table", snapshot_id)
     let candidates = match build_res {
@@ -2835,7 +3447,7 @@ priv fn merge_step_impl(
                 cfg,
                 cache,
                 registry,
-                sync_lock,
+                table_locks,
                 db,
                 table,
                 sel.partition_id,
@@ -2861,15 +3473,20 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     defer PartCache.release(move cache)
     let registry: PartRegistry = PartRegistry.new()
     defer PartRegistry.release(move registry)
-    let sync_lock: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8)
-    defer release_sync_lock(move sync_lock)
+    let table_locks: TableLocks = TableLocks.new()
+    defer TableLocks.release(move table_locks)
+    let _recovered: bool = recover_all_databases_on_startup(cfg, registry, table_locks)
 
     fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
-        create_table_impl(cfg, cache, spec)?
+        create_table_impl(cfg, cache, table_locks, spec)?
+    }
+
+    fn replace_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
+        replace_table_impl(cfg, mem_state, cache, registry, table_locks, spec)?
     }
 
     fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
-        drop_table_impl(cfg, mem_state, cache, registry, db, table, if_exists)?
+        drop_table_impl(cfg, mem_state, cache, registry, table_locks, db, table, if_exists)?
     }
 
     fn create_database(db: str, if_not_exists: bool) -> () fails { bh_storage.Error } {
@@ -2877,7 +3494,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn drop_database(db: str, if_exists: bool) -> () fails { bh_storage.Error } {
-        drop_database_impl(cfg, mem_state, cache, registry, db, if_exists)?
+        drop_database_impl(cfg, mem_state, cache, registry, table_locks, db, if_exists)?
     }
 
     fn list_databases() -> Vec<str> fails { bh_storage.Error } {
@@ -2901,51 +3518,51 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn list_parts(db: str, table: str) -> Vec<bh_storage.PartInfo> fails { bh_storage.Error } {
-        list_parts_impl(cfg, cache, registry, sync_lock, db, table)?
+        list_parts_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
-        insert_impl(cfg, mem_state, cache, registry, sync_lock, db, table, block)?
+        insert_impl(cfg, mem_state, cache, registry, table_locks, db, table, block)?
     }
 
     fn count_rows(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        count_rows_impl(cfg, mem_state, cache, registry, db, table)?
+        count_rows_impl(cfg, mem_state, cache, registry, table_locks, db, table)?
     }
 
     fn plan_scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanPlan fails { bh_storage.Error } {
-        plan_scan_impl(cfg, mem_state, cache, registry, sync_lock, db, table, req)?
+        plan_scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
 
     fn read_chunk(db: str, table: str, chunk: bh_storage.ScanChunkRef, projected_columns: Vec<str>) -> bh_storage.ScanResult fails { bh_storage.Error } {
-        read_chunk_impl(cfg, mem_state, cache, sync_lock, db, table, chunk, projected_columns)?
+        read_chunk_impl(cfg, mem_state, cache, db, table, chunk, projected_columns)?
     }
 
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
-        scan_impl(cfg, mem_state, cache, registry, sync_lock, db, table, req)?
+        scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
 
     fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_impl(cfg, cache, registry, sync_lock, db, table, is_final)?
+        optimize_impl(cfg, cache, registry, table_locks, db, table, is_final)?
     }
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
-        truncate_table_impl(cfg, mem_state, cache, registry, sync_lock, db, table, if_exists)?
+        truncate_table_impl(cfg, mem_state, cache, registry, table_locks, db, table, if_exists)?
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_deduplicate_impl(cfg, mem_state, cache, registry, sync_lock, db, table, is_final)?
+        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, db, table, is_final)?
     }
 
     fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
-        check_table_impl(cfg, cache, registry, sync_lock, db, table)?
+        check_table_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
     fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
-        attach_part_impl(cfg, cache, registry, sync_lock, db, table, part_name)?
+        attach_part_impl(cfg, cache, registry, table_locks, db, table, part_name)?
     }
 
     fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
-        detach_part_impl(cfg, cache, registry, sync_lock, db, table, part_name)?
+        detach_part_impl(cfg, cache, registry, table_locks, db, table, part_name)?
     }
 
     fn insert_partitioned(
@@ -2962,7 +3579,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
             mem_state,
             cache,
             registry,
-            sync_lock,
+            table_locks,
             db,
             table,
             partition_id,
@@ -2974,19 +3591,19 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn drop_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
-        drop_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id)?
+        drop_partition_impl(cfg, cache, registry, table_locks, db, table, partition_id)?
     }
 
     fn detach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
-        detach_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id)?
+        detach_partition_impl(cfg, cache, registry, table_locks, db, table, partition_id)?
     }
 
     fn attach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
-        attach_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id)?
+        attach_partition_impl(cfg, mem_state, cache, registry, table_locks, db, table, partition_id)?
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id, is_final)?
+        optimize_partition_impl(cfg, cache, registry, table_locks, db, table, partition_id, is_final)?
     }
 
     fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
@@ -2998,11 +3615,11 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn merge_step(db: str, table: str) -> bool fails { bh_storage.Error } {
-        merge_step_impl(cfg, cache, registry, sync_lock, db, table)?
+        merge_step_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
     fn gc_outdated(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        let removed = gc_outdated_parts_locked(cfg, registry, sync_lock, db, table)?
+        let removed = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
         if removed > 0u64 {
             invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
         }
@@ -3010,7 +3627,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn wait_for_merges(db: str, table: str) -> () fails { bh_storage.Error } {
-        wait_for_merges_impl(registry, db, table)
+        wait_for_merges_impl(registry, db, table)?
     }
 }
 
@@ -3025,15 +3642,20 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     defer PartCache.release(move cache)
     let registry: PartRegistry = PartRegistry.new()
     defer PartRegistry.release(move registry)
-    let sync_lock: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8)
-    defer release_sync_lock(move sync_lock)
+    let table_locks: TableLocks = TableLocks.new()
+    defer TableLocks.release(move table_locks)
+    let _recovered: bool = recover_all_databases_on_startup(cfg, registry, table_locks)
 
     fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
-        create_table_impl(cfg, cache, spec)?
+        create_table_impl(cfg, cache, table_locks, spec)?
+    }
+
+    fn replace_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
+        replace_table_impl(cfg, mem_state, cache, registry, table_locks, spec)?
     }
 
     fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
-        drop_table_impl(cfg, mem_state, cache, registry, db, table, if_exists)?
+        drop_table_impl(cfg, mem_state, cache, registry, table_locks, db, table, if_exists)?
     }
 
     fn create_database(db: str, if_not_exists: bool) -> () fails { bh_storage.Error } {
@@ -3041,7 +3663,7 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn drop_database(db: str, if_exists: bool) -> () fails { bh_storage.Error } {
-        drop_database_impl(cfg, mem_state, cache, registry, db, if_exists)?
+        drop_database_impl(cfg, mem_state, cache, registry, table_locks, db, if_exists)?
     }
 
     fn list_databases() -> Vec<str> fails { bh_storage.Error } {
@@ -3065,51 +3687,51 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn list_parts(db: str, table: str) -> Vec<bh_storage.PartInfo> fails { bh_storage.Error } {
-        list_parts_impl(cfg, cache, registry, sync_lock, db, table)?
+        list_parts_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
-        insert_impl(cfg, mem_state, cache, registry, sync_lock, db, table, block)?
+        insert_impl(cfg, mem_state, cache, registry, table_locks, db, table, block)?
     }
 
     fn count_rows(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        count_rows_pooled_impl(cfg, mem_state, cache, registry, db, table)?
+        count_rows_pooled_impl(cfg, mem_state, cache, registry, table_locks, db, table)?
     }
 
     fn plan_scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanPlan fails { bh_storage.Error } {
-        plan_scan_pooled_impl(cfg, mem_state, cache, registry, sync_lock, db, table, req)?
+        plan_scan_pooled_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
 
     fn read_chunk(db: str, table: str, chunk: bh_storage.ScanChunkRef, projected_columns: Vec<str>) -> bh_storage.ScanResult fails { bh_storage.Error } {
-        read_chunk_impl(cfg, mem_state, cache, sync_lock, db, table, chunk, projected_columns)?
+        read_chunk_impl(cfg, mem_state, cache, db, table, chunk, projected_columns)?
     }
 
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
-        scan_impl(cfg, mem_state, cache, registry, sync_lock, db, table, req)?
+        scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
 
     fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_impl(cfg, cache, registry, sync_lock, db, table, is_final)?
+        optimize_impl(cfg, cache, registry, table_locks, db, table, is_final)?
     }
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
-        truncate_table_impl(cfg, mem_state, cache, registry, sync_lock, db, table, if_exists)?
+        truncate_table_impl(cfg, mem_state, cache, registry, table_locks, db, table, if_exists)?
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_deduplicate_impl(cfg, mem_state, cache, registry, sync_lock, db, table, is_final)?
+        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, db, table, is_final)?
     }
 
     fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
-        check_table_impl_pooled(cfg, cache, registry, sync_lock, db, table)?
+        check_table_impl_pooled(cfg, cache, registry, table_locks, db, table)?
     }
 
     fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
-        attach_part_impl(cfg, cache, registry, sync_lock, db, table, part_name)?
+        attach_part_impl(cfg, cache, registry, table_locks, db, table, part_name)?
     }
 
     fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
-        detach_part_impl(cfg, cache, registry, sync_lock, db, table, part_name)?
+        detach_part_impl(cfg, cache, registry, table_locks, db, table, part_name)?
     }
 
     fn insert_partitioned(
@@ -3126,7 +3748,7 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
             mem_state,
             cache,
             registry,
-            sync_lock,
+            table_locks,
             db,
             table,
             partition_id,
@@ -3138,19 +3760,19 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn drop_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
-        drop_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id)?
+        drop_partition_impl(cfg, cache, registry, table_locks, db, table, partition_id)?
     }
 
     fn detach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
-        detach_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id)?
+        detach_partition_impl(cfg, cache, registry, table_locks, db, table, partition_id)?
     }
 
     fn attach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
-        attach_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id)?
+        attach_partition_impl(cfg, mem_state, cache, registry, table_locks, db, table, partition_id)?
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_partition_impl(cfg, cache, registry, sync_lock, db, table, partition_id, is_final)?
+        optimize_partition_impl(cfg, cache, registry, table_locks, db, table, partition_id, is_final)?
     }
 
     fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
@@ -3162,11 +3784,11 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn merge_step(db: str, table: str) -> bool fails { bh_storage.Error } {
-        merge_step_impl(cfg, cache, registry, sync_lock, db, table)?
+        merge_step_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
     fn gc_outdated(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        let removed = gc_outdated_parts_locked(cfg, registry, sync_lock, db, table)?
+        let removed = gc_outdated_parts_locked(cfg, registry, table_locks, db, table)?
         if removed > 0u64 {
             invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
         }
@@ -3174,6 +3796,6 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn wait_for_merges(db: str, table: str) -> () fails { bh_storage.Error } {
-        wait_for_merges_impl(registry, db, table)
+        wait_for_merges_impl(registry, db, table)?
     }
 }
