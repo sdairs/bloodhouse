@@ -21,8 +21,10 @@ After Phase 8, BloodHouse already covers the **9 columnar & text formats that ac
 | Deprecated `Object('json')`, `Log`/`TinyLog`/`StripeLog`, `Ordinary` DBs | **MergeTree family + `Memory`/`Null`**, atomic `.sql` catalog (`bh_catalog`), and modern columnar `JSON`/`Dynamic`/`Variant`. |
 | Silent syntax dropping (`DEFAULT`, `TTL`, `INDEX`, `LIMIT AFTER`, `DEDUPLICATE BY`) | **Strict honesty:** either implement completely or throw an explicit ClickHouse error code. |
 
-### No-Backwards-Compat Refactor Policy
-BloodHouse is not carrying legacy production migrations. **Refactor cleanly and delete obsolete paths/formats/shims** (`.table_spec`, `spec_io.blood`, duplicate `spec_from_create`, global `sync_lock`, string-keyed `OrderedMap` fallbacks) rather than keeping dual code paths or bolting on workarounds.
+### No-Backwards-Compat & Honest Regression Policy
+BloodHouse is not carrying legacy production migrations. **Refactor cleanly and delete obsolete paths/formats/shims** (`.table_spec`, `spec_io.blood`, duplicate `spec_from_create`, global `sync_lock`, string-keyed `OrderedMap` fallbacks, legacy AST walkers) rather than keeping dual code paths or bolting on workarounds.
+
+"Zero regressions" strictly means **zero regressions on tests that genuinely passed on real implemented capability**. If enforcing strict honesty (throwing `Code: 48 NOT_IMPLEMENTED` instead of silently dropping unimplemented DDL/SQL) causes a previously fake-passing test to fail honestly, that is an honesty fix — never keep a silent lie to preserve an inflated count; re-baseline `oracle/in_scope_v*.txt` honestly so progress metrics stay accurate.
 
 ### Tightly-Scoped Swarm Discipline
 Every phase below targets **one cohesive architectural boundary** with **one crisp verification gate**. Inside each phase, keep subagents tightly scoped to **one single job each** — prefer spawning more small, focused subagents, letting them finish cleanly, and starting fresh ones rather than overloading one subagent with multiple jobs.

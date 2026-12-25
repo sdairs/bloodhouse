@@ -13,6 +13,12 @@ description: >-
 
 Scripts handle deterministic mechanics; **you** decide which checks actually buy signal for the change in front of you. Never run an expensive suite purely out of ritual if nothing it tests could have changed — and never skip a check that actually guards the subsystem you touched.
 
+## Honest Regression & Parity Policy (Read Before Any Parity Gate)
+
+- **Zero regressions means zero regressions on tests that genuinely passed on real implemented capability.**
+- **We never lie about capability or keep fake passes alive.** If tightening parser/analyzer/executor honesty exposes a previously "passing" test that only passed because BloodHouse silently dropped a clause (e.g., `INDEX`, `DEFAULT`, `ALIAS`, `PROJECTION`, `TTL`, `GLOBAL`, `LIMIT AFTER/UNTIL`) or faked a plan, turning that fake pass into an explicit ClickHouse `Code: 48 (NOT_IMPLEMENTED)` error is an **honesty fix, NOT a regression**.
+- **Update historical baselines honestly:** Whenever an honesty fix reveals misclassified tests in `oracle/in_scope_v*.txt` (or Permanent Non-Goals like `Form`/`PCAP`/`Npy`/`Log`), update `oracle/classify_stateless.py` and re-baseline the affected `in_scope` files transparently in the same phase so numbers always reflect truthful progress — never add temporary hacks or silent-skip allowlists to protect inflated legacy counts.
+
 ---
 
 ## 1. Local vs. Remote Costs (Know the Real Numbers)
