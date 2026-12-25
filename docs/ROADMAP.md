@@ -1,6 +1,6 @@
 # BloodHouse Master Roadmap (Post-Phase 8)
 
-> **Baseline:** `main` @ `06f241d` (Phases 1–8 Complete — Blood `0.0.22`, 100% Pure Blood, `43/43` ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts at `12.53 s` In-Mem / `3.39 GiB` Peak RSS under 3 GiB external spill, `504/724` ClickHouse `0_stateless` `v3` tests passing with `0` timeouts, full-spec Pure-Blood `arrow`/`bh_arrow`/ClickHouse `Native` and `parquet`/`bh_parquet` R/W + `INTO OUTFILE` + generalized `file()`/`DESCRIBE file()`/`INFILE`).
+> **Baseline:** `main` @ `06f241d` (Phases 1–8 Complete — Blood `0.0.23`, 100% Pure Blood, `43/43` ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts at `12.53 s` In-Mem / `3.39 GiB` Peak RSS under 3 GiB external spill, `504/724` ClickHouse `0_stateless` `v3` tests passing with `0` timeouts, full-spec Pure-Blood `arrow`/`bh_arrow`/ClickHouse `Native` and `parquet`/`bh_parquet` R/W + `INTO OUTFILE` + generalized `file()`/`DESCRIBE file()`/`INFILE`).
 
 After Phase 8, BloodHouse already covers the **9 columnar & text formats that actually matter** (`Native`, `Arrow`, `ArrowStream`, `Parquet` R/W, `RowBinary`, `JSONEachRow`, `CSV`, `TSV`, `TSVWithNames`). Rather than endlessly chasing ClickHouse's long tail of niche formats and integrations, Phases 9–22 pivot squarely back to **core foundational database functionality, storage/server robustness, and performance**, grounded in **ClickHouse 26.12 / 27.1**.
 
