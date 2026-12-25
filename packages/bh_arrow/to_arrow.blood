@@ -1,0 +1,1187 @@
+/// Bulk columnar encoder converting BloodHouse `Block` / `ColumnData` into Apache Arrow
+/// `RecordBatch` / `Array` without row-wise `Field` boxing.
+namespace bh_arrow
+
+// ---------------------------------------------------------------------------
+// Low-level byte-order and validity helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn store_u64_be_slice(mut dst: [u8], off: u64, v: u64) {
+    dst[off] = ((v >> 56u64) & 0xffu64).to_u8()
+    dst[off + 1u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    dst[off + 2u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    dst[off + 3u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    dst[off + 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    dst[off + 5u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    dst[off + 6u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    dst[off + 7u64] = (v & 0xffu64).to_u8()
+}
+
+@inline(always)
+priv fn store_u16_le_slice(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xffu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+@inline(always)
+priv fn checked_mul_i64(a: i64, b: i64) -> i64 fails { Error } {
+    if b == 1i64 || a == 0i64 {
+        return a
+    }
+    if a > std.i64.MAX / b || a < std.i64.MIN / b {
+        fail Error { msg: "DateTime64 timestamp overflow during Arrow unit scaling" }
+    }
+    a * b
+}
+
+/// Invert a ClickHouse null byte map (`1` = NULL, `0` = valid) into an Arrow `NullBuffer`
+/// (`1` = valid, `0` = NULL). Zero allocation when all rows are valid.
+priv fn ch_nulls_to_arrow(ch_nulls: [u8]) -> arrow.NullBuffer {
+    let n: u64 = ch_nulls.len()
+    if n == 0u64 {
+        return arrow.NullBuffer.none(0u64)
+    }
+    let nb: arrow.NullBuilder = arrow.NullBuilder.with_capacity(n)
+    for i in 0u64..n {
+        if ch_nulls[i] != 0u8 {
+            nb.append_null()
+        } else {
+            nb.append_valid()
+        }
+    }
+    nb.finish()
+}
+
+/// Combine an inner ClickHouse null map with an outer Arrow validity bitmap.
+priv fn combine_ch_and_parent_nulls(ch_nulls: [u8], parent: arrow.NullBuffer) -> arrow.NullBuffer fails { Error } {
+    let n: u64 = ch_nulls.len()
+    if parent.len() != n {
+        fail Error { msg: "Nullable column null map length mismatch" }
+    }
+    if !parent.has_bitmap() {
+        return ch_nulls_to_arrow(ch_nulls)
+    }
+    let nb: arrow.NullBuilder = arrow.NullBuilder.with_capacity(n)
+    for i in 0u64..n {
+        if ch_nulls[i] != 0u8 || !parent.is_valid(i) {
+            nb.append_null()
+        } else {
+            nb.append_valid()
+        }
+    }
+    nb.finish()
+}
+
+priv fn clone_null_buffer(nb: arrow.NullBuffer) -> arrow.NullBuffer fails { Error } {
+    if !nb.has_bitmap() {
+        return arrow.NullBuffer.none(nb.len())
+    }
+    nb.slice(0u64, nb.len()) catch { e => fail map_arrow_err(e) }
+}
+
+priv fn make_primitive(
+    move dt: arrow.DataType,
+    move buf: std.bytes.Bytes,
+    move nulls: arrow.NullBuffer,
+    len: u64,
+) -> arrow.Array fails { Error } {
+    let arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(
+        move dt,
+        arrow.Buffer.from_bytes(move buf),
+        move nulls,
+        0u64,
+        len,
+    ) catch { e => fail map_arrow_err(e) }
+    arrow.Array.Primitive(move arr)
+}
+
+priv fn make_fsb(
+    byte_width: i32,
+    move buf: std.bytes.Bytes,
+    move nulls: arrow.NullBuffer,
+    len: u64,
+) -> arrow.Array fails { Error } {
+    let arr: arrow.FixedSizeBinaryArray = arrow.FixedSizeBinaryArray.from_parts(
+        byte_width,
+        arrow.Buffer.from_bytes(move buf),
+        move nulls,
+        0u64,
+        len,
+    ) catch { e => fail map_arrow_err(e) }
+    arrow.Array.FixedSizeBinary(move arr)
+}
+
+/// Validate a ClickHouse `Vec<u64>` offset vector and write rebased `i32` LE Arrow offsets.
+/// Returns `(arrow_offsets_buffer, base_elem, end_elem)`.
+priv fn convert_u64_offsets_to_i32(
+    offsets: [u64],
+    total_elems: u64,
+    expected_rows: u64,
+    label: str,
+) -> (arrow.Buffer, u64, u64) fails { Error } {
+    if offsets.len() != expected_rows + 1u64 {
+        let msg: str = ""
+        std.text.push(mut msg, label)
+        std.text.push(mut msg, " offset length mismatch")
+        fail Error { msg }
+    }
+    let base: u64 = offsets[0u64]
+    if base > total_elems {
+        let msg: str = ""
+        std.text.push(mut msg, label)
+        std.text.push(mut msg, " base offset out of bounds")
+        fail Error { msg }
+    }
+    let prev: u64 = base
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed((expected_rows + 1u64) * 4u64)
+    let dst: [u8] = out.slice_mut(0u64, (expected_rows + 1u64) * 4u64)
+    std.bytes.store_u32_le_slice(mut dst, 0u64, 0u32)
+    for i in 1u64..(expected_rows + 1u64) {
+        let cur: u64 = offsets[i]
+        if cur < prev || cur > total_elems {
+            let msg: str = ""
+            std.text.push(mut msg, label)
+            std.text.push(mut msg, " offset non-monotonic or out of bounds")
+            fail Error { msg }
+        }
+        let rel: u64 = cur - base
+        if rel > std.i32.MAX.to_u64() {
+            let msg: str = ""
+            std.text.push(mut msg, label)
+            std.text.push(mut msg, " total length exceeds i32.MAX for Arrow 32-bit offsets")
+            fail Error { msg }
+        }
+        std.bytes.store_u32_le_slice(mut dst, i * 4u64, rel.to_u32())
+        prev = cur
+    }
+    (arrow.Buffer.from_bytes(move out), base, prev)
+}
+
+// ---------------------------------------------------------------------------
+// Column-wise gather for materialized LowCardinality (`low_cardinality_as_dictionary == false`)
+// ---------------------------------------------------------------------------
+
+priv fn gather_string_column(sc: bh_types.StringColumn, indices: [u32]) -> bh_types.StringColumn fails { Error } {
+    let n: u64 = indices.len()
+    let dict_len: u64 = sc.len()
+    let src_off: [u64] = sc.offsets.view_of()
+    let src_bytes: [u8] = sc.bytes.view_of()
+    let total_bytes: u64 = 0u64
+    for i in 0u64..n {
+        let idx: u64 = indices[i].to_u64()
+        if idx >= dict_len {
+            fail Error { msg: "LowCardinality index out of bounds" }
+        }
+        total_bytes = total_bytes + (src_off[idx + 1u64] - src_off[idx])
+    }
+    let out: bh_types.StringColumn = bh_types.StringColumn.with_capacity(n, total_bytes)
+    for i in 0u64..n {
+        let idx: u64 = indices[i].to_u64()
+        let s: u64 = src_off[idx]
+        let e: u64 = src_off[idx + 1u64]
+        out.push_bytes(src_bytes[s..e])
+    }
+    out
+}
+
+priv fn gather_fixed_string_column(fsc: bh_types.FixedStringColumn, indices: [u32]) -> bh_types.FixedStringColumn fails { Error } {
+    let n: u64 = indices.len()
+    let w: u64 = fsc.width
+    let src: [u8] = fsc.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(n * w)
+    for i in 0u64..n {
+        let idx: u64 = indices[i].to_u64()
+        let start: u64 = idx * w
+        let end: u64 = start + w
+        if end > src.len() {
+            fail Error { msg: "LowCardinality FixedString index out of bounds" }
+        }
+        if w > 0u64 {
+            out.push_bytes(src[start..end])
+        }
+    }
+    bh_types.FixedStringColumn { width: w, bytes: move out }
+}
+
+priv fn gather_column_data(dict: bh_types.ColumnData, indices: [u32]) -> bh_types.ColumnData fails { Error } {
+    let n: u64 = indices.len()
+    match dict {
+        .UInt8(vals) => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.UInt8(move out)
+        }
+        .UInt16(vals) => {
+            let out: Vec<u16> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.UInt16(move out)
+        }
+        .UInt32(vals) => {
+            let out: Vec<u32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.UInt32(move out)
+        }
+        .UInt64(vals) => {
+            let out: Vec<u64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.UInt64(move out)
+        }
+        .Int8(vals) => {
+            let out: Vec<i8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Int8(move out)
+        }
+        .Int16(vals) => {
+            let out: Vec<i16> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Int16(move out)
+        }
+        .Int32(vals) => {
+            let out: Vec<i32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Int32(move out)
+        }
+        .Int64(vals) => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Int64(move out)
+        }
+        .Float32(vals) => {
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Float32(move out)
+        }
+        .Float64(vals) => {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Float64(move out)
+        }
+        .String(sc) => bh_types.ColumnData.String(gather_string_column(sc, indices)?)
+        .FixedString(fsc) => bh_types.ColumnData.FixedString(gather_fixed_string_column(fsc, indices)?)
+        .Date(vals) => {
+            let out: Vec<u16> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Date(move out)
+        }
+        .Date32(vals) => {
+            let out: Vec<i32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Date32(move out)
+        }
+        .DateTime(vals) => {
+            let out: Vec<u32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.DateTime(move out)
+        }
+        .DateTime64 { values, scale, tz } => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= values.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(values[idx])
+            }
+            bh_types.ColumnData.DateTime64 { values: move out, scale, tz: tz.clone() }
+        }
+        .Bool(vals) => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Bool(move out)
+        }
+        .Decimal32 { values, precision, scale } => {
+            let out: Vec<i32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= values.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(values[idx])
+            }
+            bh_types.ColumnData.Decimal32 { values: move out, precision, scale }
+        }
+        .Decimal64 { values, precision, scale } => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= values.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(values[idx])
+            }
+            bh_types.ColumnData.Decimal64 { values: move out, precision, scale }
+        }
+        .Decimal128 { values, precision, scale } => {
+            let out: Vec<bh_types.I128> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= values.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(values[idx])
+            }
+            bh_types.ColumnData.Decimal128 { values: move out, precision, scale }
+        }
+        .Int128(vals) => {
+            let out: Vec<bh_types.I128> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.Int128(move out)
+        }
+        .UInt128(vals) => {
+            let out: Vec<uint.U128> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.UInt128(move out)
+        }
+        .UUID(vals) => {
+            let out: Vec<uint.U128> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.UUID(move out)
+        }
+        .IPv4(vals) => {
+            let out: Vec<u32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.IPv4(move out)
+        }
+        .IPv6(vals) => {
+            let out: Vec<uint.U128> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= vals.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(vals[idx])
+            }
+            bh_types.ColumnData.IPv6(move out)
+        }
+        .Enum8 { values, entries } => {
+            let out: Vec<i8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= values.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(values[idx])
+            }
+            bh_types.ColumnData.Enum8 { values: move out, entries: entries.clone() }
+        }
+        .Enum16 { values, entries } => {
+            let out: Vec<i16> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= values.len() { fail Error { msg: "LowCardinality index out of bounds" } }
+                out.push(values[idx])
+            }
+            bh_types.ColumnData.Enum16 { values: move out, entries: entries.clone() }
+        }
+        .Tuple(tc) => {
+            let out_fields: Vec<bh_types.ColumnData> = Vec.with_capacity(tc.fields.len())
+            for f in 0u64..tc.fields.len() {
+                out_fields.push(gather_column_data(tc.fields[f], indices)?)
+            }
+            bh_types.ColumnData.Tuple(bh_types.TupleColumn {
+                field_names: tc.field_names.clone(),
+                fields: move out_fields,
+            })
+        }
+        .Array(ac) => {
+            let dict_len: u64 = ac.len()
+            let src_off: [u64] = ac.offsets.view_of()
+            let elem_indices: Vec<u32> = []
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= dict_len { fail Error { msg: "LowCardinality Array index out of bounds" } }
+                let s: u64 = src_off[idx]
+                let e: u64 = src_off[idx + 1u64]
+                for k in s..e {
+                    if k > std.u32.MAX.to_u64() {
+                        fail Error { msg: "LowCardinality Array element index exceeds u32.MAX" }
+                    }
+                    elem_indices.push(k.to_u32())
+                }
+                out_off.push(elem_indices.len())
+            }
+            let out_elems: bh_types.ColumnData = gather_column_data(ac.elements.view(), elem_indices.view_of())?
+            bh_types.ColumnData.Array(bh_types.ArrayColumn {
+                offsets: move out_off,
+                elements: std.Box.new(move out_elems),
+            })
+        }
+        .Map(mc) => {
+            let dict_len: u64 = mc.len()
+            let src_off: [u64] = mc.offsets.view_of()
+            let entry_indices: Vec<u32> = []
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            for i in 0u64..n {
+                let idx: u64 = indices[i].to_u64()
+                if idx >= dict_len { fail Error { msg: "LowCardinality Map index out of bounds" } }
+                let s: u64 = src_off[idx]
+                let e: u64 = src_off[idx + 1u64]
+                for k in s..e {
+                    if k > std.u32.MAX.to_u64() {
+                        fail Error { msg: "LowCardinality Map entry index exceeds u32.MAX" }
+                    }
+                    entry_indices.push(k.to_u32())
+                }
+                out_off.push(entry_indices.len())
+            }
+            let out_keys: bh_types.ColumnData = gather_column_data(mc.keys.view(), entry_indices.view_of())?
+            let out_vals: bh_types.ColumnData = gather_column_data(mc.values.view(), entry_indices.view_of())?
+            bh_types.ColumnData.Map(bh_types.MapColumn {
+                offsets: move out_off,
+                keys: std.Box.new(move out_keys),
+                values: std.Box.new(move out_vals),
+            })
+        }
+        .Nullable { .. } => fail Error { msg: "LowCardinality dictionary cannot be Nullable directly" }
+        .LowCardinality(_) => fail Error { msg: "Nested LowCardinality dictionary is unsupported" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core recursive columnar converter
+// ---------------------------------------------------------------------------
+
+priv fn convert_col(
+    col: bh_types.ColumnData,
+    dt: bh_types.DataType,
+    move nulls: arrow.NullBuffer,
+    opts: ArrowWriteOptions,
+) -> arrow.Array fails { Error } {
+    let n: u64 = nulls.len()
+    match dt {
+        .Nullable(inner_dt) => {
+            match col {
+                .Nullable { inner, nulls: ch_nulls } => {
+                    let combined: arrow.NullBuffer = combine_ch_and_parent_nulls(ch_nulls.view_of(), nulls)?
+                    convert_col(inner.view(), inner_dt.view(), move combined, opts)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Nullable DataType" }
+            }
+        }
+        .LowCardinality(inner_dt) => {
+            match col {
+                .LowCardinality(lc) => {
+                    let idx_slice: [u32] = lc.indices.view_of()
+                    if idx_slice.len() != n {
+                        fail Error { msg: "LowCardinality index length mismatch" }
+                    }
+                    let inner_v: view bh_types.DataType = inner_dt.view()
+                    let base_dt: view bh_types.DataType = match inner_v {
+                        .Nullable(base) => base.view()
+                        other => other
+                    }
+                    let dict_v: view bh_types.ColumnData = lc.dict.view()
+                    let dict_len: u64 = dict_v.len()
+                    if opts.low_cardinality_as_dictionary {
+                        let dict_nulls: arrow.NullBuffer = arrow.NullBuffer.none(dict_len)
+                        let dict_arr: arrow.Array = convert_col(dict_v, base_dt, move dict_nulls, opts)?
+                        let key_bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                        let key_dst: [u8] = key_bytes.slice_mut(0u64, n * 4u64)
+                        let key_nulls: arrow.NullBuilder = arrow.NullBuilder.with_capacity(n)
+                        for i in 0u64..n {
+                            let idx: u32 = idx_slice[i]
+                            if !nulls.is_valid(i) || (lc.is_nullable && idx == 0u32) {
+                                std.bytes.store_u32_le_slice(mut key_dst, i * 4u64, 0u32)
+                                key_nulls.append_null()
+                            } else {
+                                if idx.to_u64() >= dict_len {
+                                    fail Error { msg: "LowCardinality index out of bounds" }
+                                }
+                                if idx.to_u64() > std.i32.MAX.to_u64() {
+                                    fail Error { msg: "LowCardinality dictionary index exceeds i32.MAX" }
+                                }
+                                std.bytes.store_u32_le_slice(mut key_dst, i * 4u64, idx)
+                                key_nulls.append_valid()
+                            }
+                        }
+                        let keys_arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(
+                            arrow.DataType.Int32,
+                            arrow.Buffer.from_bytes(move key_bytes),
+                            key_nulls.finish(),
+                            0u64,
+                            n,
+                        ) catch { e => fail map_arrow_err(e) }
+                        let out_dict: arrow.DictionaryArray = arrow.DictionaryArray.from_parts(
+                            arrow.DictKeyType.Int32,
+                            false,
+                            move keys_arr,
+                            move dict_arr,
+                        ) catch { e => fail map_arrow_err(e) }
+                        arrow.Array.Dictionary(move out_dict)
+                    } else {
+                        let out_nulls: arrow.NullBuffer = if lc.is_nullable || nulls.has_bitmap() {
+                            let nb: arrow.NullBuilder = arrow.NullBuilder.with_capacity(n)
+                            for i in 0u64..n {
+                                let idx: u32 = idx_slice[i]
+                                if !nulls.is_valid(i) || (lc.is_nullable && idx == 0u32) {
+                                    nb.append_null()
+                                } else {
+                                    nb.append_valid()
+                                }
+                            }
+                            nb.finish()
+                        } else {
+                            arrow.NullBuffer.none(n)
+                        }
+                        let gathered: bh_types.ColumnData = gather_column_data(dict_v, idx_slice)?
+                        convert_col(gathered, base_dt, move out_nulls, opts)?
+                    }
+                }
+                _ => fail Error { msg: "ColumnData variant does not match LowCardinality DataType" }
+            }
+        }
+        .Bool => {
+            match col {
+                .Bool(vals) => {
+                    if vals.len() != n { fail Error { msg: "Bool column length mismatch" } }
+                    let bb: arrow.BitmapBuilder = arrow.BitmapBuilder.with_capacity(n)
+                    for i in 0u64..n {
+                        bb.append(vals[i] != 0u8)
+                    }
+                    let arr: arrow.BooleanArray = arrow.BooleanArray.from_parts(
+                        bb.finish_buffer(),
+                        move nulls,
+                        0u64,
+                        n,
+                    ) catch { e => fail map_arrow_err(e) }
+                    arrow.Array.Boolean(move arr)
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Bool DataType" }
+            }
+        }
+        .UInt8 => {
+            match col {
+                .UInt8(vals) => {
+                    if vals.len() != n { fail Error { msg: "UInt8 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+                    if n > 0u64 { out.push_bytes(vals.view_of()) }
+                    make_primitive(arrow.DataType.UInt8, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match UInt8 DataType" }
+            }
+        }
+        .Int8 => {
+            match col {
+                .Int8(vals) => {
+                    if vals.len() != n { fail Error { msg: "Int8 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+                    for i in 0u64..n { out.push_byte(vals[i].to_u8()) }
+                    make_primitive(arrow.DataType.Int8, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Int8 DataType" }
+            }
+        }
+        .UInt16 => {
+            match col {
+                .UInt16(vals) => {
+                    if vals.len() != n { fail Error { msg: "UInt16 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 2u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 2u64)
+                    for i in 0u64..n { store_u16_le_slice(mut dst, i * 2u64, vals[i]) }
+                    make_primitive(arrow.DataType.UInt16, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match UInt16 DataType" }
+            }
+        }
+        .Int16 => {
+            match col {
+                .Int16(vals) => {
+                    if vals.len() != n { fail Error { msg: "Int16 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 2u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 2u64)
+                    for i in 0u64..n { store_u16_le_slice(mut dst, i * 2u64, vals[i].to_u16()) }
+                    make_primitive(arrow.DataType.Int16, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Int16 DataType" }
+            }
+        }
+        .UInt32 => {
+            match col {
+                .UInt32(vals) => {
+                    if vals.len() != n { fail Error { msg: "UInt32 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i]) }
+                    make_primitive(arrow.DataType.UInt32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match UInt32 DataType" }
+            }
+        }
+        .Int32 => {
+            match col {
+                .Int32(vals) => {
+                    if vals.len() != n { fail Error { msg: "Int32 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i].to_u32()) }
+                    make_primitive(arrow.DataType.Int32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Int32 DataType" }
+            }
+        }
+        .UInt64 => {
+            match col {
+                .UInt64(vals) => {
+                    if vals.len() != n { fail Error { msg: "UInt64 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 8u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 8u64)
+                    for i in 0u64..n { std.bytes.store_u64_le_slice(mut dst, i * 8u64, vals[i]) }
+                    make_primitive(arrow.DataType.UInt64, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match UInt64 DataType" }
+            }
+        }
+        .Int64 => {
+            match col {
+                .Int64(vals) => {
+                    if vals.len() != n { fail Error { msg: "Int64 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 8u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 8u64)
+                    for i in 0u64..n { std.bytes.store_u64_le_slice(mut dst, i * 8u64, vals[i].to_u64()) }
+                    make_primitive(arrow.DataType.Int64, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Int64 DataType" }
+            }
+        }
+        .Float32 => {
+            match col {
+                .Float32(vals) => {
+                    if vals.len() != n { fail Error { msg: "Float32 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i].to_bits()) }
+                    make_primitive(arrow.DataType.Float32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Float32 DataType" }
+            }
+        }
+        .Float64 => {
+            match col {
+                .Float64(vals) => {
+                    if vals.len() != n { fail Error { msg: "Float64 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 8u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 8u64)
+                    for i in 0u64..n { std.bytes.store_u64_le_slice(mut dst, i * 8u64, vals[i].to_bits()) }
+                    make_primitive(arrow.DataType.Float64, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Float64 DataType" }
+            }
+        }
+        .Date => {
+            match col {
+                .Date(vals) => {
+                    if vals.len() != n { fail Error { msg: "Date column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i].to_u32()) }
+                    make_primitive(arrow.DataType.Date32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Date DataType" }
+            }
+        }
+        .Date32 => {
+            match col {
+                .Date32(vals) => {
+                    if vals.len() != n { fail Error { msg: "Date32 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i].to_u32()) }
+                    make_primitive(arrow.DataType.Date32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Date32 DataType" }
+            }
+        }
+        .DateTime => {
+            match col {
+                .DateTime(vals) => {
+                    if vals.len() != n { fail Error { msg: "DateTime column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i]) }
+                    make_primitive(arrow.DataType.UInt32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match DateTime DataType" }
+            }
+        }
+        .DateTime64 { scale, tz } => {
+            match col {
+                .DateTime64 { values, scale: col_scale, .. } => {
+                    if col_scale != scale { fail Error { msg: "DateTime64 scale mismatch between column and schema" } }
+                    if values.len() != n { fail Error { msg: "DateTime64 column length mismatch" } }
+                    let (unit, mul) = datetime64_target_unit_and_mul(scale)?
+                    let timezone: Option<str> = if tz.len() == 0u64 { .None } else { .Some(tz.clone()) }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 8u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 8u64)
+                    let has_nulls: bool = nulls.has_bitmap()
+                    for i in 0u64..n {
+                        if has_nulls && !nulls.is_valid(i) {
+                            std.bytes.store_u64_le_slice(mut dst, i * 8u64, 0u64)
+                        } else {
+                            let scaled: i64 = checked_mul_i64(values[i], mul)?
+                            std.bytes.store_u64_le_slice(mut dst, i * 8u64, scaled.to_u64())
+                        }
+                    }
+                    make_primitive(arrow.DataType.Timestamp { unit, timezone }, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match DateTime64 DataType" }
+            }
+        }
+        .Decimal32 { precision, scale } => {
+            match col {
+                .Decimal32 { values, .. } => {
+                    if values.len() != n { fail Error { msg: "Decimal32 column length mismatch" } }
+                    if precision == 0u8 || precision > 38u8 {
+                        fail Error { msg: "Decimal32 precision must be in 1..=38" }
+                    }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: i32 = values[i]
+                        let lo: u64 = v.to_i64().to_u64()
+                        let hi: u64 = if v < 0i32 { std.u64.MAX } else { 0u64 }
+                        let off: u64 = i * 16u64
+                        std.bytes.store_u64_le_slice(mut dst, off, lo)
+                        std.bytes.store_u64_le_slice(mut dst, off + 8u64, hi)
+                    }
+                    make_primitive(arrow.DataType.Decimal128 { precision, scale: scale.to_i8() }, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Decimal32 DataType" }
+            }
+        }
+        .Decimal64 { precision, scale } => {
+            match col {
+                .Decimal64 { values, .. } => {
+                    if values.len() != n { fail Error { msg: "Decimal64 column length mismatch" } }
+                    if precision == 0u8 || precision > 38u8 {
+                        fail Error { msg: "Decimal64 precision must be in 1..=38" }
+                    }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: i64 = values[i]
+                        let lo: u64 = v.to_u64()
+                        let hi: u64 = if v < 0i64 { std.u64.MAX } else { 0u64 }
+                        let off: u64 = i * 16u64
+                        std.bytes.store_u64_le_slice(mut dst, off, lo)
+                        std.bytes.store_u64_le_slice(mut dst, off + 8u64, hi)
+                    }
+                    make_primitive(arrow.DataType.Decimal128 { precision, scale: scale.to_i8() }, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Decimal64 DataType" }
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            match col {
+                .Decimal128 { values, .. } => {
+                    if values.len() != n { fail Error { msg: "Decimal128 column length mismatch" } }
+                    if precision == 0u8 || precision > 38u8 {
+                        fail Error { msg: "Decimal128 precision must be in 1..=38" }
+                    }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: bh_types.I128 = values[i]
+                        let off: u64 = i * 16u64
+                        std.bytes.store_u64_le_slice(mut dst, off, v.bits.limbs[0u64])
+                        std.bytes.store_u64_le_slice(mut dst, off + 8u64, v.bits.limbs[1u64])
+                    }
+                    make_primitive(arrow.DataType.Decimal128 { precision, scale: scale.to_i8() }, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Decimal128 DataType" }
+            }
+        }
+        .Int128 => {
+            match col {
+                .Int128(vals) => {
+                    if vals.len() != n { fail Error { msg: "Int128 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: bh_types.I128 = vals[i]
+                        let off: u64 = i * 16u64
+                        std.bytes.store_u64_le_slice(mut dst, off, v.bits.limbs[0u64])
+                        std.bytes.store_u64_le_slice(mut dst, off + 8u64, v.bits.limbs[1u64])
+                    }
+                    make_fsb(16i32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Int128 DataType" }
+            }
+        }
+        .UInt128 => {
+            match col {
+                .UInt128(vals) => {
+                    if vals.len() != n { fail Error { msg: "UInt128 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: uint.U128 = vals[i]
+                        let off: u64 = i * 16u64
+                        std.bytes.store_u64_le_slice(mut dst, off, v.limbs[0u64])
+                        std.bytes.store_u64_le_slice(mut dst, off + 8u64, v.limbs[1u64])
+                    }
+                    make_fsb(16i32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match UInt128 DataType" }
+            }
+        }
+        .UUID => {
+            match col {
+                .UUID(vals) => {
+                    if vals.len() != n { fail Error { msg: "UUID column length mismatch" } }
+                    // ClickHouse/BloodHouse UUID: limbs[0] = high 64 bits, limbs[1] = low 64 bits.
+                    // Arrow RFC 4122 FixedSizeBinary(16): big-endian limbs[0], then big-endian limbs[1].
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: uint.U128 = vals[i]
+                        let off: u64 = i * 16u64
+                        store_u64_be_slice(mut dst, off, v.limbs[0u64])
+                        store_u64_be_slice(mut dst, off + 8u64, v.limbs[1u64])
+                    }
+                    make_fsb(16i32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match UUID DataType" }
+            }
+        }
+        .IPv4 => {
+            match col {
+                .IPv4(vals) => {
+                    if vals.len() != n { fail Error { msg: "IPv4 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 4u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 4u64)
+                    for i in 0u64..n { std.bytes.store_u32_le_slice(mut dst, i * 4u64, vals[i]) }
+                    make_primitive(arrow.DataType.UInt32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match IPv4 DataType" }
+            }
+        }
+        .IPv6 => {
+            match col {
+                .IPv6(vals) => {
+                    if vals.len() != n { fail Error { msg: "IPv6 column length mismatch" } }
+                    // BloodHouse IPv6: limbs[1] = high 64 bits (groups 0..3), limbs[0] = low 64 bits (groups 4..7).
+                    // Arrow FixedSizeBinary(16): big-endian limbs[1], then big-endian limbs[0].
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 16u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 16u64)
+                    for i in 0u64..n {
+                        let v: uint.U128 = vals[i]
+                        let off: u64 = i * 16u64
+                        store_u64_be_slice(mut dst, off, v.limbs[1u64])
+                        store_u64_be_slice(mut dst, off + 8u64, v.limbs[0u64])
+                    }
+                    make_fsb(16i32, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match IPv6 DataType" }
+            }
+        }
+        .Enum8(_) => {
+            match col {
+                .Enum8 { values, .. } => {
+                    if values.len() != n { fail Error { msg: "Enum8 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+                    for i in 0u64..n { out.push_byte(values[i].to_u8()) }
+                    make_primitive(arrow.DataType.Int8, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Enum8 DataType" }
+            }
+        }
+        .Enum16(_) => {
+            match col {
+                .Enum16 { values, .. } => {
+                    if values.len() != n { fail Error { msg: "Enum16 column length mismatch" } }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n * 2u64)
+                    let dst: [u8] = out.slice_mut(0u64, n * 2u64)
+                    for i in 0u64..n { store_u16_le_slice(mut dst, i * 2u64, values[i].to_u16()) }
+                    make_primitive(arrow.DataType.Int16, move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Enum16 DataType" }
+            }
+        }
+        .String => {
+            match col {
+                .String(sc) => {
+                    let (off_buf, base, end) = convert_u64_offsets_to_i32(
+                        sc.offsets.view_of(),
+                        sc.bytes.len(),
+                        n,
+                        "String",
+                    )?
+                    let data_len: u64 = end - base
+                    let data_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data_len)
+                    if data_len > 0u64 {
+                        data_bytes.push_bytes(sc.bytes.view_of()[base..end])
+                    }
+                    let arr: arrow.BinaryArray = arrow.BinaryArray.from_parts(
+                        arrow.BinaryKind.Utf8,
+                        move off_buf,
+                        arrow.Buffer.from_bytes(move data_bytes),
+                        move nulls,
+                        0u64,
+                        n,
+                    ) catch { e => fail map_arrow_err(e) }
+                    arrow.Array.Binary(move arr)
+                }
+                _ => fail Error { msg: "ColumnData variant does not match String DataType" }
+            }
+        }
+        .FixedString(w) => {
+            match col {
+                .FixedString(fsc) => {
+                    if w > std.i32.MAX.to_u64() {
+                        fail Error { msg: "FixedString width exceeds i32.MAX" }
+                    }
+                    if fsc.width != w {
+                        fail Error { msg: "FixedString column width mismatch" }
+                    }
+                    if fsc.bytes.len() != n * w {
+                        fail Error { msg: "FixedString column byte length mismatch" }
+                    }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fsc.bytes.len())
+                    if fsc.bytes.len() > 0u64 {
+                        out.push_bytes(fsc.bytes.view_of())
+                    }
+                    make_fsb(w.to_i32(), move out, move nulls, n)?
+                }
+                _ => fail Error { msg: "ColumnData variant does not match FixedString DataType" }
+            }
+        }
+        .Array(inner_dt) => {
+            match col {
+                .Array(ac) => {
+                    let elem_v: view bh_types.ColumnData = ac.elements.view()
+                    let elem_len: u64 = elem_v.len()
+                    let (off_buf, base, end) = convert_u64_offsets_to_i32(
+                        ac.offsets.view_of(),
+                        elem_len,
+                        n,
+                        "Array",
+                    )?
+                    let elem_nulls: arrow.NullBuffer = arrow.NullBuffer.none(elem_len)
+                    let elems_arr: arrow.Array = convert_col(elem_v, inner_dt.view(), move elem_nulls, opts)?
+                    let final_elems: arrow.Array = if base > 0u64 || end < elem_len {
+                        elems_arr.into_slice(base, end - base) catch { e => fail map_arrow_err(e) }
+                    } else {
+                        move elems_arr
+                    }
+                    let item_field: arrow.Field = bh_dtype_to_arrow_field("item", inner_dt.view(), opts)?
+                    let arr: arrow.ListArray = arrow.ListArray.from_parts(
+                        move item_field,
+                        false,
+                        move off_buf,
+                        move final_elems,
+                        move nulls,
+                        0u64,
+                        n,
+                    ) catch { e => fail map_arrow_err(e) }
+                    arrow.Array.List(move arr)
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Array DataType" }
+            }
+        }
+        .Tuple(field_types) => {
+            match col {
+                .Tuple(tc) => {
+                    let nf: u64 = field_types.len()
+                    if tc.fields.len() != nf {
+                        fail Error { msg: "Tuple field count mismatch" }
+                    }
+                    let arrow_fields: Vec<arrow.Field> = Vec.with_capacity(nf)
+                    let arrow_cols: Vec<arrow.Array> = Vec.with_capacity(nf)
+                    for i in 0u64..nf {
+                        let fname: str = if field_types[i].name.len() == 0u64 {
+                            tuple_positional_name(i)
+                        } else {
+                            field_types[i].name.clone()
+                        }
+                        arrow_fields.push(bh_dtype_to_arrow_field(fname, field_types[i].dtype, opts)?)
+                        let f_nulls: arrow.NullBuffer = arrow.NullBuffer.none(n)
+                        arrow_cols.push(convert_col(tc.fields[i], field_types[i].dtype, move f_nulls, opts)?)
+                    }
+                    let arr: arrow.StructArray = arrow.StructArray.from_parts(
+                        move arrow_fields,
+                        move arrow_cols,
+                        move nulls,
+                        n,
+                    ) catch { e => fail map_arrow_err(e) }
+                    arrow.Array.Struct(move arr)
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Tuple DataType" }
+            }
+        }
+        .Map { key, value } => {
+            match col {
+                .Map(mc) => {
+                    let keys_v: view bh_types.ColumnData = mc.keys.view()
+                    let vals_v: view bh_types.ColumnData = mc.values.view()
+                    let entries_len: u64 = keys_v.len()
+                    if vals_v.len() != entries_len {
+                        fail Error { msg: "Map keys and values length mismatch" }
+                    }
+                    let (off_buf, base, end) = convert_u64_offsets_to_i32(
+                        mc.offsets.view_of(),
+                        entries_len,
+                        n,
+                        "Map",
+                    )?
+                    let key_field: arrow.Field = bh_dtype_to_arrow_field("key", key.view(), opts)?
+                    if key_field.nullable {
+                        fail Error { msg: "Arrow Map key type cannot be Nullable" }
+                    }
+                    let val_field: arrow.Field = bh_dtype_to_arrow_field("value", value.view(), opts)?
+                    let k_nulls: arrow.NullBuffer = arrow.NullBuffer.none(entries_len)
+                    let v_nulls: arrow.NullBuffer = arrow.NullBuffer.none(entries_len)
+                    let keys_arr: arrow.Array = convert_col(keys_v, key.view(), move k_nulls, opts)?
+                    let vals_arr: arrow.Array = convert_col(vals_v, value.view(), move v_nulls, opts)?
+                    let final_keys: arrow.Array = if base > 0u64 || end < entries_len {
+                        keys_arr.into_slice(base, end - base) catch { e => fail map_arrow_err(e) }
+                    } else {
+                        move keys_arr
+                    }
+                    let final_vals: arrow.Array = if base > 0u64 || end < entries_len {
+                        vals_arr.into_slice(base, end - base) catch { e => fail map_arrow_err(e) }
+                    } else {
+                        move vals_arr
+                    }
+                    let sliced_len: u64 = end - base
+                    let entry_fields_data: Vec<arrow.Field> = Vec.with_capacity(2u64)
+                    entry_fields_data.push(key_field.clone())
+                    entry_fields_data.push(val_field.clone())
+                    let entry_cols: Vec<arrow.Array> = Vec.with_capacity(2u64)
+                    entry_cols.push(move final_keys)
+                    entry_cols.push(move final_vals)
+                    let entries_struct: arrow.StructArray = arrow.StructArray.from_parts(
+                        move entry_fields_data,
+                        move entry_cols,
+                        arrow.NullBuffer.none(sliced_len),
+                        sliced_len,
+                    ) catch { e => fail map_arrow_err(e) }
+                    let entries_schema_fields: Vec<arrow.Field> = Vec.with_capacity(2u64)
+                    entries_schema_fields.push(move key_field)
+                    entries_schema_fields.push(move val_field)
+                    let entries_field: arrow.Field = arrow.Field.new(
+                        "entries",
+                        arrow.DataType.Struct { fields: move entries_schema_fields },
+                        false,
+                    )
+                    let map_arr: arrow.MapArray = arrow.MapArray.from_parts(
+                        move entries_field,
+                        false,
+                        move off_buf,
+                        arrow.Array.Struct(move entries_struct),
+                        move nulls,
+                        0u64,
+                        n,
+                    ) catch { e => fail map_arrow_err(e) }
+                    arrow.Array.Map(move map_arr)
+                }
+                _ => fail Error { msg: "ColumnData variant does not match Map DataType" }
+            }
+        }
+    }
+}
+
+/// Convert a BloodHouse column directly into an Apache Arrow `Array`.
+pub fn column_to_arrow_array(
+    col: bh_types.ColumnData,
+    dt: bh_types.DataType,
+    opts: ArrowWriteOptions,
+) -> arrow.Array fails { Error } {
+    let n: u64 = col.len()
+    let nulls: arrow.NullBuffer = arrow.NullBuffer.none(n)
+    convert_col(col, dt, move nulls, opts)?
+}
+
+/// Convert a BloodHouse column into an Apache Arrow `Array`, intersecting any inner
+/// null map with `parent_nulls`.
+pub fn column_to_arrow_array_with_nulls(
+    col: bh_types.ColumnData,
+    dt: bh_types.DataType,
+    parent_nulls: arrow.NullBuffer,
+    opts: ArrowWriteOptions,
+) -> arrow.Array fails { Error } {
+    let nulls: arrow.NullBuffer = clone_null_buffer(parent_nulls)?
+    convert_col(col, dt, move nulls, opts)?
+}
+
+/// Convert a BloodHouse `Block` into an Apache Arrow `RecordBatch` using bulk columnar encoding.
+pub fn block_to_record_batch(
+    block: bh_types.Block,
+    opts: ArrowWriteOptions,
+) -> arrow.RecordBatch fails { Error } {
+    let schema: arrow.Schema = bh_schema_to_arrow(block.columns.view_of(), opts)?
+    let n_cols: u64 = block.columns.len()
+    let arrow_cols: Vec<arrow.Array> = Vec.with_capacity(n_cols)
+    for i in 0u64..n_cols {
+        let c: view bh_types.Column = block.columns[i]
+        if c.data.len() != block.rows {
+            fail Error { msg: "block column length does not match block.rows" }
+        }
+        let nulls: arrow.NullBuffer = arrow.NullBuffer.none(block.rows)
+        arrow_cols.push(convert_col(c.data, c.dtype, move nulls, opts)?)
+    }
+    arrow.RecordBatch.with_row_count(move schema, move arrow_cols, block.rows) catch { e => fail map_arrow_err(e) }
+}

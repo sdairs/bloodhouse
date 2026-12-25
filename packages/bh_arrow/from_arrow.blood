@@ -1,0 +1,2250 @@
+/// Bulk columnar decoder converting Apache Arrow `RecordBatch` / `Array` into BloodHouse
+/// `Block` / `ColumnData` without row-wise `Field` boxing on scalar, string, nullable, or
+/// composite paths.
+namespace bh_arrow
+
+// ---------------------------------------------------------------------------
+// Low-level byte-order, error, nullability, and numeric helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn load_u64_be(src: [u8], off: u64) -> u64 {
+    (src[off].to_u64() << 56u64)
+        | (src[off + 1u64].to_u64() << 48u64)
+        | (src[off + 2u64].to_u64() << 40u64)
+        | (src[off + 3u64].to_u64() << 32u64)
+        | (src[off + 4u64].to_u64() << 24u64)
+        | (src[off + 5u64].to_u64() << 16u64)
+        | (src[off + 6u64].to_u64() << 8u64)
+        | src[off + 7u64].to_u64()
+}
+
+priv fn err_with(a: str, b: str) -> Error {
+    let msg: str = ""
+    std.text.push(mut msg, a)
+    std.text.push(mut msg, b)
+    Error { msg }
+}
+
+priv fn type_mismatch_err(target_dt: bh_types.DataType, src_dt: arrow.DataType) -> Error {
+    let msg: str = "incompatible Arrow type "
+    std.Show.show(src_dt, mut msg)
+    std.text.push(mut msg, " for BloodHouse target type ")
+    std.text.push(mut msg, bh_types.type_name(target_dt))
+    Error { msg }
+}
+
+/// Invert an Arrow `NullView` (`1` = valid, `0` = null) into a ClickHouse null byte vector
+/// (`0` = valid, `1` = null).
+priv fn arrow_null_view_to_ch(nulls: arrow.NullView) -> Vec<u8> {
+    let n: u64 = nulls.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if !nulls.has_bitmap() || nulls.null_count() == 0u64 {
+        for _i in 0u64..n {
+            out.push(0u8)
+        }
+        return out
+    }
+    for i in 0u64..n {
+        if nulls.is_valid(i) {
+            out.push(0u8)
+        } else {
+            out.push(1u8)
+        }
+    }
+    out
+}
+
+priv fn array_nulls_to_ch(arr: arrow.Array) -> Vec<u8> {
+    match arr {
+        .Null(a) => {
+            let n: u64 = a.len()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for _i in 0u64..n { out.push(1u8) }
+            out
+        }
+        .Boolean(a) => arrow_null_view_to_ch(a.nulls_view())
+        .Primitive(a) => arrow_null_view_to_ch(a.nulls_view())
+        .Binary(a) => arrow_null_view_to_ch(a.nulls_view())
+        .BinaryView(a) => arrow_null_view_to_ch(a.nulls_view())
+        .FixedSizeBinary(a) => arrow_null_view_to_ch(a.nulls_view())
+        .List(a) => arrow_null_view_to_ch(a.nulls_view())
+        .ListView(a) => arrow_null_view_to_ch(a.nulls_view())
+        .FixedSizeList(a) => arrow_null_view_to_ch(a.nulls_view())
+        .Map(a) => arrow_null_view_to_ch(a.nulls_view())
+        .Struct(a) => arrow_null_view_to_ch(a.nulls_view())
+        .Dictionary(a) => arrow_null_view_to_ch(a.keys().nulls_view())
+        .Union(a) => {
+            let n: u64 = a.len()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for _i in 0u64..n { out.push(0u8) }
+            out
+        }
+        .RunEndEncoded(a) => {
+            let n: u64 = a.len()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            let vals: view arrow.Array = a.values_view()
+            for i in 0u64..n {
+                let p: u64 = a.physical_index(i)
+                if vals.is_valid(p) {
+                    out.push(0u8)
+                } else {
+                    out.push(1u8)
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn check_no_nulls(arr: arrow.Array, target_dt: bh_types.DataType) fails { Error } {
+    if arr.null_count() > 0u64 {
+        fail err_with(
+            "unexpected NULL value in Arrow input for non-nullable target type ",
+            bh_types.type_name(target_dt),
+        )
+    }
+}
+
+@inline(always)
+priv fn pow10_i64(exp: u8) -> i64 fails { Error } {
+    if exp > 18u8 {
+        fail Error { msg: "power-of-10 exponent overflow for i64" }
+    }
+    let acc: i64 = 1i64
+    for _i in 0u8..exp {
+        acc = acc * 10i64
+    }
+    acc
+}
+
+priv fn pow10_u128(exp: u8) -> uint.U128 fails { Error } {
+    if exp > 38u8 {
+        fail Error { msg: "power-of-10 exponent overflow for Decimal128" }
+    }
+    let ten: uint.U128 = uint.U128.from_u64(10u64)
+    let acc: uint.U128 = uint.U128.ONE
+    for _i in 0u8..exp {
+        let (m, ovf) = uint.U128.overflowing_mul(acc, ten)
+        if ovf {
+            fail Error { msg: "power-of-10 overflow for U128" }
+        }
+        acc = m
+    }
+    acc
+}
+
+@inline(always)
+priv fn checked_mul_i64_dec(a: i64, b: i64) -> i64 fails { Error } {
+    if b == 1i64 || a == 0i64 {
+        return a
+    }
+    if a > std.i64.MAX / b || a < std.i64.MIN / b {
+        fail Error { msg: "timestamp overflow during DateTime64 scale conversion" }
+    }
+    a * b
+}
+
+@inline(always)
+priv fn time_unit_scale(unit: arrow.TimeUnit) -> u8 {
+    match unit {
+        .Second => 0u8
+        .Millisecond => 3u8
+        .Microsecond => 6u8
+        .Nanosecond => 9u8
+    }
+}
+
+@inline(always)
+priv fn rescale_timestamp_i64(v: i64, src_scale: u8, dst_scale: u8) -> i64 fails { Error } {
+    if src_scale == dst_scale {
+        return v
+    }
+    if dst_scale > src_scale {
+        let factor: i64 = pow10_i64(dst_scale - src_scale)?
+        return checked_mul_i64_dec(v, factor)?
+    }
+    let divisor: i64 = pow10_i64(src_scale - dst_scale)?
+    v / divisor
+}
+
+priv fn checked_i128_mul_pow10(v: bh_types.I128, exp: u8) -> bh_types.I128 fails { Error } {
+    if exp == 0u8 || uint.U128.is_zero(v.bits) {
+        return v
+    }
+    let factor: uint.U128 = pow10_u128(exp)?
+    let neg: bool = v.is_neg()
+    let mag: uint.U128 = if neg { uint.U128.wrapping_neg(v.bits) } else { v.bits }
+    let (prod, ovf) = uint.U128.overflowing_mul(mag, factor)
+    if ovf {
+        fail Error { msg: "Decimal128 overflow during scale-up" }
+    }
+    if neg {
+        let min_mag: uint.U128 = uint.U128 { limbs: [0u64, 0x8000000000000000u64] }
+        if uint.U128.cmp(prod, min_mag) == .Greater {
+            fail Error { msg: "Decimal128 underflow during scale-up" }
+        }
+        bh_types.I128 { bits: uint.U128.wrapping_neg(prod) }
+    } else {
+        if uint.U128.cmp(prod, bh_types.I128.MAX.bits) == .Greater {
+            fail Error { msg: "Decimal128 overflow during scale-up" }
+        }
+        bh_types.I128 { bits: prod }
+    }
+}
+
+priv fn i128_div_pow10(v: bh_types.I128, exp: u8) -> bh_types.I128 fails { Error } {
+    if exp == 0u8 || uint.U128.is_zero(v.bits) {
+        return v
+    }
+    if exp > 38u8 {
+        return bh_types.I128.ZERO
+    }
+    let divisor: uint.U128 = pow10_u128(exp)?
+    let neg: bool = v.is_neg()
+    let mag: uint.U128 = if neg { uint.U128.wrapping_neg(v.bits) } else { v.bits }
+    let (q, _r) = uint.U128.div_rem(mag, divisor) catch {
+        _e => fail Error { msg: "Decimal128 division error during scale-down" }
+    }
+    if uint.U128.is_zero(q) {
+        return bh_types.I128.ZERO
+    }
+    if neg {
+        bh_types.I128 { bits: uint.U128.wrapping_neg(q) }
+    } else {
+        bh_types.I128 { bits: q }
+    }
+}
+
+priv fn rescale_i128(v: bh_types.I128, src_scale: i8, dst_scale: u8) -> bh_types.I128 fails { Error } {
+    let diff: i32 = dst_scale.to_i32() - src_scale.to_i32()
+    if diff == 0i32 {
+        return v
+    }
+    if diff > 0i32 {
+        if diff > 38i32 {
+            if uint.U128.is_zero(v.bits) { return bh_types.I128.ZERO }
+            fail Error { msg: "Decimal overflow during scale-up" }
+        }
+        return checked_i128_mul_pow10(v, diff.to_u8())?
+    }
+    let down: i32 = -diff
+    if down > 38i32 {
+        return bh_types.I128.ZERO
+    }
+    i128_div_pow10(v, down.to_u8())?
+}
+
+@inline(always)
+priv fn checked_i128_to_i64(v: bh_types.I128) -> i64 fails { Error } {
+    let neg: bool = v.is_neg()
+    let lo: u64 = v.bits.limbs[0u64]
+    let hi: u64 = v.bits.limbs[1u64]
+    if neg {
+        if hi != std.u64.MAX || lo < 0x8000000000000000u64 {
+            fail Error { msg: "Decimal value out of Decimal64/i64 range" }
+        }
+        lo.to_i64()
+    } else {
+        if hi != 0u64 || lo > std.i64.MAX.to_u64() {
+            fail Error { msg: "Decimal value out of Decimal64/i64 range" }
+        }
+        lo.to_i64()
+    }
+}
+
+@inline(always)
+priv fn checked_i128_to_i32(v: bh_types.I128) -> i32 fails { Error } {
+    let x: i64 = checked_i128_to_i64(v)?
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() {
+        fail Error { msg: "Decimal value out of Decimal32/i32 range" }
+    }
+    x.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// 1-row default column builder (used for LowCardinality(Nullable(T)) sentinel slot 0)
+// ---------------------------------------------------------------------------
+
+priv fn make_default_1row(dt: bh_types.DataType) -> bh_types.ColumnData {
+    match dt {
+        .UInt8 => bh_types.ColumnData.UInt8([0u8])
+        .UInt16 => bh_types.ColumnData.UInt16([0u16])
+        .UInt32 => bh_types.ColumnData.UInt32([0u32])
+        .UInt64 => bh_types.ColumnData.UInt64([0u64])
+        .Int8 => bh_types.ColumnData.Int8([0i8])
+        .Int16 => bh_types.ColumnData.Int16([0i16])
+        .Int32 => bh_types.ColumnData.Int32([0i32])
+        .Int64 => bh_types.ColumnData.Int64([0i64])
+        .Float32 => bh_types.ColumnData.Float32([0.0f32])
+        .Float64 => bh_types.ColumnData.Float64([0.0f64])
+        .Bool => bh_types.ColumnData.Bool([0u8])
+        .Date => bh_types.ColumnData.Date([0u16])
+        .Date32 => bh_types.ColumnData.Date32([0i32])
+        .DateTime => bh_types.ColumnData.DateTime([0u32])
+        .DateTime64 { scale, tz } => bh_types.ColumnData.DateTime64 { values: [0i64], scale, tz: tz.clone() }
+        .Decimal32 { precision, scale } => bh_types.ColumnData.Decimal32 { values: [0i32], precision, scale }
+        .Decimal64 { precision, scale } => bh_types.ColumnData.Decimal64 { values: [0i64], precision, scale }
+        .Decimal128 { precision, scale } => bh_types.ColumnData.Decimal128 { values: [bh_types.I128.ZERO], precision, scale }
+        .Int128 => bh_types.ColumnData.Int128([bh_types.I128.ZERO])
+        .UInt128 => bh_types.ColumnData.UInt128([uint.U128.ZERO])
+        .UUID => bh_types.ColumnData.UUID([uint.U128.ZERO])
+        .IPv4 => bh_types.ColumnData.IPv4([0u32])
+        .IPv6 => bh_types.ColumnData.IPv6([uint.U128.ZERO])
+        .Enum8(entries) => bh_types.ColumnData.Enum8 { values: [0i8], entries: entries.clone() }
+        .Enum16(entries) => bh_types.ColumnData.Enum16 { values: [0i16], entries: entries.clone() }
+        .String => {
+            let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(1u64, 0u64)
+            sc.push_bytes([])
+            bh_types.ColumnData.String(move sc)
+        }
+        .FixedString(w) => {
+            let fsc: bh_types.FixedStringColumn = bh_types.FixedStringColumn.with_capacity(w, 1u64)
+            let z: Vec<u8> = Vec.with_capacity(w)
+            for _i in 0u64..w { z.push(0u8) }
+            fsc.push_raw_exact(z.view_of())
+            bh_types.ColumnData.FixedString(move fsc)
+        }
+        .Array(inner) => {
+            let ac: bh_types.ArrayColumn = bh_types.ArrayColumn {
+                offsets: [0u64, 0u64],
+                elements: std.Box.new(bh_types.ColumnData.new_empty(inner.view())),
+            }
+            bh_types.ColumnData.Array(move ac)
+        }
+        .Tuple(fields) => {
+            let names: Vec<str> = Vec.with_capacity(fields.len())
+            let cols: Vec<bh_types.ColumnData> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                names.push(fields[i].name.clone())
+                cols.push(make_default_1row(fields[i].dtype))
+            }
+            bh_types.ColumnData.Tuple(bh_types.TupleColumn { field_names: move names, fields: move cols })
+        }
+        .Map { key, value } => {
+            let mc: bh_types.MapColumn = bh_types.MapColumn {
+                offsets: [0u64, 0u64],
+                keys: std.Box.new(bh_types.ColumnData.new_empty(key.view())),
+                values: std.Box.new(bh_types.ColumnData.new_empty(value.view())),
+            }
+            bh_types.ColumnData.Map(move mc)
+        }
+        .Nullable(inner) => {
+            bh_types.ColumnData.Nullable {
+                inner: std.Box.new(make_default_1row(inner.view())),
+                nulls: [1u8],
+            }
+        }
+        .LowCardinality(inner) => {
+            let is_n: bool = inner.view() is .Nullable(_)
+            let base: view bh_types.DataType = match inner.view() {
+                .Nullable(b) => b.view()
+                other => other
+            }
+            bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
+                dict: std.Box.new(make_default_1row(base)),
+                indices: [0u32],
+                is_nullable: is_n,
+            })
+        }
+    }
+}
+
+priv fn prepend_default_row(dt: bh_types.DataType, rest: bh_types.ColumnData) -> bh_types.ColumnData {
+    let out: bh_types.ColumnData = make_default_1row(dt)
+    out.append_from(rest)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Schema-inferred mapping (Arrow Field -> BloodHouse DataType)
+// ---------------------------------------------------------------------------
+
+/// Infer a BloodHouse `DataType` from an Apache Arrow `Field`.
+pub fn arrow_field_to_bh_dtype(field: arrow.Field) -> bh_types.DataType fails { Error } {
+    if field.data_type is .Null {
+        return bh_types.DataType.Nullable(Box.new(bh_types.DataType.String))
+    }
+    if field.data_type is .Dictionary { value_type, .. } {
+        let dummy: arrow.Field = arrow.Field.new(field.name, value_type.view().to_owned(), field.nullable)
+        let inner_dt: bh_types.DataType = arrow_field_to_bh_dtype(dummy)?
+        return bh_types.DataType.LowCardinality(Box.new(move inner_dt))
+    }
+    if field.data_type is .RunEndEncoded { values, .. } {
+        let inner_dt: bh_types.DataType = arrow_field_to_bh_dtype(values.view())?
+        if field.nullable && !(inner_dt is .Nullable(_)) {
+            return bh_types.DataType.Nullable(Box.new(move inner_dt))
+        }
+        return inner_dt
+    }
+    let base: bh_types.DataType = match field.data_type {
+        .Boolean => bh_types.DataType.Bool
+        .Int8 => bh_types.DataType.Int8
+        .Int16 => bh_types.DataType.Int16
+        .Int32 => bh_types.DataType.Int32
+        .Int64 => bh_types.DataType.Int64
+        .UInt8 => bh_types.DataType.UInt8
+        .UInt16 => bh_types.DataType.UInt16
+        .UInt32 => bh_types.DataType.UInt32
+        .UInt64 => bh_types.DataType.UInt64
+        .Float32 => bh_types.DataType.Float32
+        .Float64 => bh_types.DataType.Float64
+        .Utf8 | .LargeUtf8 | .Binary | .LargeBinary | .Utf8View | .BinaryView => bh_types.DataType.String
+        .FixedSizeBinary { byte_width } => {
+            if byte_width < 0i32 {
+                fail Error { msg: "FixedSizeBinary byte_width cannot be negative" }
+            }
+            if byte_width == 16i32 && field.extension_name() == .Some("arrow.uuid") {
+                bh_types.DataType.UUID
+            } else {
+                bh_types.DataType.FixedString(byte_width.to_u64())
+            }
+        }
+        .Date32 => bh_types.DataType.Date32
+        .Date64 => bh_types.DataType.DateTime64 { scale: 3u8, tz: "" }
+        .Timestamp { unit, timezone } => {
+            let tz: str = match timezone {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            bh_types.DataType.DateTime64 { scale: time_unit_scale(unit), tz }
+        }
+        .Decimal32 { precision, scale } => {
+            if scale < 0i8 {
+                fail Error { msg: "negative Decimal32 scale is not supported in BloodHouse schema inference" }
+            }
+            bh_types.DataType.Decimal32 { precision, scale: scale.to_u8() }
+        }
+        .Decimal64 { precision, scale } => {
+            if scale < 0i8 {
+                fail Error { msg: "negative Decimal64 scale is not supported in BloodHouse schema inference" }
+            }
+            bh_types.DataType.Decimal64 { precision, scale: scale.to_u8() }
+        }
+        .Decimal128 { precision, scale } => {
+            if scale < 0i8 {
+                fail Error { msg: "negative Decimal128 scale is not supported in BloodHouse schema inference" }
+            }
+            bh_types.DataType.Decimal128 { precision, scale: scale.to_u8() }
+        }
+        .List { item } => bh_types.DataType.Array(Box.new(arrow_field_to_bh_dtype(item.view())?))
+        .LargeList { item } => bh_types.DataType.Array(Box.new(arrow_field_to_bh_dtype(item.view())?))
+        .ListView { item } => bh_types.DataType.Array(Box.new(arrow_field_to_bh_dtype(item.view())?))
+        .LargeListView { item } => bh_types.DataType.Array(Box.new(arrow_field_to_bh_dtype(item.view())?))
+        .FixedSizeList { item, .. } => bh_types.DataType.Array(Box.new(arrow_field_to_bh_dtype(item.view())?))
+        .Struct { fields } => {
+            let out: Vec<bh_types.TupleFieldType> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push(bh_types.TupleFieldType {
+                    name: fields[i].name.clone(),
+                    dtype: arrow_field_to_bh_dtype(fields[i])?,
+                })
+            }
+            bh_types.DataType.Tuple(move out)
+        }
+        .Map { entries, .. } => {
+            let ev: view arrow.Field = entries.view()
+            match ev.data_type {
+                .Struct { fields } => {
+                    if fields.len() != 2u64 {
+                        fail Error { msg: "Arrow Map entries struct must have exactly 2 fields" }
+                    }
+                    if fields[0u64].nullable {
+                        fail Error { msg: "Arrow Map key field cannot be nullable" }
+                    }
+                    let k_dt: bh_types.DataType = arrow_field_to_bh_dtype(fields[0u64])?
+                    let v_dt: bh_types.DataType = arrow_field_to_bh_dtype(fields[1u64])?
+                    bh_types.DataType.Map { key: Box.new(move k_dt), value: Box.new(move v_dt) }
+                }
+                _ => fail Error { msg: "Arrow Map entries field must be a Struct" }
+            }
+        }
+        other => {
+            let msg: str = "unsupported Arrow type for schema inference: "
+            std.Show.show(other, mut msg)
+            fail Error { msg }
+        }
+    }
+    if field.nullable {
+        bh_types.DataType.Nullable(Box.new(move base))
+    } else {
+        base
+    }
+}
+
+/// Convert an Apache Arrow `RecordBatch` into a BloodHouse `Block`, inferring column types
+/// from the Arrow schema.
+pub fn record_batch_to_block_inferred(batch: arrow.RecordBatch) -> bh_types.Block fails { Error } {
+    let schema: view arrow.Schema = batch.schema()
+    let n_cols: u64 = schema.num_fields()
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(n_cols)
+    for i in 0u64..n_cols {
+        let f: view arrow.Field = schema.fields[i]
+        let dt: bh_types.DataType = arrow_field_to_bh_dtype(f)?
+        let data: bh_types.ColumnData = arrow_array_to_bh_column(batch.column(i), f, dt)?
+        cols.push(bh_types.Column { name: f.name.clone(), dtype: move dt, data: move data })
+    }
+    bh_types.Block { columns: move cols, rows: batch.num_rows() }
+}
+
+// ---------------------------------------------------------------------------
+// Schema-guided matching (name match with positional fallback)
+// ---------------------------------------------------------------------------
+
+/// Convert an Apache Arrow `RecordBatch` into a BloodHouse `Block` matching `target` columns.
+/// Matches by name when ALL incoming column names match distinct target column names (even
+/// when reordered); otherwise falls back to positional matching.
+pub fn record_batch_to_block_for_schema(
+    target: [bh_types.Column],
+    batch: arrow.RecordBatch,
+) -> bh_types.Block fails { Error } {
+    let n_target: u64 = target.len()
+    let n_src: u64 = batch.num_columns()
+    if n_src != n_target {
+        let msg: str = "Arrow RecordBatch column count mismatch: got "
+        std.text.push_u64(mut msg, n_src)
+        std.text.push(mut msg, ", expected ")
+        std.text.push_u64(mut msg, n_target)
+        fail Error { msg }
+    }
+    let schema: view arrow.Schema = batch.schema()
+    let target_to_src: Vec<u64> = Vec.with_capacity(n_target)
+    let matched: Vec<bool> = Vec.with_capacity(n_target)
+    for _i in 0u64..n_target {
+        target_to_src.push(0u64)
+        matched.push(false)
+    }
+    let all_named_match: bool = true
+    for s in 0u64..n_src {
+        let sname: view str = schema.fields[s].name
+        let found: bool = false
+        for t in 0u64..n_target {
+            if target[t].name == sname {
+                if matched[t] {
+                    all_named_match = false
+                } else {
+                    matched[t] = true
+                    target_to_src[t] = s
+                    found = true
+                }
+                break
+            }
+        }
+        if !found {
+            all_named_match = false
+            break
+        }
+    }
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(n_target)
+    for t in 0u64..n_target {
+        let s: u64 = if all_named_match { target_to_src[t] } else { t }
+        let f: view arrow.Field = schema.fields[s]
+        let arr: view arrow.Array = batch.column(s)
+        let data: bh_types.ColumnData = arrow_array_to_bh_column(arr, f, target[t].dtype.clone())?
+        cols.push(bh_types.Column {
+            name: target[t].name.clone(),
+            dtype: target[t].dtype.clone(),
+            data: move data,
+        })
+    }
+    bh_types.Block { columns: move cols, rows: batch.num_rows() }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive numeric reading helper (bulk loops, zero Field boxing)
+// ---------------------------------------------------------------------------
+
+priv fn read_prim_to_i64(p: arrow.PrimitiveArray, i: u64) -> i64 fails { Error } {
+    match p.data_type() {
+        .Int8 => p.i8_at(i).to_i64()
+        .Int16 => p.i16_at(i).to_i64()
+        .Int32 => p.i32_at(i).to_i64()
+        .Int64 => p.i64_at(i)
+        .UInt8 => p.u8_at(i).to_i64()
+        .UInt16 => p.u16_at(i).to_i64()
+        .UInt32 => p.u32_at(i).to_i64()
+        .UInt64 => {
+            let v: u64 = p.u64_at(i)
+            if v > std.i64.MAX.to_u64() { fail Error { msg: "UInt64 value overflows signed integer target" } }
+            v.to_i64()
+        }
+        _ => fail Error { msg: "expected integer Arrow PrimitiveArray" }
+    }
+}
+
+priv fn read_prim_to_u64(p: arrow.PrimitiveArray, i: u64) -> u64 fails { Error } {
+    match p.data_type() {
+        .UInt8 => p.u8_at(i).to_u64()
+        .UInt16 => p.u16_at(i).to_u64()
+        .UInt32 => p.u32_at(i).to_u64()
+        .UInt64 => p.u64_at(i)
+        .Int8 => {
+            let v: i8 = p.i8_at(i)
+            if v < 0i8 { fail Error { msg: "negative integer for unsigned target" } }
+            v.to_u64()
+        }
+        .Int16 => {
+            let v: i16 = p.i16_at(i)
+            if v < 0i16 { fail Error { msg: "negative integer for unsigned target" } }
+            v.to_u64()
+        }
+        .Int32 => {
+            let v: i32 = p.i32_at(i)
+            if v < 0i32 { fail Error { msg: "negative integer for unsigned target" } }
+            v.to_u64()
+        }
+        .Int64 => {
+            let v: i64 = p.i64_at(i)
+            if v < 0i64 { fail Error { msg: "negative integer for unsigned target" } }
+            v.to_u64()
+        }
+        _ => fail Error { msg: "expected integer Arrow PrimitiveArray" }
+    }
+}
+
+priv fn read_prim_to_f64(p: arrow.PrimitiveArray, i: u64) -> f64 fails { Error } {
+    match p.data_type() {
+        .Float32 => p.f32_at(i).to_f64()
+        .Float64 => p.f64_at(i)
+        .Int8 => p.i8_at(i).to_f64()
+        .Int16 => p.i16_at(i).to_f64()
+        .Int32 => p.i32_at(i).to_f64()
+        .Int64 => p.i64_at(i).to_f64()
+        .UInt8 => p.u8_at(i).to_f64()
+        .UInt16 => p.u16_at(i).to_f64()
+        .UInt32 => p.u32_at(i).to_f64()
+        .UInt64 => p.u64_at(i).to_f64()
+        _ => fail Error { msg: "expected numeric Arrow PrimitiveArray" }
+    }
+}
+
+priv fn read_decimal_as_i128(p: arrow.PrimitiveArray, i: u64) -> (bh_types.I128, i8) fails { Error } {
+    match p.data_type() {
+        .Decimal32 { scale, .. } => {
+            let v: i32 = p.decimal32_at(i)
+            (bh_types.I128.from_i64(v.to_i64()), scale)
+        }
+        .Decimal64 { scale, .. } => {
+            let v: i64 = p.decimal64_at(i)
+            (bh_types.I128.from_i64(v), scale)
+        }
+        .Decimal128 { scale, .. } => {
+            let (lo, hi_i) = p.decimal128_at(i)
+            (bh_types.I128 { bits: uint.U128 { limbs: [lo, hi_i.to_u64()] } }, scale)
+        }
+        _ => fail Error { msg: "expected Decimal Arrow PrimitiveArray" }
+    }
+}
+
+priv fn is_arrow_decimal(dt: arrow.DataType) -> bool {
+    dt is .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. }
+}
+
+priv fn is_arrow_int(dt: arrow.DataType) -> bool {
+    dt is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64
+}
+
+priv fn is_arrow_numeric(dt: arrow.DataType) -> bool {
+    is_arrow_int(dt) || (dt is .Float32 | .Float64)
+}
+
+// ---------------------------------------------------------------------------
+// String / FixedString bulk decoders
+// ---------------------------------------------------------------------------
+
+priv fn decode_string_column(arr: arrow.Array, target_dt: bh_types.DataType) -> bh_types.StringColumn fails { Error } {
+    match arr {
+        .Binary(b) => {
+            let n: u64 = b.len()
+            let total: u64 = 0u64
+            for i in 0u64..n {
+                total = total + b.bytes_at(i).len()
+            }
+            let out: bh_types.StringColumn = bh_types.StringColumn.with_capacity(n, total)
+            for i in 0u64..n {
+                out.push_bytes(b.bytes_at(i))
+            }
+            out
+        }
+        .BinaryView(bv) => {
+            let n: u64 = bv.len()
+            let total: u64 = 0u64
+            for i in 0u64..n {
+                total = total + bv.value_bytes(i).len()
+            }
+            let out: bh_types.StringColumn = bh_types.StringColumn.with_capacity(n, total)
+            for i in 0u64..n {
+                out.push_bytes(bv.value_bytes(i))
+            }
+            out
+        }
+        .FixedSizeBinary(f) => {
+            let n: u64 = f.len()
+            let w: u64 = f.byte_width()
+            let out: bh_types.StringColumn = bh_types.StringColumn.with_capacity(n, n * w)
+            for i in 0u64..n {
+                out.push_bytes(f.bytes_at(i))
+            }
+            out
+        }
+        _ => fail type_mismatch_err(target_dt, arr.data_type())
+    }
+}
+
+priv fn decode_fixed_string_column(arr: arrow.Array, width: u64, target_dt: bh_types.DataType) -> bh_types.FixedStringColumn fails { Error } {
+    match arr {
+        .FixedSizeBinary(f) => {
+            let n: u64 = f.len()
+            let fw: u64 = f.byte_width()
+            if fw > width {
+                fail Error { msg: "Arrow FixedSizeBinary width exceeds FixedString target width" }
+            }
+            let out: bh_types.FixedStringColumn = bh_types.FixedStringColumn.with_capacity(width, n)
+            if fw == width {
+                for i in 0u64..n {
+                    out.push_raw_exact(f.bytes_at(i))
+                }
+            } else {
+                for i in 0u64..n {
+                    out.push_bytes_padded(f.bytes_at(i)) catch { _e => fail Error { msg: "FixedString length overflow" } }
+                }
+            }
+            out
+        }
+        .Binary(b) => {
+            let n: u64 = b.len()
+            let out: bh_types.FixedStringColumn = bh_types.FixedStringColumn.with_capacity(width, n)
+            for i in 0u64..n {
+                out.push_bytes_padded(b.bytes_at(i)) catch {
+                    _e => fail Error { msg: "string value exceeds FixedString target width" }
+                }
+            }
+            out
+        }
+        .BinaryView(bv) => {
+            let n: u64 = bv.len()
+            let out: bh_types.FixedStringColumn = bh_types.FixedStringColumn.with_capacity(width, n)
+            for i in 0u64..n {
+                out.push_bytes_padded(bv.value_bytes(i)) catch {
+                    _e => fail Error { msg: "string value exceeds FixedString target width" }
+                }
+            }
+            out
+        }
+        _ => fail type_mismatch_err(target_dt, arr.data_type())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast bulk deduplication for plain (non-dictionary) Arrow -> LowCardinality
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_bytes(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn dedup_string_to_lc(sc: bh_types.StringColumn, nulls: Option<[u8]>) -> bh_types.LowCardinalityColumn fails { Error } {
+    let n: u64 = sc.len()
+    let is_nullable: bool = nulls is .Some(_)
+    let dict_start: u64 = if is_nullable { 1u64 } else { 0u64 }
+    let dict: bh_types.StringColumn = bh_types.StringColumn.with_capacity(if is_nullable { 1u64 } else { 0u64 }, 0u64)
+    if is_nullable {
+        dict.push_bytes([])
+    }
+    let cap: u64 = 16u64
+    while cap < n * 2u64 {
+        cap = cap * 2u64
+    }
+    let mask: u64 = cap - 1u64
+    let slots: Vec<u32> = Vec.with_capacity(cap)
+    for _i in 0u64..cap { slots.push(0u32) }
+    let indices: Vec<u32> = Vec.with_capacity(n)
+    let used: u64 = 0u64
+    for i in 0u64..n {
+        if nulls is .Some(ns) {
+            if ns[i] != 0u8 {
+                indices.push(0u32)
+                continue
+            }
+        }
+        let s: [u8] = sc.get_view(i)
+        if used * 2u64 >= cap {
+            let new_cap: u64 = cap * 2u64
+            let new_mask: u64 = new_cap - 1u64
+            let new_slots: Vec<u32> = Vec.with_capacity(new_cap)
+            for _k in 0u64..new_cap { new_slots.push(0u32) }
+            for k in 0u64..cap {
+                let entry: u32 = slots[k]
+                if entry != 0u32 {
+                    let di: u64 = (entry - 1u32).to_u64()
+                    let p: u64 = fnv1a_bytes(dict.get_view(di)) & new_mask
+                    loop {
+                        if new_slots[p] == 0u32 {
+                            new_slots[p] = entry
+                            break
+                        }
+                        p = (p + 1u64) & new_mask
+                    }
+                }
+            }
+            slots = move new_slots
+            cap = new_cap
+            mask = new_mask
+        }
+        let p: u64 = fnv1a_bytes(s) & mask
+        let found: bool = false
+        let found_idx: u32 = 0u32
+        loop {
+            let entry: u32 = slots[p]
+            if entry == 0u32 {
+                break
+            }
+            let di: u64 = (entry - 1u32).to_u64()
+            if di >= dict_start && bytes_eq_slice(dict.get_view(di), s) {
+                found = true
+                found_idx = di.to_u32()
+                break
+            }
+            p = (p + 1u64) & mask
+        }
+        if !found {
+            let new_di: u64 = dict.len()
+            if new_di >= std.u32.MAX.to_u64() {
+                fail Error { msg: "LowCardinality dictionary exceeded u32.MAX entries" }
+            }
+            dict.push_bytes(s)
+            slots[p] = (new_di + 1u64).to_u32()
+            used = used + 1u64
+            found_idx = new_di.to_u32()
+        }
+        indices.push(found_idx)
+    }
+    bh_types.LowCardinalityColumn {
+        dict: std.Box.new(bh_types.ColumnData.String(move dict)),
+        indices: move indices,
+        is_nullable,
+    }
+}
+
+priv fn plain_col_to_lc(col: bh_types.ColumnData, inner_dt: bh_types.DataType) -> bh_types.LowCardinalityColumn fails { Error } {
+    match col {
+        .String(sc) => dedup_string_to_lc(sc, .None)?
+        .Nullable { inner, nulls } => {
+            match inner.view() {
+                .String(sc) => dedup_string_to_lc(sc, .Some(nulls.view_of()))?
+                _ => {
+                    let rebuilt: bh_types.ColumnData = bh_types.ColumnData.Nullable {
+                        inner: std.Box.new(inner.view().clone_data()),
+                        nulls: nulls.clone(),
+                    }
+                    bh_types.LowCardinalityColumn.from_column(rebuilt)
+                }
+            }
+        }
+        other => {
+            let _ = inner_dt
+            bh_types.LowCardinalityColumn.from_column(other)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unwrap RunEndEncodedArray into target ColumnData
+// ---------------------------------------------------------------------------
+
+priv fn decode_run_end_encoded(
+    ree: arrow.RunEndEncodedArray,
+    field: arrow.Field,
+    target_dt: bh_types.DataType,
+) -> bh_types.ColumnData fails { Error } {
+    let n: u64 = ree.len()
+    let val_field: view arrow.Field = ree.values_field()
+    if n == 0u64 {
+        let empty_vals: arrow.Array = ree.values_view().slice(0u64, 0u64) catch { e => fail map_arrow_err(e) }
+        return arrow_array_to_bh_column(empty_vals, val_field, target_dt)?
+    }
+    let off: u64 = ree.offset()
+    let first_phys: u64 = ree.physical_index(0u64)
+    let last_phys: u64 = ree.physical_index(n - 1u64)
+    let phys_len: u64 = last_phys - first_phys + 1u64
+    let active_vals: arrow.Array = ree.values_view().slice(first_phys, phys_len) catch { e => fail map_arrow_err(e) }
+    let decoded_vals: bh_types.ColumnData = arrow_array_to_bh_column(active_vals, val_field, target_dt)?
+    let elem_indices: Vec<u64> = Vec.with_capacity(n)
+    let logical: u64 = 0u64
+    let phys: u64 = first_phys
+    while logical < n {
+        let run_end_abs: i64 = ree.run_end_at(phys)
+        if run_end_abs < 0i64 {
+            fail Error { msg: "negative run end in RunEndEncodedArray" }
+        }
+        let end_rel: u64 = run_end_abs.to_u64() - off
+        let clamped: u64 = if end_rel > n { n } else { end_rel }
+        let local_idx: u64 = phys - first_phys
+        while logical < clamped {
+            elem_indices.push(local_idx)
+            logical = logical + 1u64
+        }
+        phys = phys + 1u64
+    }
+    let _ = field
+    decoded_vals.take_indices(elem_indices.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Unwrap DictionaryArray (for both LowCardinality and plain targets)
+// ---------------------------------------------------------------------------
+
+priv fn decode_dict_to_low_cardinality(
+    d: arrow.DictionaryArray,
+    field: arrow.Field,
+    inner_dt: bh_types.DataType,
+) -> bh_types.LowCardinalityColumn fails { Error } {
+    let n: u64 = d.len()
+    let is_nullable: bool = inner_dt is .Nullable(_)
+    let base_dt: view bh_types.DataType = match inner_dt {
+        .Nullable(b) => b.view()
+        other => other
+    }
+    let val_arr: view arrow.Array = d.values()
+    let val_field: arrow.Field = arrow.Field.new(field.name, val_arr.data_type(), val_arr.null_count() > 0u64)
+    let val_has_nulls: bool = val_arr.null_count() > 0u64
+    let val_len: u64 = val_arr.len()
+
+    let dict_col: bh_types.ColumnData = if val_has_nulls {
+        let nullable_base: bh_types.DataType = bh_types.DataType.Nullable(Box.new(base_dt.to_owned()))
+        let decoded_nv: bh_types.ColumnData = arrow_array_to_bh_column(val_arr, val_field, nullable_base)?
+        let val_nulls: Vec<u8> = match decoded_nv {
+            .Nullable { inner, nulls } => {
+                let base_only: bh_types.ColumnData = inner.view().clone_data()
+                let shifted_dict: bh_types.ColumnData = if is_nullable {
+                    prepend_default_row(base_dt.to_owned(), base_only)
+                } else {
+                    move base_only
+                }
+                let out_indices: Vec<u32> = Vec.with_capacity(n)
+                for i in 0u64..n {
+                    if !d.is_valid(i) {
+                        if !is_nullable {
+                            fail Error { msg: "unexpected NULL key in DictionaryArray for non-nullable LowCardinality target" }
+                        }
+                        out_indices.push(0u32)
+                    } else {
+                        let k: u64 = d.key_index(i)
+                        if k >= val_len {
+                            fail Error { msg: "DictionaryArray key index out of bounds" }
+                        }
+                        if nulls[k] != 0u8 {
+                            if !is_nullable {
+                                fail Error { msg: "DictionaryArray key references NULL dictionary value for non-nullable LowCardinality target" }
+                            }
+                            out_indices.push(0u32)
+                        } else {
+                            let target_idx: u64 = if is_nullable { k + 1u64 } else { k }
+                            if target_idx > std.u32.MAX.to_u64() {
+                                fail Error { msg: "LowCardinality index exceeds u32.MAX" }
+                            }
+                            out_indices.push(target_idx.to_u32())
+                        }
+                    }
+                }
+                return bh_types.LowCardinalityColumn {
+                    dict: std.Box.new(move shifted_dict),
+                    indices: move out_indices,
+                    is_nullable,
+                }
+            }
+            _ => fail Error { msg: "internal error decoding nullable dictionary values" }
+        }
+        let _ = val_nulls
+        bh_types.ColumnData.new_empty(base_dt.clone())
+    } else {
+        arrow_array_to_bh_column(val_arr, val_field, base_dt.clone())?
+    }
+
+    let final_dict: bh_types.ColumnData = if is_nullable {
+        prepend_default_row(base_dt.to_owned(), dict_col)
+    } else {
+        move dict_col
+    }
+    let out_indices: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if !d.is_valid(i) {
+            if !is_nullable {
+                fail Error { msg: "unexpected NULL key in DictionaryArray for non-nullable LowCardinality target" }
+            }
+            out_indices.push(0u32)
+        } else {
+            let k: u64 = d.key_index(i)
+            if k >= val_len {
+                fail Error { msg: "DictionaryArray key index out of bounds" }
+            }
+            let target_idx: u64 = if is_nullable { k + 1u64 } else { k }
+            if target_idx > std.u32.MAX.to_u64() {
+                fail Error { msg: "LowCardinality index exceeds u32.MAX" }
+            }
+            out_indices.push(target_idx.to_u32())
+        }
+    }
+    bh_types.LowCardinalityColumn {
+        dict: std.Box.new(move final_dict),
+        indices: move out_indices,
+        is_nullable,
+    }
+}
+
+priv fn decode_dict_to_plain(
+    d: arrow.DictionaryArray,
+    field: arrow.Field,
+    target_dt: bh_types.DataType,
+) -> bh_types.ColumnData fails { Error } {
+    let n: u64 = d.len()
+    let val_arr: view arrow.Array = d.values()
+    let val_len: u64 = val_arr.len()
+    let val_has_nulls: bool = val_arr.null_count() > 0u64
+    let is_nullable: bool = target_dt is .Nullable(_)
+    let base_dt: view bh_types.DataType = match target_dt {
+        .Nullable(b) => b.view()
+        other => other
+    }
+
+    if !is_nullable {
+        if d.null_count() > 0u64 {
+            fail err_with(
+                "unexpected NULL key in DictionaryArray for non-nullable target type ",
+                bh_types.type_name(target_dt),
+            )
+        }
+        let val_field: arrow.Field = arrow.Field.new(field.name, val_arr.data_type(), val_has_nulls)
+        let idxs: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let k: u64 = d.key_index(i)
+            if k >= val_len {
+                fail Error { msg: "DictionaryArray key index out of bounds" }
+            }
+            if val_has_nulls && !val_arr.is_valid(k) {
+                fail err_with(
+                    "DictionaryArray key references NULL value for non-nullable target type ",
+                    bh_types.type_name(target_dt),
+                )
+            }
+            idxs.push(k)
+        }
+        if val_has_nulls {
+            // Decode values as nullable, then gather inner non-null slots.
+            let nv_dt: bh_types.DataType = bh_types.DataType.Nullable(Box.new(target_dt.clone()))
+            let nv: bh_types.ColumnData = arrow_array_to_bh_column(val_arr, val_field, nv_dt)?
+            match nv {
+                .Nullable { inner, .. } => return inner.view().take_indices(idxs.view_of())
+                _ => fail Error { msg: "internal error decoding nullable dictionary values" }
+            }
+        }
+        let decoded_vals: bh_types.ColumnData = arrow_array_to_bh_column(val_arr, val_field, target_dt)?
+        return decoded_vals.take_indices(idxs.view_of())
+    }
+
+    // Target is Nullable(base_dt).
+    if val_len == 0u64 {
+        if d.null_count() != n {
+            fail Error { msg: "DictionaryArray key index out of bounds on empty dictionary" }
+        }
+        let inner: bh_types.ColumnData = make_default_1row(base_dt.clone())
+        let out_nulls: Vec<u8> = Vec.with_capacity(n)
+        let z_idxs: Vec<u64> = Vec.with_capacity(n)
+        for _i in 0u64..n {
+            out_nulls.push(1u8)
+            z_idxs.push(0u64)
+        }
+        return bh_types.ColumnData.Nullable {
+            inner: std.Box.new(inner.take_indices(z_idxs.view_of())),
+            nulls: move out_nulls,
+        }
+    }
+    let val_field: arrow.Field = arrow.Field.new(field.name, val_arr.data_type(), val_has_nulls)
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    let out_nulls: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if !d.is_valid(i) {
+            out_nulls.push(1u8)
+            idxs.push(0u64)
+        } else {
+            let k: u64 = d.key_index(i)
+            if k >= val_len {
+                fail Error { msg: "DictionaryArray key index out of bounds" }
+            }
+            if val_has_nulls && !val_arr.is_valid(k) {
+                out_nulls.push(1u8)
+            } else {
+                out_nulls.push(0u8)
+            }
+            idxs.push(k)
+        }
+    }
+    if val_has_nulls {
+        let nv_dt: bh_types.DataType = bh_types.DataType.Nullable(Box.new(base_dt.to_owned()))
+        let nv: bh_types.ColumnData = arrow_array_to_bh_column(val_arr, val_field, nv_dt)?
+        match nv {
+            .Nullable { inner, .. } => {
+                let gathered: bh_types.ColumnData = inner.view().take_indices(idxs.view_of())
+                return bh_types.ColumnData.Nullable {
+                    inner: std.Box.new(move gathered),
+                    nulls: move out_nulls,
+                }
+            }
+            _ => fail Error { msg: "internal error decoding nullable dictionary values" }
+        }
+    }
+    let decoded_vals: bh_types.ColumnData = arrow_array_to_bh_column(val_arr, val_field, base_dt.clone())?
+    let gathered: bh_types.ColumnData = decoded_vals.take_indices(idxs.view_of())
+    bh_types.ColumnData.Nullable {
+        inner: std.Box.new(move gathered),
+        nulls: move out_nulls,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Composite bulk decoders (Array, Tuple, Map)
+// ---------------------------------------------------------------------------
+
+priv fn decode_list_like_to_array(
+    arr: arrow.Array,
+    inner_dt: bh_types.DataType,
+    target_dt: bh_types.DataType,
+) -> bh_types.ArrayColumn fails { Error } {
+    match arr {
+        .List(l) => {
+            let n: u64 = l.len()
+            let item_f: view arrow.Field = l.item_field()
+            let has_nulls: bool = l.null_count() > 0u64
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            if n == 0u64 {
+                let empty_v: arrow.Array = l.values().slice(0u64, 0u64) catch { e => fail map_arrow_err(e) }
+                let elems: bh_types.ColumnData = arrow_array_to_bh_column(empty_v, item_f, inner_dt)?
+                return bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move elems) }
+            }
+            let first_start: u64 = 0u64
+            let prev_end: u64 = 0u64
+            let started: bool = false
+            let contiguous: bool = true
+            let total_elems: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !l.is_valid(i) {
+                    out_off.push(total_elems)
+                    continue
+                }
+                let (s, e) = l.value_range(i)
+                if e < s || e > l.values().len() {
+                    fail Error { msg: "ListArray offset out of bounds" }
+                }
+                if !started {
+                    first_start = s
+                    prev_end = e
+                    started = true
+                } else if s != prev_end {
+                    contiguous = false
+                }
+                prev_end = e
+                total_elems = total_elems + (e - s)
+                out_off.push(total_elems)
+            }
+            if total_elems == 0u64 {
+                let empty_v: arrow.Array = l.values().slice(0u64, 0u64) catch { e => fail map_arrow_err(e) }
+                let elems: bh_types.ColumnData = arrow_array_to_bh_column(empty_v, item_f, inner_dt)?
+                return bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move elems) }
+            }
+            if contiguous && started {
+                let sliced: arrow.Array = l.values().slice(first_start, total_elems) catch { e => fail map_arrow_err(e) }
+                let elems: bh_types.ColumnData = arrow_array_to_bh_column(sliced, item_f, inner_dt)?
+                return bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move elems) }
+            }
+            let idxs: Vec<u64> = Vec.with_capacity(total_elems)
+            let min_s: u64 = std.u64.MAX
+            let max_e: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !l.is_valid(i) { continue }
+                let (s, e) = l.value_range(i)
+                if e > s {
+                    if s < min_s { min_s = s }
+                    if e > max_e { max_e = e }
+                }
+            }
+            for i in 0u64..n {
+                if has_nulls && !l.is_valid(i) { continue }
+                let (s, e) = l.value_range(i)
+                for k in s..e { idxs.push(k - min_s) }
+            }
+            let sliced: arrow.Array = l.values().slice(min_s, max_e - min_s) catch { e => fail map_arrow_err(e) }
+            let decoded: bh_types.ColumnData = arrow_array_to_bh_column(sliced, item_f, inner_dt)?
+            let gathered: bh_types.ColumnData = decoded.take_indices(idxs.view_of())
+            bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move gathered) }
+        }
+        .ListView(lv) => {
+            let n: u64 = lv.len()
+            let item_f: view arrow.Field = lv.item_field()
+            let has_nulls: bool = lv.null_count() > 0u64
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            let total_elems: u64 = 0u64
+            let min_s: u64 = std.u64.MAX
+            let max_e: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !lv.is_valid(i) {
+                    out_off.push(total_elems)
+                    continue
+                }
+                let (s, e) = lv.value_range(i)
+                if e < s || e > lv.values_view().len() {
+                    fail Error { msg: "ListViewArray offset/size out of bounds" }
+                }
+                if e > s {
+                    if s < min_s { min_s = s }
+                    if e > max_e { max_e = e }
+                }
+                total_elems = total_elems + (e - s)
+                out_off.push(total_elems)
+            }
+            if total_elems == 0u64 {
+                let empty_v: arrow.Array = lv.values_view().slice(0u64, 0u64) catch { e => fail map_arrow_err(e) }
+                let elems: bh_types.ColumnData = arrow_array_to_bh_column(empty_v, item_f, inner_dt)?
+                return bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move elems) }
+            }
+            let idxs: Vec<u64> = Vec.with_capacity(total_elems)
+            for i in 0u64..n {
+                if has_nulls && !lv.is_valid(i) { continue }
+                let (s, e) = lv.value_range(i)
+                for k in s..e { idxs.push(k - min_s) }
+            }
+            let sliced: arrow.Array = lv.values_view().slice(min_s, max_e - min_s) catch { e => fail map_arrow_err(e) }
+            let decoded: bh_types.ColumnData = arrow_array_to_bh_column(sliced, item_f, inner_dt)?
+            let gathered: bh_types.ColumnData = decoded.take_indices(idxs.view_of())
+            bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move gathered) }
+        }
+        .FixedSizeList(fl) => {
+            let n: u64 = fl.len()
+            let ls: u64 = fl.list_size()
+            let item_f: view arrow.Field = fl.item_field()
+            let has_nulls: bool = fl.null_count() > 0u64
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            if !has_nulls {
+                for i in 0u64..n { out_off.push((i + 1u64) * ls) }
+                let start: u64 = fl.offset() * ls
+                let count: u64 = n * ls
+                let sliced: arrow.Array = fl.values().slice(start, count) catch { e => fail map_arrow_err(e) }
+                let elems: bh_types.ColumnData = arrow_array_to_bh_column(sliced, item_f, inner_dt)?
+                return bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move elems) }
+            }
+            let total_elems: u64 = 0u64
+            for i in 0u64..n {
+                if fl.is_valid(i) { total_elems = total_elems + ls }
+                out_off.push(total_elems)
+            }
+            if total_elems == 0u64 {
+                let empty_v: arrow.Array = fl.values().slice(0u64, 0u64) catch { e => fail map_arrow_err(e) }
+                let elems: bh_types.ColumnData = arrow_array_to_bh_column(empty_v, item_f, inner_dt)?
+                return bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move elems) }
+            }
+            let base: u64 = fl.offset() * ls
+            let idxs: Vec<u64> = Vec.with_capacity(total_elems)
+            for i in 0u64..n {
+                if fl.is_valid(i) {
+                    let row_start: u64 = i * ls
+                    for j in 0u64..ls { idxs.push(row_start + j) }
+                }
+            }
+            let sliced: arrow.Array = fl.values().slice(base, n * ls) catch { e => fail map_arrow_err(e) }
+            let decoded: bh_types.ColumnData = arrow_array_to_bh_column(sliced, item_f, inner_dt)?
+            let gathered: bh_types.ColumnData = decoded.take_indices(idxs.view_of())
+            bh_types.ArrayColumn { offsets: move out_off, elements: std.Box.new(move gathered) }
+        }
+        _ => fail type_mismatch_err(target_dt, arr.data_type())
+    }
+}
+
+priv fn decode_struct_to_tuple(
+    arr: arrow.Array,
+    target_fields: [bh_types.TupleFieldType],
+    target_dt: bh_types.DataType,
+) -> bh_types.TupleColumn fails { Error } {
+    match arr {
+        .Struct(st) => {
+            let nf: u64 = target_fields.len()
+            let src_fields: [arrow.Field] = st.fields()
+            if src_fields.len() != nf {
+                fail Error { msg: "Struct field count does not match Tuple target" }
+            }
+            let target_to_src: Vec<u64> = Vec.with_capacity(nf)
+            let matched: Vec<bool> = Vec.with_capacity(nf)
+            for _i in 0u64..nf {
+                target_to_src.push(0u64)
+                matched.push(false)
+            }
+            let all_named: bool = true
+            for s in 0u64..nf {
+                let sname: view str = src_fields[s].name
+                let found: bool = false
+                for t in 0u64..nf {
+                    if target_fields[t].name == sname {
+                        if matched[t] {
+                            all_named = false
+                        } else {
+                            matched[t] = true
+                            target_to_src[t] = s
+                            found = true
+                        }
+                        break
+                    }
+                }
+                if !found {
+                    all_named = false
+                    break
+                }
+            }
+            let out_names: Vec<str> = Vec.with_capacity(nf)
+            let out_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(nf)
+            for t in 0u64..nf {
+                let s: u64 = if all_named { target_to_src[t] } else { t }
+                out_names.push(target_fields[t].name.clone())
+                out_cols.push(arrow_array_to_bh_column(st.column(s), src_fields[s], target_fields[t].dtype.clone())?)
+            }
+            bh_types.TupleColumn { field_names: move out_names, fields: move out_cols }
+        }
+        _ => fail type_mismatch_err(target_dt, arr.data_type())
+    }
+}
+
+priv fn decode_entries_struct_slice(
+    entries_arr: arrow.Array,
+    start: u64,
+    len: u64,
+    key_dt: bh_types.DataType,
+    val_dt: bh_types.DataType,
+) -> (bh_types.ColumnData, bh_types.ColumnData) fails { Error } {
+    match entries_arr {
+        .Struct(es) => {
+            if es.num_fields() != 2u64 {
+                fail Error { msg: "Map entries Struct must have exactly 2 fields" }
+            }
+            let sf: [arrow.Field] = es.fields()
+            let k_idx: u64 = 0u64
+            let v_idx: u64 = 1u64
+            if sf[0u64].name == "value" && sf[1u64].name == "key" {
+                k_idx = 1u64
+                v_idx = 0u64
+            }
+            let k_slice: arrow.Array = es.column(k_idx).slice(start, len) catch { e => fail map_arrow_err(e) }
+            let v_slice: arrow.Array = es.column(v_idx).slice(start, len) catch { e => fail map_arrow_err(e) }
+            let keys: bh_types.ColumnData = arrow_array_to_bh_column(k_slice, sf[k_idx], key_dt)?
+            let vals: bh_types.ColumnData = arrow_array_to_bh_column(v_slice, sf[v_idx], val_dt)?
+            (move keys, move vals)
+        }
+        _ => fail Error { msg: "Map entries child array must be a StructArray" }
+    }
+}
+
+priv fn decode_map_column(
+    arr: arrow.Array,
+    key_dt: bh_types.DataType,
+    val_dt: bh_types.DataType,
+    target_dt: bh_types.DataType,
+) -> bh_types.MapColumn fails { Error } {
+    match arr {
+        .Map(m) => {
+            let n: u64 = m.len()
+            let has_nulls: bool = m.null_count() > 0u64
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            let entries: view arrow.Array = m.entries_view()
+            let first_start: u64 = 0u64
+            let prev_end: u64 = 0u64
+            let started: bool = false
+            let contiguous: bool = true
+            let total_entries: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !m.is_valid(i) {
+                    out_off.push(total_entries)
+                    continue
+                }
+                let (s, e) = m.entry_range(i)
+                if e < s || e > entries.len() {
+                    fail Error { msg: "MapArray offset out of bounds" }
+                }
+                if !started {
+                    first_start = s
+                    prev_end = e
+                    started = true
+                } else if s != prev_end {
+                    contiguous = false
+                }
+                prev_end = e
+                total_entries = total_entries + (e - s)
+                out_off.push(total_entries)
+            }
+            if total_entries == 0u64 {
+                let (ks, vs) = decode_entries_struct_slice(entries, 0u64, 0u64, key_dt, val_dt)?
+                return bh_types.MapColumn {
+                    offsets: move out_off,
+                    keys: std.Box.new(move ks),
+                    values: std.Box.new(move vs),
+                }
+            }
+            if contiguous && started {
+                let (ks, vs) = decode_entries_struct_slice(entries, first_start, total_entries, key_dt, val_dt)?
+                return bh_types.MapColumn {
+                    offsets: move out_off,
+                    keys: std.Box.new(move ks),
+                    values: std.Box.new(move vs),
+                }
+            }
+            let min_s: u64 = std.u64.MAX
+            let max_e: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !m.is_valid(i) { continue }
+                let (s, e) = m.entry_range(i)
+                if e > s {
+                    if s < min_s { min_s = s }
+                    if e > max_e { max_e = e }
+                }
+            }
+            let idxs: Vec<u64> = Vec.with_capacity(total_entries)
+            for i in 0u64..n {
+                if has_nulls && !m.is_valid(i) { continue }
+                let (s, e) = m.entry_range(i)
+                for k in s..e { idxs.push(k - min_s) }
+            }
+            let (ks, vs) = decode_entries_struct_slice(entries, min_s, max_e - min_s, key_dt, val_dt)?
+            bh_types.MapColumn {
+                offsets: move out_off,
+                keys: std.Box.new(ks.take_indices(idxs.view_of())),
+                values: std.Box.new(vs.take_indices(idxs.view_of())),
+            }
+        }
+        .List(l) => {
+            // Accept List<Struct<key, value>> and LargeList<Struct<key, value>>.
+            let n: u64 = l.len()
+            let has_nulls: bool = l.null_count() > 0u64
+            let entries: view arrow.Array = l.values()
+            if !(entries is .Struct(_)) {
+                fail type_mismatch_err(target_dt, arr.data_type())
+            }
+            let out_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+            out_off.push(0u64)
+            let first_start: u64 = 0u64
+            let prev_end: u64 = 0u64
+            let started: bool = false
+            let contiguous: bool = true
+            let total_entries: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !l.is_valid(i) {
+                    out_off.push(total_entries)
+                    continue
+                }
+                let (s, e) = l.value_range(i)
+                if e < s || e > entries.len() {
+                    fail Error { msg: "List<Struct> offset out of bounds for Map target" }
+                }
+                if !started {
+                    first_start = s
+                    prev_end = e
+                    started = true
+                } else if s != prev_end {
+                    contiguous = false
+                }
+                prev_end = e
+                total_entries = total_entries + (e - s)
+                out_off.push(total_entries)
+            }
+            if total_entries == 0u64 {
+                let (ks, vs) = decode_entries_struct_slice(entries, 0u64, 0u64, key_dt, val_dt)?
+                return bh_types.MapColumn {
+                    offsets: move out_off,
+                    keys: std.Box.new(move ks),
+                    values: std.Box.new(move vs),
+                }
+            }
+            if contiguous && started {
+                let (ks, vs) = decode_entries_struct_slice(entries, first_start, total_entries, key_dt, val_dt)?
+                return bh_types.MapColumn {
+                    offsets: move out_off,
+                    keys: std.Box.new(move ks),
+                    values: std.Box.new(move vs),
+                }
+            }
+            let min_s: u64 = std.u64.MAX
+            let max_e: u64 = 0u64
+            for i in 0u64..n {
+                if has_nulls && !l.is_valid(i) { continue }
+                let (s, e) = l.value_range(i)
+                if e > s {
+                    if s < min_s { min_s = s }
+                    if e > max_e { max_e = e }
+                }
+            }
+            let idxs: Vec<u64> = Vec.with_capacity(total_entries)
+            for i in 0u64..n {
+                if has_nulls && !l.is_valid(i) { continue }
+                let (s, e) = l.value_range(i)
+                for k in s..e { idxs.push(k - min_s) }
+            }
+            let (ks, vs) = decode_entries_struct_slice(entries, min_s, max_e - min_s, key_dt, val_dt)?
+            bh_types.MapColumn {
+                offsets: move out_off,
+                keys: std.Box.new(ks.take_indices(idxs.view_of())),
+                values: std.Box.new(vs.take_indices(idxs.view_of())),
+            }
+        }
+        _ => fail type_mismatch_err(target_dt, arr.data_type())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core bulk columnar decoder: arrow.Array -> bh_types.ColumnData
+// ---------------------------------------------------------------------------
+
+/// Decode an Apache Arrow `Array` into a BloodHouse `ColumnData` conforming to `target_dt`.
+/// Handles RunEndEncoded unwrapping, Dictionary decoding/unwrapping, Nullable null-bitmap
+/// conversion, non-zero array offsets, and verified ClickHouse 27.1 byte orders.
+pub fn arrow_array_to_bh_column(
+    arr: arrow.Array,
+    field: arrow.Field,
+    target_dt: bh_types.DataType,
+) -> bh_types.ColumnData fails { Error } {
+    // Unwrap RunEndEncoded transparently before dispatching on target type.
+    if arr is .RunEndEncoded(ree) {
+        return decode_run_end_encoded(ree, field, target_dt)?
+    }
+
+    // Handle LowCardinality directly so DictionaryArray maps without materialization.
+    if target_dt is .LowCardinality(inner_dt) {
+        if arr is .Dictionary(d) {
+            return bh_types.ColumnData.LowCardinality(decode_dict_to_low_cardinality(d, field, inner_dt.view())?)
+        }
+        let decoded_inner: bh_types.ColumnData = arrow_array_to_bh_column(arr, field, inner_dt.view().clone())?
+        return bh_types.ColumnData.LowCardinality(plain_col_to_lc(decoded_inner, inner_dt.view())?)
+    }
+
+    // Unwrap DictionaryArray cleanly for any non-LowCardinality target type.
+    if arr is .Dictionary(d) {
+        return decode_dict_to_plain(d, field, target_dt)?
+    }
+
+    // Handle Nullable target wrapper.
+    if target_dt is .Nullable(inner_dt) {
+        let nulls: Vec<u8> = array_nulls_to_ch(arr)
+        if arr is .Null(na) {
+            let n: u64 = na.len()
+            let inner_def: bh_types.ColumnData = make_default_1row(inner_dt.view())
+            let idxs: Vec<u64> = Vec.with_capacity(n)
+            for _i in 0u64..n { idxs.push(0u64) }
+            return bh_types.ColumnData.Nullable {
+                inner: std.Box.new(inner_def.take_indices(idxs.view_of())),
+                nulls: move nulls,
+            }
+        }
+        let inner_col: bh_types.ColumnData = decode_non_null_arrow_to_bh(arr, field, inner_dt.view(), true)?
+        return bh_types.ColumnData.Nullable {
+            inner: std.Box.new(move inner_col),
+            nulls: move nulls,
+        }
+    }
+
+    // Non-nullable target: reject any NULL values up front.
+    check_no_nulls(arr, target_dt)?
+    if arr is .Null(_) {
+        fail err_with(
+            "cannot decode Arrow Null array into non-nullable target type ",
+            bh_types.type_name(target_dt),
+        )
+    }
+    decode_non_null_arrow_to_bh(arr, field, target_dt, false)?
+}
+
+priv fn decode_non_null_arrow_to_bh(
+    arr: arrow.Array,
+    field: arrow.Field,
+    target_dt: bh_types.DataType,
+    allow_null_slots: bool,
+) -> bh_types.ColumnData fails { Error } {
+    let _ = field
+    match target_dt {
+        .Bool => {
+            match arr {
+                .Boolean(b) => {
+                    let n: u64 = b.len()
+                    let out: Vec<u8> = Vec.with_capacity(n)
+                    let has_nulls: bool = allow_null_slots && b.null_count() > 0u64
+                    for i in 0u64..n {
+                        if has_nulls && !b.is_valid(i) {
+                            out.push(0u8)
+                        } else if b.value(i) {
+                            out.push(1u8)
+                        } else {
+                            out.push(0u8)
+                        }
+                    }
+                    bh_types.ColumnData.Bool(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .UInt8 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<u8> = Vec.with_capacity(n)
+                    if dt is .UInt8 {
+                        if n > 0u64 { out.push_bytes(p.raw_values()[0u64..n]) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0u8)
+                            } else {
+                                let v: u64 = read_prim_to_u64(p, i)?
+                                if v > std.u8.MAX.to_u64() { fail Error { msg: "integer value out of UInt8 range" } }
+                                out.push(v.to_u8())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.UInt8(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .UInt16 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<u16> = Vec.with_capacity(n)
+                    if dt is .UInt16 {
+                        for i in 0u64..n { out.push(p.u16_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0u16)
+                            } else {
+                                let v: u64 = read_prim_to_u64(p, i)?
+                                if v > std.u16.MAX.to_u64() { fail Error { msg: "integer value out of UInt16 range" } }
+                                out.push(v.to_u16())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.UInt16(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .UInt32 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<u32> = Vec.with_capacity(n)
+                    if dt is .UInt32 {
+                        for i in 0u64..n { out.push(p.u32_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0u32)
+                            } else {
+                                let v: u64 = read_prim_to_u64(p, i)?
+                                if v > std.u32.MAX.to_u64() { fail Error { msg: "integer value out of UInt32 range" } }
+                                out.push(v.to_u32())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.UInt32(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .UInt64 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<u64> = Vec.with_capacity(n)
+                    if dt is .UInt64 {
+                        for i in 0u64..n { out.push(p.u64_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0u64)
+                            } else {
+                                out.push(read_prim_to_u64(p, i)?)
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.UInt64(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Int8 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<i8> = Vec.with_capacity(n)
+                    if dt is .Int8 {
+                        for i in 0u64..n { out.push(p.i8_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0i8)
+                            } else {
+                                let v: i64 = read_prim_to_i64(p, i)?
+                                if v < std.i8.MIN.to_i64() || v > std.i8.MAX.to_i64() { fail Error { msg: "integer value out of Int8 range" } }
+                                out.push(v.to_i8())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Int8(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Int16 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<i16> = Vec.with_capacity(n)
+                    if dt is .Int16 {
+                        for i in 0u64..n { out.push(p.i16_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0i16)
+                            } else {
+                                let v: i64 = read_prim_to_i64(p, i)?
+                                if v < std.i16.MIN.to_i64() || v > std.i16.MAX.to_i64() { fail Error { msg: "integer value out of Int16 range" } }
+                                out.push(v.to_i16())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Int16(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Int32 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<i32> = Vec.with_capacity(n)
+                    if dt is .Int32 {
+                        for i in 0u64..n { out.push(p.i32_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0i32)
+                            } else {
+                                let v: i64 = read_prim_to_i64(p, i)?
+                                if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { fail Error { msg: "integer value out of Int32 range" } }
+                                out.push(v.to_i32())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Int32(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Int64 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<i64> = Vec.with_capacity(n)
+                    if dt is .Int64 {
+                        for i in 0u64..n { out.push(p.i64_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0i64)
+                            } else {
+                                out.push(read_prim_to_i64(p, i)?)
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Int64(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Float32 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_numeric(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<f32> = Vec.with_capacity(n)
+                    if dt is .Float32 {
+                        for i in 0u64..n { out.push(p.f32_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0.0f32)
+                            } else {
+                                out.push(read_prim_to_f64(p, i)?.to_f32())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Float32(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Float64 => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_numeric(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<f64> = Vec.with_capacity(n)
+                    if dt is .Float64 {
+                        for i in 0u64..n { out.push(p.f64_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0.0f64)
+                            } else {
+                                out.push(read_prim_to_f64(p, i)?)
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Float64(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .String => bh_types.ColumnData.String(decode_string_column(arr, target_dt)?)
+        .FixedString(w) => bh_types.ColumnData.FixedString(decode_fixed_string_column(arr, w, target_dt)?)
+        .Date => {
+            match arr {
+                .Primitive(p) => {
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<u16> = Vec.with_capacity(n)
+                    match p.data_type() {
+                        .Date32 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0u16)
+                                } else {
+                                    let d: i32 = p.i32_at(i)
+                                    if d < 0i32 || d > 65535i32 {
+                                        fail Error { msg: "Date32 value out of Date (u16) range 0..=65535" }
+                                    }
+                                    out.push(d.to_u16())
+                                }
+                            }
+                        }
+                        .UInt16 => {
+                            for i in 0u64..n { out.push(p.u16_at(i)) }
+                        }
+                        .Date64 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0u16)
+                                } else {
+                                    let d: i64 = p.i64_at(i) / 86_400_000i64
+                                    if d < 0i64 || d > 65535i64 {
+                                        fail Error { msg: "Date64 value out of Date (u16) range 0..=65535" }
+                                    }
+                                    out.push(d.to_u16())
+                                }
+                            }
+                        }
+                        other => fail type_mismatch_err(target_dt, other)
+                    }
+                    bh_types.ColumnData.Date(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Date32 => {
+            match arr {
+                .Primitive(p) => {
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<i32> = Vec.with_capacity(n)
+                    match p.data_type() {
+                        .Date32 => {
+                            for i in 0u64..n { out.push(p.i32_at(i)) }
+                        }
+                        .Date64 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0i32)
+                                } else {
+                                    let d: i64 = p.i64_at(i) / 86_400_000i64
+                                    if d < std.i32.MIN.to_i64() || d > std.i32.MAX.to_i64() {
+                                        fail Error { msg: "Date64 value out of Date32 range" }
+                                    }
+                                    out.push(d.to_i32())
+                                }
+                            }
+                        }
+                        other => fail type_mismatch_err(target_dt, other)
+                    }
+                    bh_types.ColumnData.Date32(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .DateTime => {
+            match arr {
+                .Primitive(p) => {
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<u32> = Vec.with_capacity(n)
+                    match p.data_type() {
+                        .UInt32 => {
+                            for i in 0u64..n { out.push(p.u32_at(i)) }
+                        }
+                        .Timestamp { unit, .. } => {
+                            let src_scale: u8 = time_unit_scale(unit)
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0u32)
+                                } else {
+                                    let secs: i64 = rescale_timestamp_i64(p.i64_at(i), src_scale, 0u8)?
+                                    if secs < 0i64 || secs > std.u32.MAX.to_i64() {
+                                        fail Error { msg: "Timestamp value out of DateTime (u32) range" }
+                                    }
+                                    out.push(secs.to_u32())
+                                }
+                            }
+                        }
+                        .Int32 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0u32)
+                                } else {
+                                    let v: i32 = p.i32_at(i)
+                                    if v < 0i32 { fail Error { msg: "negative Int32 for DateTime target" } }
+                                    out.push(v.to_u32())
+                                }
+                            }
+                        }
+                        .Int64 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0u32)
+                                } else {
+                                    let v: i64 = p.i64_at(i)
+                                    if v < 0i64 || v > std.u32.MAX.to_i64() {
+                                        fail Error { msg: "Int64 value out of DateTime (u32) range" }
+                                    }
+                                    out.push(v.to_u32())
+                                }
+                            }
+                        }
+                        other => fail type_mismatch_err(target_dt, other)
+                    }
+                    bh_types.ColumnData.DateTime(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .DateTime64 { scale, tz } => {
+            match arr {
+                .Primitive(p) => {
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<i64> = Vec.with_capacity(n)
+                    match p.data_type() {
+                        .Timestamp { unit, .. } => {
+                            let src_scale: u8 = time_unit_scale(unit)
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0i64)
+                                } else {
+                                    out.push(rescale_timestamp_i64(p.i64_at(i), src_scale, scale)?)
+                                }
+                            }
+                        }
+                        .Date64 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0i64)
+                                } else {
+                                    out.push(rescale_timestamp_i64(p.i64_at(i), 3u8, scale)?)
+                                }
+                            }
+                        }
+                        .UInt32 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0i64)
+                                } else {
+                                    out.push(rescale_timestamp_i64(p.u32_at(i).to_i64(), 0u8, scale)?)
+                                }
+                            }
+                        }
+                        .Date32 => {
+                            for i in 0u64..n {
+                                if has_nulls && !p.is_valid(i) {
+                                    out.push(0i64)
+                                } else {
+                                    let secs: i64 = checked_mul_i64_dec(p.i32_at(i).to_i64(), 86_400i64)?
+                                    out.push(rescale_timestamp_i64(secs, 0u8, scale)?)
+                                }
+                            }
+                        }
+                        other => fail type_mismatch_err(target_dt, other)
+                    }
+                    bh_types.ColumnData.DateTime64 { values: move out, scale, tz: tz.clone() }
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Decimal32 { precision, scale } => {
+            match arr {
+                .Primitive(p) => {
+                    if !is_arrow_decimal(p.data_type()) { fail type_mismatch_err(target_dt, p.data_type()) }
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<i32> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        if has_nulls && !p.is_valid(i) {
+                            out.push(0i32)
+                        } else {
+                            let (raw, src_scale) = read_decimal_as_i128(p, i)?
+                            let scaled: bh_types.I128 = rescale_i128(raw, src_scale, scale)?
+                            out.push(checked_i128_to_i32(scaled)?)
+                        }
+                    }
+                    bh_types.ColumnData.Decimal32 { values: move out, precision, scale }
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Decimal64 { precision, scale } => {
+            match arr {
+                .Primitive(p) => {
+                    if !is_arrow_decimal(p.data_type()) { fail type_mismatch_err(target_dt, p.data_type()) }
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<i64> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        if has_nulls && !p.is_valid(i) {
+                            out.push(0i64)
+                        } else {
+                            let (raw, src_scale) = read_decimal_as_i128(p, i)?
+                            let scaled: bh_types.I128 = rescale_i128(raw, src_scale, scale)?
+                            out.push(checked_i128_to_i64(scaled)?)
+                        }
+                    }
+                    bh_types.ColumnData.Decimal64 { values: move out, precision, scale }
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            match arr {
+                .Primitive(p) => {
+                    if !is_arrow_decimal(p.data_type()) { fail type_mismatch_err(target_dt, p.data_type()) }
+                    let n: u64 = p.len()
+                    let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                    let out: Vec<bh_types.I128> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        if has_nulls && !p.is_valid(i) {
+                            out.push(bh_types.I128.ZERO)
+                        } else {
+                            let (raw, src_scale) = read_decimal_as_i128(p, i)?
+                            out.push(rescale_i128(raw, src_scale, scale)?)
+                        }
+                    }
+                    bh_types.ColumnData.Decimal128 { values: move out, precision, scale }
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .UUID => {
+            match arr {
+                .FixedSizeBinary(f) => {
+                    if f.byte_width() != 16i32.to_u64() {
+                        fail Error { msg: "UUID target requires Arrow FixedSizeBinary(16)" }
+                    }
+                    // Exact inverse of to_arrow.blood: RFC 4122 big-endian limbs[0] (hi), limbs[1] (lo).
+                    let n: u64 = f.len()
+                    let out: Vec<uint.U128> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        let b: [u8] = f.bytes_at(i)
+                        out.push(uint.U128 { limbs: [load_u64_be(b, 0u64), load_u64_be(b, 8u64)] })
+                    }
+                    bh_types.ColumnData.UUID(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .IPv4 => {
+            match arr {
+                .Primitive(p) => {
+                    if !(p.data_type() is .UInt32) { fail type_mismatch_err(target_dt, p.data_type()) }
+                    let n: u64 = p.len()
+                    let out: Vec<u32> = Vec.with_capacity(n)
+                    for i in 0u64..n { out.push(p.u32_at(i)) }
+                    bh_types.ColumnData.IPv4(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .IPv6 => {
+            match arr {
+                .FixedSizeBinary(f) => {
+                    if f.byte_width() != 16i32.to_u64() {
+                        fail Error { msg: "IPv6 target requires Arrow FixedSizeBinary(16)" }
+                    }
+                    // Exact inverse of to_arrow.blood: big-endian limbs[1] (hi), limbs[0] (lo).
+                    let n: u64 = f.len()
+                    let out: Vec<uint.U128> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        let b: [u8] = f.bytes_at(i)
+                        out.push(uint.U128 { limbs: [load_u64_be(b, 8u64), load_u64_be(b, 0u64)] })
+                    }
+                    bh_types.ColumnData.IPv6(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Int128 => {
+            match arr {
+                .FixedSizeBinary(f) => {
+                    if f.byte_width() != 16i32.to_u64() {
+                        fail Error { msg: "Int128 target requires Arrow FixedSizeBinary(16)" }
+                    }
+                    let n: u64 = f.len()
+                    let out: Vec<bh_types.I128> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        let b: [u8] = f.bytes_at(i)
+                        out.push(bh_types.I128 {
+                            bits: uint.U128 {
+                                limbs: [std.bytes.load_u64_le(b, 0u64), std.bytes.load_u64_le(b, 8u64)],
+                            },
+                        })
+                    }
+                    bh_types.ColumnData.Int128(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .UInt128 => {
+            match arr {
+                .FixedSizeBinary(f) => {
+                    if f.byte_width() != 16i32.to_u64() {
+                        fail Error { msg: "UInt128 target requires Arrow FixedSizeBinary(16)" }
+                    }
+                    let n: u64 = f.len()
+                    let out: Vec<uint.U128> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        let b: [u8] = f.bytes_at(i)
+                        out.push(uint.U128 {
+                            limbs: [std.bytes.load_u64_le(b, 0u64), std.bytes.load_u64_le(b, 8u64)],
+                        })
+                    }
+                    bh_types.ColumnData.UInt128(move out)
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Enum8(entries) => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<i8> = Vec.with_capacity(n)
+                    if dt is .Int8 {
+                        for i in 0u64..n { out.push(p.i8_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0i8)
+                            } else {
+                                let v: i64 = read_prim_to_i64(p, i)?
+                                if v < std.i8.MIN.to_i64() || v > std.i8.MAX.to_i64() {
+                                    fail Error { msg: "integer value out of Enum8 range" }
+                                }
+                                out.push(v.to_i8())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Enum8 { values: move out, entries: entries.clone() }
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Enum16(entries) => {
+            match arr {
+                .Primitive(p) => {
+                    let dt: view arrow.DataType = p.data_type()
+                    if !is_arrow_int(dt) { fail type_mismatch_err(target_dt, dt) }
+                    let n: u64 = p.len()
+                    let out: Vec<i16> = Vec.with_capacity(n)
+                    if dt is .Int16 {
+                        for i in 0u64..n { out.push(p.i16_at(i)) }
+                    } else {
+                        let has_nulls: bool = allow_null_slots && p.null_count() > 0u64
+                        for i in 0u64..n {
+                            if has_nulls && !p.is_valid(i) {
+                                out.push(0i16)
+                            } else {
+                                let v: i64 = read_prim_to_i64(p, i)?
+                                if v < std.i16.MIN.to_i64() || v > std.i16.MAX.to_i64() {
+                                    fail Error { msg: "integer value out of Enum16 range" }
+                                }
+                                out.push(v.to_i16())
+                            }
+                        }
+                    }
+                    bh_types.ColumnData.Enum16 { values: move out, entries: entries.clone() }
+                }
+                _ => fail type_mismatch_err(target_dt, arr.data_type())
+            }
+        }
+        .Array(inner_dt) => bh_types.ColumnData.Array(decode_list_like_to_array(arr, inner_dt.view(), target_dt)?)
+        .Tuple(fields) => bh_types.ColumnData.Tuple(decode_struct_to_tuple(arr, fields.view_of(), target_dt)?)
+        .Map { key, value } => bh_types.ColumnData.Map(decode_map_column(arr, key.view(), value.view(), target_dt)?)
+        .Nullable(_) => fail Error { msg: "internal error: unexpected nested Nullable" }
+        .LowCardinality(_) => fail Error { msg: "internal error: unexpected nested LowCardinality" }
+    }
+}
