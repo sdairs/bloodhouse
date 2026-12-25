@@ -4,8 +4,15 @@ namespace bh_http
 /// Configuration for the HTTP/1.1 server.
 pub struct ServerConfig {
     pub host: str = "127.0.0.1"
-    pub port: u16 = 8123
+    pub port: u16 = 8123u16
     pub default_format: bh_formats.Format = .TabSeparated
+    pub http_workers: u64 = 0u64
+    pub max_in_flight: u64 = 64u64
+    pub max_http_body_bytes: u64 = 268_435_456u64
+    pub max_conns: u64 = 256u64
+    pub drain_ms: u64 = 5000u64
+    pub slow_query_ms: u64 = 1000u64
+    pub log_requests: bool = true
 }
 
 /// Simple HTTP response value returned by the pure request handler.
@@ -50,14 +57,36 @@ pub fn ResponseWithHeaders.header(r: ResponseWithHeaders, name: str) -> Option<s
     .None
 }
 
-priv struct QueryParams {
-    query: Option<str>
-    default_format: Option<str>
-    database: Option<str>
+/// Full response body materialized either directly (buffered) or after the producer finishes.
+pub enum StreamHead {
+    Complete {
+        status: u16
+        content_type: str
+        headers: str
+        body: Vec<u8>
+        rows: u64
+        read_rows: u64
+        code: u32
+    }
+    Streaming {
+        head: http.ResponseHead
+        initial: Vec<u8>
+    }
 }
 
-priv fn empty_params() -> QueryParams {
-    QueryParams { query: Option<str>.None, default_format: Option<str>.None, database: Option<str>.None }
+/// One offloaded streaming query handed to the `StreamProducerPool`.
+priv struct StreamJob {
+    sql: str
+    input: Vec<u8>
+    fmt: bh_formats.Format
+    ctx: bh_exec.QueryContext
+    resp_enc: HttpCompression
+    compress: bool
+    buf_limit: u64
+    head_sink: std.sync.Sink<StreamHead>
+    out_sink: std.sync.Sink<StreamChunk>
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    server_handle: http.ServerHandle
 }
 
 priv fn hex_digit(b: u8) -> Option<u8> {
@@ -98,38 +127,6 @@ priv fn decode_component(raw: str, plus_as_space: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn parse_params(raw: str) -> QueryParams {
-    let params = empty_params()
-    if raw.len == 0 {
-        return params
-    }
-    let pairs: Vec<str> = raw.split("&")
-    for pair in pairs {
-        if pair.len == 0 {
-            continue
-        }
-        let eq: u64 = try { pair.find("=")? } catch { std.NotFound {} => pair.len() }
-        let key: str = if eq < pair.len {
-            decode_component(pair[0..eq], true)
-        } else {
-            decode_component(pair[0..pair.len()], true)
-        }
-        let value: str = if eq < pair.len {
-            decode_component(pair[eq + 1..pair.len()], true)
-        } else {
-            ""
-        }
-        if key.eq("query") {
-            params.query = .Some(value)
-        } else if key.eq("default_format") {
-            params.default_format = .Some(value)
-        } else if key.eq("database") {
-            params.database = .Some(value)
-        }
-    }
-    params
-}
-
 priv fn split_target(target: str) -> (str, str) {
     let q: u64 = try { target.find("?")? } catch { std.NotFound {} => target.len() }
     let raw_path: str = if q < target.len() { target[0..q] } else { target[0..target.len()] }
@@ -137,13 +134,28 @@ priv fn split_target(target: str) -> (str, str) {
     (decode_component(raw_path, false), raw_query.clone())
 }
 
-priv fn exception_response(status: u16, code: u32, msg: str) -> ResponseWithHeaders {
+priv fn content_type_for(fmt: bh_formats.Format) -> str {
+    bh_formats.format_content_type(fmt)
+}
+
+priv fn error_response_with_headers(status: u16, qid: str, code: u32, msg: str) -> ResponseWithHeaders {
     ResponseWithHeaders {
         status,
         content_type: "text/plain; charset=UTF-8",
-        headers: "",
+        headers: build_error_headers_str(qid, code),
         body: std.bytes.of_str("Code: $code. DB::Exception: $msg\n"),
     }
+}
+
+priv fn error_outcome(status: u16, qid: str, code: u32, msg: str) -> http.Outcome {
+    let r: ResponseWithHeaders = error_response_with_headers(status, qid, code, msg)
+    let ResponseWithHeaders { status: st, content_type, headers, body } = r
+    http.Outcome.Reply(http.Response {
+        status: st,
+        content_type,
+        headers,
+        body: http.Body.Bytes(move body),
+    })
 }
 
 priv fn ok_response() -> ResponseWithHeaders {
@@ -155,45 +167,171 @@ priv fn ok_response() -> ResponseWithHeaders {
     }
 }
 
-priv fn content_type_for(fmt: bh_formats.Format) -> str {
-    match fmt {
-        .TabSeparated => "text/tab-separated-values; charset=UTF-8"
-        .TabSeparatedWithNames => "text/tab-separated-values; charset=UTF-8"
-        .CSV => "text/csv; charset=UTF-8"
-        .JSONEachRow => "application/x-ndjson; charset=UTF-8"
-        .RowBinary => "application/octet-stream"
-        .Parquet => "application/octet-stream"
-        .Arrow => "application/octet-stream"
-        .ArrowStream => "application/vnd.apache.arrow.stream"
-        .Native => "application/octet-stream"
+priv fn req_query_id(headers: str) -> str {
+    match header_lookup(headers, "X-ClickHouse-Query-Id") {
+        .Some(v) => if v.len() > 0u64 { v } else { generate_query_id() },
+        .None => generate_query_id(),
     }
 }
 
-priv fn success_headers(out: bh_exec.QueryOutput) -> str {
-    let headers: str = "X-ClickHouse-Format: "
-    headers.push(bh_formats.format_name(out.format))
-    headers.push("\r\n")
-    headers.push("X-ClickHouse-Summary: {\"read_rows\":\"")
-    headers.push_u64(out.stats.rows_read)
-    headers.push("\",\"read_bytes\":\"0\",\"written_rows\":\"0\",\"written_bytes\":\"0\",\"total_rows_to_read\":\"")
-    headers.push_u64(out.stats.rows_read)
-    headers.push("\",\"result_rows\":\"")
-    headers.push_u64(out.rows)
-    headers.push("\",\"result_bytes\":\"")
-    headers.push_u64(out.body.len())
-    headers.push("\"}\r\n")
-    headers
+priv fn header_query_id_opt(hdr: Option<str>) -> str {
+    match hdr {
+        .Some(v) => if v.len() > 0u64 { v.clone() } else { generate_query_id() },
+        .None => generate_query_id(),
+    }
 }
 
-priv fn map_exec_error(err: bh_exec.Error) -> ResponseWithHeaders {
-    let status: u16 = if err.code == 60 || err.code == 81 {
-        404
-    } else if err.code == 62 || err.code == 47 || err.code == 46 || err.code == 43 || err.code == 36 || err.code == 27 || err.code == 48 || err.code == 504 {
-        400
+/// Core pure HTTP request handler shared by the compatibility App layer and the
+/// header-aware unit-test entry points.
+priv fn handle_pure(
+    method: str,
+    target: str,
+    headers: str,
+    body: [u8],
+    default_format: bh_formats.Format,
+    max_body_bytes: u64,
+) -> ResponseWithHeaders needs { bh_exec.QueryRunner } {
+    let (path, raw_query) = split_target(target)
+    if path.eq("/ping") || path.eq("/replicas_status") {
+        if method.eq("GET") {
+            return ok_response()
+        }
+        let qid: str = req_query_id(headers)
+        return error_response_with_headers(404u16, qid, 62u32, "unknown route")
+    }
+    if !path.eq("/") {
+        let qid: str = req_query_id(headers)
+        return error_response_with_headers(404u16, qid, 62u32, "unknown route")
+    }
+    if !method.eq("GET") && !method.eq("POST") {
+        let qid: str = req_query_id(headers)
+        return error_response_with_headers(400u16, qid, 62u32, "Method not supported")
+    }
+
+    let hdr_db: Option<str> = header_lookup(headers, "X-ClickHouse-Database")
+    let hdr_format: Option<str> = header_lookup(headers, "X-ClickHouse-Format")
+    let hdr_qid: Option<str> = header_lookup(headers, "X-ClickHouse-Query-Id")
+    let hdr_user: Option<str> = header_lookup(headers, "X-ClickHouse-User")
+    let hdr_key: Option<str> = header_lookup(headers, "X-ClickHouse-Key")
+
+    let parsed_res: std.Result<ParsedHttpParams, bh_exec.Error> = try {
+        .Ok(parse_http_params_with_options(
+            raw_query, hdr_db, hdr_format, hdr_qid, hdr_user, hdr_key,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    let parsed: ParsedHttpParams = match parsed_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            let qid: str = req_query_id(headers)
+            return error_response_with_headers(map_http_error_status(err.code), qid, err.code, err.msg)
+        }
+    }
+
+    let ctx: bh_exec.QueryContext = parsed.ctx.clone()
+    ctx.http_method = method.clone()
+
+    let req_enc_res: std.Result<HttpCompression, bh_exec.Error> = try {
+        .Ok(parse_content_encoding(header_lookup(headers, "Content-Encoding"))?)
+    } catch {
+        err => .Err(err),
+    }
+    let req_enc: HttpCompression = match req_enc_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            return error_response_with_headers(map_http_error_status(err.code), parsed.query_id, err.code, err.msg)
+        }
+    }
+
+    let decompressed_res: std.Result<Vec<u8>, bh_exec.Error> = try {
+        .Ok(decompress_request_body(body, req_enc, parsed.decompress, max_body_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    let decompressed: Vec<u8> = match decompressed_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            return error_response_with_headers(map_http_error_status(err.code), parsed.query_id, err.code, err.msg)
+        }
+    }
+
+    let sql: str = ""
+    let input_bytes: Vec<u8> = Vec.new<u8>()
+    if method.eq("GET") {
+        match parsed.query {
+            .Some(q) => sql = q.clone(),
+            .None => sql = "",
+        }
     } else {
-        500
+        match parsed.query {
+            .Some(q) => {
+                sql = q.clone()
+                input_bytes = std.mem.replace<Vec<u8>>(mut decompressed, Vec.new<u8>())
+            }
+            .None => {
+                sql = std.text.from_utf8_lossy(decompressed.view_of())
+                input_bytes = Vec.new<u8>()
+            }
+        }
     }
-    exception_response(status, err.code, err.msg)
+    if sql.len() == 0u64 {
+        return error_response_with_headers(400u16, parsed.query_id, 62u32, "Empty query")
+    }
+
+    let fmt: bh_formats.Format = match parsed.default_format {
+        .Some(name) => {
+            let fmt_res: std.Result<bh_formats.Format, bh_formats.Error> = try {
+                .Ok(bh_formats.parse_format(name)?)
+            } catch {
+                err => .Err(err),
+            }
+            match fmt_res {
+                .Ok(f) => f,
+                .Err(err) => return error_response_with_headers(400u16, parsed.query_id, 73u32, err.msg),
+            }
+        }
+        .None => default_format,
+    }
+
+    let resp_enc: HttpCompression = negotiate_accept_encoding(
+        header_lookup(headers, "Accept-Encoding"),
+        parsed.enable_http_compression,
+    )
+
+    let no_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer release_cancel_opt(move no_cancel)
+    let exec_res: std.Result<bh_exec.QueryOutput, bh_exec.Error> = try {
+        .Ok(bh_exec.QueryRunner.execute_with_context(sql, input_bytes.view_of(), fmt, ctx, no_cancel)?)
+    } catch {
+        err => .Err(err),
+    }
+    let out: bh_exec.QueryOutput = match exec_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            return error_response_with_headers(map_http_error_status(err.code), parsed.query_id, err.code, err.msg)
+        }
+    }
+
+    let comp_res: std.Result<Vec<u8>, bh_exec.Error> = try {
+        .Ok(compress_full_body(out.body.view_of(), resp_enc, parsed.compress)?)
+    } catch {
+        err => .Err(err),
+    }
+    let comp_body: Vec<u8> = match comp_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            return error_response_with_headers(map_http_error_status(err.code), parsed.query_id, err.code, err.msg)
+        }
+    }
+    let summary: str = format_summary_json(out.stats.rows_read, 0u64, 0u64, 0u64, out.rows, out.body.len())
+    let resp_headers: str = build_query_headers_str(parsed.query_id, out.format, summary, resp_enc)
+    ResponseWithHeaders {
+        status: 200,
+        content_type: content_type_for(out.format),
+        headers: resp_headers,
+        body: comp_body,
+    }
 }
 
 /// Handles one request and returns diagnostic headers along with the response value.
@@ -203,65 +341,19 @@ pub fn handle_request_with_headers(
     body: [u8],
     default_format: bh_formats.Format
 ) -> ResponseWithHeaders needs { bh_exec.QueryRunner } {
-    let (path, raw_query) = split_target(target)
-    if path.eq("/ping") || path.eq("/replicas_status") {
-        if method.eq("GET") {
-            return ok_response()
-        }
-        return exception_response(404, 62, "unknown route")
-    }
-    if !path.eq("/") {
-        return exception_response(404, 62, "unknown route")
-    }
-    let params: QueryParams = parse_params(raw_query)
-    let has_query: bool = params.query is .Some(_)
-    let sql: str = if method.eq("GET") {
-        if params.query is .Some(q) {
-            q.clone()
-        } else {
-            ""
-        }
-    } else if method.eq("POST") {
-        if params.query is .Some(q) {
-            q.clone()
-        } else {
-            std.text.from_utf8_lossy(body)
-        }
-    } else {
-        return exception_response(400, 62, "Method not supported")
-    }
-    if sql.len == 0 {
-        return exception_response(400, 62, "Empty query")
-    }
+    handle_pure(method, target, "", body, default_format, 268_435_456u64)
+}
 
-    let fmt: bh_formats.Format = if params.default_format is .Some(name) {
-        match (try bh_formats.parse_format(name)) {
-            .Ok(parsed) => parsed
-            .Err(err) => return exception_response(400, 73, err.msg)
-        }
-    } else {
-        default_format
-    }
-
-    let input: [u8] = if method.eq("POST") && has_query {
-        body
-    } else {
-        b""
-    }
-
-    let out: bh_exec.QueryOutput = try {
-        bh_exec.QueryRunner.execute(sql, input, fmt)?
-    } catch {
-        err => return map_exec_error(err),
-    }
-    let content_type: str = content_type_for(out.format)
-    let headers: str = success_headers(out)
-    ResponseWithHeaders {
-        status: 200,
-        content_type,
-        headers,
-        body: out.body,
-    }
+/// Handles one request supplied with raw CRLF/LF-separated request headers.
+pub fn handle_request_full(
+    method: str,
+    target: str,
+    headers: str,
+    body: [u8],
+    default_format: bh_formats.Format,
+    max_body_bytes: u64,
+) -> ResponseWithHeaders needs { bh_exec.QueryRunner } {
+    handle_pure(method, target, headers, body, default_format, max_body_bytes)
 }
 
 /// Handles a single ClickHouse HTTP query request against `QueryRunner`.
@@ -281,6 +373,1016 @@ pub fn handle_request(
     }
 }
 
+priv fn json_escape(raw: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 34u8 {
+            out.push("\\\"")
+            i += 1u64
+        } else if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i += 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i += 1u64
+        } else if b == 9u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if b < 32u8 {
+            out.push("?")
+            i += 1u64
+        } else {
+            let start: u64 = i
+            while i < bytes.len {
+                let c: u8 = bytes[i]
+                if c == 34u8 || c == 92u8 || c < 32u8 {
+                    break
+                }
+                i += 1u64
+            }
+            out.push(raw[start..i])
+        }
+    }
+    out
+}
+
+priv fn log_http_query(
+    cfg: ServerConfig,
+    qid: str,
+    method: str,
+    db: str,
+    status: u16,
+    elapsed_ms: u64,
+    rows: u64,
+    slow: bool,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if !cfg.log_requests && !slow {
+        return
+    }
+    let ts_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let line: str = "{\"ts_ms\":"
+    line.push_u64(ts_ms)
+    line.push(",\"level\":\"")
+    line.push(if slow { "warn" } else { "info" })
+    line.push("\",\"event\":\"http_query\",\"query_id\":\"")
+    line.push(json_escape(qid))
+    line.push("\",\"method\":\"")
+    line.push(json_escape(method))
+    line.push("\",\"db\":\"")
+    line.push(json_escape(db))
+    line.push("\",\"status\":")
+    line.push_u64(status.to_u64())
+    line.push(",\"elapsed_ms\":")
+    line.push_u64(elapsed_ms)
+    line.push(",\"rows\":")
+    line.push_u64(rows)
+    line.push(",\"slow\":")
+    line.push(if slow { "true" } else { "false" })
+    line.push("}")
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn log_http_error(
+    qid: str,
+    method: str,
+    db: str,
+    status: u16,
+    code: u32,
+    elapsed_ms: u64,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let line: str = "{\"ts_ms\":"
+    line.push_u64(ts_ms)
+    line.push(",\"level\":\"error\",\"event\":\"http_error\",\"query_id\":\"")
+    line.push(json_escape(qid))
+    line.push("\",\"method\":\"")
+    line.push(json_escape(method))
+    line.push("\",\"db\":\"")
+    line.push(json_escape(db))
+    line.push("\",\"status\":")
+    line.push_u64(status.to_u64())
+    line.push(",\"code\":")
+    line.push_u64(code.to_u64())
+    line.push(",\"elapsed_ms\":")
+    line.push_u64(elapsed_ms)
+    line.push("}")
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn elapsed_ms_from(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= start_ns {
+        (now - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+/// Trims leading whitespace/comments and checks whether the first SQL keyword is
+/// streaming-eligible (`SELECT`/`SHOW`/`DESCRIBE`/`DESC`/`EXPLAIN`/`WITH`).
+priv fn is_streaming_statement(sql: str) -> bool {
+    let bytes: [u8] = sql
+    let i: u64 = 0u64
+    let len: u64 = bytes.len
+    // Skip leading whitespace and simple comments.
+    loop {
+        while i < len && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+            i += 1u64
+        }
+        if i + 1u64 < len && bytes[i] == 45u8 && bytes[i + 1u64] == 45u8 {
+            i += 2u64
+            while i < len && bytes[i] != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < len && bytes[i] == 47u8 && bytes[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < len && !(bytes[i] == 42u8 && bytes[i + 1u64] == 47u8) {
+                i += 1u64
+            }
+            if i + 1u64 < len {
+                i += 2u64
+            } else {
+                i = len
+            }
+            continue
+        }
+        break
+    }
+    let start: u64 = i
+    while i < len {
+        let b: u8 = bytes[i]
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == start {
+        return false
+    }
+    let word: str = std.text.lower(sql[start..i])
+    word.eq("select")
+        || word.eq("show")
+        || word.eq("describe")
+        || word.eq("desc")
+        || word.eq("explain")
+        || word.eq("with")
+}
+
+/// Releases all linear resources held by a queued or rejected [[StreamJob]].
+priv fn dispose_stream_job(move job: StreamJob) {
+    let StreamJob {
+        sql,
+        input,
+        fmt,
+        ctx,
+        resp_enc,
+        compress,
+        buf_limit,
+        head_sink,
+        out_sink,
+        cancel,
+        server_handle,
+    } = move job
+    let _ = sql
+    let _ = input
+    let _ = fmt
+    let _ = ctx
+    let _ = resp_enc
+    let _ = compress
+    let _ = buf_limit
+    std.sync.Sink.release<StreamHead>(move head_sink)
+    std.sync.Sink.release<StreamChunk>(move out_sink)
+    bh_exec.cancel_token_release(move cancel)
+    http.ServerHandle.release(move server_handle)
+}
+
+priv fn release_cancel_opt(move opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move opt {
+        .Some(tok) => bh_exec.cancel_token_release(move tok),
+        .None => (),
+    }
+}
+
+/// Executes one streaming job inside a [[StreamProducerPool]] worker and feeds either a
+/// buffered [[StreamHead.Complete]] or chunked [[StreamChunk]] stream to the HTTP handler.
+priv fn run_stream_job(move job: StreamJob) needs {
+    bh_exec.QueryRunner,
+    bh_formats.Formats,
+    std.tasks.Tasks,
+} {
+    let StreamJob {
+        sql,
+        input,
+        fmt,
+        ctx,
+        resp_enc,
+        compress,
+        buf_limit,
+        head_sink,
+        out_sink,
+        cancel,
+        server_handle,
+    } = move job
+    let qid: str = ctx.query_id.clone()
+    let ev_ch: std.sync.Channel<bh_exec.StreamEvent> = std.sync.Channel.new<bh_exec.StreamEvent>(8u64)
+
+    let initial_buf: Vec<u8> = []
+    let raw_total: u64 = 0u64
+    let switched: bool = false
+    let head_sent: bool = false
+    let done_seen: bool = false
+    let client_gone: bool = false
+    let rows_total: u64 = 0u64
+    let read_rows_total: u64 = 0u64
+    let actual_fmt: bh_formats.Format = fmt
+    let writer_opt: Option<bh_formats.StreamFormatWriter> = Option<bh_formats.StreamFormatWriter>.None
+    let comp_opt: Option<ResponseCompressor> = Option<ResponseCompressor>.None
+    let stream_err: Option<bh_exec.Error> = Option<bh_exec.Error>.None
+    let producer_res: std.Result<bh_exec.QueryOutput, bh_exec.Error> =
+        .Err(bh_exec.Error { code: 1u32, msg: "producer did not run" })
+
+    scope {
+        let t: std.tasks.Task<bh_exec.QueryOutput, bh_exec.Error> = fork {
+            let ev_sink: std.sync.Sink<bh_exec.StreamEvent> = std.sync.Channel.sink<bh_exec.StreamEvent>(ev_ch)
+            defer std.sync.Sink.release<bh_exec.StreamEvent>(move ev_sink)
+            let cancel_child = bh_exec.cancel_token_share(cancel)
+            let cancel_opt: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(move cancel_child)
+            defer release_cancel_opt(move cancel_opt)
+            bh_exec.QueryRunner.execute_streaming(
+                sql.clone(),
+                input.view_of(),
+                fmt,
+                ctx.clone(),
+                cancel_opt,
+                ev_sink,
+            )?
+        }
+
+        let running: bool = true
+        while running {
+            let ev_res: std.Result<bh_exec.StreamEvent, std.sync.ChannelClosed> = try {
+                .Ok(std.sync.Channel.recv<bh_exec.StreamEvent>(ev_ch)?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+            }
+            match ev_res {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(ev) => {
+                    match move ev {
+                        .Format(f) => {
+                            actual_fmt = f
+                            let w_res: std.Result<bh_formats.StreamFormatWriter, bh_formats.Error> = try {
+                                .Ok(bh_formats.StreamFormatWriter.new(f, Vec.new<bh_types.Column>())?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                            match w_res {
+                                .Ok(w) => {
+                                    writer_opt = .Some(move w)
+                                    comp_opt = .Some(ResponseCompressor.new(resp_enc, compress))
+                                }
+                                .Err(err) => {
+                                    stream_err = .Some(bh_exec.Error {
+                                        code: 271u32,
+                                        msg: "stream format init failed: ${err.msg}",
+                                    })
+                                    bh_exec.cancel_token_cancel(cancel)
+                                    std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+                                    running = false
+                                }
+                            }
+                        }
+                        .Block(blk) => {
+                            let w_opt: Option<bh_formats.StreamFormatWriter> =
+                                std.mem.replace<Option<bh_formats.StreamFormatWriter>>(mut writer_opt, Option.None)
+                            let c_opt: Option<ResponseCompressor> =
+                                std.mem.replace<Option<ResponseCompressor>>(mut comp_opt, Option.None)
+                            match move w_opt {
+                                .None => {
+                                    match move c_opt {
+                                        .Some(c) => {
+                                            comp_opt = .Some(move c)
+                                        }
+                                        .None => (),
+                                    }
+                                    stream_err = .Some(bh_exec.Error {
+                                        code: 271u32,
+                                        msg: "stream format missing Format event",
+                                    })
+                                    bh_exec.cancel_token_cancel(cancel)
+                                    std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+                                    running = false
+                                }
+                                .Some(w) => {
+                                    let comp: ResponseCompressor = match move c_opt {
+                                        .Some(v) => v,
+                                        .None => ResponseCompressor.new(resp_enc, compress),
+                                    }
+                                    let raw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    let comp_buf: Vec<u8> = []
+                                    let failed: Option<bh_exec.Error> = Option<bh_exec.Error>.None
+                                    let write_res: std.Result<(), bh_formats.Error> = try {
+                                        w.write_block(blk, mut raw_buf)?
+                                        .Ok(())
+                                    } catch {
+                                        err => .Err(err),
+                                    }
+                                    match write_res {
+                                        .Err(err) => {
+                                            failed = .Some(bh_exec.Error {
+                                                code: 271u32,
+                                                msg: "stream format failed: ${err.msg}",
+                                            })
+                                        }
+                                        .Ok(()) => {
+                                            raw_total += raw_buf.len()
+                                            let push_res: std.Result<(), bh_exec.Error> = try {
+                                                comp.push(raw_buf.view_of(), mut comp_buf)?
+                                                .Ok(())
+                                            } catch {
+                                                err => .Err(err),
+                                            }
+                                            match push_res {
+                                                .Ok(()) => (),
+                                                .Err(err) => {
+                                                    failed = .Some(err)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    writer_opt = .Some(move w)
+                                    comp_opt = .Some(move comp)
+                                    match failed {
+                                        .Some(err) => {
+                                            stream_err = .Some(err)
+                                            bh_exec.cancel_token_cancel(cancel)
+                                            std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+                                            running = false
+                                        }
+                                        .None => {
+                                            if !switched {
+                                                initial_buf.push_bytes(comp_buf.view_of())
+                                                if initial_buf.len() >= buf_limit {
+                                                    let head: http.ResponseHead = build_streaming_response_head(
+                                                        200u16,
+                                                        bh_formats.format_content_type(actual_fmt),
+                                                        qid,
+                                                        actual_fmt,
+                                                        resp_enc,
+                                                    )
+                                                    let initial_bytes: Vec<u8> = std.mem.replace<Vec<u8>>(mut initial_buf, Vec.new<u8>())
+                                                    let send_res: std.Result<(), std.sync.SendError<StreamHead>> =
+                                                        std.sync.Sink.send<StreamHead>(
+                                                            head_sink,
+                                                            StreamHead.Streaming { head: move head, initial: initial_bytes },
+                                                        )
+                                                    match send_res {
+                                                        .Ok(()) => {
+                                                            switched = true
+                                                            head_sent = true
+                                                            server_handle.wake()
+                                                        }
+                                                        .Err(_) => {
+                                                            client_gone = true
+                                                            bh_exec.cancel_token_cancel(cancel)
+                                                            std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+                                                            running = false
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                if comp_buf.len() > 0u64 {
+                                                    let send_res: std.Result<(), std.sync.SendError<StreamChunk>> =
+                                                        std.sync.Sink.send<StreamChunk>(
+                                                            out_sink,
+                                                            StreamChunk.Data(move comp_buf),
+                                                        )
+                                                    match send_res {
+                                                        .Ok(()) => server_handle.wake(),
+                                                        .Err(_) => {
+                                                            client_gone = true
+                                                            bh_exec.cancel_token_cancel(cancel)
+                                                            std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+                                                            running = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Done { format, rows, stats, .. } => {
+                            actual_fmt = format
+                            rows_total = rows
+                            read_rows_total = stats.rows_read
+                            let w_opt: Option<bh_formats.StreamFormatWriter> =
+                                std.mem.replace<Option<bh_formats.StreamFormatWriter>>(mut writer_opt, Option.None)
+                            let c_opt: Option<ResponseCompressor> =
+                                std.mem.replace<Option<ResponseCompressor>>(mut comp_opt, Option.None)
+                            match move w_opt {
+                                .None => {
+                                    match move c_opt {
+                                        .Some(c) => {
+                                            comp_opt = .Some(move c)
+                                        }
+                                        .None => (),
+                                    }
+                                    // No Format event arrived; let the post-join fallback answer
+                                    // from the producer's QueryOutput.
+                                    running = false
+                                }
+                                .Some(w) => {
+                                    let comp: ResponseCompressor = match move c_opt {
+                                        .Some(v) => v,
+                                        .None => ResponseCompressor.new(resp_enc, compress),
+                                    }
+                                    let raw_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    let comp_tail: Vec<u8> = []
+                                    let failed: Option<bh_exec.Error> = Option<bh_exec.Error>.None
+                                    let finish_res: std.Result<(), bh_formats.Error> = try {
+                                        w.finish(mut raw_tail)?
+                                        .Ok(())
+                                    } catch {
+                                        err => .Err(err),
+                                    }
+                                    match finish_res {
+                                        .Err(err) => {
+                                            failed = .Some(bh_exec.Error {
+                                                code: 271u32,
+                                                msg: "stream format finish failed: ${err.msg}",
+                                            })
+                                        }
+                                        .Ok(()) => {
+                                            raw_total += raw_tail.len()
+                                            let push_res: std.Result<(), bh_exec.Error> = try {
+                                                comp.push(raw_tail.view_of(), mut comp_tail)?
+                                                .Ok(())
+                                            } catch {
+                                                err => .Err(err),
+                                            }
+                                            match push_res {
+                                                .Ok(()) => {
+                                                    let fin_res: std.Result<(), bh_exec.Error> = try {
+                                                        comp.finish(mut comp_tail)?
+                                                        .Ok(())
+                                                    } catch {
+                                                        err => .Err(err),
+                                                    }
+                                                    match fin_res {
+                                                        .Ok(()) => (),
+                                                        .Err(err) => failed = .Some(err),
+                                                    }
+                                                }
+                                                .Err(err) => failed = .Some(err),
+                                            }
+                                        }
+                                    }
+                                    match failed {
+                                        .Some(err) => {
+                                            stream_err = .Some(err)
+                                            bh_exec.cancel_token_cancel(cancel)
+                                            std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+                                            running = false
+                                        }
+                                        .None => {
+                                            if !switched {
+                                                initial_buf.push_bytes(comp_tail.view_of())
+                                                let summary: str = format_summary_json(
+                                                    read_rows_total, 0u64, 0u64, 0u64, rows_total, raw_total,
+                                                )
+                                                let headers: str = build_query_headers_str(
+                                                    qid, actual_fmt, summary, resp_enc,
+                                                )
+                                                let body_bytes: Vec<u8> =
+                                                    std.mem.replace<Vec<u8>>(mut initial_buf, Vec.new<u8>())
+                                                let send_res: std.Result<(), std.sync.SendError<StreamHead>> =
+                                                    std.sync.Sink.send<StreamHead>(
+                                                        head_sink,
+                                                        StreamHead.Complete {
+                                                            status: 200u16,
+                                                            content_type: content_type_for(actual_fmt),
+                                                            headers,
+                                                            body: body_bytes,
+                                                            rows: rows_total,
+                                                            read_rows: read_rows_total,
+                                                            code: 0u32,
+                                                        },
+                                                    )
+                                                match send_res {
+                                                    .Ok(()) => head_sent = true,
+                                                    .Err(_) => client_gone = true,
+                                                }
+                                            } else {
+                                                if comp_tail.len() > 0u64 {
+                                                    let send_res: std.Result<(), std.sync.SendError<StreamChunk>> =
+                                                        std.sync.Sink.send<StreamChunk>(
+                                                            out_sink,
+                                                            StreamChunk.Data(move comp_tail),
+                                                        )
+                                                    match send_res {
+                                                        .Ok(()) => (),
+                                                        .Err(_) => client_gone = true,
+                                                    }
+                                                }
+                                                if !client_gone {
+                                                    let done_res: std.Result<(), std.sync.SendError<StreamChunk>> =
+                                                        std.sync.Sink.send<StreamChunk>(out_sink, StreamChunk.Done)
+                                                    match done_res {
+                                                        .Ok(()) => (),
+                                                        .Err(_) => client_gone = true,
+                                                    }
+                                                }
+                                                server_handle.wake()
+                                            }
+                                            done_seen = true
+                                            running = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std.sync.Channel.close<bh_exec.StreamEvent>(ev_ch)
+        producer_res = std.tasks.Task.join<bh_exec.QueryOutput, bh_exec.Error>(move t)
+    }
+    std.sync.Channel.release<bh_exec.StreamEvent>(move ev_ch)
+
+    let final_err: Option<bh_exec.Error> = match stream_err {
+        .Some(e) => .Some(e),
+        .None => match producer_res {
+            .Err(err) => if done_seen {
+                Option.None
+            } else {
+                Option.Some(bh_exec.Error { code: err.code, msg: err.msg.clone() })
+            },
+            .Ok(_) => Option.None,
+        },
+    }
+
+    match final_err {
+        .Some(err) => {
+            if !client_gone {
+                if !head_sent && !switched {
+                    let send_res: std.Result<(), std.sync.SendError<StreamHead>> =
+                        std.sync.Sink.send<StreamHead>(
+                            head_sink,
+                            StreamHead.Complete {
+                                status: map_http_error_status(err.code),
+                                content_type: "text/plain; charset=UTF-8",
+                                headers: build_error_headers_str(qid, err.code),
+                                body: std.bytes.of_str("Code: ${err.code}. DB::Exception: ${err.msg}\n"),
+                                rows: 0u64,
+                                read_rows: 0u64,
+                                code: err.code,
+                            },
+                        )
+                    let _ = send_res
+                } else if switched {
+                    let send_res: std.Result<(), std.sync.SendError<StreamChunk>> =
+                        std.sync.Sink.send<StreamChunk>(out_sink, StreamChunk.Abort)
+                    let _ = send_res
+                    server_handle.wake()
+                }
+            }
+        }
+        .None => {
+            if !head_sent && !done_seen {
+                // Fallback for a QueryRunner whose default `execute_streaming` performs a
+                // buffered execution and emits no events (for example a minimal test stub).
+                match producer_res {
+                    .Ok(out) => {
+                        let comp_res: std.Result<Vec<u8>, bh_exec.Error> = try {
+                            .Ok(compress_full_body(out.body.view_of(), resp_enc, compress)?)
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match comp_res {
+                            .Ok(comp_body) => {
+                                let summary: str = format_summary_json(
+                                    out.stats.rows_read, 0u64, 0u64, 0u64, out.rows, out.body.len(),
+                                )
+                                let headers: str = build_query_headers_str(
+                                    qid, out.format, summary, resp_enc,
+                                )
+                                let send_res: std.Result<(), std.sync.SendError<StreamHead>> =
+                                    std.sync.Sink.send<StreamHead>(
+                                        head_sink,
+                                        StreamHead.Complete {
+                                            status: 200u16,
+                                            content_type: content_type_for(out.format),
+                                            headers,
+                                            body: comp_body,
+                                            rows: out.rows,
+                                            read_rows: out.stats.rows_read,
+                                            code: 0u32,
+                                        },
+                                    )
+                                let _ = send_res
+                            }
+                            .Err(err) => {
+                                let send_res: std.Result<(), std.sync.SendError<StreamHead>> =
+                                    std.sync.Sink.send<StreamHead>(
+                                        head_sink,
+                                        StreamHead.Complete {
+                                            status: map_http_error_status(err.code),
+                                            content_type: "text/plain; charset=UTF-8",
+                                            headers: build_error_headers_str(qid, err.code),
+                                            body: std.bytes.of_str("Code: ${err.code}. DB::Exception: ${err.msg}\n"),
+                                            rows: 0u64,
+                                            read_rows: 0u64,
+                                            code: err.code,
+                                        },
+                                    )
+                                let _ = send_res
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        let send_res: std.Result<(), std.sync.SendError<StreamHead>> =
+                            std.sync.Sink.send<StreamHead>(
+                                head_sink,
+                                StreamHead.Complete {
+                                    status: map_http_error_status(err.code),
+                                    content_type: "text/plain; charset=UTF-8",
+                                    headers: build_error_headers_str(qid, err.code),
+                                    body: std.bytes.of_str("Code: ${err.code}. DB::Exception: ${err.msg}\n"),
+                                    rows: 0u64,
+                                    read_rows: 0u64,
+                                    code: err.code,
+                                },
+                            )
+                        let _ = send_res
+                    }
+                }
+            }
+        }
+    }
+
+    std.sync.Sink.release<StreamHead>(move head_sink)
+    std.sync.Sink.release<StreamChunk>(move out_sink)
+    bh_exec.cancel_token_release(move cancel)
+    http.ServerHandle.release(move server_handle)
+}
+
+/// One [[StreamProducerPool]] worker: blocks on `jobs` until closed/empty.
+priv fn stream_worker_loop(jobs: std.sync.Shared<std.sync.Channel<StreamJob>>) needs {
+    bh_exec.QueryRunner,
+    bh_formats.Formats,
+    std.tasks.Tasks,
+} {
+    while !std.tasks.scope_cancelled() {
+        let recv_res: std.Result<StreamJob, std.sync.ChannelClosed> =
+            std.sync.Shared.with<std.sync.Channel<StreamJob>, std.Result<StreamJob, std.sync.ChannelClosed>>(
+                jobs,
+                |ch: std.sync.Channel<StreamJob>| -> std.Result<StreamJob, std.sync.ChannelClosed> {
+                    try {
+                        .Ok(std.sync.Channel.recv<StreamJob>(ch)?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+                    }
+                },
+            )
+        match recv_res {
+            .Ok(job) => run_stream_job(move job),
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Rung 2 `Exchange` layer: fast inline `/ping` and `/replicas_status`, worker-routed root
+/// queries, linear pull flights, and disconnect cancellation.
+priv layer ClickHouseExchange(
+    cfg: ServerConfig,
+    flights: std.sync.Shared<std.sync.Mutex<PullFlightTable>>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/ping", 2u32, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/replicas_status", 3u32, http.BodyPlan.Discard)?
+        b.add_with_plan(
+            http.Method.Get,
+            "/",
+            0u32,
+            http.BodyPlan.Worker { max_bytes: .Some(cfg.max_http_body_bytes) },
+        )?
+        b.add_with_plan(
+            http.Method.Post,
+            "/",
+            1u32,
+            http.BodyPlan.Worker { max_bytes: .Some(cfg.max_http_body_bytes) },
+        )?
+        b.add_with_plan(http.Method.Get, "/*path", 4u32, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/*path", 5u32, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 2u32 || meta.route_id == 3u32 {
+            return http.Outcome.Reply(http.Response {
+                status: 200u16,
+                content_type: "text/plain; charset=UTF-8",
+                headers: "",
+                body: http.Body.Bytes(std.bytes.of_str("Ok.\n")),
+            })
+        }
+        let qid: str = match req.header("X-ClickHouse-Query-Id") {
+            .Some(v) => if v.len() > 0u64 { v } else { generate_query_id() },
+            .None => generate_query_id(),
+        }
+        error_outcome(404u16, qid, 62u32, "unknown route")
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        pull_flight_step(flights, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        pull_flight_on_close(flights, meta.request_id, reason)
+    }
+}
+
+/// Rung 2 worker handler: parses ClickHouse HTTP parameters/headers, runs buffered queries
+/// inline on the worker, or hands streaming-eligible queries to [[StreamProducerPool]].
+priv layer ClickHouseWorkerHandler(
+    cfg: ServerConfig,
+    flights: std.sync.Shared<std.sync.Mutex<PullFlightTable>>,
+    stream_jobs_sink: std.sync.Sink<StreamJob>,
+    server_handle: http.ServerHandle,
+): http.WorkerHandler needs {
+    bh_exec.QueryRunner,
+    bh_formats.Formats,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let start_ns: u64 = std.sys.Clock.now()
+        let method: str = http.method_name(req.method())
+        let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+
+        let hdr_db: Option<str> = req.header("X-ClickHouse-Database")
+        let hdr_format: Option<str> = req.header("X-ClickHouse-Format")
+        let hdr_query_id: Option<str> = req.header("X-ClickHouse-Query-Id")
+        let hdr_user: Option<str> = req.header("X-ClickHouse-User")
+        let hdr_key: Option<str> = req.header("X-ClickHouse-Key")
+
+        let parsed_res: std.Result<ParsedHttpParams, bh_exec.Error> = try {
+            .Ok(parse_http_params_with_options(
+                raw_query, hdr_db, hdr_format, hdr_query_id, hdr_user, hdr_key,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        let parsed: ParsedHttpParams = match parsed_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                let qid: str = header_query_id_opt(hdr_query_id)
+                let status: u16 = map_http_error_status(err.code)
+                log_http_error(qid, method, "default", status, err.code, elapsed_ms_from(start_ns))
+                return error_outcome(status, qid, err.code, err.msg)
+            }
+        }
+
+        let ctx: bh_exec.QueryContext = parsed.ctx.clone()
+        ctx.http_method = method.clone()
+        let qid: str = parsed.query_id.clone()
+        let db: str = parsed.database.clone()
+
+        let req_enc_res: std.Result<HttpCompression, bh_exec.Error> = try {
+            .Ok(parse_content_encoding(req.header("Content-Encoding"))?)
+        } catch {
+            err => .Err(err),
+        }
+        let req_enc: HttpCompression = match req_enc_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                let status: u16 = map_http_error_status(err.code)
+                log_http_error(qid, method, db, status, err.code, elapsed_ms_from(start_ns))
+                return error_outcome(status, qid, err.code, err.msg)
+            }
+        }
+
+        let raw_body: [u8] = req.body_bytes()
+        let decomp_res: std.Result<Vec<u8>, bh_exec.Error> = try {
+            .Ok(decompress_request_body(raw_body, req_enc, parsed.decompress, cfg.max_http_body_bytes)?)
+        } catch {
+            err => .Err(err),
+        }
+        let decompressed: Vec<u8> = match decomp_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                let status: u16 = map_http_error_status(err.code)
+                log_http_error(qid, method, db, status, err.code, elapsed_ms_from(start_ns))
+                return error_outcome(status, qid, err.code, err.msg)
+            }
+        }
+
+        let sql: str = ""
+        let input_bytes: Vec<u8> = Vec.new<u8>()
+        if method.eq("GET") {
+            match parsed.query {
+                .Some(q) => sql = q.clone(),
+                .None => sql = "",
+            }
+        } else if method.eq("POST") {
+            match parsed.query {
+                .Some(q) => {
+                    sql = q.clone()
+                    input_bytes = std.mem.replace<Vec<u8>>(mut decompressed, Vec.new<u8>())
+                }
+                .None => {
+                    sql = std.text.from_utf8_lossy(decompressed.view_of())
+                    input_bytes = Vec.new<u8>()
+                }
+            }
+        } else {
+            log_http_error(qid, method, db, 400u16, 62u32, elapsed_ms_from(start_ns))
+            return error_outcome(400u16, qid, 62u32, "Method not supported")
+        }
+        if sql.len() == 0u64 {
+            log_http_error(qid, method, db, 400u16, 62u32, elapsed_ms_from(start_ns))
+            return error_outcome(400u16, qid, 62u32, "Empty query")
+        }
+
+        let fmt: bh_formats.Format = match parsed.default_format {
+            .Some(name) => {
+                let fmt_res: std.Result<bh_formats.Format, bh_formats.Error> = try {
+                    .Ok(bh_formats.parse_format(name)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match fmt_res {
+                    .Ok(f) => f,
+                    .Err(err) => {
+                        log_http_error(qid, method, db, 400u16, 73u32, elapsed_ms_from(start_ns))
+                        return error_outcome(400u16, qid, 73u32, err.msg)
+                    }
+                }
+            }
+            .None => cfg.default_format,
+        }
+
+        let accept_enc: Option<str> = req.header("Accept-Encoding")
+        let resp_enc: HttpCompression = negotiate_accept_encoding(accept_enc, parsed.enable_http_compression)
+        let streaming: bool = !parsed.wait_end_of_query && is_streaming_statement(sql)
+
+        if !streaming {
+            let no_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+            defer release_cancel_opt(move no_cancel)
+            let exec_res: std.Result<bh_exec.QueryOutput, bh_exec.Error> = try {
+                .Ok(bh_exec.QueryRunner.execute_with_context(
+                    sql,
+                    input_bytes.view_of(),
+                    fmt,
+                    ctx,
+                    no_cancel,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            let out: bh_exec.QueryOutput = match exec_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    let status: u16 = map_http_error_status(err.code)
+                    log_http_error(qid, method, db, status, err.code, elapsed_ms_from(start_ns))
+                    return error_outcome(status, qid, err.code, err.msg)
+                }
+            }
+            let comp_res: std.Result<Vec<u8>, bh_exec.Error> = try {
+                .Ok(compress_full_body(out.body.view_of(), resp_enc, parsed.compress)?)
+            } catch {
+                err => .Err(err),
+            }
+            let comp_body: Vec<u8> = match comp_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    let status: u16 = map_http_error_status(err.code)
+                    log_http_error(qid, method, db, status, err.code, elapsed_ms_from(start_ns))
+                    return error_outcome(status, qid, err.code, err.msg)
+                }
+            }
+            let summary: str = format_summary_json(out.stats.rows_read, 0u64, 0u64, 0u64, out.rows, out.body.len())
+            let headers: str = build_query_headers_str(qid, out.format, summary, resp_enc)
+            let elapsed_ms: u64 = elapsed_ms_from(start_ns)
+            let slow: bool = elapsed_ms >= cfg.slow_query_ms
+            log_http_query(cfg, qid, method, db, 200u16, elapsed_ms, out.rows, slow)
+            return http.Outcome.Reply(http.Response {
+                status: 200u16,
+                content_type: content_type_for(out.format),
+                headers,
+                body: http.Body.Bytes(move comp_body),
+            })
+        }
+
+        // Streaming-eligible: create the head/chunk channels and submit to the producer pool.
+        let head_ch: std.sync.Channel<StreamHead> = std.sync.Channel.new<StreamHead>(1u64)
+        let out_ch: std.sync.Channel<StreamChunk> = std.sync.Channel.new<StreamChunk>(8u64)
+        let cancel_tok = bh_exec.new_cancel_token()
+        let head_sink: std.sync.Sink<StreamHead> = std.sync.Channel.sink<StreamHead>(head_ch)
+        let out_sink: std.sync.Sink<StreamChunk> = std.sync.Channel.sink<StreamChunk>(out_ch)
+
+        let job = StreamJob {
+            sql: sql.clone(),
+            input: std.mem.replace<Vec<u8>>(mut input_bytes, Vec.new<u8>()),
+            fmt,
+            ctx: ctx.clone(),
+            resp_enc,
+            compress: parsed.compress,
+            buf_limit: parsed.http_response_buffer_size,
+            head_sink: move head_sink,
+            out_sink: move out_sink,
+            cancel: bh_exec.cancel_token_share(cancel_tok),
+            server_handle: http.ServerHandle.share(server_handle),
+        }
+        let tx: std.sync.Sink<StreamJob> = std.sync.Sink.share<StreamJob>(stream_jobs_sink)
+        let submit_res: std.Result<(), std.sync.SendError<StreamJob>> =
+            std.sync.Sink.send<StreamJob>(tx, move job)
+        std.sync.Sink.release<StreamJob>(move tx)
+        match submit_res {
+            .Ok(()) => (),
+            .Err(err) => {
+                let back: StreamJob = match err {
+                    .Full { item } => item,
+                    .Closed { item } => item,
+                }
+                dispose_stream_job(move back)
+                bh_exec.cancel_token_release(move cancel_tok)
+                std.sync.Channel.release<StreamChunk>(move out_ch)
+                std.sync.Channel.release<StreamHead>(move head_ch)
+                let elapsed_ms: u64 = elapsed_ms_from(start_ns)
+                log_http_error(qid, method, db, 503u16, 394u32, elapsed_ms)
+                return error_outcome(503u16, qid, 394u32, "streaming producer unavailable")
+            }
+        }
+
+        let head_res: std.Result<StreamHead, std.sync.ChannelClosed> = try {
+            .Ok(std.sync.Channel.recv<StreamHead>(head_ch)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+        }
+        let head: StreamHead = match head_res {
+            .Ok(h) => h,
+            .Err(_) => {
+                bh_exec.cancel_token_release(move cancel_tok)
+                std.sync.Channel.release<StreamChunk>(move out_ch)
+                std.sync.Channel.release<StreamHead>(move head_ch)
+                let elapsed_ms: u64 = elapsed_ms_from(start_ns)
+                log_http_error(qid, method, db, 500u16, 394u32, elapsed_ms)
+                return error_outcome(500u16, qid, 394u32, "streaming producer closed without response")
+            }
+        }
+        std.sync.Channel.release<StreamHead>(move head_ch)
+
+        match head {
+            StreamHead.Complete { status, content_type, headers, body, rows, read_rows: _, code } => {
+                bh_exec.cancel_token_release(move cancel_tok)
+                std.sync.Channel.release<StreamChunk>(move out_ch)
+                let elapsed_ms: u64 = elapsed_ms_from(start_ns)
+                let slow: bool = elapsed_ms >= cfg.slow_query_ms
+                if status == 200u16 && code == 0u32 {
+                    log_http_query(cfg, qid, method, db, status, elapsed_ms, rows, slow)
+                } else {
+                    log_http_error(qid, method, db, status, code, elapsed_ms)
+                }
+                http.Outcome.Reply(http.Response {
+                    status,
+                    content_type,
+                    headers,
+                    body: http.Body.Bytes(move body),
+                })
+            }
+            StreamHead.Streaming { head: resp_head, initial } => {
+                let flight: http.FlightId = pull_flight_register(
+                    flights,
+                    meta.request_id,
+                    initial,
+                    move out_ch,
+                    move cancel_tok,
+                )
+                let elapsed_ms: u64 = elapsed_ms_from(start_ns)
+                let slow: bool = elapsed_ms >= cfg.slow_query_ms
+                log_http_query(cfg, qid, method, db, 200u16, elapsed_ms, 0u64, slow)
+                http.Outcome.Pull { head: resp_head, flight }
+            }
+        }
+    }
+}
+
+/// Compatibility [[http.App]] wrapper used by pure `http.call` tests.
 priv layer ClickHouseApp(default_format: bh_formats.Format): http.App needs { bh_exec.QueryRunner } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", 0u32)?
@@ -305,62 +1407,236 @@ priv layer ClickHouseApp(default_format: bh_formats.Format): http.App needs { bh
         } else {
             path.clone()
         }
-        let effective_format: bh_formats.Format = match req.header("X-ClickHouse-Format") {
-            .Some(name) => {
-                let parsed: bh_formats.Format = try {
-                    bh_formats.parse_format(name)?
-                } catch {
-                    bh_formats.Error { msg } => {
-                        let bad: ResponseWithHeaders = exception_response(400u16, 73u32, msg)
-                        return http.Response {
-                            status: bad.status
-                            content_type: bad.content_type
-                            headers: bad.headers
-                            body: http.Body.Bytes(bad.body)
-                        }
-                    }
+        let headers: str = ""
+        let names: Vec<str> = [
+            "X-ClickHouse-Database",
+            "X-ClickHouse-Format",
+            "X-ClickHouse-Query-Id",
+            "X-ClickHouse-User",
+            "X-ClickHouse-Key",
+            "Content-Encoding",
+            "Accept-Encoding",
+        ]
+        for name in names {
+            match req.header(name) {
+                .Some(v) => {
+                    headers.push(name)
+                    headers.push(": ")
+                    headers.push(v)
+                    headers.push("\r\n")
                 }
-                parsed
+                .None => (),
             }
-            .None => default_format
         }
         let req_body: [u8] = req.body_bytes()
-        let full: ResponseWithHeaders = handle_request_with_headers(method, target, req_body, effective_format)
+        let full: ResponseWithHeaders = handle_request_full(
+            method,
+            target,
+            headers,
+            req_body,
+            default_format,
+            268_435_456u64,
+        )
+        let ResponseWithHeaders { status, content_type, headers: resp_headers, body } = move full
         http.Response {
-            status: full.status,
-            content_type: full.content_type,
-            headers: full.headers,
-            body: http.Body.Bytes(full.body),
+            status,
+            content_type,
+            headers: resp_headers,
+            body: http.Body.Bytes(move body),
         }
     }
 }
 
-/// Binds `cfg.host:cfg.port` and serves ClickHouse-compatible HTTP/1.1 requests.
-pub fn serve(cfg: ServerConfig) -> () needs { std.sys.Clock, std.sys.Net, bh_exec.QueryRunner } fails { Error } {
-    let addr: std.sys.SocketAddr = try {
-        std.sys.SocketAddr.parse_ip(cfg.host, cfg.port)?
-    } catch {
-        std.Malformed { .. } => fail Error { msg: "invalid listen host: ${cfg.host}" },
+priv fn parse_host_addr(host_raw: str) -> Option<u32> {
+    let host: str = host_raw.trim()
+    if host.eq("localhost") {
+        return .Some(http.LOOPBACK)
     }
-    let listener: std.os.Fd = try {
-        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
-    } catch {
-        err => fail Error { msg: std.text.show(err) },
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 {
+        return .None
     }
-    defer { std.sys.Net.close(move listener) ?? () }
-    provide { std.sys.Poll.Live, ClickHouseApp(cfg.default_format) } {
-        try {
-            http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction {
-                http.TickAction.Continue
-            })?
-        } catch {
-            std.sys.IoError { .. } => fail Error { msg: "http server I/O error" },
-            http.RouteConflict.Duplicate { .. }
-                | http.RouteConflict.AmbiguousParam { .. }
-                | http.RouteConflict.AmbiguousAffix { .. }
-                | http.RouteConflict.DuplicateRouteId { .. }
-                | http.RouteConflict.InvalidPattern { .. }
-                | http.RouteConflict.BacktrackLimitExceeded { .. } => fail Error { msg: "http route conflict" },
+    let out: u32 = 0u32
+    for part in parts {
+        if part.len() == 0u64 {
+            return .None
         }
+        let n: u64 = try { std.num.parse_u64(part)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if n > 255u64 {
+            return .None
+        }
+        out = (out << 8u32) | n.to_u32()
+    }
+    .Some(out)
+}
+
+/// Cancels and closes every active flight while leaving the table handle usable.
+priv fn cancel_all_pull_flights(tbl: std.sync.Shared<std.sync.Mutex<PullFlightTable>>) {
+    std.sync.Shared.with_mutex<PullFlightTable, ()>(
+        tbl,
+        |mut state: PullFlightTable| -> () {
+            let old: Vec<PullFlightEntry> =
+                std.mem.replace<Vec<PullFlightEntry>>(mut state.flights, Vec.new_linear<PullFlightEntry>())
+            Vec.drain_with<PullFlightEntry>(move old, |move entry: PullFlightEntry| -> () {
+                dispose_pull_entry(move entry, true)
+            })
+        },
+    )
+}
+
+/// Serves ClickHouse-compatible HTTP/1.1 requests, watching `signals` for graceful drain.
+pub fn serve_with_signals(
+    cfg: ServerConfig,
+    signals: std.sys.SignalWatcher,
+) -> () needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bh_exec.QueryRunner,
+    bh_formats.Formats,
+} fails { Error } {
+    let host_addr: u32 = match parse_host_addr(cfg.host) {
+        .Some(a) => a,
+        .None => fail Error { msg: "invalid listen host: ${cfg.host}" },
+    }
+
+    let (server, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr: host_addr,
+            port: cfg.port,
+            config: http.Config {
+                max_body: cfg.max_http_body_bytes,
+                write_ms: 120_000u64,
+                idle_ms: 120_000u64,
+            },
+            max_conns: cfg.max_conns,
+            drain_ms: cfg.drain_ms,
+        })?
+    } catch {
+        err => fail Error { msg: "cannot bind ${cfg.host}:${cfg.port}: ${std.text.show(err)}" },
+    }
+
+    let max_workers: u64 = http.WorkerPool.max_workers()
+    let requested_workers: u64 = if cfg.http_workers > 0u64 {
+        std.num.min<u64>(cfg.http_workers, max_workers)
+    } else {
+        std.num.min<u64>(4u64, max_workers)
+    }
+    let workers_eff: u64 = if requested_workers < 1u64 { 1u64 } else { requested_workers }
+
+    let flights = new_pull_flight_table()
+    let pool: http.WorkerPool = try {
+        http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: cfg.max_in_flight },
+            workers: workers_eff,
+            max_response_bytes: cfg.max_http_body_bytes,
+        })?
+    } catch {
+        http.WorkerLimitExceeded { .. } => {
+            http.BoundServer.close(move server)
+            release_pull_flight_table(move flights)
+            http.ServerHandle.release(move handle)
+            fail Error { msg: "worker pool rejected worker count ${workers_eff}" }
+        }
+    }
+
+    let jobs_ch: std.sync.Channel<StreamJob> = std.sync.Channel.new<StreamJob>(0u64)
+    let jobs_sink: std.sync.Sink<StreamJob> = std.sync.Channel.sink<StreamJob>(jobs_ch)
+    let jobs_shared: std.sync.Shared<std.sync.Channel<StreamJob>> = std.sync.Shared.new<std.sync.Channel<StreamJob>>(move jobs_ch)
+
+    let serve_outcome: std.Result<(), Error> = .Ok(())
+    let stream_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    scope {
+        for _ in 0u64..workers_eff {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                stream_worker_loop(jobs_shared)
+            }
+            stream_tasks.push_linear(move task)
+        }
+
+        let inner_res: std.Result<(), Error> = provide {
+            std.sys.Poll.Live,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.PipeLane.None,
+            http.WorkerLane.FromPool(pool),
+            ClickHouseExchange(cfg, flights),
+            ClickHouseWorkerHandler(cfg, flights, jobs_sink, handle),
+        } {
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                pool.run()
+            }
+            let srv_res: std.Result<(), Error> = try {
+                try {
+                    server.run_on_signals(signals)?
+                } catch {
+                    std.sys.IoError { .. } => fail Error { msg: "http server I/O error" },
+                    http.RouteConflict.Duplicate { .. }
+                        | http.RouteConflict.AmbiguousParam { .. }
+                        | http.RouteConflict.AmbiguousAffix { .. }
+                        | http.RouteConflict.DuplicateRouteId { .. }
+                        | http.RouteConflict.InvalidPattern { .. }
+                        | http.RouteConflict.BacktrackLimitExceeded { .. } => fail Error { msg: "http route conflict" },
+                }
+                std.Result<(), Error>.Ok(())
+            } catch {
+                err => std.Result<(), Error>.Err(err),
+            }
+            pool.close()
+            std.tasks.Task.join_ok<()>(move pool_task)
+            srv_res
+        }
+        serve_outcome = inner_res
+        cancel_all_pull_flights(flights)
+        std.sync.Sink.close<StreamJob>(jobs_sink)
+        for task in move stream_tasks {
+            std.tasks.Task.join_ok<()>(move task)
+        }
+    }
+
+    release_pull_flight_table(move flights)
+    std.sync.Sink.release<StreamJob>(move jobs_sink)
+    std.sync.Shared.release_with<std.sync.Channel<StreamJob>>(
+        move jobs_shared,
+        |move ch: std.sync.Channel<StreamJob>| -> () {
+            std.sync.Channel.close_drain<StreamJob>(move ch, |move job: StreamJob| -> () {
+                dispose_stream_job(move job)
+            })
+        },
+    )
+    http.WorkerPool.release(move pool)
+    http.ServerHandle.release(move handle)
+
+    match serve_outcome {
+        .Ok(()) => (),
+        .Err(Error { msg }) => fail Error { msg },
+    }
+}
+
+/// Binds `cfg.host:cfg.port` and serves ClickHouse-compatible HTTP/1.1 requests.
+pub fn serve(cfg: ServerConfig) -> () needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bh_exec.QueryRunner,
+    bh_formats.Formats,
+} fails { Error } {
+    let sigs_res: std.Result<std.sys.SignalWatcher, ()> = try {
+        .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match sigs_res {
+        .Ok(sigs) => {
+            defer { std.sys.Signals.close(move sigs) ?? () }
+            serve_with_signals(cfg, sigs)?
+        }
+        .Err(_) => fail Error { msg: "failed to open signal watcher" },
     }
 }
