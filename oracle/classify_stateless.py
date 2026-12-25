@@ -12,6 +12,11 @@ truncation, regex replacement, TRUNCATE, OPTIMIZE ... DEDUPLICATE, NULLS
 FIRST/LAST, CREATE OR REPLACE TABLE) and writes ``in_scope_v2.txt`` while
 leaving ``in_scope_v1.txt`` untouched.
 
+With ``--v3``, uses the Phase 6 allowlist (Tier 1/2/3 types, JOIN/WITH/UNION/
+window functions/LIMIT BY/ARRAY JOIN, minimal settings, Wave 6.5 functions and
+combinators) while strictly excluding deferred items from
+``docs/phase6_sql_types_plan.md`` section 2.4, and writes ``in_scope_v3.txt``.
+
 Optionally verifies the selected tests against the stock ClickHouse oracle
 (``clickhouse local``) to confirm they pass cleanly in single-node mode.
 """
@@ -33,6 +38,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TESTS_DIR = "/home/al/ClickHouse/tests/queries/0_stateless"
 DEFAULT_ORACLE = os.path.join(SCRIPT_DIR, "bin", "clickhouse")
 DEFAULT_MAX_IN_SCOPE = 500
+DEFAULT_MAX_IN_SCOPE_V3 = 1500
 
 # ---------------------------------------------------------------------------
 # SQL normalization helpers
@@ -259,7 +265,136 @@ V2_EXTRA_FUNCS = {
 V2_ALLOWED_FUNCS = ALLOWED_FUNCS | V2_EXTRA_FUNCS
 V2_FUNC_RE = re.compile(r"^tostartof[a-z0-9]*$")
 
+# ---------------------------------------------------------------------------
+# Phase 6 (v3) allowlist and section 2.4 exclusions
+# ---------------------------------------------------------------------------
+
+V3_EXTRA_FUNCS = {
+    x.lower()
+    for x in """
+    argMin argMax argMinIf argMaxIf
+    quantile quantiles quantileExact quantileExactInclusive quantileExactExclusive
+    quantilesExact quantilesExactInclusive quantilesExactExclusive
+    quantileIf quantilesIf quantileExactIf quantileExactInclusiveIf quantileExactExclusiveIf
+    groupArray groupArrayIf groupUniqArray groupUniqArrayIf
+    uniqExactIf anyIf anyLastIf
+    array arrayElement has hasAll hasAny indexOf arrayConcat arraySlice
+    arrayPushBack arrayPushFront arrayPopBack arrayPopFront arrayReverse arraySort
+    arrayDistinct arrayFlatten arrayUniq arrayResize arrayZip arrayStringConcat
+    arrayEnumerate range
+    tuple tupleElement untuple
+    map mapKeys mapValues mapContains mapFromArrays
+    toTypeName materialize hex unhex round floor ceil currentDatabase
+    toBool toDate32 toDateTime64 toDecimal32 toDecimal64 toDecimal128
+    toInt128 toUInt128 toUUID toIPv4 toIPv6 toFixedString toLowCardinality
+    dateAdd dateSub dateDiff
+    now today toTimeZone
+    JSONExtract JSONExtractInt JSONExtractUInt JSONExtractFloat JSONExtractBool
+    JSONExtractString JSONExtractRaw JSONExtractKeysAndValues JSONHas JSONLength JSONType
+    row_number rank dense_rank ntile
+    lag lead lagInFrame leadInFrame first_value last_value nth_value
+    """.split()
+}
+V3_ALLOWED_FUNCS = V2_ALLOWED_FUNCS | V3_EXTRA_FUNCS
+V3_FUNC_RE = re.compile(
+    r"^(?:"
+    r"to(?:interval[a-z0-9]*|bool|date32|datetime64|decimal(?:32|64|128)|"
+    r"int128|uint128|uuid|ipv4|ipv6|fixedstring|lowcardinality)"
+    r"(?:orzero|ornull|ordefault)?"
+    r"|emptyarray[a-z0-9]*"
+    r"|jsonextract[a-z0-9]*"
+    r"|quantiles?(?:exact(?:inclusive|exclusive)?)?(?:if)?"
+    r"|group(?:uniq)?array(?:if)?"
+    r"|(?:add|subtract)(?:days|hours|minutes|seconds|weeks|months|quarters|years)"
+    r")$",
+    re.I,
+)
+# Deferred aggregate combinators / sketch aggregates from section 2.4.
+V3_COMBINATOR_RE = re.compile(
+    r"^(?:count|sum|avg|min|max|any|anylast|uniqexact|argmin|argmax|"
+    r"quantiles?[a-z0-9]*|group(?:uniq)?array[a-z0-9]*)"
+    r"(?:state|merge|array|foreach|resample)$",
+    re.I,
+)
+V3_SKETCH_FUNC_RE = re.compile(
+    r"^(?:uniq|uniqcombined\d*|uniqhll\d*|topk[a-z0-9]*|"
+    r"stddev[a-z0-9]*|var[a-z0-9]*)$",
+    re.I,
+)
+V3_LAMBDA_FUNC_RE = re.compile(
+    r"^(?:arraymap|arrayfilter|arrayexists|arrayall|arrayreduce|"
+    r"arrayenumerateuniq|arrayenumeratedense|arraycumsum[a-z0-9]*|"
+    r"arraydifference|arraywithconstant|arrayintersect)$",
+    re.I,
+)
+V3_TYPE_PAT = re.compile(
+    r"\b(Variant|Dynamic|JSON|JSONAsObject|Int256|UInt256|Decimal256|Float16|"
+    r"BFloat16|Nested|AggregateFunction|SimpleAggregateFunction|Geo|Point|"
+    r"Ring|Polygon|MultiPolygon|LineString)\b",
+    re.I,
+)
+# Same type names inside quoted schema strings (e.g. format(Values, 'x Int256')).
+# Case-sensitive on purpose to avoid matching ordinary prose.
+V3_STRING_TYPE_PAT = re.compile(
+    r"\b(?:Int256|UInt256|Decimal256|Float16|BFloat16|Variant|Dynamic|JSON|"
+    r"JSONAsObject|Nested|AggregateFunction|SimpleAggregateFunction|Geo|Point|"
+    r"Ring|Polygon|MultiPolygon|LineString)\b"
+)
+V3_ALLOWED_SETTINGS = {
+    "join_use_nulls",
+    "max_threads",
+    "max_bytes_before_external_group_by",
+    "union_default_mode",
+}
+_DDL_PATTERN_V3 = (
+    r"\b(VIEW|EXCHANGE\s+TABLES|RENAME\s+TABLE|EXPLAIN|"
+    r"GRANT|ATTACH|DETACH|QUOTA|PRIVILEGES|MATERIALIZED|EPHEMERAL)\b"
+    r"|\bSYSTEM\s"
+    r"|\bCREATE\s+(FUNCTION|USER|DICTIONARY)\b"
+    r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\b[^;]*\bAS\b"
+    r"|\bSET\s+\w|\bTEMPORARY\s+TABLE\b"
+    r"|\bSHOW\s+(?!DATABASES\b|CREATE\s+(?:TABLE|DATABASE)\b|TABLES\b)"
+)
+DDL_PAT_V3 = re.compile(_DDL_PATTERN_V3, re.I)
+V3_NONV1_PATS = [
+    ("prewhere", re.compile(r"\bPREWHERE\b", re.I)),
+    ("sample", re.compile(r"\bSAMPLE\b", re.I)),
+    ("intersect", re.compile(r"\bINTERSECT\b", re.I)),
+    ("except", re.compile(r"\bEXCEPT\b", re.I)),
+    ("grouping_sets", re.compile(r"\bGROUPING\s+SETS\b", re.I)),
+    ("rollup_cube_totals", re.compile(r"\bWITH\s+(ROLLUP|CUBE|TOTALS|TIES)\b", re.I)),
+    ("recursive", re.compile(r"\bWITH\s+RECURSIVE\b", re.I)),
+    ("partition_clause", re.compile(r"\bPARTITION\s+(?!BY\b)\w", re.I)),
+    ("ttl", re.compile(r"\bTTL\b", re.I)),
+    ("codec", re.compile(r"\bCODEC\s*\(", re.I)),
+    ("ilike", re.compile(r"\b(ILIKE|RLIKE|REGEXP)\b", re.I)),
+    ("collate", re.compile(r"\bCOLLATE\b", re.I)),
+    ("respect_nulls", re.compile(r"\b(?:RESPECT|IGNORE)\s+NULLS\b", re.I)),
+    ("group_by_all", re.compile(r"\bGROUP\s+BY\s+ALL\b", re.I)),
+    ("exists_subquery", re.compile(r"\bEXISTS\s*\(", re.I)),
+    ("qualify", re.compile(r"\bQUALIFY\b", re.I)),
+    (
+        "asof_paste_join",
+        re.compile(r"\b(?:ASOF|PASTE|LATERAL)\s+JOIN\b|\bGLOBAL\s+(?:ANY\s+|ALL\s+)?"
+                   r"(?:INNER\s+|LEFT\s+|RIGHT\s+|FULL\s+|CROSS\s+)?JOIN\b", re.I),
+    ),
+    (
+        "groups_frame",
+        re.compile(
+            r"\bGROUPS\s+(?:BETWEEN|UNBOUNDED|\d+\s+(?:PRECEDING|FOLLOWING)|CURRENT)\b",
+            re.I,
+        ),
+    ),
+    (
+        "exclude_frame",
+        re.compile(r"\bEXCLUDE\s+(?:CURRENT\s+ROW|NO\s+OTHERS|GROUP|TIES)\b", re.I),
+    ),
+    ("lambda", re.compile(r"->")),
+    ("filter_clause", re.compile(r"\bFILTER\s*\(\s*WHERE\b", re.I)),
+]
+
 ALLOWED_SYSTABLES = {"one", "numbers", "tables", "parts"}
+V3_ALLOWED_SYSTABLES = ALLOWED_SYSTABLES | {"databases"}
 
 STRUCTURAL = {
     x.lower()
@@ -272,6 +407,7 @@ STRUCTURAL = {
     ilike regexp unique
     """.split()
 }
+V3_STRUCTURAL = STRUCTURAL | {"over", "using"}
 
 OUT_OF_SCOPE_TAGS = {
     "stateful",
@@ -460,6 +596,255 @@ def classify_test(
 
 
 # ---------------------------------------------------------------------------
+# Phase 6 (v3) classifier
+# ---------------------------------------------------------------------------
+
+def strip_comments_only(sql: str) -> str:
+    """Remove SQL comments while preserving quoted strings and backticks."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        c = sql[i]
+        if c == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+        elif c == "#":
+            j = sql.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+        elif c == "/" and i + 1 < n and sql[i + 1] == "*":
+            j = sql.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+            out.append(" ")
+        elif c == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "\\":
+                    j += 2
+                elif sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                    else:
+                        j += 1
+                        break
+                else:
+                    j += 1
+            out.append(sql[i:j])
+            i = j
+        elif c == "`":
+            j = sql.find("`", i + 1)
+            if j == -1:
+                out.append(sql[i:])
+                break
+            out.append(sql[i : j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _settings_clause_end(sql: str, start: int) -> int:
+    depth = 0
+    i = start
+    n = len(sql)
+    lower = sql.lower()
+    stop_words = (
+        "format",
+        "union",
+        "limit",
+        "offset",
+        "intersect",
+        "except",
+        "settings",
+        "where",
+        "group",
+        "having",
+        "order",
+        "from",
+        "select",
+        "join",
+        "prewhere",
+    )
+    while i < n:
+        c = sql[i]
+        if c == "(":
+            depth += 1
+            i += 1
+        elif c == ")":
+            if depth == 0:
+                return i
+            depth -= 1
+            i += 1
+        elif c == ";" and depth == 0:
+            return i
+        elif depth == 0:
+            for kw in stop_words:
+                if lower.startswith(kw, i):
+                    before_ok = i == 0 or not (
+                        lower[i - 1].isalnum() or lower[i - 1] == "_"
+                    )
+                    after = i + len(kw)
+                    after_ok = after >= n or not (
+                        lower[after].isalnum() or lower[after] == "_"
+                    )
+                    if before_ok and after_ok:
+                        return i
+            i += 1
+        else:
+            i += 1
+    return n
+
+
+def v3_settings_ok(sql: str) -> bool:
+    """Allow SETTINGS clauses only with the minimal Phase 6 implemented keys."""
+    for m in re.finditer(r"\bSETTINGS\b", sql, re.I):
+        end = _settings_clause_end(sql, m.end())
+        chunk = sql[m.end() : end]
+        keys = re.findall(r"(?:^|,)\s*([A-Za-z_]\w*)\s*=", chunk)
+        if not keys:
+            return False
+        for key in keys:
+            if key.lower() not in V3_ALLOWED_SETTINGS:
+                return False
+    return True
+
+
+def has_top_level_partition_by(sql: str) -> bool:
+    """Detect DDL `PARTITION BY` while allowing window `OVER (... PARTITION BY ...)`."""
+    depth = 0
+    last = 0
+    for m in re.finditer(r"\bPARTITION\s+BY\b", sql, re.I):
+        for c in sql[last : m.start()]:
+            if c == "(":
+                depth += 1
+            elif c == ")" and depth > 0:
+                depth -= 1
+        if depth == 0:
+            return True
+        last = m.end()
+    return False
+
+
+def classify_test_v3(path: str, reference_index: set[str]) -> str | None:
+    """Classify one stateless test against the Phase 6 (v3) scope."""
+    name = os.path.basename(path)
+    base = name[:-4]
+
+    try:
+        raw = open(path, errors="replace").read()
+    except OSError:
+        return "missing_reference"
+
+    if base not in reference_index:
+        return "missing_reference"
+    if os.path.exists(os.path.join(os.path.dirname(path), base + ".sh")):
+        return "shell_test"
+    if os.path.exists(os.path.join(os.path.dirname(path), base + ".sql.j2")):
+        return "template"
+    if "\x00" in raw:
+        return "binary_content"
+    if "{{" in raw or "{CLICKHOUSE_" in raw or "{database}" in raw:
+        return "template"
+    if re.search(r"--[ \t]*\{", raw):
+        return "runner_directive"
+
+    tags_line = re.search(r"^--\s*Tags?:\s*(.+)$", raw, re.M | re.I)
+    tags = (
+        {t.strip().lower() for t in tags_line.group(1).split(",")}
+        if tags_line
+        else set()
+    )
+    if tags & OUT_OF_SCOPE_TAGS:
+        return "distributed_env"
+
+    sql = strip_comments_strings(raw)
+
+    if DIST_PAT.search(sql):
+        return "distributed_env"
+    if MUTATION_PAT_V2.search(sql):
+        return "mutation"
+    if DDL_PAT_V3.search(sql):
+        return "ddl_out_of_scope"
+    if V3_TYPE_PAT.search(sql):
+        return "type_out_of_scope"
+    if V3_STRING_TYPE_PAT.search(strip_comments_only(raw)):
+        return "type_out_of_scope"
+
+    for m in ENGINE_PAT.finditer(sql):
+        if m.group(1).lower() not in ("mergetree", "memory", "null"):
+            return "engine_out_of_scope"
+
+    if has_top_level_partition_by(sql):
+        return "non_v1_syntax"
+
+    for _key, pat in V3_NONV1_PATS:
+        if pat.search(sql):
+            return "non_v1_syntax"
+
+    if not v3_settings_ok(sql):
+        return "non_v1_syntax"
+
+    if re.search(r"\bFINAL\b", sql, re.I):
+        # FINAL is allowed only as `OPTIMIZE TABLE ... FINAL`.
+        sql2 = re.sub(
+            r"\bOPTIMIZE\s+TABLE\b[^;]*\bFINAL\b", "", sql, flags=re.I | re.S
+        )
+        if re.search(r"\bFINAL\b", sql2, re.I):
+            return "non_v1_syntax"
+
+    for m in FORMAT_PAT.finditer(sql):
+        if m.group(1).lower() not in ALLOWED_FORMATS:
+            return "non_v1_syntax"
+
+    if re.search(r"\bnumbers\s*\(\s*\d{7,}", sql, re.I):
+        return "non_deterministic"
+    if re.search(r"\b(rand|sleep)\s*\(", sql, re.I):
+        return "non_deterministic"
+
+    if re.search(
+        r"\b(INFILE|OUTFILE)\b|\bfile\s*\(|\bFROM\s+'S'|\bFROM\s+test\.",
+        sql,
+        re.I,
+    ):
+        return "non_v1_syntax"
+
+    for m in re.finditer(r"\bsystem\s*\.\s*([A-Za-z_]\w*)", sql, re.I):
+        if m.group(1).lower() not in V3_ALLOWED_SYSTABLES:
+            return "unsupported_table"
+
+    func_sql = remove_schema_lists(sql)
+    for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", func_sql):
+        fn = m.group(1)
+        low = fn.lower()
+        if low in V3_STRUCTURAL or low in ("mergetree", "memory", "null"):
+            continue
+        if (
+            V3_COMBINATOR_RE.match(low)
+            or V3_SKETCH_FUNC_RE.match(low)
+            or V3_LAMBDA_FUNC_RE.match(low)
+        ):
+            return "unsupported_fn"
+        if low in V3_ALLOWED_FUNCS:
+            continue
+        if ALLOWED_FUNC_RE.match(low):
+            continue
+        if V2_FUNC_RE.match(low):
+            continue
+        if V3_FUNC_RE.match(low):
+            continue
+        return "unsupported_fn"
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Optional oracle verification
 # ---------------------------------------------------------------------------
 
@@ -600,7 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--out-dir",
         default=SCRIPT_DIR,
-        help="directory for in_scope_v1/v2.txt and classification_summary.json",
+        help="directory for in_scope_v1/v2/v3.txt and classification_summary.json",
     )
     p.add_argument(
         "--v2",
@@ -611,11 +996,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--v3",
+        action="store_true",
+        help=(
+            "use the Phase 6 allowlist (Tier 1/2/3 types, analytical SQL, "
+            "Wave 6.5 functions) and write in_scope_v3.txt "
+            "(leaves in_scope_v1/v2.txt untouched)"
+        ),
+    )
+    p.add_argument(
         "--summary-out",
         default=None,
         help=(
             "classification summary JSON path (default: classification_summary.json "
-            "for v1; no summary file for v2 unless this flag is given)"
+            "for v1; no summary file for v2/v3 unless this flag is given)"
         ),
     )
     p.add_argument(
@@ -655,14 +1049,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--max-in-scope",
         type=int,
-        default=DEFAULT_MAX_IN_SCOPE,
-        help=f"cap on selected tests (default: {DEFAULT_MAX_IN_SCOPE})",
+        default=None,
+        help=(
+            f"cap on selected tests (default: {DEFAULT_MAX_IN_SCOPE} for "
+            f"v1/v2, {DEFAULT_MAX_IN_SCOPE_V3} for v3)"
+        ),
     )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.v2 and args.v3:
+        print("error: --v2 and --v3 are mutually exclusive", file=sys.stderr)
+        return 2
     tests_dir = os.path.abspath(args.tests_dir)
     if not os.path.isdir(tests_dir):
         print(f"error: tests directory not found: {tests_dir}", file=sys.stderr)
@@ -678,7 +1078,10 @@ def main(argv: list[str] | None = None) -> int:
     counts: Counter[str] = Counter()
     candidates: list[str] = []
     for path in sql_paths:
-        reason = classify_test(path, reference_index, v2=args.v2)
+        if args.v3:
+            reason = classify_test_v3(path, reference_index)
+        else:
+            reason = classify_test(path, reference_index, v2=args.v2)
         if reason is None:
             candidates.append(os.path.basename(path))
         else:
@@ -686,7 +1089,11 @@ def main(argv: list[str] | None = None) -> int:
 
     candidates.sort()
     selected = candidates
-    cap = max(1, args.max_in_scope)
+    if args.max_in_scope is None:
+        cap = DEFAULT_MAX_IN_SCOPE_V3 if args.v3 else DEFAULT_MAX_IN_SCOPE
+    else:
+        cap = max(1, args.max_in_scope)
+    cap = max(1, cap)
     if len(candidates) > cap:
         # Deterministic evenly-spaced selection across sorted candidates.
         step = len(candidates) / float(cap)
@@ -694,7 +1101,12 @@ def main(argv: list[str] | None = None) -> int:
         dropped = len(candidates) - len(selected)
         counts["selection_cap"] += dropped
 
-    in_scope_name = "in_scope_v2.txt" if args.v2 else "in_scope_v1.txt"
+    if args.v3:
+        in_scope_name = "in_scope_v3.txt"
+    elif args.v2:
+        in_scope_name = "in_scope_v2.txt"
+    else:
+        in_scope_name = "in_scope_v1.txt"
     in_scope_path = os.path.join(args.out_dir, in_scope_name)
     with open(in_scope_path, "w", encoding="utf-8") as fh:
         for name in selected:
@@ -742,7 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.summary_out is not None:
         summary_path = args.summary_out
-    elif not args.v2:
+    elif not (args.v2 or args.v3):
         summary_path = os.path.join(args.out_dir, "classification_summary.json")
     else:
         summary_path = None

@@ -9,6 +9,11 @@ For each seed, generates a self-contained single-node MergeTree SQL session:
 * optional ``OPTIMIZE TABLE ... FINAL``,
 * 1..``--max-queries`` deterministic ``SELECT`` queries using V1 features.
 
+With ``--phase6``, generates Phase 6 coverage instead: Tier-1/2/3 column
+types, a second table for joins, and queries using JOINs, WITH, UNION, window
+functions, LIMIT BY, ARRAY JOIN, date/JSON/array/map functions, and aggregate
+combinators.
+
 The session is executed with ``clickhouse local`` (or the SUT's direct CLI) on
 both ``--oracle`` and ``--sut``. On a mismatch the failing statements and rows
 are delta-shrunk to a minimal reproduction saved under ``--out-dir`` as:
@@ -78,6 +83,98 @@ INTEGER_TYPES = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"}
 STRING_TYPES = {"str"}
 DATE_TYPES = {"date", "datetime"}
 
+# ---------------------------------------------------------------------------
+# Phase 6 (--phase6) type pools
+# ---------------------------------------------------------------------------
+
+PHASE6_TIER1_TYPES: list[tuple[str, str, list[str]]] = [
+    ("bool_bool", "Bool", ["true", "false"]),
+    (
+        "date32",
+        "Date32",
+        ["'1970-01-02'", "'2000-01-01'", "'2024-02-29'", "'2100-01-01'"],
+    ),
+    (
+        "dt64",
+        "DateTime64(3)",
+        [
+            "'1970-01-01 00:00:00.000'",
+            "'2000-01-01 00:00:00.123'",
+            "'2024-02-29 12:34:56.789'",
+            "'2026-12-31 23:59:59.999'",
+        ],
+    ),
+    (
+        "dec64",
+        "Decimal64(2)",
+        ["0.00", "1.25", "-1.25", "128.50", "255.99"],
+    ),
+    (
+        "i128",
+        "Int128",
+        ["0", "1", "-1", "12345678901234567890"],
+    ),
+    (
+        "u128",
+        "UInt128",
+        ["0", "1", "12345678901234567890", "340282366920938463463374607431768211455"],
+    ),
+    (
+        "uuid",
+        "UUID",
+        [
+            "'00000000-0000-0000-0000-000000000000'",
+            "'550e8400-e29b-41d4-a716-446655440000'",
+            "'6ba7b810-9dad-11d1-80b4-00c04fd430c8'",
+        ],
+    ),
+    (
+        "ipv4",
+        "IPv4",
+        ["'0.0.0.0'", "'127.0.0.1'", "'192.168.1.1'", "'10.0.0.1'"],
+    ),
+    (
+        "ipv6",
+        "IPv6",
+        ["'::'", "'::1'", "'2001:db8::1'", "'fe80::1'"],
+    ),
+    (
+        "enum8",
+        "Enum8('a'=1,'b'=2,'c'=3)",
+        ["'a'", "'b'", "'c'"],
+    ),
+    (
+        "fixed8",
+        "FixedString(8)",
+        ["'abc'", "'abcdefgh'", "'12345678'", "''"],
+    ),
+]
+
+PHASE6_TIER2_TYPES: list[tuple[str, str, list[str]]] = [
+    (
+        "arr_i32",
+        "Array(Int32)",
+        ["[]", "[1,2,3]", "[0,-1,5]", "[10]"],
+    ),
+    (
+        "tuple_is",
+        "Tuple(Int32, String)",
+        ["(1,'a')", "(0,'')", "(-1,'xyz')", "(5,'hello')"],
+    ),
+    (
+        "map_si",
+        "Map(String, Int32)",
+        ["{}", "{'a':1}", "{'a':1,'b':2}", "{'x':-1}"],
+    ),
+    (
+        "lowcard_str",
+        "LowCardinality(String)",
+        ["'a'", "'b'", "''", "'hello'"],
+    ),
+]
+
+PHASE6_COMPOSITE_KINDS = {"arr_i32", "tuple_is", "map_si"}
+
 
 # ---------------------------------------------------------------------------
 # SQL rendering / session model
@@ -135,7 +232,11 @@ def render_items(items: list[dict[str, Any]]) -> str:
 # Deterministic generator
 # ---------------------------------------------------------------------------
 
-def generate_session(rng: random.Random, max_queries: int) -> list[dict[str, Any]]:
+def generate_session(
+    rng: random.Random, max_queries: int, phase6: bool = False
+) -> list[dict[str, Any]]:
+    if phase6:
+        return generate_phase6_session(rng, max_queries)
     ncols = rng.randint(3, 6)
     chosen_types = rng.choices(COLUMN_TYPES, k=ncols)
     cols = []
@@ -302,6 +403,8 @@ def _column_expr(rng: random.Random, col: dict[str, Any]) -> str:
         return _numeric_expr(rng, name, col["kind"] == "f64")
     if col["category"] == "string":
         return _string_expr(rng, name)
+    if col["category"] == "phase6":
+        return _p6_col_expr(rng, col)
     return _date_expr(rng, name)
 
 
@@ -342,6 +445,8 @@ def _predicate_for_col(rng: random.Random, col: dict[str, Any]) -> str:
             f"toInt64(length({name})) >= 0",
         ]
         return rng.choice(templates)
+    if col["category"] == "phase6":
+        return _p6_predicate(rng, col)
     templates = [
         f"toYear({name}) >= 1970",
         f"toMonth({name}) BETWEEN 1 AND 12",
@@ -480,6 +585,768 @@ def generate_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Phase 6 (--phase6) generators
+# ---------------------------------------------------------------------------
+
+def _p6_col_expr(rng: random.Random, col: dict[str, Any]) -> str:
+    name = col["name"]
+    kind = col["kind"]
+    if kind == "bool_bool":
+        templates = [
+            name,
+            f"not({name})",
+            f"toUInt8({name})",
+            f"toString({name})",
+        ]
+    elif kind == "date32":
+        templates = [
+            name,
+            f"toDate32({name})",
+            f"toYear({name})",
+            f"toString({name})",
+            f"dateAdd(day, 1, {name})",
+        ]
+    elif kind == "dt64":
+        templates = [
+            name,
+            f"toDateTime64({name}, 3)",
+            f"toYear({name})",
+            f"toString({name})",
+            f"dateAdd(minute, 5, {name})",
+        ]
+    elif kind == "dec64":
+        templates = [
+            name,
+            f"toString({name})",
+            f"round({name}, 1)",
+            f"floor({name})",
+            f"ceil({name})",
+            f"materialize({name})",
+        ]
+    elif kind in ("i128", "u128"):
+        templates = [
+            name,
+            f"toString({name})",
+            f"toTypeName({name})",
+            f"materialize({name})",
+            f"{name} + 1",
+        ]
+    elif kind == "uuid":
+        templates = [
+            name,
+            f"toString({name})",
+            f"toUUID(toString({name}))",
+            f"toTypeName({name})",
+        ]
+    elif kind == "ipv4":
+        templates = [
+            name,
+            f"toString({name})",
+            f"toIPv4(toString({name}))",
+            f"toTypeName({name})",
+        ]
+    elif kind == "ipv6":
+        templates = [
+            name,
+            f"toString({name})",
+            f"toIPv6(toString({name}))",
+            f"toTypeName({name})",
+        ]
+    elif kind == "enum8":
+        templates = [
+            name,
+            f"toString({name})",
+            f"toTypeName({name})",
+        ]
+    elif kind == "fixed8":
+        templates = [
+            name,
+            f"toString({name})",
+            f"toFixedString(toString({name}), 8)",
+            f"length({name})",
+            f"hex(toString({name}))",
+        ]
+    elif kind == "lowcard_str":
+        templates = [
+            name,
+            f"toString({name})",
+            f"lower({name})",
+            f"upper({name})",
+            f"concat({name}, 'x')",
+            f"toLowCardinality(toString({name}))",
+            f"length({name})",
+        ]
+    elif kind == "arr_i32":
+        templates = [
+            name,
+            f"arraySort({name})",
+            f"arrayDistinct({name})",
+            f"arraySlice({name}, 1, 2)",
+            f"arrayReverse({name})",
+            f"arrayPushBack({name}, 7)",
+            f"length({name})",
+            f"has({name}, 1)",
+            f"toString({name})",
+        ]
+    elif kind == "tuple_is":
+        templates = [
+            name,
+            f"tupleElement({name}, 1)",
+            f"tupleElement({name}, 2)",
+            f"toString({name})",
+        ]
+    elif kind == "map_si":
+        templates = [
+            name,
+            f"mapKeys({name})",
+            f"mapValues({name})",
+            f"mapContains({name}, 'a')",
+            f"toString({name})",
+            f"length(mapKeys({name}))",
+        ]
+    else:
+        templates = [name, f"toString({name})"]
+    return rng.choice(templates)
+
+
+def _p6_predicate(rng: random.Random, col: dict[str, Any]) -> str:
+    name = col["name"]
+    kind = col["kind"]
+    if kind == "bool_bool":
+        templates = [name, f"not({name})", f"toUInt8({name}) = 1"]
+    elif kind == "date32":
+        templates = [
+            f"toYear({name}) >= 1970",
+            f"{name} >= toDate32('2000-01-01')",
+            f"toString({name}) != ''",
+        ]
+    elif kind == "dt64":
+        templates = [
+            f"toYear({name}) >= 1970",
+            f"toMonth({name}) BETWEEN 1 AND 12",
+            f"toDayOfMonth({name}) > 0",
+        ]
+    elif kind == "dec64":
+        templates = [
+            f"{name} >= toDecimal64(0.00, 2)",
+            f"toString({name}) != ''",
+            f"{name} = {name}",
+        ]
+    elif kind in ("i128", "u128"):
+        templates = [
+            f"{name} >= 0",
+            f"toString({name}) != ''",
+            f"{name} = {name}",
+        ]
+    elif kind == "uuid":
+        templates = [
+            f"toString({name}) != ''",
+            f"toUUID(toString({name})) = {name}",
+        ]
+    elif kind == "ipv4":
+        templates = [
+            f"toString({name}) != ''",
+            f"toIPv4(toString({name})) = {name}",
+        ]
+    elif kind == "ipv6":
+        templates = [
+            f"toString({name}) != ''",
+            f"toIPv6(toString({name})) = {name}",
+        ]
+    elif kind == "enum8":
+        templates = [
+            f"{name} IN ('a', 'b', 'c')",
+            f"toString({name}) != ''",
+        ]
+    elif kind == "fixed8":
+        templates = [
+            f"length({name}) >= 0",
+            f"toString({name}) != ''",
+        ]
+    elif kind == "lowcard_str":
+        templates = [
+            f"length({name}) > 0",
+            f"empty({name})",
+            f"{name} IN ('a', 'b', '')",
+            f"startsWith({name}, 'a')",
+            f"{name} != ''",
+        ]
+    elif kind == "arr_i32":
+        templates = [
+            f"length({name}) >= 0",
+            f"has({name}, 1)",
+            f"empty({name})",
+        ]
+    elif kind == "tuple_is":
+        templates = [
+            f"tupleElement({name}, 1) >= -1",
+            f"length(tupleElement({name}, 2)) >= 0",
+        ]
+    elif kind == "map_si":
+        templates = [
+            f"mapContains({name}, 'a')",
+            f"length(mapKeys({name})) >= 0",
+        ]
+    else:
+        templates = [f"toString({name}) != ''"]
+    return rng.choice(templates)
+
+
+def _p6_num_expr(rng: random.Random, col: dict[str, Any]) -> str:
+    name = col["name"]
+    if col["category"] == "numeric":
+        return rng.choice(
+            [
+                f"toInt64({name})",
+                f"abs(toInt64({name}))",
+                f"length(toString({name}))",
+            ]
+        )
+    if col["category"] == "string":
+        return rng.choice([f"length({name})", f"length(toString({name}))"])
+    if col["category"] == "date":
+        return rng.choice([f"toYear({name})", f"toDayOfMonth({name})"])
+    kind = col["kind"]
+    if kind == "bool_bool":
+        return f"toUInt8({name})"
+    if kind in ("date32", "dt64"):
+        return f"toYear({name})"
+    if kind == "dec64":
+        return rng.choice([f"toInt64({name})", f"length(toString({name}))"])
+    if kind == "lowcard_str":
+        return rng.choice([f"length({name})", f"length(toString({name}))"])
+    return f"length(toString({name}))"
+
+
+def _p6_order_aliases(aliases: list[str]) -> str:
+    return ", ".join(f"toString({a})" for a in aliases)
+
+
+def _p6_agg_expr(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    col = rng.choice(cols)
+    name = col["name"]
+    num_col = rng.choice(cols)
+    num = _p6_num_expr(rng, num_col)
+    pred_col = rng.choice(cols)
+    pred = _predicate_for_col(rng, pred_col)
+    templates = [
+        "count()",
+        f"countIf({pred})",
+        f"sumIf(toInt64({num}), {pred})",
+        f"sum(toInt64({num}))",
+        f"uniqExact(toString({name}))",
+        f"argMin(toString({name}), toString({name}))",
+        f"argMax(toString({name}), toString({name}))",
+        f"toString(arraySort(groupArray(toString({name}))))",
+        f"quantileExact(toFloat64({num}))",
+        f"quantile(0.5)(toFloat64({num}))",
+    ]
+    return rng.choice(templates)
+
+
+def _p6_general_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    n_select = rng.randint(1, 3)
+    select_exprs: list[str] = []
+    aliases: list[str] = []
+    for i in range(n_select):
+        col = rng.choice(cols)
+        select_exprs.append(f"{_column_expr(rng, col)} AS v{i}")
+        aliases.append(f"v{i}")
+    query = f"SELECT {', '.join(select_exprs)} FROM t"
+    if rng.random() < 0.75:
+        query += f" WHERE {_generate_where(rng, cols)}"
+    query += (
+        f" ORDER BY {_p6_order_aliases(aliases)} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+    return query
+
+
+def _p6_group_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    scalar_cols = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    n_group = rng.randint(1, min(2, len(scalar_cols)))
+    group_cols = rng.sample(scalar_cols, k=n_group)
+    select_exprs: list[str] = []
+    aliases: list[str] = []
+    for i, col in enumerate(group_cols):
+        select_exprs.append(f"{col['name']} AS g{i}")
+        aliases.append(f"g{i}")
+    n_aggs = rng.randint(1, 3)
+    for j in range(n_aggs):
+        idx = len(select_exprs)
+        select_exprs.append(f"{_p6_agg_expr(rng, cols)} AS a{idx}")
+        aliases.append(f"a{idx}")
+    query = f"SELECT {', '.join(select_exprs)} FROM t"
+    if rng.random() < 0.7:
+        query += f" WHERE {_generate_where(rng, cols)}"
+    query += " GROUP BY " + ", ".join(c["name"] for c in group_cols)
+    if rng.random() < 0.35:
+        query += f" HAVING count() >= {rng.choice([0, 1])}"
+    query += (
+        f" ORDER BY {_p6_order_aliases(aliases)} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+    return query
+
+
+def _p6_agg_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    n_aggs = rng.randint(2, 4)
+    select_exprs: list[str] = []
+    for i in range(n_aggs):
+        select_exprs.append(f"{_p6_agg_expr(rng, cols)} AS a{i}")
+    query = f"SELECT {', '.join(select_exprs)} FROM t"
+    if rng.random() < 0.6:
+        query += f" WHERE {_generate_where(rng, cols)}"
+    return query
+
+
+def _p6_with_scalar_query(
+    rng: random.Random, cols: list[dict[str, Any]]
+) -> str:
+    scalar_cols = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    c0 = rng.choice(scalar_cols)
+    c1 = rng.choice(scalar_cols)
+    e0 = _column_expr(rng, c0)
+    e1 = _column_expr(rng, c1)
+    query = (
+        f"WITH {e0} AS w0, {e1} AS w1 "
+        f"SELECT w0 AS v0, w1 AS v1, count() AS c FROM t"
+    )
+    if rng.random() < 0.6:
+        query += f" WHERE {_generate_where(rng, cols)}"
+    query += " GROUP BY w0, w1"
+    query += (
+        f" ORDER BY {_p6_order_aliases(['v0', 'v1'])} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+    return query
+
+
+def _p6_with_cte_query(
+    rng: random.Random, cols: list[dict[str, Any]]
+) -> str:
+    scalar_cols = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    col = rng.choice(scalar_cols)
+    agg = _p6_agg_expr(rng, cols)
+    return (
+        f"WITH cte AS (SELECT {col['name']} AS k, {agg} AS a "
+        f"FROM t GROUP BY {col['name']}) "
+        f"SELECT k AS v0, a AS v1 FROM cte "
+        f"ORDER BY {_p6_order_aliases(['v0', 'v1'])} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+
+
+def _p6_union_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    scalar_cols = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    c0 = rng.choice(scalar_cols)
+    c1 = rng.choice(scalar_cols)
+    e0 = _column_expr(rng, c0)
+    e1 = f"toString({c1['name']})"
+    pred = _predicate_for_col(rng, rng.choice(cols))
+    mode = rng.choice(["UNION ALL", "UNION DISTINCT"])
+    branch1 = (
+        f"SELECT {e0} AS v0, {e1} AS v1 FROM t WHERE {pred}"
+    )
+    branch2 = f"SELECT {e0} AS v0, {e1} AS v1 FROM t"
+    return (
+        f"SELECT v0, v1 FROM ({branch1} {mode} {branch2}) AS u "
+        f"ORDER BY {_p6_order_aliases(['v0', 'v1'])} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+
+
+def _p6_limit_by_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    scalar_cols = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    c0 = rng.choice(scalar_cols)
+    c1 = rng.choice(scalar_cols)
+    e0 = _column_expr(rng, c0)
+    e1 = _column_expr(rng, c1)
+    n_by = rng.randint(1, 3)
+    n_final = rng.randint(1, 8)
+    return (
+        f"SELECT toString({e0}) AS v0, toString({e1}) AS v1 FROM t "
+        f"ORDER BY v0, v1 "
+        f"LIMIT {n_by} BY v0 LIMIT {n_final}"
+    )
+
+
+def _p6_array_join_query(
+    rng: random.Random, cols: list[dict[str, Any]]
+) -> str:
+    arr_col = next(c for c in cols if c["kind"] == "arr_i32")
+    scalar_cols = [
+        c
+        for c in cols
+        if c["kind"] not in PHASE6_COMPOSITE_KINDS
+        and c["name"] != arr_col["name"]
+    ]
+    other = rng.choice(scalar_cols)
+    other_expr = _column_expr(rng, other)
+    if rng.random() < 0.5:
+        return (
+            f"SELECT a AS x, toString({other_expr}) AS v FROM t "
+            f"LEFT ARRAY JOIN {arr_col['name']} AS a "
+            f"ORDER BY x, v LIMIT {rng.randint(1, 10)}"
+        )
+    if rng.random() < 0.5:
+        return (
+            f"SELECT a AS x, count() AS c FROM t "
+            f"ARRAY JOIN {arr_col['name']} AS a "
+            f"GROUP BY x ORDER BY x, c LIMIT {rng.randint(1, 10)}"
+        )
+    return (
+        f"SELECT a AS x, toString({other_expr}) AS v FROM t "
+        f"ARRAY JOIN {arr_col['name']} AS a "
+        f"ORDER BY x, v LIMIT {rng.randint(1, 10)}"
+    )
+
+
+def _p6_window_query(rng: random.Random, cols: list[dict[str, Any]]) -> str:
+    orderable = [c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS]
+    pcol = rng.choice(orderable)
+    ocol = rng.choice(orderable)
+    ncol = rng.choice(cols)
+    p = pcol["name"]
+    o = ocol["name"]
+    num = _p6_num_expr(rng, ncol)
+    frame = rng.choice(
+        [
+            "",
+            " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            " RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+        ]
+    )
+    over_po = f"PARTITION BY {p} ORDER BY {o}"
+    over_full = f"{over_po}{frame}"
+    return (
+        f"SELECT toString({p}) AS k0, toString({o}) AS k1, "
+        f"row_number() OVER ({over_po}) AS rn, "
+        f"rank() OVER ({over_po}) AS rk, "
+        f"dense_rank() OVER ({over_po}) AS dr, "
+        f"sum(toInt64({num})) OVER ({over_full}) AS s, "
+        f"count() OVER ({over_full}) AS cnt, "
+        f"min(toString({p})) OVER ({over_full}) AS mn, "
+        f"max(toString({p})) OVER ({over_full}) AS mx, "
+        f"lagInFrame(toInt64({num}), 1, toInt64(0)) OVER ({over_po}) AS lg, "
+        f"leadInFrame(toInt64({num}), 1, toInt64(0)) OVER ({over_po}) AS ld "
+        f"FROM t ORDER BY k0, k1, rn, rk, dr, s, cnt, mn, mx, lg, ld "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+
+
+def _p6_join_query(
+    rng: random.Random,
+    cols: list[dict[str, Any]],
+    join_col: dict[str, Any],
+) -> str:
+    join_kinds = [
+        ("INNER", True),
+        ("LEFT", True),
+        ("RIGHT", True),
+        ("FULL", True),
+        ("LEFT SEMI", False),
+        ("LEFT ANTI", False),
+    ]
+    join_kind, allows_right = rng.choice(join_kinds)
+    jname = join_col["name"]
+    scalar_cols = [
+        c
+        for c in cols
+        if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    expr_col = rng.choice(
+        [c for c in scalar_cols if c["name"] != join_col["name"]]
+    )
+    left_expr = _column_expr(rng, expr_col)
+    use_nulls = rng.choice([0, 1])
+    use_using = allows_right and rng.random() < 0.42
+    if not allows_right:
+        return (
+            f"SELECT t.{jname} AS k0, {left_expr} AS v0 "
+            f"FROM t {join_kind} JOIN u ON t.{jname} = u.k "
+            f"ORDER BY {_p6_order_aliases(['k0', 'v0'])} "
+            f"LIMIT {rng.randint(1, 10)} "
+            f"SETTINGS join_use_nulls = {use_nulls}"
+        )
+    if use_using:
+        return (
+            f"SELECT {jname} AS k0, {left_expr} AS v0, u.payload AS p0 "
+            f"FROM t {join_kind} JOIN "
+            f"(SELECT k AS {jname}, payload FROM u) AS u "
+            f"USING ({jname}) "
+            f"ORDER BY {_p6_order_aliases(['k0', 'v0', 'p0'])} "
+            f"LIMIT {rng.randint(1, 10)} "
+            f"SETTINGS join_use_nulls = {use_nulls}"
+        )
+    return (
+        f"SELECT t.{jname} AS k0, {left_expr} AS v0, "
+        f"u.payload AS p0 "
+        f"FROM t {join_kind} JOIN u ON t.{jname} = u.k "
+        f"ORDER BY {_p6_order_aliases(['k0', 'v0', 'p0'])} "
+        f"LIMIT {rng.randint(1, 10)} "
+        f"SETTINGS join_use_nulls = {use_nulls}"
+    )
+
+
+def _p6_functions_query(
+    rng: random.Random, cols: list[dict[str, Any]]
+) -> str:
+    scalar_cols = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    col = rng.choice(scalar_cols)
+    name = col["name"]
+    num_col = rng.choice(cols)
+    num = _p6_num_expr(rng, num_col)
+    select_parts = [
+        f"toDate('2024-02-29') + INTERVAL 3 DAY AS d0",
+        f"dateAdd(month, 1, toDate('2024-01-31')) AS d1",
+        f"dateDiff(day, toDate('2024-01-01'), toDate('2024-02-01')) AS d2",
+        f"toDateTime64('2024-02-29 12:00:00.000', 3) + INTERVAL 5 MINUTE AS d3",
+        f"dateSub(hour, 2, toDateTime('2024-02-29 12:00:00')) AS d4",
+        f"toDate('2024-02-29') - INTERVAL 2 WEEK AS d5",
+        "JSONExtractInt('{\"a\":1,\"b\":2}', 'a') AS j0",
+        "JSONExtractString('{\"a\":1,\"b\":\"x\"}', 'b') AS j1",
+        "JSONHas('{\"a\":1}', 'a') AS j2",
+        "JSONLength('{\"a\":1,\"b\":2}') AS j3",
+        f"hex(toString({name})) AS h0",
+        f"unhex(hex(toString({name}))) AS h1",
+        f"round(toFloat64({num}), 2) AS r0",
+        f"floor(toFloat64({num})) AS f0",
+        f"ceil(toFloat64({num})) AS c0",
+        f"toTypeName(toString({name})) AS t0",
+    ]
+    aliases = [p.rsplit(" AS ", 1)[1] for p in select_parts]
+    return (
+        f"SELECT {', '.join(select_parts)} FROM t "
+        f"ORDER BY {_p6_order_aliases(aliases)} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+
+
+def _p6_array_funcs_query(
+    rng: random.Random, cols: list[dict[str, Any]]
+) -> str:
+    arr_col = next(c for c in cols if c["kind"] == "arr_i32")
+    map_col = next(c for c in cols if c["kind"] == "map_si")
+    tup_col = next(c for c in cols if c["kind"] == "tuple_is")
+    a = arr_col["name"]
+    m = map_col["name"]
+    t = tup_col["name"]
+    select_parts = [
+        f"arraySort({a}) AS a0",
+        f"arrayDistinct({a}) AS a1",
+        f"arraySlice({a}, 1, 2) AS a2",
+        f"has({a}, 1) AS a3",
+        f"arrayReverse({a}) AS a4",
+        f"arrayPushBack({a}, 7) AS a5",
+        f"mapKeys({m}) AS m0",
+        f"mapValues({m}) AS m1",
+        f"mapContains({m}, 'a') AS m2",
+        f"tupleElement({t}, 1) AS u0",
+        f"tupleElement({t}, 2) AS u1",
+        f"toString({t}) AS u2",
+    ]
+    aliases = [p.rsplit(" AS ", 1)[1] for p in select_parts]
+    return (
+        f"SELECT {', '.join(select_parts)} FROM t "
+        f"ORDER BY {_p6_order_aliases(aliases)} "
+        f"LIMIT {rng.randint(1, 10)}"
+    )
+
+
+def generate_phase6_query(
+    rng: random.Random,
+    cols: list[dict[str, Any]],
+    join_col: dict[str, Any],
+) -> str:
+    shapes = [
+        "join",
+        "join",
+        "window",
+        "window",
+        "with_scalar",
+        "with_scalar",
+        "with_cte",
+        "union",
+        "union",
+        "limit_by",
+        "array_join",
+        "array_join",
+        "functions",
+        "functions",
+        "array_funcs",
+        "agg",
+        "agg",
+        "group",
+        "group",
+        "general",
+        "general",
+    ]
+    shape = rng.choice(shapes)
+    if shape == "join":
+        return _p6_join_query(rng, cols, join_col)
+    if shape == "window":
+        return _p6_window_query(rng, cols)
+    if shape == "with_scalar":
+        return _p6_with_scalar_query(rng, cols)
+    if shape == "with_cte":
+        return _p6_with_cte_query(rng, cols)
+    if shape == "union":
+        return _p6_union_query(rng, cols)
+    if shape == "limit_by":
+        return _p6_limit_by_query(rng, cols)
+    if shape == "array_join":
+        return _p6_array_join_query(rng, cols)
+    if shape == "functions":
+        return _p6_functions_query(rng, cols)
+    if shape == "array_funcs":
+        return _p6_array_funcs_query(rng, cols)
+    if shape == "agg":
+        return _p6_agg_query(rng, cols)
+    if shape == "group":
+        return _p6_group_query(rng, cols)
+    return _p6_general_query(rng, cols)
+
+
+def generate_phase6_session(
+    rng: random.Random, max_queries: int
+) -> list[dict[str, Any]]:
+    cols: list[dict[str, Any]] = []
+    idx = 0
+    # Always include Tier-2/3 composite and dictionary columns so ARRAY JOIN
+    # and array/map functions are exercised every session.
+    for kind, sql_type, pool in PHASE6_TIER2_TYPES:
+        cols.append(
+            {
+                "name": f"c{idx}",
+                "dtype": sql_type,
+                "kind": kind,
+                "pool": pool,
+                "category": "phase6",
+            }
+        )
+        idx += 1
+    tier1_pick = rng.sample(
+        PHASE6_TIER1_TYPES, k=rng.randint(2, min(4, len(PHASE6_TIER1_TYPES)))
+    )
+    for kind, sql_type, pool in tier1_pick:
+        cols.append(
+            {
+                "name": f"c{idx}",
+                "dtype": sql_type,
+                "kind": kind,
+                "pool": pool,
+                "category": "phase6",
+            }
+        )
+        idx += 1
+    base_pick = rng.sample(COLUMN_TYPES, k=rng.randint(1, 2))
+    for kind, sql_type, pool in base_pick:
+        cols.append(
+            {
+                "name": f"c{idx}",
+                "dtype": sql_type,
+                "kind": kind,
+                "pool": pool,
+                "category": (
+                    "numeric"
+                    if kind in NUMERIC_TYPES
+                    else "string"
+                    if kind in STRING_TYPES
+                    else "date"
+                ),
+            }
+        )
+        idx += 1
+
+    orderable = [
+        c for c in cols if c["kind"] not in PHASE6_COMPOSITE_KINDS
+    ]
+    n_order = rng.randint(1, min(2, len(orderable)))
+    order_cols = rng.sample([c["name"] for c in orderable], k=n_order)
+    index_granularity = rng.randint(2, 8)
+
+    col_defs = ", ".join(f"{c['name']} {c['dtype']}" for c in cols)
+    create_sql = (
+        f"CREATE TABLE t ({col_defs}) ENGINE = MergeTree "
+        f"ORDER BY ({', '.join(order_cols)}) "
+        f"SETTINGS index_granularity = {index_granularity};"
+    )
+    items: list[dict[str, Any]] = [stmt_item(create_sql)]
+
+    col_names = [c["name"] for c in cols]
+    insert_prefix = f"INSERT INTO t ({', '.join(col_names)}) VALUES "
+
+    n_batches = rng.randint(1, 3)
+    batch_id = 0
+    first_rows: list[list[str]] = []
+    for offset in range(3):
+        first_rows.append(
+            [c["pool"][min(offset, len(c["pool"]) - 1)] for c in cols]
+        )
+    if n_batches == 1:
+        for _ in range(rng.randint(0, 2)):
+            first_rows.append([rng.choice(c["pool"]) for c in cols])
+        for row in first_rows:
+            items.append(
+                insert_row_item(batch_id, insert_prefix, "(" + ", ".join(row) + ")")
+            )
+    else:
+        rng.shuffle(first_rows)
+        for row in first_rows:
+            items.append(
+                insert_row_item(batch_id, insert_prefix, "(" + ", ".join(row) + ")")
+            )
+        for b in range(1, n_batches):
+            batch_id = b
+            for _ in range(rng.randint(1, 4)):
+                row = [rng.choice(c["pool"]) for c in cols]
+                items.append(
+                    insert_row_item(
+                        batch_id, insert_prefix, "(" + ", ".join(row) + ")"
+                    )
+                )
+
+    # Second table for JOINs: key column matches a scalar column of t.
+    join_col = rng.choice(orderable)
+    u_create = (
+        f"CREATE TABLE u (k {join_col['dtype']}, payload String, val UInt32) "
+        f"ENGINE = MergeTree ORDER BY (k) "
+        f"SETTINGS index_granularity = 2;"
+    )
+    items.append(stmt_item(u_create))
+    u_prefix = "INSERT INTO u (k, payload, val) VALUES "
+    u_batch = 100
+    for i in range(rng.randint(3, 4)):
+        kv = rng.choice(join_col["pool"])
+        payload = ["p0", "p1", "p2"][i % 3]
+        row_sql = f"({kv}, '{payload}', {10 * (i + 1)})"
+        items.append(insert_row_item(u_batch, u_prefix, row_sql))
+
+    if rng.random() < 0.5:
+        items.append(stmt_item("OPTIMIZE TABLE t FINAL;"))
+
+    n_queries = rng.randint(1, max(1, max_queries))
+    for _ in range(n_queries):
+        items.append(
+            stmt_item(generate_phase6_query(rng, cols, join_col))
+        )
+    return items
+
+
+# ---------------------------------------------------------------------------
 # Execution + shrinking
 # ---------------------------------------------------------------------------
 
@@ -611,6 +1478,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT,
         help=f"per-run timeout seconds (default: {DEFAULT_TIMEOUT})",
     )
+    p.add_argument(
+        "--phase6",
+        action="store_true",
+        help=(
+            "enable expanded Phase 6 generators (Tier-1/2/3 types, JOIN, WITH, "
+            "UNION, windows, LIMIT BY, ARRAY JOIN, date/JSON/array/map "
+            "functions, and aggregate combinators)"
+        ),
+    )
     p.add_argument("--verbose", action="store_true", help="print per-seed progress")
     return p
 
@@ -633,7 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for seed in range(args.seed_start, args.seed_start + args.seeds):
         rng = random.Random(seed)
-        items = generate_session(rng, args.max_queries)
+        items = generate_session(rng, args.max_queries, phase6=args.phase6)
         full_sql = render_items(items)
         if args.verbose:
             print(f"seed {seed}: {len(items)} items, {len(full_sql)} bytes")
