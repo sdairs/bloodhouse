@@ -179,6 +179,268 @@ pub fn release_marks_cache(move s: std.sync.Shared<std.sync.Mutex<MarksCache>>) 
     })
 }
 
+/// Maximum number of cached read-only file mappings retained in a `ReadMapCache`.
+pub const MAX_CACHED_READ_MAPS: u64 = 256u64
+/// Single mappings larger than 16 MiB (e.g. 60-100 MiB `URL.bin`) are never pooled so
+/// file-backed `mmap` pages are unmapped immediately after each chunk instead of inflating
+/// `ru_maxrss`.
+pub const MAX_CACHED_READ_MAP_SINGLE_BYTES: u64 = 16_777_216u64
+/// Maximum aggregate mapped bytes retained in a `ReadMapCache` (128 MiB).
+pub const MAX_CACHED_READ_MAP_BYTES: u64 = 134_217_728u64
+
+/// Lock-free checkout/return pool of uniquely-owned read-only file mappings keyed by full
+/// file path. Callers briefly lock to check out a `std.ReadMap`, perform all mmap reads and
+/// decompression completely lock-free, and return the mapping afterward. A monotonic
+/// `generation` ensures mappings checked out before an invalidation/eviction are closed
+/// rather than returned to the pool.
+pub struct ReadMapCache {
+    pub slots: Vec<std.ReadMap>
+    pub keys: Vec<str>
+    pub generation: u64
+    pub total_bytes: u64
+}
+
+pub fn ReadMapCache.new() -> ReadMapCache {
+    ReadMapCache {
+        slots: Vec.new_linear<std.ReadMap>()
+        keys: []
+        generation: 0u64
+        total_bytes: 0u64
+    }
+}
+
+priv fn close_read_map_vec(move maps: Vec<std.ReadMap>) {
+    Vec.drain_with<std.ReadMap>(
+        move maps,
+        |move m: std.ReadMap| {
+            close_read_map_quiet(move m)
+        },
+    )
+}
+
+pub fn ReadMapCache.release(move rc: ReadMapCache) {
+    let ReadMapCache { slots, keys, generation, total_bytes } = rc
+    let _ = keys
+    let _ = generation
+    let _ = total_bytes
+    close_read_map_vec(move slots)
+}
+
+pub fn ReadMapCache.len(rc: ReadMapCache) -> u64 {
+    rc.slots.len_linear()
+}
+
+priv fn ReadMapCache.subtract_bytes(mut rc: ReadMapCache, n: u64) {
+    if rc.total_bytes >= n {
+        rc.total_bytes -= n
+    } else {
+        rc.total_bytes = 0u64
+    }
+}
+
+/// Checks out a pooled sequential read-only mapping for `path` along with the pool's
+/// current `generation`. On a miss, maps the file outside the pool mutex so concurrent
+/// readers never block on `open`/`mmap`/`madvise`.
+pub fn checkout_read_map_ro_seq(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    path: str,
+) -> (std.ReadMap, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
+    let (hit, gen) = std.sync.Shared.with_mutex<ReadMapCache, (Option<std.ReadMap>, u64)>(
+        read_map_cache,
+        |mut rc: ReadMapCache| -> (Option<std.ReadMap>, u64) {
+            let g = rc.generation
+            let i = rc.keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if rc.keys[i] == path {
+                    let opt_m: Option<std.ReadMap> = try {
+                        let _ = std.Vec.swap_remove<str>(mut rc.keys, i)?
+                        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, i)?
+                        rc.subtract_bytes(m.len())
+                        .Some(move m)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    return (move opt_m, g)
+                }
+            }
+            (.None, g)
+        },
+    )
+    match move hit {
+        .Some(m) => (move m, gen),
+        .None => {
+            let mapped = fs_map_ro(path)?
+            (move mapped, gen)
+        },
+    }
+}
+
+/// Returns a checked-out mapping to the pool if `gen` still matches the pool generation
+/// and its size fits within `MAX_CACHED_READ_MAP_SINGLE_BYTES`; otherwise closes it
+/// outside the mutex. Evicts oldest pooled mappings outside the mutex when slot or byte
+/// limits are reached.
+pub fn return_read_map(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    path: str,
+    move m: std.ReadMap,
+    gen: u64,
+) {
+    let mlen = m.len()
+    if mlen > MAX_CACHED_READ_MAP_SINGLE_BYTES {
+        close_read_map_quiet(move m)
+        return ()
+    }
+    let evicted = std.sync.Shared.with_mutex<ReadMapCache, Vec<std.ReadMap>>(
+        read_map_cache,
+        |mut rc: ReadMapCache| -> Vec<std.ReadMap> {
+            let out = Vec.new_linear<std.ReadMap>()
+            if rc.generation != gen {
+                out.push_linear(move m)
+                return move out
+            }
+            while rc.slots.len_linear() >= MAX_CACHED_READ_MAPS
+                || (rc.total_bytes + mlen > MAX_CACHED_READ_MAP_BYTES && rc.slots.len_linear() > 0u64)
+            {
+                let old_opt: Option<std.ReadMap> = try {
+                    let _ = std.Vec.swap_remove<str>(mut rc.keys, 0u64)?
+                    let old = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, 0u64)?
+                    rc.subtract_bytes(old.len())
+                    .Some(move old)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move old_opt {
+                    .Some(old) => out.push_linear(move old),
+                    .None => break,
+                }
+            }
+            rc.slots.push_linear(move m)
+            rc.keys.push(path.clone())
+            rc.total_bytes += mlen
+            move out
+        },
+    )
+    close_read_map_vec(move evicted)
+}
+
+priv fn drain_prefix_read_maps(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    prefix: str,
+) {
+    let dropped = std.sync.Shared.with_mutex<ReadMapCache, Vec<std.ReadMap>>(
+        read_map_cache,
+        |mut rc: ReadMapCache| -> Vec<std.ReadMap> {
+            rc.generation += 1u64
+            let evicted = Vec.new_linear<std.ReadMap>()
+            let i = rc.keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if std.text.starts_with(rc.keys[i], prefix.clone()) {
+                    let opt_m: Option<std.ReadMap> = try {
+                        let _ = std.Vec.swap_remove<str>(mut rc.keys, i)?
+                        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, i)?
+                        rc.subtract_bytes(m.len())
+                        .Some(move m)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    match move opt_m {
+                        .Some(m) => evicted.push_linear(move m),
+                        .None => (),
+                    }
+                }
+            }
+            move evicted
+        },
+    )
+    close_read_map_vec(move dropped)
+}
+
+priv fn drain_part_dir_read_maps(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    part_dirs: Vec<str>,
+) {
+    let exact: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for pd in part_dirs {
+        exact.push(pd.clone())
+        prefixes.push("${pd}/")
+    }
+    let dropped = std.sync.Shared.with_mutex<ReadMapCache, Vec<std.ReadMap>>(
+        read_map_cache,
+        |mut rc: ReadMapCache| -> Vec<std.ReadMap> {
+            rc.generation += 1u64
+            let evicted = Vec.new_linear<std.ReadMap>()
+            let i = rc.keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                let should_drop = false
+                for e in exact {
+                    if rc.keys[i] == e {
+                        should_drop = true
+                    }
+                }
+                for p in prefixes {
+                    if std.text.starts_with(rc.keys[i], p.clone()) {
+                        should_drop = true
+                    }
+                }
+                if should_drop {
+                    let opt_m: Option<std.ReadMap> = try {
+                        let _ = std.Vec.swap_remove<str>(mut rc.keys, i)?
+                        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, i)?
+                        rc.subtract_bytes(m.len())
+                        .Some(move m)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    match move opt_m {
+                        .Some(m) => evicted.push_linear(move m),
+                        .None => (),
+                    }
+                }
+            }
+            move evicted
+        },
+    )
+    close_read_map_vec(move dropped)
+}
+
+pub fn ReadMapCache.retain_prefix(move rc: ReadMapCache, prefix: str) -> ReadMapCache {
+    let ReadMapCache { slots, keys, generation, total_bytes } = rc
+    let _ = total_bytes
+    let kept_slots = Vec.new_linear<std.ReadMap>()
+    let kept_keys: Vec<str> = []
+    let kept_bytes: u64 = 0u64
+    let idx: u64 = 0
+    Vec.drain_with<std.ReadMap>(
+        move slots,
+        |move m: std.ReadMap| {
+            if idx < keys.len() && !std.text.starts_with(keys[idx], prefix.clone()) {
+                kept_keys.push(keys[idx].clone())
+                kept_bytes += m.len()
+                kept_slots.push_linear(move m)
+            } else {
+                close_read_map_quiet(move m)
+            }
+            idx += 1u64
+        },
+    )
+    ReadMapCache {
+        slots: kept_slots
+        keys: kept_keys
+        generation: generation + 1u64
+        total_bytes: kept_bytes
+    }
+}
+
+pub fn release_read_map_cache(move s: std.sync.Shared<std.sync.Mutex<ReadMapCache>>) {
+    std.sync.Shared.release_mutex_with(move s, |move rc: ReadMapCache| {
+        ReadMapCache.release(move rc)
+    })
+}
+
 /// Mutable state protected by the primary `PartCache` mutex.
 pub struct PartCacheData {
     pub specs: Map<str, bh_storage.TableSpec>
@@ -195,6 +457,7 @@ pub struct PartCacheData {
 pub struct PartCache {
     pub data: std.sync.Shared<std.sync.Mutex<PartCacheData>>
     pub marks_cache: std.sync.Shared<std.sync.Mutex<MarksCache>>
+    pub read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>
 }
 
 pub fn PartCache.new() -> PartCache {
@@ -210,13 +473,15 @@ pub fn PartCache.new() -> PartCache {
             schema_key_to_id: Map.new<str, u64>()
         })
         marks_cache: std.sync.Shared.new_mutex<MarksCache>(MarksCache.new())
+        read_map_cache: std.sync.Shared.new_mutex<ReadMapCache>(ReadMapCache.new())
     }
 }
 
 pub fn PartCache.release(move cache: PartCache) {
-    let PartCache { data, marks_cache } = cache
+    let PartCache { data, marks_cache, read_map_cache } = cache
     std.sync.Shared.release_mutex(move data)
     release_marks_cache(move marks_cache)
+    release_read_map_cache(move read_map_cache)
 }
 
 /// Returns the cached `TableSpec` for `db.table`, loading and caching it on a miss.
@@ -1110,6 +1375,7 @@ pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) {
         let next = mc.retain_prefix(prefix.clone())
         mc = next
     })
+    drain_prefix_read_maps(cache.read_map_cache, prefix)
 }
 
 /// Evicts mark-cache entries whose key is a removed part directory or lies under it.
@@ -1187,4 +1453,5 @@ pub fn invalidate_parts_surgical(
         let next = mc.evict_part_dirs(part_dirs.clone())
         mc = next
     })
+    drain_part_dir_read_maps(cache.read_map_cache, part_dirs)
 }

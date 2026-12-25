@@ -1,73 +1,91 @@
-# BloodHouse Master Roadmap (Post-Phase 6)
+# BloodHouse Master Roadmap (Post-Phase 8)
 
-> **Baseline:** `main` @ `1afa7e8` (Phase 6 Complete — Blood `0.0.22`, 100% Pure Blood, `721/721` unit & bidirectional ClickHouse 27.1 interop tests, `503/724` ClickHouse `0_stateless` `v3` tests passing with `0` timeouts, `0` regressions across 1,000 base + 200 `--phase6` fuzzer seeds and `200/200` ClickBench mutants, `43/43` ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts at `12.53 s` In-Mem / `3.39 GiB` Peak RSS under 3 GiB external spill).
+> **Baseline:** `main` @ `06f241d` (Phases 1–8 Complete — Blood `0.0.22`, 100% Pure Blood, `43/43` ClickBench 100M on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts at `12.53 s` In-Mem / `3.39 GiB` Peak RSS under 3 GiB external spill, `504/724` ClickHouse `0_stateless` `v3` tests passing with `0` timeouts, full-spec Pure-Blood `arrow`/`bh_arrow`/ClickHouse `Native` and `parquet`/`bh_parquet` R/W + `INTO OUTFILE` + generalized `file()`/`DESCRIBE file()`/`INFILE`).
 
-With single-table query execution, MergeTree storage lifecycle, core data types, and analytical SQL/functions parity complete, the remaining roadmap covers **modern opinionated connectivity & formats** and deferred post-Phase 7 items.
-
----
-
-## Roadmap Item 1 — Phase 5: Storage Lifecycle, Multi-Codec Interop, Background Merges & Partitions *(Complete)*
-**Plan:** [phase5_storage_plan.md](phase5_storage_plan.md) · **100M Report:** [report_100m_p5.md](../oracle/clickbench/report_100m_p5.md)
-
-- **5A — Multi-Codec Interop & Identical-Bits Benchmarking:**
-  - Pure-Blood `0x91` (`Multiple`), `0x92` (`Delta`), `0x93` (`T64`), `0x94` (`DoubleDelta`), and `0x95` (`Gorilla`) codecs + write-side `ZSTD`/`CODEC(...)`.
-  - Direct `ATTACH PART` on ClickHouse 27.1's exact 39 merged `ch_100m_db` parts (`CHECK TABLE hits = 1`, 43/43 exact ClickBench parity).
-  - Split 100M benchmarking cleanly into **(1) Query-on-Identical-Bits** (byte-for-byte identical 39 parts on disk for both engines) and **(2) Ingest + Background Merge**.
-- **5B — Background Merge Engine & Reader-Safe Part Lifecycle:**
-  - Tiered LSM `SimpleMergeSelector`, min-heap K-way merge, parallel disjoint merges.
-  - Refcounted `Active → Outdated` part snapshots (concurrent readers never race with part GC), per-table `merging_parts` lock set, startup crash recovery (`tmp_*` cleanup), `too_many_parts` backpressure.
-  - Background merge pool in `bloodhouse-server` + async compaction during bulk `INSERT` in `bloodhouse-local`, plus `system.merges` / enriched `system.parts`.
-- **5C — `PARTITION BY` & Partition Operations:**
-  - `CREATE TABLE ... PARTITION BY <expr>`, ClickHouse-compatible `partition_id` formatting, `partition.dat` + `minmax_<col>.idx`, partitioned inserts, per-partition merges, partition pruning, and `DROP / DETACH / ATTACH PARTITION` + `OPTIMIZE TABLE ... PARTITION`.
-  - *Explicitly deferred out of Phase 5:* `ReplacingMergeTree` / `SummingMergeTree` / `AggregatingMergeTree`, `ALTER TABLE ADD/DROP/MODIFY COLUMN`, and `DELETE`/`UPDATE` mutations.
+After Phase 8, BloodHouse already covers the **9 columnar & text formats that actually matter** (`Native`, `Arrow`, `ArrowStream`, `Parquet` R/W, `RowBinary`, `JSONEachRow`, `CSV`, `TSV`, `TSVWithNames`). Rather than endlessly chasing ClickHouse's long tail of niche formats and integrations, Phases 9–22 pivot squarely back to **core foundational database functionality, storage/server robustness, and performance**, grounded in **ClickHouse 26.12 / 27.1**.
 
 ---
 
-## Roadmap Item 2 — Phase 6: Core Data Types, Analytical SQL & Functions Parity *(Complete)*
-**Plan:** [phase6_sql_types_plan.md](phase6_sql_types_plan.md) · **Parity Subset:** [in_scope_v3.txt](../oracle/in_scope_v3.txt)
+## Engineering & Frontier-Over-Legacy Principles
 
-Shipped in strict build order **6B → 6A → 6C** (Waves 6.1–6.5) with **full bidirectional ClickHouse 27.1 MergeTree binary interop** (Compact & Wide `ATTACH PART` + `CHECK TABLE = 1` + exact `SELECT` parity) and zero regression on 100M ClickBench (`12.53 s` In-Mem, `3.39 GiB` 3 GiB Spill Peak RSS):
+### Adopt the ClickHouse 26.12 / 27.1 Frontier — Drop Legacy Baggage
 
-1. **6B — Essential Data Types (Waves 6.1–6.2):**
-   - Tier 1 (fixed-width/single-stream): `Bool`, `Date32`, `DateTime64(P, tz)` (IANA TZif via `pkg/time` + `/usr/share/zoneinfo`), `Decimal(P, S)` (`Decimal32`/`64`/`128`), `Int128`/`UInt128` (via `pkg/uint`), `UUID`, `IPv4`/`IPv6`, `Enum8`/`Enum16`, `FixedString(N)`.
-   - Tier 2 (multi-stream composites): `Array(T)`, positional & named `Tuple(...)`, `Map(K, V)` (including nested combinations).
-   - Tier 3 (dictionary-encoded): `LowCardinality(T)` (Compact & Wide `.dict`/`.idx` on-disk interop & dictionary-aware execution).
-2. **6A — Core Analytical SQL (Waves 6.3–6.4):**
-   - `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `LEFT/RIGHT SEMI`, `LEFT/RIGHT ANTI`, `ANY`/`ALL`, `ON`/`USING`, `join_use_nulls = 0|1` — parallel in-memory hash join).
-   - `WITH` CTEs (named subquery CTEs + ClickHouse scalar `WITH expr AS alias`).
-   - `UNION ALL` / `UNION DISTINCT`.
-   - Window functions (`OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])`, named `WINDOW`, `row_number`, `rank`, `dense_rank`, `ntile`, `lag`/`lead`/`lagInFrame`/`leadInFrame`, `first_value`/`last_value`, frame aggregates).
-   - `LIMIT BY`, `[LEFT] ARRAY JOIN`, Multi-DB (`CREATE/DROP/SHOW DATABASE`, `USE`, `system.databases`, `currentDatabase()`), and minimal honest query-level `SETTINGS` (`join_use_nulls`, `max_threads`, `max_bytes_before_external_group_by`, `union_default_mode`).
-3. **6C — Everyday Functions, Combinators & Parity Gate (Wave 6.5):**
-   - General `-If` combinators, `argMin`/`argMax`, `quantile`/`quantiles`/`quantileExact*`, `groupArray`/`groupUniqArray`.
-   - `INTERVAL` arithmetic (`toInterval*`, `dateAdd`/`dateSub`/`dateDiff`, `add*`/`subtract*`, `now`, `today`, `toTimeZone`), `JSONExtract*` (via `std.json.Cursor`), non-lambda `Array`/`Tuple`/`Map` functions (`untuple`, etc.), and helpers (`toTypeName`, `materialize`, `hex`/`unhex`, `round`/`floor`/`ceil`, `currentDatabase`).
-   - Expanded ClickHouse `0_stateless` parity gate to `in_scope_v3.txt` (**503/724** passing, `0` timeouts; `v1` **171/207**, `v2` **176/215**) and verified `0` regressions on base (1,000 seeds) and `--phase6` (200 seeds) differential fuzzers plus `200/200` ClickBench mutants.
+| Legacy ClickHouse Baggage (Drop Immediately) | ClickHouse 26.12 / 27.1 Frontier (Build Directly) |
+|---|---|
+| Dual legacy pre-analyzer + modern Analyzer (deleted in CH 26.10) | **One unified Analyzer & Plan IR** — retire the dual-engine AST fallback completely. |
+| Legacy TCP `:9000`, XML configs, ~60 legacy/niche formats (`PCAP`, `XLSX`, `Form`, `Npy`, `ORC`, `Avro`, `Vortex`) | **HTTP `:8123` + `Native` / `ArrowStream` / `Parquet`** (already shipped) + clean CLI flags/config. |
+| Heavy rewrite-everything `ALTER TABLE ... DELETE/UPDATE` as primary mutation path | **Lightweight `DELETE` (`_row_exists`) + Patch-Part Lightweight `UPDATE`** materialized on read & compacted on merge, with 5-component mutated part compatibility. |
+| Row-wise horizontal merges | **Vertical / Columnar Merges** (PK merge → row-source index → columnar gather) + disjoint parallel merges per table. |
+| Verbose `sumMerge(state)` everywhere | **`AggregateFunction` + `-State`/`-Merge` + CH 26.12 implicit `-Merge`** (`sum(state)` / `merge(state)`). |
+| `GROUP BY`-only spill + isolated per-worker memory guesses | **Shared `Atomic<u64>` `MemoryTracker` + Universal Spilling** (`GROUP BY`, `ORDER BY`, `JOIN`, `DISTINCT`, `LIMIT BY`). |
+| Deprecated `Object('json')`, `Log`/`TinyLog`/`StripeLog`, `Ordinary` DBs | **MergeTree family + `Memory`/`Null`**, atomic `.sql` catalog (`bh_catalog`), and modern columnar `JSON`/`Dynamic`/`Variant`. |
+| Silent syntax dropping (`DEFAULT`, `TTL`, `INDEX`, `LIMIT AFTER`, `DEDUPLICATE BY`) | **Strict honesty:** either implement completely or throw an explicit ClickHouse error code. |
 
----
+### No-Backwards-Compat Refactor Policy
+BloodHouse is not carrying legacy production migrations. **Refactor cleanly and delete obsolete paths/formats/shims** (`.table_spec`, `spec_io.blood`, duplicate `spec_from_create`, global `sync_lock`, string-keyed `OrderedMap` fallbacks) rather than keeping dual code paths or bolting on workarounds.
 
-## Roadmap Item 3 — Phase 7: Opinionated Modern Connectivity & Formats *(Next)*
-**Plan:** `docs/phase7_connectivity_plan.md` *(third separate plan & swarm)*
-
-Deliberately avoids ClickHouse's ~80 legacy text formats and sprawling TCP protocol surface in favor of a tight, modern, zero-copy analytical interface:
-
-- **Core Formats (Small & High-Craft):**
-  - **Arrow IPC** (streaming columnar wire format)
-  - **Parquet** (full read + write, `INTO OUTFILE ... FORMAT Parquet`)
-  - **ClickHouse `Native`** (fast native columnar ClickHouse wire format)
-  - **Vortex** (extensible next-gen columnar format with cascaded encodings & fast random access)
-  - Minimal human/test formats: `TabSeparated`, `JSONEachRow`, `PrettyCompact`
-- **Core Transports & UX:**
-  - **ADBC / Arrow Flight SQL** (zero-copy connectivity for Python, Polars, DuckDB, Go, Rust, BI tools)
-  - Lean streaming HTTP `:8123` (wired `?database=`, gzip/zstd streaming bodies, concurrent queries, `X-ClickHouse-Query-Id` / `KILL QUERY`, minimal driver `system.*` tables)
-  - Interactive CLI / REPL mode in `bloodhouse-local` / `bloodhouse-client`
+### Tightly-Scoped Swarm Discipline
+Every phase below targets **one cohesive architectural boundary** with **one crisp verification gate**. Inside each phase, keep subagents tightly scoped to **one single job each** — prefer spawning more small, focused subagents, letting them finish cleanly, and starting fresh ones rather than overloading one subagent with multiple jobs.
 
 ---
 
-## Deferred Backlog (Post-Phase 7 / As Needed)
+## Completed Phases (Phases 5–8)
 
-- **Deferred from Phase 6 (SQL, Types & Functions):**
-  - Higher-order array lambdas (`->`, `arrayMap`, `arrayFilter`, `arrayExists`, `arrayAll`, `arrayReduce`).
-  - Additional SQL clauses: `QUALIFY`, `CREATE TABLE ... AS SELECT`, `INTERSECT` / `EXCEPT`, `WITH ROLLUP` / `CUBE` / `GROUPING SETS`, `WITH TOTALS`, `GROUPS` window frames / `EXCLUDE` / `RESPECT NULLS`, `CREATE VIEW` / `MATERIALIZED VIEW`, `ASOF JOIN` / `PASTE JOIN`, broader query-level `SETTINGS` coverage.
-  - Additional types & combinators: `Int256`/`UInt256`, `Decimal256`, `Float16`/`BFloat16`, `JSON`/`Variant`/`Dynamic`, `Nested`, `AggregateFunction`/`SimpleAggregateFunction`, `Geo`/`Point`/`Ring`; `-State`/`-Merge`/`-Array`/`-ForEach` combinators, `uniq` HLL exact-sketch parity, `topK`, `stddev*`.
-- **Specialized MergeTree Engines & Mutations:** `ReplacingMergeTree` (+ `FINAL`), `SummingMergeTree`, `AggregatingMergeTree`, `ALTER TABLE ADD / DROP / MODIFY COLUMN`, lightweight `DELETE` / `UPDATE` mutations.
-- **Phase 8 — Return to Performance:** Revisit the remaining 8 high-cardinality/wide-string queries once Blood stdlib adds `prfm` software prefetch, hardware ARM64 `crc32c`, and `u64x2` SIMD, plus optimize `JOIN` (including disk-spilling hash join) and `LowCardinality` hot paths.
+- **Phase 5 — Storage Lifecycle, Multi-Codec Interop, Background Merges & Partitions *(Complete)*:** [phase5_storage_plan.md](phase5_storage_plan.md) · [report_100m_p5.md](../oracle/clickbench/report_100m_p5.md)
+  - Pure-Blood `0x91`–`0x95` codecs + write-side `ZSTD`/`CODEC(...)`, byte-identical 27-part `ZSTD+T64+Sparse` ClickBench (`CHECK TABLE = 1`, `43/43`), tiered `SimpleMergeSelector` background merges, `PartRegistry`, `PARTITION BY` & partition ops.
+- **Phase 6 — Core Data Types, Analytical SQL & Functions Parity *(Complete)*:** [phase6_sql_types_plan.md](phase6_sql_types_plan.md) · [in_scope_v3.txt](../oracle/in_scope_v3.txt)
+  - Full bidirectional CH 27.1 MergeTree interop for Tier 1–3 types (`Bool`, `Date32`, `DateTime64`, `Decimal32/64/128`, `Int128`/`UInt128`, `UUID`, `IPv4`/`IPv6`, `Enum8`/`16`, `FixedString`, `Array`, `Tuple`, `Map`, `LowCardinality`); `JOIN`, `WITH` CTEs, `UNION`, Window functions, `LIMIT BY`, `ARRAY JOIN`, Multi-DB, `SETTINGS`, `-If` combinators, `INTERVAL`, `JSONExtract*`.
+- **Phase 7 — Foundational Columnar Wire Formats (`arrow`, `bh_arrow`, `Native`) *(Complete — `9ba021d`)*:** [phase7_wire_formats_plan.md](phase7_wire_formats_plan.md)
+  - Standalone Pure-Blood `packages/arrow` (verified against `pyarrow 27.0`), `packages/bh_arrow` (`ArrowStream`/`Arrow`), ClickHouse `Native` (`client_revision = 0`), single-source format dispatch.
+- **Phase 8 — Full-Spec Pure-Blood `parquet`, `bh_parquet`, `INTO OUTFILE` & Generalized File I/O *(Complete — `06f241d`)*:** [phase8_parquet_outfile_plan.md](phase8_parquet_outfile_plan.md)
+  - Standalone Pure-Blood `packages/parquet` replacing upstream `pkg/parquet`, rewritten `bh_parquet` R/W with full Phase 1–6 type parity, `SELECT ... INTO OUTFILE` (HTTP guarded), generalized `file()` / `DESCRIBE file()` / `INFILE`.
+
+---
+
+## Core Database & Performance Roadmap (Phases 9–22)
+
+### Arc 1 — Core Storage, Performance & Usable Server *(Fix the Floor First)*
+
+| Phase | Focus | Plan | Status |
+|---|---|---|---|
+| **Phase 9** | **Storage Durability, Concurrency & Atomic Catalog** — Wire `bh_catalog` atomic `.sql` + `fsync`, delete `.table_spec`, per-table locking outside disk I/O, fix `invalidate_table` global schema-cache corruption, live merge cancel & `system.merges` progress, safe `DROP`/`TRUNCATE`/`DETACH`, atomic `CREATE OR REPLACE`, persistent `.block_seq`, per-partition backpressure, multi-DB merges & `system.parts`, eager startup recovery, 5-component mutated part names. | [phase9_storage_durability_plan.md](phase9_storage_durability_plan.md) | **Complete (`c6e7e7d`)** |
+| **Phase 10** | **Ingest, Vertical Merge, `MemoryTracker` & Spill Performance** — Reusable `CodecScratch`/`DecompressScratch`, zero-copy `Multiple[T64, ZSTD]` & word-at-a-time `T64`, open-once `ParquetReader` & batched `INFILE` ingest, column-by-column Wide writer (1–3 fds/worker), `block_matches_metas` zero-clone insert, lock-free byte-bounded `ReadMapCache` (16 MiB/128 MiB) & `MergePartCursor`, 2-phase Vertical/Columnar K-way Merge + disjoint parallel merges per table, shared `Atomic<u64>` `bh_storage.MemoryTracker` (optional `parent`) with live scan-block accounting + `52%/15%` hysteresis. **Verified:** 100M ingest `683.25 s → 158.72 s` (`4.30×`, `12.25 GiB < CH 14.38 GiB`, `12/12` parts, `check=1`), 100M In-Mem `zstd_t64` **`12.28 s`** (`1.009×` geo, `18/43` wins, `43/43`), 3 GiB Spill **`21.36 s`** (`1.135×` geo, `20/43` wins, `0` false spills on `Q8, Q9, Q12–Q15`, `<= 3.47 GiB` RSS, `0` leftover spill files). | [phase10_ingest_merge_spill_perf_plan.md](phase10_ingest_merge_spill_perf_plan.md) · [report_100m_p10.md](../oracle/clickbench/report_100m_p10.md) | **Complete** |
+| **Phase 11** | **Concurrent Streaming HTTP `:8123`, `KILL QUERY` & Driver `system.*`** — Fix server bugs (`now()`/`today()` clock, `spill_dir`, `--threads`, block/sandbox `file()` reads over HTTP); concurrent worker-pool HTTP `:8123`, chunked streaming & `>1 MiB` `POST` ingest, `gzip`/`zstd` compression, `?database=` routing, graceful shutdown, structured logging; `QueryRegistry` + `KILL QUERY` + disconnect cancel + `max_execution_time` + `max_memory_usage`; `version()`, `uptime()`, `system.{columns,settings,processes,query_log,functions,formats,build_options}`, enriched `system.tables`. | [phase11_http_system_plan.md](phase11_http_system_plan.md) | **Next** |
+
+### Arc 2 — Unified Analyzer, Streaming Pipeline & Relational Engine *(Kill the Dual-Engine Cliff)*
+
+| Phase | Focus | Plan | Status |
+|---|---|---|---|
+| **Phase 12** | **Unified Analyzer, Plan IR & Type/Scoping Foundation** — New `bh_plan` analyzer/binder, CH alias & CTE scoping (incl. subqueries/`IN`), `USING` semantics, `DataType.Nothing`, smallest-fit integer literals, first-class `Interval*`, case-sensitivity-aware function registry, Logical → Physical Plan IR, constant folding, predicate/projection pushdown across CTEs/subqueries/JOINs/UNIONs, real `EXPLAIN PLAN`/`PIPELINE`, expanded PK & partition pruning (`OR`, `LIKE 'prefix%'`/`startsWith`, monotonic functions, `partition_id_filter`), strict honesty pass removing all silent syntax drops. | [phase12_analyzer_plan_ir_plan.md](phase12_analyzer_plan_ir_plan.md) | Planned |
+| **Phase 13** | **Chunk-Streaming Pipeline & Universal Spill** — Pull/push chunk-streaming operator pipeline wired to streaming HTTP & streaming `INSERT ... SELECT`; route all `GROUP BY` (over JOINs/CTEs/subqueries) onto parallel spillable `bh_agg`; parallel vectorized `ORDER BY` + external merge-sort spill; hash-based spillable `DISTINCT` & `LIMIT BY` (CH 26.12 parity); `O(N)` sliding-window `WINDOW` with typed hash partitioning; dictionary-native `LowCardinality` hot paths. | [phase13_streaming_pipeline_spill_plan.md](phase13_streaming_pipeline_spill_plan.md) | Planned |
+| **Phase 14** | **Parallel & Spillable Hash `JOIN` + Subqueries** — Ground-up rewrite of `bh_exec_join`: single-build shared typed hash table (Robin Hood / Swiss hashing), streaming chunked probe, grace hash join disk spill under `MemoryTracker`, build-side selection & basic join reordering, `IS [NOT] DISTINCT FROM`, `ASOF JOIN`, hash-set `IN (SELECT ...)`, `EXISTS (SELECT ...)`. | [phase14_hash_join_subqueries_plan.md](phase14_hash_join_subqueries_plan.md) | Planned |
+
+### Arc 3 — Core ClickHouse Data Modeling *(What Makes ClickHouse Actually ClickHouse)*
+
+| Phase | Focus | Plan | Status |
+|---|---|---|---|
+| **Phase 15** | **Schema Evolution (`ALTER TABLE`) & Column Expressions** — Real `DEFAULT`, `MATERIALIZED`, `ALIAS`, `EPHEMERAL` storage & evaluation; `ALTER TABLE ADD/DROP/MODIFY/RENAME/CLEAR COLUMN` (metadata-instant alters + lazy read-time schema reconciliation, materialized on merge); separate `PRIMARY KEY` from `ORDER BY`; persisted engine args in `bh_catalog`. | [phase15_schema_evolution_defaults_plan.md](phase15_schema_evolution_defaults_plan.md) | Planned |
+| **Phase 16** | **`ReplacingMergeTree`, `SummingMergeTree` & `FINAL`** — `ReplacingMergeTree([ver[, is_deleted]])`, `SummingMergeTree([cols])`, vertical/columnar merge-time dedup & summation, streaming `SELECT ... FROM t FINAL` (fast-path for non-overlapping ranges), real `OPTIMIZE TABLE ... DEDUPLICATE BY <cols>`. | [phase16_specialized_mergetree_final_plan.md](phase16_specialized_mergetree_final_plan.md) | Planned |
+| **Phase 17** | **`AggregateFunction`, `-State`/`-Merge`, `AggregatingMergeTree` & Views / MVs** — Binary CH 27.1 `AggregateFunction` & `SimpleAggregateFunction` storage, `-State`/`-Merge`/`merge(state)` + **CH 26.12 implicit `-Merge`** (`sum(state)`), `AggregatingMergeTree`, `CREATE VIEW`, `CREATE MATERIALIZED VIEW ... [TO target] AS SELECT ...`, `CREATE TABLE ... AS SELECT`. | [phase17_aggregating_mv_views_plan.md](phase17_aggregating_mv_views_plan.md) | Planned |
+| **Phase 18** | **Lightweight `DELETE`, Patch-Part `UPDATE` & `TTL`** — Lightweight `DELETE FROM t WHERE ...` (`_row_exists`), Lightweight `UPDATE t SET ... WHERE ...` via **patch parts** (`_block_number`, `_block_offset` + changed cols), `system.mutations`, table & column `TTL ... DELETE` (incl. whole-partition fast drop on `minmax`). | [phase18_deletes_updates_ttl_plan.md](phase18_deletes_updates_ttl_plan.md) | Planned |
+| **Phase 19** | **Secondary Data-Skipping Indices** — `INDEX name (expr) TYPE minmax \| set(N) \| bloom_filter \| tokenbf_v1 \| text GRANULARITY N`, write & delete-aware merge maintenance, `ALTER TABLE ADD/DROP/MATERIALIZE INDEX`, scan-time granule pruning & `EXPLAIN indexes = 1` reporting. | [phase19_skip_indices_plan.md](phase19_skip_indices_plan.md) | Planned |
+
+### Arc 4 — Ergonomics & Everyday Analytical SQL
+
+| Phase | Focus | Plan | Status |
+|---|---|---|---|
+| **Phase 20** | **Interactive CLI / REPL, `PrettyCompact` & `bloodhouse-client`** — `PrettyCompact` Unicode table formatter, pure `bh_repl` (history, multi-line, tab completion via `system.*`), interactive TTY mode in `bloodhouse-local`, dedicated `bloodhouse-client` over HTTP `Native` with `Ctrl-C` → `KILL QUERY`. | [phase20_cli_repl_plan.md](phase20_cli_repl_plan.md) | Planned |
+| **Phase 21** | **Higher-Order Lambdas, OLAP Rollups & Probabilistic Aggregates** — `->` array lambdas (`arrayMap`, `arrayFilter`, `arrayExists`, `arrayAll`, `arrayReduce`, `arrayCount`, `arraySort`), `WITH ROLLUP`/`CUBE`/`GROUPING SETS`/`WITH TOTALS`, `QUALIFY`, `DISTINCT ON`, `INTERSECT`/`EXCEPT`, `uniq` (HLL)/`uniqCombined`/`topK`/`stddev*`/`var*`, `-Array`/`-ForEach`/`-OrNull`/`-OrDefault` combinators. | [phase21_lambdas_olap_aggs_plan.md](phase21_lambdas_olap_aggs_plan.md) | Planned |
+| **Phase 22** | **Modern Columnar `JSON` / `Dynamic` / `Variant` Type** — ClickHouse 26.x native columnar `JSON` type (subcolumn storage, lazy type hints, subcolumn pruning, skip-index compatibility, bidirectional CH 27.1 MergeTree interop; skipping deprecated `Object('json')`). | [phase22_modern_json_type_plan.md](phase22_modern_json_type_plan.md) | Planned |
+
+---
+
+## Parked / Deferred Track
+
+- **Vortex (`VTXF` v1) Columnar Format** — [deferred_vortex_plan.md](deferred_vortex_plan.md) *(parked post-Phase 8; Phases 7–8 already cover `Parquet`, `Arrow`, `ArrowStream`, and `Native`)*
+- **ADBC / Arrow Flight SQL (`:8815`)** — [deferred_flightsql_plan.md](deferred_flightsql_plan.md) *(parked post-Phase 8; can drop cleanly on top of Phases 11 & 13 whenever wanted)*
+- **Projections & Adaptive Codec Selection (CH 26.12 default)** — Optional targeted add-ons once core phases land.
+
+## Permanent Non-Goals
+
+Distributed / `Replicated*` / Keeper / `ON CLUSTER`, legacy TCP `:9000`, ~60 legacy/niche text & binary formats (`PCAP`, `XLSX`, `Form`, `Npy`, `ORC`, `Avro`), external lakehouse catalogs (`Iceberg`/`Unity`/`Glue`), `Kafka`/`Mongo`/`HDFS`, deprecated `Object('json')`, `Log`/`TinyLog`/`StripeLog`, RBAC/Kerberos, embedded AI agent, and ClickHouse's long tail of 1,000+ niche scalar functions.

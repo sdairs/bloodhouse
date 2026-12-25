@@ -9936,6 +9936,34 @@ priv fn new_stream_agg(plan: StreamAggPlan) -> bh_agg.Aggregator fails { Error }
     new_stream_agg_config(plan, bh_agg.AggConfig {})?
 }
 
+priv fn agg_spill_policy(total_budget: u64, workers: u64) -> (u64, u64, u64) {
+    let _ = workers
+    if total_budget >= 8_589_934_592u64 {
+        (85u64, 65u64, 33_554_432u64)
+    } else if total_budget >= 268_435_456u64 {
+        (52u64, 15u64, 16_777_216u64)
+    } else {
+        (90u64, 90u64, 0u64)
+    }
+}
+
+priv fn estimate_col_mem_bytes(cd: bh_types.ColumnData, rows: u64) -> u64 {
+    match cd {
+        .String(sc) => sc.bytes.len() + sc.offsets.len() * 8u64
+        .FixedString(fc) => fc.bytes.len()
+        .Nullable { inner, nulls } => nulls.len() + estimate_col_mem_bytes(inner.view(), rows)
+        _ => rows * 8u64
+    }
+}
+
+priv fn estimate_block_mem_bytes(b: bh_types.Block) -> u64 {
+    let total = 0u64
+    for col in b.columns {
+        total += estimate_col_mem_bytes(col.data, b.rows)
+    }
+    total
+}
+
 priv fn agg_config_for_worker(
     total_budget: u64,
     spill_dir: Option<str>,
@@ -9943,35 +9971,11 @@ priv fn agg_config_for_worker(
     worker_idx: u64,
     workers: u64
 ) -> bh_agg.AggConfig {
-    let per_worker = if total_budget == 0u64 {
-        0u64
-    } else {
-        // Large budgets reserve headroom for scan chunks, Vec capacity slack
-        // (~1.35x), and per-thread glibc arenas so peak RSS stays bounded.
-        let effective_total = if total_budget >= 8_589_934_592u64 {
-            total_budget * 85u64 / 100u64
-        } else if total_budget >= 268_435_456u64 {
-            // Reserve headroom for ZSTD/T64 wide block caches and 18 parallel
-            // worker spill buffers (including 2-string Q34 merge) so 3 GiB
-            // spill stays <= 3.5 GiB Peak RSS across all workloads.
-            total_budget * 20u64 / 100u64
-        } else {
-            total_budget
-        }
-        let floor_budget = if total_budget >= 268_435_456u64 {
-            33_554_432u64
-        } else if total_budget < 67_108_864u64 {
-            65_536u64
-        } else {
-            67_108_864u64
-        }
-        let divided = effective_total / workers
-        if divided > floor_budget { divided } else { floor_budget }
-    }
     let _ = worker_idx
+    let _ = workers
     bh_agg.AggConfig {
         two_level_threshold: 65_536u64
-        max_bytes_before_external_group_by: per_worker
+        max_bytes_before_external_group_by: total_budget
         spill_dir: spill_dir.clone()
         spill_prefix: prefix.clone()
     }
@@ -10326,6 +10330,67 @@ priv fn stream_agg_update_spillable(
         agg.update_block_spillable(key_cols, arg_cols, work.rows)?
     } catch {
         bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+    }
+}
+
+priv fn stream_agg_update_tracked(
+    mut agg: bh_agg.Aggregator,
+    plan: StreamAggPlan,
+    work: bh_types.Block,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    soft_ratio_pct: u64,
+    min_worker_spill_bytes: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    if work.rows == 0u64 {
+        return
+    }
+    if work.rows > 8192u64 && plan.has_computed_exprs && !block_has_wide_strings(work) {
+        let start = 0u64
+        while start < work.rows {
+            let remain = work.rows - start
+            let len = if remain > 4096u64 { 4096u64 } else { remain }
+            let part = bh_types.Block.slice_rows(work, start, len)
+            let (key_cols, arg_cols) = stream_agg_eval_cols(plan, part, mut stats, mut trace)?
+            let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
+                tracker,
+                |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
+                    try {
+                        agg.update_block_with_tracker(
+                            key_cols, arg_cols, len, mt, soft_ratio_pct, min_worker_spill_bytes
+                        )?
+                        .Ok(())
+                    } catch {
+                        bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
+                    }
+                }
+            )
+            match res {
+                .Ok(()) => ()
+                .Err(e) => fail e,
+            }
+            start += len
+        }
+        return
+    }
+    let (key_cols, arg_cols) = stream_agg_eval_cols(plan, work, mut stats, mut trace)?
+    let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
+        tracker,
+        |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
+            try {
+                agg.update_block_with_tracker(
+                    key_cols, arg_cols, work.rows, mt, soft_ratio_pct, min_worker_spill_bytes
+                )?
+                .Ok(())
+            } catch {
+                bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
+            }
+        }
+    )
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e,
     }
 }
 
@@ -10908,6 +10973,20 @@ priv fn cleanup_agg_list(mut aggs: Vec<bh_agg.Aggregator>) needs { std.sys.Fs } 
     }
 }
 
+priv fn cleanup_agg_list_tracked(
+    mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>
+) needs { std.sys.Fs } {
+    std.sync.Shared.with<bh_storage.MemoryTracker, ()>(tracker, |mt: bh_storage.MemoryTracker| {
+        let i = 0u64
+        while i < aggs.len() {
+            aggs[i].release_tracked_memory(mt)
+            i += 1u64
+        }
+    })
+    cleanup_agg_list(mut aggs)
+}
+
 priv fn parallel_agg_worker(
     next_chunk: std.sync.Atomic<u64>,
     n_chunks: u64,
@@ -10926,8 +11005,15 @@ priv fn parallel_agg_worker(
     worker_idx: u64,
     workers: u64,
     total_budget: u64,
-    spill_dir: Option<str>
+    spill_dir: Option<str>,
+    move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64
 ) -> ParallelAggWorkerResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    defer bh_storage.MemoryTracker.release_shared(move tracker_child)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
     let prefix = "agg_w$worker_idx"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
     let agg = new_stream_agg_config(agg_plan, cfg)?
@@ -10948,9 +11034,43 @@ priv fn parallel_agg_worker(
             )?
             add_unique_cols(mut read_cols, sc.read_cols)
             trace.rows_filtered += sc.rows
+            let chunk_bytes_raw = 0u64
+            for wb in sc.blocks {
+                chunk_bytes_raw += estimate_block_mem_bytes(wb)
+            }
+            let chunk_bytes = chunk_bytes_raw * 2u64
+            if chunk_bytes > 0u64 {
+                tracker_child.with(|mt: bh_storage.MemoryTracker| {
+                    mt.reserve(chunk_bytes)
+                })
+            }
+            defer {
+                if chunk_bytes > 0u64 {
+                    tracker_child.with(|mt: bh_storage.MemoryTracker| {
+                        mt.release(chunk_bytes)
+                    })
+                }
+            }
             for work in sc.blocks {
                 if work.rows > 0u64 {
-                    stream_agg_update_spillable(mut agg, agg_plan, work, mut stats, mut trace)?
+                    let already_spilled = spilled_once_child.with(|a: std.sync.Atomic<bool>| -> bool {
+                        a.load(std.sync.Ordering.Acquire)
+                    })
+                    let effective_pct = if already_spilled { low_water_pct } else { high_water_pct }
+                    let effective_min_worker = if already_spilled && min_worker_spill_bytes > 8_388_608u64 {
+                        8_388_608u64
+                    } else {
+                        min_worker_spill_bytes
+                    }
+                    stream_agg_update_tracked(
+                        mut agg, agg_plan, work, tracker_child,
+                        effective_pct, effective_min_worker, mut stats, mut trace
+                    )?
+                    if !already_spilled && agg.has_spilled() {
+                        spilled_once_child.with(|a: std.sync.Atomic<bool>| {
+                            a.store(true, std.sync.Ordering.Release)
+                        })
+                    }
                 }
             }
         }
@@ -10960,6 +11080,9 @@ priv fn parallel_agg_worker(
     }
     match feed_err {
         .Some(e) => {
+            std.sync.Shared.with<bh_storage.MemoryTracker, ()>(tracker_child, |mt: bh_storage.MemoryTracker| {
+                agg.release_tracked_memory(mt)
+            })
             agg.cleanup_spill_files()
             fail e
         }
@@ -11363,12 +11486,54 @@ priv fn parallel_final_bucket_agg_worker(
     }
 }
 
+priv fn compute_spilled_bucket_workers(
+    threads: u64,
+    total_spill_bytes: u64,
+    headroom_bytes: u64,
+    budget_bytes: u64,
+) -> u64 {
+    let effective_headroom = if budget_bytes > 0u64 { headroom_bytes } else { 0u64 }
+    let per_bucket = total_spill_bytes / 128u64
+    let est_bucket_bytes = if per_bucket > 16_777_216u64 {
+        per_bucket
+    } else {
+        16_777_216u64
+    }
+    let mult = if total_spill_bytes > 1_073_741_824u64 { 6u64 } else { 4u64 }
+    let denom = if est_bucket_bytes > std.u64.MAX / mult {
+        std.u64.MAX
+    } else {
+        let d = est_bucket_bytes * mult
+        if d < 1u64 { 1u64 } else { d }
+    }
+    let raw_workers = if budget_bytes == 0u64 {
+        min_u64(threads, 16u64)
+    } else {
+        effective_headroom / denom
+    }
+    let min_w = 2u64
+    let max_w = if total_spill_bytes > 1_073_741_824u64 {
+        min_u64(threads, 4u64)
+    } else {
+        min_u64(threads, 10u64)
+    }
+    let clamped = if raw_workers < min_w {
+        min_w
+    } else if raw_workers > max_w {
+        max_w
+    } else {
+        raw_workers
+    }
+    min_u64(clamped, min_u64(threads, 256u64))
+}
+
 priv fn finalize_aggs_core(
     q: bh_ast.SelectQuery,
     expanded_proj: Vec<ProjItem>,
     aliases: Vec<AliasDef>,
     plan: StreamAggPlan,
     mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
@@ -11394,6 +11559,7 @@ priv fn finalize_aggs_core(
             aggs[di].defer_spill_cleanup()
             di += 1u64
         }
+        let _ = std.mem.trim_heap()
     }
     defer {
         if any_spilled {
@@ -11651,42 +11817,11 @@ priv fn finalize_aggs_core(
         let threads = effective_threads()
         let max_bucket_workers = min_u64(threads, 256u64)
         let bucket_workers = if any_spilled {
-            let budget_bytes = ExecRuntime.max_bytes_before_external_group_by()
-            let per_bucket = total_spill_bytes / 128u64
-            let est_bucket_bytes = if per_bucket > 16_777_216u64 {
-                per_bucket
-            } else {
-                16_777_216u64
-            }
-            let denom = if est_bucket_bytes > std.u64.MAX / 4u64 {
-                std.u64.MAX
-            } else {
-                let d = est_bucket_bytes * 4u64
-                if d < 1u64 { 1u64 } else { d }
-            }
-            let raw_workers = if budget_bytes == 0u64 {
-                2u64
-            } else {
-                budget_bytes / denom
-            }
-            let min_bucket_workers = if total_spill_bytes > 1_073_741_824u64 {
-                2u64
-            } else {
-                3u64
-            }
-            let max_spilled_workers = if total_spill_bytes > 1_073_741_824u64 {
-                4u64
-            } else {
-                8u64
-            }
-            let spilled_bucket_workers = if raw_workers < min_bucket_workers {
-                min_bucket_workers
-            } else if raw_workers > max_spilled_workers {
-                max_spilled_workers
-            } else {
-                raw_workers
-            }
-            min_u64(max_bucket_workers, spilled_bucket_workers)
+            let (headroom_bytes, budget_bytes): (u64, u64) = std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64)>(
+                tracker,
+                |mt: bh_storage.MemoryTracker| -> (u64, u64) { (mt.remaining(), mt.limit) }
+            )
+            compute_spilled_bucket_workers(threads, total_spill_bytes, headroom_bytes, budget_bytes)
         } else {
             max_bucket_workers
         }
@@ -11781,42 +11916,11 @@ priv fn finalize_aggs_core(
     let threads = effective_threads()
     let max_bucket_workers = min_u64(threads, 256u64)
     let bucket_workers = if any_spilled {
-        let budget_bytes = ExecRuntime.max_bytes_before_external_group_by()
-        let per_bucket = total_spill_bytes / 128u64
-        let est_bucket_bytes = if per_bucket > 16_777_216u64 {
-            per_bucket
-        } else {
-            16_777_216u64
-        }
-        let denom = if est_bucket_bytes > std.u64.MAX / 4u64 {
-            std.u64.MAX
-        } else {
-            let d = est_bucket_bytes * 4u64
-            if d < 1u64 { 1u64 } else { d }
-        }
-        let raw_workers = if budget_bytes == 0u64 {
-            2u64
-        } else {
-            budget_bytes / denom
-        }
-        let min_bucket_workers = if total_spill_bytes > 1_073_741_824u64 {
-            2u64
-        } else {
-            3u64
-        }
-        let max_spilled_workers = if total_spill_bytes > 1_073_741_824u64 {
-            4u64
-        } else {
-            8u64
-        }
-        let spilled_bucket_workers = if raw_workers < min_bucket_workers {
-            min_bucket_workers
-        } else if raw_workers > max_spilled_workers {
-            max_spilled_workers
-        } else {
-            raw_workers
-        }
-        min_u64(max_bucket_workers, spilled_bucket_workers)
+        let (headroom_bytes, budget_bytes): (u64, u64) = std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64)>(
+            tracker,
+            |mt: bh_storage.MemoryTracker| -> (u64, u64) { (mt.remaining(), mt.limit) }
+        )
+        compute_spilled_bucket_workers(threads, total_spill_bytes, headroom_bytes, budget_bytes)
     } else {
         max_bucket_workers
     }
@@ -11944,15 +12048,16 @@ priv fn finalize_aggregators_with_spill(
     aliases: Vec<AliasDef>,
     plan: StreamAggPlan,
     mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let outcome: std.Result<bh_types.Block, Error> = try {
-        .Ok(finalize_aggs_core(q, expanded_proj, aliases, plan, mut aggs, mut stats, mut trace)?)
+        .Ok(finalize_aggs_core(q, expanded_proj, aliases, plan, mut aggs, tracker, mut stats, mut trace)?)
     } catch {
         Error { code, msg } => .Err(Error { code: code, msg: msg }),
     }
-    cleanup_agg_list(mut aggs)
+    cleanup_agg_list_tracked(mut aggs, tracker)
     match outcome {
         .Ok(blk) => blk,
         .Err(e) => fail e,
@@ -12612,6 +12717,115 @@ priv struct ParquetIngestWorkerResult {
     pub trace: bh_trace.TraceMetrics
 }
 
+priv fn append_block_rows_in_place(mut dst: bh_types.Block, src: bh_types.Block) {
+    if src.rows == 0u64 {
+        return
+    }
+    let ci = 0u64
+    while ci < dst.columns.len() && ci < src.columns.len() {
+        bh_types.ColumnData.append_from(mut dst.columns[ci].data, src.columns[ci].data)
+        ci += 1u64
+    }
+    dst.rows += src.rows
+}
+
+priv fn ingest_parquet_file_batched(
+    file: str,
+    db: str,
+    table: str,
+    target_names: Vec<str>,
+    target_schema_cols: Vec<bh_types.Column>,
+    identity: bool,
+    spec: bh_storage.TableSpec,
+    target_idxs: Vec<u64>,
+    target_batch_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let rg_count = ExternalFiles.parquet_row_group_count(file)?
+    let rg_batch = if rg_count <= 4u64 { 1u64 } else { 2u64 }
+    let acc_opt: Option<bh_types.Block> = Option.None
+    let rg_start = 0u64
+    while rg_start < rg_count {
+        let rg_end = if rg_start + rg_batch < rg_count { rg_start + rg_batch } else { rg_count }
+        let io_start = bh_trace.now_ns()
+        let blocks = ExternalFiles.read_parquet_row_groups(
+            file, rg_start, rg_end, target_names, Option.Some(target_schema_cols.clone()), 1u64
+        )?
+        trace.io_read_ns += bh_trace.elapsed_since(io_start)
+        for block in move blocks {
+            trace.rows_read += block.rows
+            trace.parts_read += 1u64
+            stats.rows_read += block.rows
+            stats.parts_read += 1u64
+            if block.rows == 0u64 {
+                continue
+            }
+            match std.mem.replace(mut acc_opt, Option<bh_types.Block>.None) {
+                .None => {
+                    if block.rows >= target_batch_rows {
+                        let aligned = if identity {
+                            block
+                        } else {
+                            align_block_to_spec(block, spec, target_idxs)?
+                        }
+                        insert_block_for_spec_chunked(db, table, spec, aligned)?
+                    } else {
+                        acc_opt = Option.Some(block)
+                    }
+                }
+                .Some(acc) => {
+                    let same_width = acc.columns.len() == block.columns.len()
+                    if !same_width || (acc.rows > 0u64 && acc.rows + block.rows > target_batch_rows) {
+                        let aligned = if identity {
+                            acc
+                        } else {
+                            align_block_to_spec(acc, spec, target_idxs)?
+                        }
+                        insert_block_for_spec_chunked(db, table, spec, aligned)?
+                        if block.rows >= target_batch_rows {
+                            let aligned2 = if identity {
+                                block
+                            } else {
+                                align_block_to_spec(block, spec, target_idxs)?
+                            }
+                            insert_block_for_spec_chunked(db, table, spec, aligned2)?
+                        } else {
+                            acc_opt = Option.Some(block)
+                        }
+                    } else {
+                        append_block_rows_in_place(mut acc, block)
+                        if acc.rows >= target_batch_rows {
+                            let aligned = if identity {
+                                acc
+                            } else {
+                                align_block_to_spec(acc, spec, target_idxs)?
+                            }
+                            insert_block_for_spec_chunked(db, table, spec, aligned)?
+                        } else {
+                            acc_opt = Option.Some(acc)
+                        }
+                    }
+                }
+            }
+        }
+        rg_start = rg_end
+    }
+    match acc_opt {
+        .Some(acc) => {
+            if acc.rows > 0u64 {
+                let aligned = if identity {
+                    acc
+                } else {
+                    align_block_to_spec(acc, spec, target_idxs)?
+                }
+                insert_block_for_spec_chunked(db, table, spec, aligned)?
+            }
+        }
+        .None => ()
+    }
+}
+
 priv fn parallel_parquet_ingest_worker(
     next_file: std.sync.Atomic<u64>,
     n_files: u64,
@@ -12622,7 +12836,8 @@ priv fn parallel_parquet_ingest_worker(
     target_schema_cols: Vec<bh_types.Column>,
     identity: bool,
     spec: bh_storage.TableSpec,
-    target_idxs: Vec<u64>
+    target_idxs: Vec<u64>,
+    target_batch_rows: u64
 ) -> ParquetIngestWorkerResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
@@ -12632,28 +12847,11 @@ priv fn parallel_parquet_ingest_worker(
             break
         }
         let file = files[fi].clone()
-        let rg_count = ExternalFiles.parquet_row_group_count(file)?
-        let rg = 0u64
-        while rg < rg_count {
-            let io_start = bh_trace.now_ns()
-            let block = ExternalFiles.read_parquet_row_group(
-                file, rg, target_names, Option.Some(target_schema_cols.clone())
-            )?
-            trace.io_read_ns += bh_trace.elapsed_since(io_start)
-            trace.rows_read += block.rows
-            trace.parts_read += 1u64
-            stats.rows_read += block.rows
-            stats.parts_read += 1u64
-            if block.rows > 0u64 {
-                let aligned = if identity {
-                    block
-                } else {
-                    align_block_to_spec(block, spec, target_idxs)?
-                }
-                insert_block_for_spec_chunked(db, table, spec, aligned)?
-            }
-            rg += 1u64
-        }
+        ingest_parquet_file_batched(
+            file, db, table, target_names, target_schema_cols,
+            identity, spec, target_idxs, target_batch_rows, mut stats, mut trace
+        )?
+        let _ = std.mem.trim_heap()
     }
     ParquetIngestWorkerResult { stats: stats, trace: trace }
 }
@@ -13292,6 +13490,11 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                     let agg_start = bh_trace.now_ns()
                     let proj_before = trace.project_ns
                     let workers = min_u64(threads, n_chunks)
+                    let (high_water_pct, low_water_pct, min_worker_spill_bytes) = agg_spill_policy(total_budget, workers)
+                    let shared_tracker = bh_storage.MemoryTracker.new_shared(total_budget)
+                    defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
+                    let spilled_once = std.sync.Shared.new_atomic<bool>(false)
+                    defer std.sync.Shared.release_atomic<bool>(move spilled_once)
                     let next_chunk = std.sync.Atomic.new<u64>(0u64)
                     let chunks = plan.chunks.clone()
                     let raw_results: Vec<std.Result<ParallelAggWorkerResult, Error>> =
@@ -13299,13 +13502,17 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                             workers,
                             workers,
                             |wi: u64| -> std.Result<ParallelAggWorkerResult, Error> {
+                                let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
+                                let spilled_once_child = spilled_once.share()
                                 try {
                                     .Ok(parallel_agg_worker(
                                         next_chunk, n_chunks, chunks.clone(), db, table, spec.index_granularity,
                                         projected.clone(), where_cols.clone(), extra_cols.clone(),
                                         q.where_clause, aliases.clone(), prewhere_stages.clone(),
                                         var_width_cols, agg_plan,
-                                        wi, workers, total_budget, spill_dir.clone()
+                                        wi, workers, total_budget, spill_dir.clone(),
+                                        move tracker_child, move spilled_once_child,
+                                        high_water_pct, low_water_pct, min_worker_spill_bytes
                                     )?)
                                 } catch {
                                     Error { code, msg } => .Err(Error { code: code, msg: msg }),
@@ -13331,14 +13538,14 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                     }
                     match first_err {
                         .Some(e) => {
-                            cleanup_agg_list(mut aggs)
+                            cleanup_agg_list_tracked(mut aggs, shared_tracker)
                             fail e
                         }
                         .None => ()
                     }
                     let block = finalize_aggregators_with_spill(
                         q.clone(), expanded_proj, aliases, agg_plan, mut aggs,
-                        mut stats, mut trace
+                        shared_tracker, mut stats, mut trace
                     )?
                     trace.cols_read += cols_seen.len()
                     let agg_total = bh_trace.elapsed_since(agg_start)
@@ -13348,6 +13555,11 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                     }
                     return block
                 }
+                let (high_water_pct, low_water_pct, min_worker_spill_bytes) = agg_spill_policy(total_budget, 1u64)
+                let _ = low_water_pct
+                let soft_ratio_pct = high_water_pct
+                let shared_tracker = bh_storage.MemoryTracker.new_shared(total_budget)
+                defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
                 let agg_cfg = agg_config_for_worker(total_budget, spill_dir, "agg", 0u64, 1u64)
                 let agg = new_stream_agg_config(agg_plan, agg_cfg)?
                 let agg_start = bh_trace.now_ns()
@@ -13363,7 +13575,10 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                         trace.rows_filtered += sc.rows
                         for work in sc.blocks {
                             if work.rows > 0u64 {
-                                stream_agg_update_spillable(mut agg, agg_plan, work, mut stats, mut trace)?
+                                stream_agg_update_tracked(
+                                    mut agg, agg_plan, work, shared_tracker,
+                                    soft_ratio_pct, min_worker_spill_bytes, mut stats, mut trace
+                                )?
                             }
                         }
                     }
@@ -13373,6 +13588,9 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                 }
                 match feed_err {
                     .Some(e) => {
+                        std.sync.Shared.with<bh_storage.MemoryTracker, ()>(shared_tracker, |mt: bh_storage.MemoryTracker| {
+                            agg.release_tracked_memory(mt)
+                        })
                         agg.cleanup_spill_files()
                         fail e
                     }
@@ -13383,7 +13601,7 @@ priv fn exec_select_table_inner(q_in: bh_ast.SelectQuery, db: str, table: str, m
                 let aggs: Vec<bh_agg.Aggregator> = [agg]
                 let block = finalize_aggregators_with_spill(
                     q.clone(), expanded_proj, aliases, agg_plan, mut aggs,
-                    mut stats, mut trace
+                    shared_tracker, mut stats, mut trace
                 )?
                 trace.cols_read += cols_seen.len()
                 let agg_total = bh_trace.elapsed_since(agg_start)
@@ -15065,7 +15283,11 @@ priv fn insert_block_for_spec_chunked(
     spec: bh_storage.TableSpec,
     block: bh_types.Block
 ) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
-    let step = 131072u64
+    let step = 524_288u64
+    if block.rows <= step {
+        insert_block_for_spec(db, table, spec, block)?
+        return
+    }
     let off = 0u64
     while off < block.rows {
         let remain = block.rows - off
@@ -15358,7 +15580,9 @@ priv fn exec_insert(stmt: bh_ast.InsertStmt, current_db: str, raw_sql: str, inpu
             let threads = effective_threads()
             if fmt is .Parquet && comp is .None {
                 if files.len() >= 2u64 && threads >= 2u64 {
-                    let workers = min_u64(4u64, min_u64(threads, files.len()))
+                    let max_ingest_workers = if threads > 10u64 { 10u64 } else { threads }
+                    let workers = min_u64(max_ingest_workers, files.len())
+                    let target_batch_rows = 262_144u64
                     let next_file = std.sync.Atomic.new<u64>(0u64)
                     let fcls = files.clone()
                     let tn = target_names.clone()
@@ -15373,7 +15597,8 @@ priv fn exec_insert(stmt: bh_ast.InsertStmt, current_db: str, raw_sql: str, inpu
                                 try {
                                     .Ok(parallel_parquet_ingest_worker(
                                         next_file, fcls.len(), fcls.clone(), db, table_name,
-                                        tn.clone(), tsc.clone(), identity, spec.clone(), ti.clone()
+                                        tn.clone(), tsc.clone(), identity, spec.clone(), ti.clone(),
+                                        target_batch_rows
                                     )?)
                                 } catch {
                                     Error { code, msg } => .Err(Error { code: code, msg: msg }),
@@ -15391,31 +15616,10 @@ priv fn exec_insert(stmt: bh_ast.InsertStmt, current_db: str, raw_sql: str, inpu
                     }
                 } else {
                     for file in files {
-                        let rg_count = ExternalFiles.parquet_row_group_count(file)?
-                        let rg = 0u64
-                        while rg < rg_count {
-                            let io_start = bh_trace.now_ns()
-                            let block = ExternalFiles.read_parquet_row_group(
-                                file,
-                                rg,
-                                target_names,
-                                Option.Some(target_schema_cols.clone())
-                            )?
-                            trace.io_read_ns += bh_trace.elapsed_since(io_start)
-                            trace.rows_read += block.rows
-                            trace.parts_read += 1u64
-                            stats.rows_read += block.rows
-                            stats.parts_read += 1u64
-                            if block.rows > 0u64 {
-                                let aligned = if identity {
-                                    block
-                                } else {
-                                    align_block_to_spec(block, spec, target_idxs)?
-                                }
-                                insert_block_for_spec_chunked(db, stmt.table, spec, aligned)?
-                            }
-                            rg += 1u64
-                        }
+                        ingest_parquet_file_batched(
+                            file, db, stmt.table, target_names, target_schema_cols,
+                            identity, spec, target_idxs, 524_288u64, mut stats, mut trace
+                        )?
                     }
                 }
             } else {

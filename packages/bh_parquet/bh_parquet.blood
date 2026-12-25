@@ -24,19 +24,41 @@ priv fn read_at_exact(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.s
     }
 }
 
-priv fn read_meta_from_fd(
-    fd: std.os.Fd,
+priv fn fd_size_raw(raw_fd: i32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw_fd)
+    defer {
+        let _back = std.os.into_raw(move fd)
+    }
+    fd_size(fd)?
+}
+
+priv fn read_at_exact_raw(raw_fd: i32, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw_fd)
+    defer {
+        let _back = std.os.into_raw(move fd)
+    }
+    read_at_exact(fd, at, len)?
+}
+
+priv fn close_raw_fd(raw_fd: i32) needs { std.sys.Fs } {
+    if raw_fd >= 0i32 {
+        std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+    }
+}
+
+priv fn read_meta_from_raw(
+    raw_fd: i32,
     file_len: u64,
 ) -> (parquet.FileMetaData, parquet.SchemaDescriptor) needs { std.sys.Fs } fails { Error } {
     if file_len < 12u64 {
         fail Error { msg: "truncated Parquet file" }
     }
-    let head4 = read_at_exact(fd, 0u64, 4u64)?
-    let tail8 = read_at_exact(fd, file_len - 8u64, 8u64)?
+    let head4 = read_at_exact_raw(raw_fd, 0u64, 4u64)?
+    let tail8 = read_at_exact_raw(raw_fd, file_len - 8u64, 8u64)?
     let (fstart, flen) = parquet.parse_footer_tail(file_len, head4.view_of(), tail8.view_of()) catch {
         e => fail pq_err("invalid Parquet footer", e),
     }
-    let footer = read_at_exact(fd, fstart, flen)?
+    let footer = read_at_exact_raw(raw_fd, fstart, flen)?
     let meta = parquet.read_metadata_from_footer(footer.view_of()) catch {
         e => fail pq_err("invalid Parquet metadata", e),
     }
@@ -136,49 +158,104 @@ priv fn default_read_options() -> parquet.ReadOptions {
     parquet.ReadOptions { verify_checksums: true }
 }
 
-/// Infer the Parquet file's schema as empty typed `bh_types.Column`s.
-pub fn read_schema(path: str) -> Vec<bh_types.Column> needs { std.sys.Fs } fails { Error } {
+/// Open-once Parquet file handle keeping parsed footer metadata and a raw file descriptor
+/// for positioned `pread`-backed sequential or parallel row-group reads.
+pub struct ParquetReader {
+    priv raw_fd: i32,
+    priv file_len: u64,
+    priv meta: parquet.FileMetaData,
+    priv schema: parquet.SchemaDescriptor,
+    priv closed: bool,
+}
+
+/// Open a Parquet file once and parse its footer metadata and schema.
+pub fn ParquetReader.open(path: str) -> ParquetReader needs { std.sys.Fs } fails { Error } {
     let fd = open_read(path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let size = fd_size(fd)?
-    let (_meta, schema) = read_meta_from_fd(fd, size)?
-    let cols: Vec<bh_types.Column> = Vec.with_capacity(schema.root_children.len())
-    for i in 0..schema.root_children.len() {
-        let node = schema.root_children[i]
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    errdefer close_raw_fd(raw_fd)
+    let file_len: u64 = fd_size_raw(raw_fd)?
+    let (meta, schema) = read_meta_from_raw(raw_fd, file_len)?
+    ParquetReader { raw_fd, file_len, meta, schema, closed: false }
+}
+
+/// Close the underlying file descriptor. Safe to call more than once.
+pub fn ParquetReader.close(mut r: ParquetReader) needs { std.sys.Fs } {
+    if !r.closed {
+        r.closed = true
+        let raw = r.raw_fd
+        r.raw_fd = -1i32
+        close_raw_fd(raw)
+    }
+}
+
+/// Return the number of row groups in this Parquet file.
+pub fn ParquetReader.row_group_count(r: ParquetReader) -> u64 {
+    r.meta.row_groups.len()
+}
+
+/// Return the file's top-level schema as empty typed `bh_types.Column`s.
+pub fn ParquetReader.schema_columns(r: ParquetReader) -> Vec<bh_types.Column> fails { Error } {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(r.schema.root_children.len())
+    for i in 0..r.schema.root_children.len() {
+        let node = r.schema.root_children[i]
         let dt = infer_dtype_from_node(node)?
         cols.push(empty_column(node.name(), dt))
     }
     cols
 }
 
-/// Return the number of row groups in a Parquet file.
-pub fn row_group_count(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
-    let fd = open_read(path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let size = fd_size(fd)?
-    let (meta, _schema) = read_meta_from_fd(fd, size)?
-    meta.row_groups.len()
+priv fn read_projected_column(
+    raw_fd: i32,
+    file_len: u64,
+    meta: parquet.FileMetaData,
+    schema: parquet.SchemaDescriptor,
+    rg_idx: u64,
+    rows: u64,
+    pc: ProjCol,
+    opts: parquet.ReadOptions,
+) -> bh_types.Column needs { std.sys.Fs } fails { Error } {
+    let leaf_descs: Vec<parquet.LeafDescriptor> = Vec.with_capacity(pc.leaf_count)
+    let leaf_chunks: Vec<parquet.DecodedLeafChunk> = Vec.with_capacity(pc.leaf_count)
+    for k in 0..pc.leaf_count {
+        let leaf_idx: u64 = pc.first_leaf + k
+        let leaf = schema.leaves[leaf_idx]
+        let (cm, start, len_u) = chunk_info(meta, rg_idx, leaf_idx, file_len)?
+        let raw_bytes = read_at_exact_raw(raw_fd, start, len_u)?
+        let decoded = parquet.decode_column_chunk(raw_bytes.view_of(), leaf, cm, rows, opts) catch {
+            e => fail pq_err("failed to decode Parquet column chunk", e),
+        }
+        leaf_descs.push(leaf.clone())
+        leaf_chunks.push(move decoded)
+    }
+    assemble_top_level_column(
+        pc.name,
+        schema.root_children[pc.node_idx],
+        leaf_descs.view_of(),
+        leaf_chunks.view_of(),
+        pc.dtype,
+        rows,
+    )?
 }
 
-/// Read one row group, projecting only the requested column chunks via positioned reads.
-pub fn read_row_group(
-    path: str,
-    rg_idx: u64,
-    projected: Vec<str>,
-    target_schema: Option<Vec<bh_types.Column>>,
-) -> bh_types.Block needs { std.sys.Fs } fails { Error } {
-    let fd = open_read(path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let size = fd_size(fd)?
-    let (meta, schema) = read_meta_from_fd(fd, size)?
-    if rg_idx >= meta.row_groups.len() {
+priv fn validate_row_group(r: ParquetReader, rg_idx: u64) -> u64 fails { Error } {
+    if r.closed || r.raw_fd < 0i32 {
+        fail Error { msg: "ParquetReader is closed" }
+    }
+    if rg_idx >= r.meta.row_groups.len() {
         fail Error { msg: "Parquet row group index out of range" }
     }
-    if meta.row_groups[rg_idx].num_rows < 0i64 {
+    if r.meta.row_groups[rg_idx].num_rows < 0i64 {
         fail Error { msg: "invalid negative Parquet row group num_rows" }
     }
-    let proj = build_projection(schema, projected, target_schema)?
-    let rows: u64 = meta.row_groups[rg_idx].num_rows.to_u64()
+    r.meta.row_groups[rg_idx].num_rows.to_u64()
+}
+
+priv fn read_row_group_proj_seq(
+    r: ParquetReader,
+    rg_idx: u64,
+    rows: u64,
+    proj: Vec<ProjCol>,
+) -> bh_types.Block needs { std.sys.Fs } fails { Error } {
     let cols: Vec<bh_types.Column> = Vec.with_capacity(proj.len())
     if rows == 0u64 {
         for pc in proj {
@@ -188,29 +265,154 @@ pub fn read_row_group(
     }
     let opts = default_read_options()
     for pc in proj {
-        let leaf_descs: Vec<parquet.LeafDescriptor> = Vec.with_capacity(pc.leaf_count)
-        let leaf_chunks: Vec<parquet.DecodedLeafChunk> = Vec.with_capacity(pc.leaf_count)
-        for k in 0..pc.leaf_count {
-            let leaf_idx: u64 = pc.first_leaf + k
-            let leaf = schema.leaves[leaf_idx]
-            let (cm, start, len_u) = chunk_info(meta, rg_idx, leaf_idx, size)?
-            let raw_bytes = read_at_exact(fd, start, len_u)?
-            let decoded = parquet.decode_column_chunk(raw_bytes.view_of(), leaf, cm, rows, opts) catch {
-                e => fail pq_err("failed to decode Parquet column chunk", e),
-            }
-            leaf_descs.push(leaf.clone())
-            leaf_chunks.push(move decoded)
-        }
-        cols.push(assemble_top_level_column(
-            pc.name,
-            schema.root_children[pc.node_idx],
-            leaf_descs.view_of(),
-            leaf_chunks.view_of(),
-            pc.dtype,
+        cols.push(read_projected_column(
+            r.raw_fd,
+            r.file_len,
+            r.meta,
+            r.schema,
+            rg_idx,
             rows,
+            pc,
+            opts,
         )?)
     }
     bh_types.Block { columns: cols, rows }
+}
+
+/// Read one row group sequentially using positioned reads on the open descriptor.
+pub fn ParquetReader.read_row_group(
+    r: ParquetReader,
+    rg_idx: u64,
+    projected: Vec<str>,
+    target_schema: Option<Vec<bh_types.Column>>,
+) -> bh_types.Block needs { std.sys.Fs } fails { Error } {
+    let rows: u64 = validate_row_group(r, rg_idx)?
+    let proj = build_projection(r.schema, projected, target_schema)?
+    read_row_group_proj_seq(r, rg_idx, rows, proj)?
+}
+
+/// Read one row group, decoding projected columns concurrently via `pread` when
+/// `proj.len() >= 2` and `max_workers >= 2`, preserving exact column order.
+pub fn ParquetReader.read_row_group_parallel(
+    r: ParquetReader,
+    rg_idx: u64,
+    projected: Vec<str>,
+    target_schema: Option<Vec<bh_types.Column>>,
+    max_workers: u64,
+) -> bh_types.Block needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let rows: u64 = validate_row_group(r, rg_idx)?
+    let proj = build_projection(r.schema, projected, target_schema)?
+    if rows == 0u64 || proj.len() < 2u64 || max_workers < 2u64 {
+        return read_row_group_proj_seq(r, rg_idx, rows, proj)?
+    }
+    let workers: u64 = if max_workers < proj.len() { max_workers } else { proj.len() }
+    let raw_fd: i32 = r.raw_fd
+    let file_len: u64 = r.file_len
+    let opts = default_read_options()
+    let raw_results = std.tasks.for_n_bounded<std.Result<bh_types.Column, Error>>(
+        proj.len(),
+        workers,
+        |ci: u64| -> std.Result<bh_types.Column, Error> {
+            try {
+                read_projected_column(
+                    raw_fd,
+                    file_len,
+                    r.meta,
+                    r.schema,
+                    rg_idx,
+                    rows,
+                    proj[ci],
+                    opts,
+                )?
+            }
+        },
+    )
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(proj.len())
+    for res in move raw_results {
+        match res {
+            .Ok(col) => cols.push(move col),
+            .Err(e) => fail e,
+        }
+    }
+    bh_types.Block { columns: cols, rows }
+}
+
+/// Open a Parquet file once and read row groups `[rg_start, min(rg_end, count))`,
+/// decoding columns in parallel when `col_workers >= 2`.
+pub fn read_row_groups_range(
+    path: str,
+    rg_start: u64,
+    rg_end: u64,
+    projected: Vec<str>,
+    target_schema: Option<Vec<bh_types.Column>>,
+    col_workers: u64,
+) -> Vec<bh_types.Block> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = ParquetReader.open(path)?
+    defer r.close()
+    let total: u64 = r.row_group_count()
+    let end: u64 = if rg_end < total { rg_end } else { total }
+    if rg_start >= end {
+        return []
+    }
+    let out: Vec<bh_types.Block> = Vec.with_capacity(end - rg_start)
+    for rg_idx in rg_start..end {
+        let block = if col_workers >= 2u64 {
+            r.read_row_group_parallel(rg_idx, projected, target_schema, col_workers)?
+        } else {
+            r.read_row_group(rg_idx, projected, target_schema)?
+        }
+        out.push(move block)
+    }
+    out
+}
+
+/// Open a Parquet file once and read row groups `[rg_start, min(rg_end, count))`
+/// sequentially (requires only `std.sys.Fs`, not `std.tasks.Tasks`).
+pub fn read_row_groups_range_seq(
+    path: str,
+    rg_start: u64,
+    rg_end: u64,
+    projected: Vec<str>,
+    target_schema: Option<Vec<bh_types.Column>>,
+) -> Vec<bh_types.Block> needs { std.sys.Fs } fails { Error } {
+    let r = ParquetReader.open(path)?
+    defer r.close()
+    let total: u64 = r.row_group_count()
+    let end: u64 = if rg_end < total { rg_end } else { total }
+    if rg_start >= end {
+        return []
+    }
+    let out: Vec<bh_types.Block> = Vec.with_capacity(end - rg_start)
+    for rg_idx in rg_start..end {
+        out.push(r.read_row_group(rg_idx, projected, target_schema)?)
+    }
+    out
+}
+
+/// Infer the Parquet file's schema as empty typed `bh_types.Column`s.
+pub fn read_schema(path: str) -> Vec<bh_types.Column> needs { std.sys.Fs } fails { Error } {
+    let r = ParquetReader.open(path)?
+    defer r.close()
+    r.schema_columns()?
+}
+
+/// Return the number of row groups in a Parquet file.
+pub fn row_group_count(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let r = ParquetReader.open(path)?
+    defer r.close()
+    r.row_group_count()
+}
+
+/// Read one row group, projecting only the requested column chunks via positioned reads.
+pub fn read_row_group(
+    path: str,
+    rg_idx: u64,
+    projected: Vec<str>,
+    target_schema: Option<Vec<bh_types.Column>>,
+) -> bh_types.Block needs { std.sys.Fs } fails { Error } {
+    let r = ParquetReader.open(path)?
+    defer r.close()
+    r.read_row_group(rg_idx, projected, target_schema)?
 }
 
 /// Decode every row group of an in-memory Parquet file slice.
