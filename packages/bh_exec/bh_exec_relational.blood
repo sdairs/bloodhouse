@@ -1,0 +1,1020 @@
+// Relational SQL execution: multi-database statements, query SETTINGS,
+// WITH (CTEs + scalar aliases), and UNION / UNION DISTINCT supertype coercion.
+namespace bh_exec
+
+/// Parsed and validated query-level `SETTINGS` for the minimal honest subset.
+pub struct QuerySettings {
+    pub join_use_nulls: bool = false
+    pub max_threads: u64 = 0u64
+    pub max_bytes_before_external_group_by: Option<u64> = .None
+    pub union_default_mode: str = ""
+}
+
+pub struct CteBinding {
+    pub name: str
+    pub block: bh_types.Block
+}
+
+pub struct ScalarBinding {
+    pub name: str
+    pub expr: bh_ast.Expr
+}
+
+priv fn setting_unquote(raw: str) -> str {
+    let t = std.text.trim(raw)
+    let n = t.len()
+    if n >= 2u64 {
+        let a = t.byte(0u64)
+        let b = t.byte(n - 1u64)
+        if (a == 39u8 && b == 39u8) || (a == 34u8 && b == 34u8) {
+            return t[1u64..n - 1u64].clone()
+        }
+    }
+    t
+}
+
+pub fn default_query_settings() -> QuerySettings {
+    QuerySettings {
+        join_use_nulls: false
+        max_threads: 0u64
+        max_bytes_before_external_group_by: Option<u64>.None
+        union_default_mode: ""
+    }
+}
+
+/// Parses trailing query `SETTINGS`, rejecting every unknown or unsupported key.
+pub fn parse_query_settings(kvs: Vec<bh_ast.SettingKV>) -> QuerySettings fails { Error } {
+    let base = default_query_settings()
+    parse_query_settings_base(kvs, base)?
+}
+
+pub fn parse_query_settings_base(kvs: Vec<bh_ast.SettingKV>, base: QuerySettings) -> QuerySettings fails { Error } {
+    let out = QuerySettings {
+        join_use_nulls: base.join_use_nulls
+        max_threads: base.max_threads
+        max_bytes_before_external_group_by: base.max_bytes_before_external_group_by
+        union_default_mode: base.union_default_mode.clone()
+    }
+    for kv in kvs {
+        let key = std.text.ascii_lower_str(std.text.trim(kv.key))
+        let raw = std.text.trim(kv.value)
+        if key == "join_use_nulls" {
+            let v = std.text.ascii_lower_str(setting_unquote(raw))
+            if v == "1" || v == "true" {
+                out.join_use_nulls = true
+            } else if v == "0" || v == "false" {
+                out.join_use_nulls = false
+            } else {
+                fail Error { code: 115u32, msg: "invalid join_use_nulls value: $raw" }
+            }
+        } else if key == "max_threads" {
+            let parsed: u64 = try {
+                std.num.parse_u64(setting_unquote(raw))?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail Error {
+                    code: 115u32
+                    msg: "invalid max_threads value: $raw"
+                },
+            }
+            if parsed == 0u64 {
+                fail Error { code: 115u32, msg: "max_threads must be >= 1" }
+            }
+            out.max_threads = parsed
+        } else if key == "max_bytes_before_external_group_by" {
+            let parsed: u64 = try {
+                std.num.parse_u64(setting_unquote(raw))?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail Error {
+                    code: 115u32
+                    msg: "invalid max_bytes_before_external_group_by value: $raw"
+                },
+            }
+            out.max_bytes_before_external_group_by = Option.Some(parsed)
+        } else if key == "union_default_mode" {
+            let v = std.text.ascii_upper_str(setting_unquote(raw))
+            if v == "" || v == "ALL" || v == "DISTINCT" {
+                out.union_default_mode = v
+            } else {
+                fail Error { code: 115u32, msg: "invalid union_default_mode value: $raw" }
+            }
+        } else {
+            fail Error { code: 115u32, msg: "unknown or unsupported setting: $key" }
+        }
+    }
+    out
+}
+
+/// Runtime override layer for query-level `max_threads` / spill budget settings.
+priv layer QuerySettingsRuntime(
+    threads_value: u64,
+    max_bytes_value: u64,
+    spill_dir_value: Option<str>
+): ExecRuntime {
+    fn threads() -> u64 {
+        threads_value
+    }
+
+    fn max_bytes_before_external_group_by() -> u64 {
+        max_bytes_value
+    }
+
+    fn spill_dir() -> Option<str> {
+        spill_dir_value.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Database helpers and statements
+// ---------------------------------------------------------------------------
+
+pub fn resolve_db(current_db: str, db_opt: Option<str>) -> str {
+    match db_opt {
+        .Some(d) => d.clone(),
+        .None => current_db.clone(),
+    }
+}
+
+priv fn ts_create_database(db: str, if_not_exists: bool) -> () needs { bh_storage.TableStore } fails { Error } {
+    try {
+        bh_storage.TableStore.create_database(db, if_not_exists)?
+    } catch {
+        bh_storage.Error { code: c, msg: m } => fail storage_err(c, m),
+    }
+}
+
+priv fn ts_drop_database(db: str, if_exists: bool) -> () needs { bh_storage.TableStore } fails { Error } {
+    try {
+        bh_storage.TableStore.drop_database(db, if_exists)?
+    } catch {
+        bh_storage.Error { code: c, msg: m } => fail storage_err(c, m),
+    }
+}
+
+priv fn ts_list_databases() -> Vec<str> needs { bh_storage.TableStore } fails { Error } {
+    try {
+        bh_storage.TableStore.list_databases()?
+    } catch {
+        bh_storage.Error { code: c, msg: m } => fail storage_err(c, m),
+    }
+}
+
+priv fn ts_database_exists(db: str) -> bool needs { bh_storage.TableStore } fails { Error } {
+    try {
+        bh_storage.TableStore.database_exists(db)?
+    } catch {
+        bh_storage.Error { code: c, msg: m } => fail storage_err(c, m),
+    }
+}
+
+priv fn exec_show_databases(
+    fmt_opt: Option<str>,
+    default_format: bh_formats.Format,
+    mut trace: bh_trace.TraceMetrics
+) -> QueryOutput needs { bh_storage.TableStore, bh_formats.Formats } fails { Error } {
+    let names = ts_list_databases()?
+    names.sort_by { a, b => a.cmp(b) }
+    let cols: Vec<bh_types.Column> = []
+    cols.push(string_column("name", names))
+    let block = bh_types.Block { columns: cols, rows: names.len() }
+    emit_result(block, fmt_opt, default_format, bh_storage.ScanStats.zero(), mut trace)?
+}
+
+// ---------------------------------------------------------------------------
+// AST traversal: bind query-expression subqueries and currentDatabase()
+// ---------------------------------------------------------------------------
+
+priv fn expr_needs_binding(e: bh_ast.Expr) -> bool {
+    match e {
+        bh_ast.Expr.Lit(_) | bh_ast.Expr.Ident(_) | bh_ast.Expr.Star => false,
+        bh_ast.Expr.Subquery(_) => true,
+        bh_ast.Expr.Unary { expr: inner, .. } => expr_needs_binding(inner.get().clone()),
+        bh_ast.Expr.Binary { left: l, right: r, .. } => {
+            expr_needs_binding(l.get().clone()) || expr_needs_binding(r.get().clone())
+        }
+        bh_ast.Expr.Call { name, args, .. } => {
+            if args.len() == 0u64
+                && (std.text.eq_ignore_ascii_case(name, "currentDatabase")
+                    || std.text.eq_ignore_ascii_case(name, "current_database")) {
+                return true
+            }
+            for a in args {
+                if expr_needs_binding(a) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Alias { expr: inner, .. } => expr_needs_binding(inner.get().clone()),
+        bh_ast.Expr.Cast { expr: inner, .. } => expr_needs_binding(inner.get().clone()),
+        bh_ast.Expr.Tuple(items) => {
+            for it in items {
+                if expr_needs_binding(it) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, .. } => {
+            expr_needs_binding(x.get().clone())
+                || expr_needs_binding(lo.get().clone())
+                || expr_needs_binding(hi.get().clone())
+        }
+    }
+}
+
+priv fn query_needs_binding(q: bh_ast.SelectQuery) -> bool {
+    if q.joins.len() > 0u64 || q.with_clauses.len() > 0u64 || q.unions.len() > 0u64 {
+        return true
+    }
+    for e in q.projection.clone() {
+        if expr_needs_binding(e) {
+            return true
+        }
+    }
+    match q.where_clause.clone() {
+        .Some(w) => if expr_needs_binding(w) { return true },
+        .None => (),
+    }
+    for g in q.group_by.clone() {
+        if expr_needs_binding(g) {
+            return true
+        }
+    }
+    match q.having.clone() {
+        .Some(h) => if expr_needs_binding(h) { return true },
+        .None => (),
+    }
+    for o in q.order_by.clone() {
+        if expr_needs_binding(o.expr) {
+            return true
+        }
+    }
+    match q.from.clone() {
+        .Some(bh_ast.TableRef.TableFunction { args, .. }) => {
+            for a in args {
+                if expr_needs_binding(a) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn bind_expr_queries(e: bh_ast.Expr, db: str) -> bh_ast.Expr {
+    match e {
+        bh_ast.Expr.Lit(lit) => bh_ast.Expr.Lit(lit.clone()),
+        bh_ast.Expr.Ident(name) => bh_ast.Expr.Ident(name.clone()),
+        bh_ast.Expr.Star => bh_ast.Expr.Star,
+        bh_ast.Expr.Unary { op, expr: inner } => {
+            bh_ast.Expr.Unary {
+                op: op
+                expr: std.Box.new(bind_expr_queries(inner.get().clone(), db))
+            }
+        }
+        bh_ast.Expr.Binary { op, left: l, right: r } => {
+            bh_ast.Expr.Binary {
+                op: op
+                left: std.Box.new(bind_expr_queries(l.get().clone(), db))
+                right: std.Box.new(bind_expr_queries(r.get().clone(), db))
+            }
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            if args.len() == 0u64
+                && (std.text.eq_ignore_ascii_case(name, "currentDatabase")
+                    || std.text.eq_ignore_ascii_case(name, "current_database")) {
+                return bh_ast.Expr.Alias {
+                    expr: std.Box.new(bh_ast.Expr.Lit(bh_ast.Literal.String(db.clone())))
+                    name: name.clone()
+                }
+            }
+            let new_args: Vec<bh_ast.Expr> = Vec.with_capacity(args.len())
+            for a in args {
+                new_args.push(bind_expr_queries(a, db))
+            }
+            bh_ast.Expr.Call { name: name.clone(), args: new_args, distinct: distinct }
+        }
+        bh_ast.Expr.Alias { expr: inner, name } => {
+            bh_ast.Expr.Alias {
+                expr: std.Box.new(bind_expr_queries(inner.get().clone(), db))
+                name: name.clone()
+            }
+        }
+        bh_ast.Expr.Cast { expr: inner, target_type } => {
+            bh_ast.Expr.Cast {
+                expr: std.Box.new(bind_expr_queries(inner.get().clone(), db))
+                target_type: target_type.clone()
+            }
+        }
+        bh_ast.Expr.Tuple(items) => {
+            let new_items: Vec<bh_ast.Expr> = Vec.with_capacity(items.len())
+            for item in items {
+                new_items.push(bind_expr_queries(item, db))
+            }
+            bh_ast.Expr.Tuple(new_items)
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, negated: neg } => {
+            bh_ast.Expr.Between {
+                expr: std.Box.new(bind_expr_queries(x.get().clone(), db))
+                low: std.Box.new(bind_expr_queries(lo.get().clone(), db))
+                high: std.Box.new(bind_expr_queries(hi.get().clone(), db))
+                negated: neg
+            }
+        }
+        bh_ast.Expr.Subquery(q) => {
+            let nq = bind_query_full(q.get().clone(), db)
+            bh_ast.Expr.Subquery(std.Box.new(nq))
+        }
+    }
+}
+
+priv fn bind_tableref(ref: bh_ast.TableRef, db: str, rewrite_named: bool) -> bh_ast.TableRef {
+    match ref {
+        bh_ast.TableRef.Named { database, table, alias } => {
+            let ndb: Option<str> = if rewrite_named {
+                match database {
+                    .Some(d) => Option.Some(d.clone()),
+                    .None => Option.Some(db.clone()),
+                }
+            } else {
+                database.clone()
+            }
+            bh_ast.TableRef.Named { database: ndb, table: table.clone(), alias: alias.clone() }
+        }
+        bh_ast.TableRef.TableFunction { name, args, alias } => {
+            let new_args: Vec<bh_ast.Expr> = Vec.with_capacity(args.len())
+            for a in args {
+                new_args.push(bind_expr_queries(a, db))
+            }
+            bh_ast.TableRef.TableFunction { name: name.clone(), args: new_args, alias: alias.clone() }
+        }
+        bh_ast.TableRef.Subquery { query, alias } => {
+            let base = query.get().clone()
+            let nq = if rewrite_named {
+                bind_query_common(base, db, true)
+            } else {
+                bind_query_common(base, db, false)
+            }
+            bh_ast.TableRef.Subquery { query: std.Box.new(nq), alias: alias.clone() }
+        }
+    }
+}
+
+priv fn bind_query_common(q_in: bh_ast.SelectQuery, db: str, full: bool) -> bh_ast.SelectQuery {
+    let new_proj: Vec<bh_ast.Expr> = Vec.with_capacity(q_in.projection.len())
+    for e in q_in.projection.clone() {
+        new_proj.push(bind_expr_queries(e, db))
+    }
+    let new_from: Option<bh_ast.TableRef> = match q_in.from.clone() {
+        .Some(f) => Option.Some(bind_tableref(f, db, full)),
+        .None => Option.None,
+    }
+    let new_where: Option<bh_ast.Expr> = match q_in.where_clause.clone() {
+        .Some(w) => Option.Some(bind_expr_queries(w, db)),
+        .None => Option.None,
+    }
+    let new_group: Vec<bh_ast.Expr> = Vec.with_capacity(q_in.group_by.len())
+    for g in q_in.group_by.clone() {
+        new_group.push(bind_expr_queries(g, db))
+    }
+    let new_having: Option<bh_ast.Expr> = match q_in.having.clone() {
+        .Some(h) => Option.Some(bind_expr_queries(h, db)),
+        .None => Option.None,
+    }
+    let new_order: Vec<bh_ast.OrderItem> = Vec.with_capacity(q_in.order_by.len())
+    for o in q_in.order_by.clone() {
+        new_order.push(bh_ast.OrderItem {
+            expr: bind_expr_queries(o.expr, db)
+            desc: o.desc
+            nulls_first: o.nulls_first
+        })
+    }
+    let new_with: Vec<bh_ast.WithItem> = Vec.with_capacity(q_in.with_clauses.len())
+    for item in q_in.with_clauses.clone() {
+        match item.clone() {
+            bh_ast.WithItem.Cte { name, query } => {
+                let nq = bind_query_common(query.get().clone(), db, full)
+                new_with.push(bh_ast.WithItem.Cte { name: name.clone(), query: std.Box.new(nq) })
+            }
+            bh_ast.WithItem.Scalar { expr, alias } => {
+                new_with.push(bh_ast.WithItem.Scalar {
+                    expr: bind_expr_queries(expr, db)
+                    alias: alias.clone()
+                })
+            }
+        }
+    }
+    let new_joins: Vec<bh_ast.JoinClause> = Vec.with_capacity(q_in.joins.len())
+    for j in q_in.joins.clone() {
+        let ncon = match j.constraint.clone() {
+            bh_ast.JoinConstraint.On(e) => bh_ast.JoinConstraint.On(bind_expr_queries(e, db)),
+            bh_ast.JoinConstraint.Using(cols) => bh_ast.JoinConstraint.Using(cols),
+            bh_ast.JoinConstraint.None => bh_ast.JoinConstraint.None,
+        }
+        new_joins.push(bh_ast.JoinClause {
+            kind: j.kind
+            strictness: j.strictness
+            right: bind_tableref(j.right, db, full)
+            constraint: ncon
+        })
+    }
+    let new_unions: Vec<bh_ast.UnionBranch> = Vec.with_capacity(q_in.unions.len())
+    for ub in q_in.unions.clone() {
+        let nq = bind_query_common(ub.query.get().clone(), db, full)
+        new_unions.push(bh_ast.UnionBranch { mode: ub.mode, query: std.Box.new(nq) })
+    }
+    bh_ast.SelectQuery {
+        distinct: q_in.distinct
+        projection: new_proj
+        from: new_from
+        where_clause: new_where
+        group_by: new_group
+        having: new_having
+        order_by: new_order
+        limit: q_in.limit
+        offset: q_in.offset
+        format: q_in.format.clone()
+        with_clauses: new_with
+        joins: new_joins
+        unions: new_unions
+        settings: q_in.settings.clone()
+    }
+}
+
+priv fn bind_query_full(q: bh_ast.SelectQuery, db: str) -> bh_ast.SelectQuery {
+    bind_query_common(q, db, true)
+}
+
+priv fn bind_nested_queries(q: bh_ast.SelectQuery, db: str) -> bh_ast.SelectQuery {
+    bind_query_common(q, db, false)
+}
+
+// ---------------------------------------------------------------------------
+// WITH: scalar alias substitution and CTE scope resolution
+// ---------------------------------------------------------------------------
+
+priv fn lookup_scalar_binding(bindings: Vec<ScalarBinding>, name: str) -> Option<bh_ast.Expr> {
+    if name.contains(".") {
+        return Option.None
+    }
+    let i = bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bindings[i].name == name {
+            return Option.Some(bindings[i].expr.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn subst_scalar_expr(e: bh_ast.Expr, bindings: Vec<ScalarBinding>) -> bh_ast.Expr {
+    match e {
+        bh_ast.Expr.Lit(lit) => bh_ast.Expr.Lit(lit.clone()),
+        bh_ast.Expr.Ident(name) => {
+            match lookup_scalar_binding(bindings, name) {
+                .Some(expanded) => expanded,
+                .None => bh_ast.Expr.Ident(name.clone()),
+            }
+        }
+        bh_ast.Expr.Star => bh_ast.Expr.Star,
+        bh_ast.Expr.Unary { op, expr: inner } => {
+            bh_ast.Expr.Unary {
+                op: op
+                expr: std.Box.new(subst_scalar_expr(inner.get().clone(), bindings))
+            }
+        }
+        bh_ast.Expr.Binary { op, left: l, right: r } => {
+            bh_ast.Expr.Binary {
+                op: op
+                left: std.Box.new(subst_scalar_expr(l.get().clone(), bindings))
+                right: std.Box.new(subst_scalar_expr(r.get().clone(), bindings))
+            }
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            let new_args: Vec<bh_ast.Expr> = Vec.with_capacity(args.len())
+            for a in args {
+                new_args.push(subst_scalar_expr(a, bindings))
+            }
+            bh_ast.Expr.Call { name: name.clone(), args: new_args, distinct: distinct }
+        }
+        bh_ast.Expr.Alias { expr: inner, name } => {
+            bh_ast.Expr.Alias {
+                expr: std.Box.new(subst_scalar_expr(inner.get().clone(), bindings))
+                name: name.clone()
+            }
+        }
+        bh_ast.Expr.Cast { expr: inner, target_type } => {
+            bh_ast.Expr.Cast {
+                expr: std.Box.new(subst_scalar_expr(inner.get().clone(), bindings))
+                target_type: target_type.clone()
+            }
+        }
+        bh_ast.Expr.Tuple(items) => {
+            let new_items: Vec<bh_ast.Expr> = Vec.with_capacity(items.len())
+            for item in items {
+                new_items.push(subst_scalar_expr(item, bindings))
+            }
+            bh_ast.Expr.Tuple(new_items)
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, negated: neg } => {
+            bh_ast.Expr.Between {
+                expr: std.Box.new(subst_scalar_expr(x.get().clone(), bindings))
+                low: std.Box.new(subst_scalar_expr(lo.get().clone(), bindings))
+                high: std.Box.new(subst_scalar_expr(hi.get().clone(), bindings))
+                negated: neg
+            }
+        }
+        bh_ast.Expr.Subquery(q) => bh_ast.Expr.Subquery(std.Box.new(q.get().clone())),
+    }
+}
+
+priv fn subst_scalar_projection(e: bh_ast.Expr, bindings: Vec<ScalarBinding>) -> bh_ast.Expr {
+    match e.clone() {
+        bh_ast.Expr.Ident(name) => {
+            match lookup_scalar_binding(bindings, name) {
+                .Some(expanded) => bh_ast.Expr.Alias {
+                    expr: std.Box.new(expanded)
+                    name: name
+                },
+                .None => bh_ast.Expr.Ident(name),
+            }
+        }
+        bh_ast.Expr.Alias { expr: inner, name } => {
+            bh_ast.Expr.Alias {
+                expr: std.Box.new(subst_scalar_expr(inner.get().clone(), bindings))
+                name: name
+            }
+        }
+        other => subst_scalar_expr(other, bindings),
+    }
+}
+
+priv fn subst_scalar_query(q_in: bh_ast.SelectQuery, bindings: Vec<ScalarBinding>) -> bh_ast.SelectQuery {
+    let new_proj: Vec<bh_ast.Expr> = Vec.with_capacity(q_in.projection.len())
+    for e in q_in.projection.clone() {
+        new_proj.push(subst_scalar_projection(e, bindings))
+    }
+    let new_where: Option<bh_ast.Expr> = match q_in.where_clause.clone() {
+        .Some(w) => Option.Some(subst_scalar_expr(w, bindings)),
+        .None => Option.None,
+    }
+    let new_group: Vec<bh_ast.Expr> = Vec.with_capacity(q_in.group_by.len())
+    for g in q_in.group_by.clone() {
+        new_group.push(subst_scalar_expr(g, bindings))
+    }
+    let new_having: Option<bh_ast.Expr> = match q_in.having.clone() {
+        .Some(h) => Option.Some(subst_scalar_expr(h, bindings)),
+        .None => Option.None,
+    }
+    let new_order: Vec<bh_ast.OrderItem> = Vec.with_capacity(q_in.order_by.len())
+    for o in q_in.order_by.clone() {
+        new_order.push(bh_ast.OrderItem {
+            expr: subst_scalar_expr(o.expr, bindings)
+            desc: o.desc
+            nulls_first: o.nulls_first
+        })
+    }
+    let new_joins: Vec<bh_ast.JoinClause> = Vec.with_capacity(q_in.joins.len())
+    for j in q_in.joins.clone() {
+        let ncon = match j.constraint.clone() {
+            bh_ast.JoinConstraint.On(e) => bh_ast.JoinConstraint.On(subst_scalar_expr(e, bindings)),
+            bh_ast.JoinConstraint.Using(cols) => bh_ast.JoinConstraint.Using(cols),
+            bh_ast.JoinConstraint.None => bh_ast.JoinConstraint.None,
+        }
+        new_joins.push(bh_ast.JoinClause {
+            kind: j.kind
+            strictness: j.strictness
+            right: j.right.clone()
+            constraint: ncon
+        })
+    }
+    bh_ast.SelectQuery {
+        distinct: q_in.distinct
+        projection: new_proj
+        from: q_in.from.clone()
+        where_clause: new_where
+        group_by: new_group
+        having: new_having
+        order_by: new_order
+        limit: q_in.limit
+        offset: q_in.offset
+        format: q_in.format.clone()
+        with_clauses: q_in.with_clauses.clone()
+        joins: new_joins
+        unions: q_in.unions.clone()
+        settings: q_in.settings.clone()
+    }
+}
+
+priv fn clone_cte_bindings(items: Vec<CteBinding>) -> Vec<CteBinding> {
+    let out: Vec<CteBinding> = Vec.with_capacity(items.len())
+    for it in items {
+        out.push(CteBinding { name: it.name.clone(), block: it.block.clone_block() })
+    }
+    out
+}
+
+priv fn clone_scalar_bindings(items: Vec<ScalarBinding>) -> Vec<ScalarBinding> {
+    let out: Vec<ScalarBinding> = Vec.with_capacity(items.len())
+    for it in items {
+        out.push(ScalarBinding { name: it.name.clone(), expr: it.expr.clone() })
+    }
+    out
+}
+
+priv fn lookup_cte(ctes: Vec<CteBinding>, name: str) -> Option<bh_types.Block> {
+    let i = ctes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctes[i].name == name {
+            return Option.Some(ctes[i].block.clone_block())
+        }
+    }
+    Option.None
+}
+
+priv fn is_cte_ref(database: Option<str>, current_db: str, table: str, ctes: Vec<CteBinding>) -> bool {
+    let matches_scope = match database {
+        .None => true,
+        .Some(d) => d == current_db,
+    }
+    if !matches_scope {
+        return false
+    }
+    match lookup_cte(ctes, table) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UNION execution and supertype coercion
+// ---------------------------------------------------------------------------
+
+priv fn resolve_union_mode(mode: bh_ast.UnionMode, qs: QuerySettings) -> bh_ast.UnionMode fails { Error } {
+    match mode {
+        bh_ast.UnionMode.All => bh_ast.UnionMode.All,
+        bh_ast.UnionMode.Distinct => bh_ast.UnionMode.Distinct,
+        bh_ast.UnionMode.Default => {
+            if std.text.eq_ignore_ascii_case(qs.union_default_mode, "ALL") {
+                bh_ast.UnionMode.All
+            } else if std.text.eq_ignore_ascii_case(qs.union_default_mode, "DISTINCT") {
+                bh_ast.UnionMode.Distinct
+            } else {
+                fail Error {
+                    code: 48u32
+                    msg: "UNION mode must be specified (ALL or DISTINCT) or union_default_mode set"
+                }
+            }
+        }
+    }
+}
+
+priv fn coerce_column_to(move c: bh_types.Column, dt: bh_types.DataType) -> bh_types.Column needs { bh_funcs.Functions } fails { Error } {
+    let dt_owned = dt.clone()
+    if c.dtype == dt_owned {
+        return bh_types.Column { name: c.name.clone(), dtype: dt_owned, data: c.data }
+    }
+    let out = bh_types.ColumnData.new_empty(dt_owned)
+    let n = c.data.len()
+    let r = 0u64
+    while r < n {
+        let f = c.data.get_field(r)
+        let cf = coerce_field(f, dt_owned)?
+        out.push_field(cf)
+        r += 1u64
+    }
+    bh_types.Column { name: c.name.clone(), dtype: dt_owned, data: out }
+}
+
+priv fn dedup_block_rows(block_in: bh_types.Block) -> bh_types.Block {
+    if block_in.rows == 0u64 {
+        return block_in.clone_block()
+    }
+    let seen = std.OrderedMap.new<str, u8>()
+    let keep: Vec<u64> = Vec.with_capacity(block_in.rows)
+    let r = 0u64
+    while r < block_in.rows {
+        let key = block_row_key(block_in, r)
+        match seen.get_cloned(key.clone()) {
+            .Some(_) => (),
+            .None => {
+                seen.insert(key, 1u8)
+                keep.push(r)
+            }
+        }
+        r += 1u64
+    }
+    take_block(block_in, keep)
+}
+
+priv fn combine_union_blocks(
+    acc: bh_types.Block,
+    branch: bh_types.Block,
+    mode: bh_ast.UnionMode
+) -> bh_types.Block needs { bh_funcs.Functions } fails { Error } {
+    if acc.columns.len() != branch.columns.len() {
+        fail Error {
+            code: 48u32
+            msg: "UNION branches have different column counts: ${acc.columns.len()} vs ${branch.columns.len()}"
+        }
+    }
+    let ncols = acc.columns.len()
+    let acc_cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let br_cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let ci = 0u64
+    while ci < ncols {
+        let a_col = acc.columns[ci]
+        let b_col = branch.columns[ci]
+        let common = natural_common_dtype(a_col.dtype, b_col.dtype)
+        let ac = coerce_column_to(a_col.clone(), common)?
+        let bc = coerce_column_to(b_col.clone(), common)?
+        acc_cols.push(bh_types.Column { name: a_col.name.clone(), dtype: ac.dtype.clone(), data: ac.data })
+        br_cols.push(bh_types.Column { name: a_col.name.clone(), dtype: bc.dtype.clone(), data: bc.data })
+        ci += 1u64
+    }
+    let left_block = bh_types.Block { columns: acc_cols, rows: acc.rows }
+    let right_block = bh_types.Block { columns: br_cols, rows: branch.rows }
+    let combined = bh_types.Block.concat(left_block, right_block)
+    match mode {
+        bh_ast.UnionMode.Distinct => dedup_block_rows(combined),
+        _ => combined,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relational SELECT execution with CTE scope
+// ---------------------------------------------------------------------------
+
+priv fn dummy_select_source() -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = []
+    cols.push(bh_types.Column {
+        name: "dummy"
+        dtype: bh_types.DataType.UInt8
+        data: bh_types.ColumnData.UInt8([0u8])
+    })
+    bh_types.Block { columns: cols, rows: 1u64 }
+}
+
+priv fn join_ref_alias(ref: bh_ast.TableRef) -> str {
+    match ref {
+        bh_ast.TableRef.Named { table, alias, .. } => {
+            match alias {
+                .Some(a) => a.clone(),
+                .None => table.clone(),
+            }
+        }
+        bh_ast.TableRef.TableFunction { name, alias, .. } => {
+            match alias {
+                .Some(a) => a.clone(),
+                .None => name.clone(),
+            }
+        }
+        bh_ast.TableRef.Subquery { alias, .. } => {
+            match alias {
+                .Some(a) => a.clone(),
+                .None => "subquery",
+            }
+        }
+    }
+}
+
+priv fn prefix_block_columns(block: bh_types.Block, prefix: str) -> bh_types.Block {
+    if prefix.len() == 0u64 {
+        return block.clone_block()
+    }
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(block.columns.len())
+    for c in block.columns {
+        let name = ""
+        std.text.push(mut name, prefix)
+        std.text.push(mut name, ".")
+        std.text.push(mut name, c.name)
+        cols.push(bh_types.Column {
+            name: name
+            dtype: c.dtype.clone()
+            data: c.data.clone_data()
+        })
+    }
+    bh_types.Block { columns: cols, rows: block.rows }
+}
+
+priv fn resolve_single_source(
+    ref: bh_ast.TableRef,
+    q: bh_ast.SelectQuery,
+    db: str,
+    ctes: Vec<CteBinding>,
+    scalars: Vec<ScalarBinding>,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    match ref.clone() {
+        bh_ast.TableRef.Named { database, table, alias: a } => {
+            let _ = a
+            if is_cte_ref(database, db, table, ctes) {
+                match lookup_cte(ctes, table) {
+                    .Some(b) => return b,
+                    .None => (),
+                }
+            }
+            resolve_from(ref, q, db, mut stats, mut trace)?
+        }
+        bh_ast.TableRef.Subquery { query: subq, alias: _ } => {
+            let sq = subq.get().clone()
+            let sq_qs = if sq.settings.len() > 0u64 {
+                parse_query_settings_base(sq.settings, qs)?
+            } else {
+                qs
+            }
+            exec_select_with_scope(sq, db, ctes, scalars, sq_qs, mut stats, mut trace)?
+        }
+        _ => resolve_from(ref, q, db, mut stats, mut trace)?,
+    }
+}
+
+priv fn resolve_join_source(
+    ref: bh_ast.TableRef,
+    q: bh_ast.SelectQuery,
+    db: str,
+    ctes: Vec<CteBinding>,
+    scalars: Vec<ScalarBinding>,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let base: bh_types.Block = match ref.clone() {
+        bh_ast.TableRef.Named { database, table, alias: a } => {
+            let _ = a
+            if is_cte_ref(database, db, table, ctes) {
+                match lookup_cte(ctes, table) {
+                    .Some(b) => b,
+                    .None => {
+                        let q_scan = scan_query(q)
+                        resolve_from(ref, q_scan, db, mut stats, mut trace)?
+                    }
+                }
+            } else {
+                let q_scan = scan_query(q)
+                resolve_from(ref, q_scan, db, mut stats, mut trace)?
+            }
+        }
+        bh_ast.TableRef.Subquery { query: subq, alias: _ } => {
+            let sq = subq.get().clone()
+            let sq_qs = if sq.settings.len() > 0u64 {
+                parse_query_settings_base(sq.settings, qs)?
+            } else {
+                qs
+            }
+            exec_select_with_scope(sq, db, ctes, scalars, sq_qs, mut stats, mut trace)?
+        }
+        _ => {
+            let q_scan = scan_query(q)
+            resolve_from(ref, q_scan, db, mut stats, mut trace)?
+        }
+    }
+    prefix_block_columns(base, join_ref_alias(ref))
+}
+
+priv fn scan_query(q: bh_ast.SelectQuery) -> bh_ast.SelectQuery {
+    bh_ast.SelectQuery {
+        distinct: false
+        projection: [bh_ast.Expr.Star]
+        from: q.from.clone()
+        where_clause: Option.None
+        group_by: []
+        having: Option.None
+        order_by: []
+        limit: Option.None
+        offset: Option.None
+        format: Option.None
+        with_clauses: []
+        joins: []
+        unions: []
+        settings: []
+    }
+}
+
+priv fn exec_source_query(
+    q: bh_ast.SelectQuery,
+    source: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let expanded_proj = expand_projection(q.projection, source.clone_block())?
+    let aliases = collect_aliases(expanded_proj)
+    let is_agg = query_is_aggregate(q, expanded_proj)
+    let filtered = apply_where_clause(source, q, aliases, mut stats, mut trace)?
+    trace.rows_filtered += filtered.rows
+    if !is_agg {
+        return exec_non_aggregate(q, filtered, expanded_proj, aliases, mut stats, mut trace)?
+    }
+    exec_aggregate(q, filtered, expanded_proj, aliases, mut stats, mut trace)?
+}
+
+priv fn exec_query_no_scope(
+    q: bh_ast.SelectQuery,
+    db: str,
+    ctes: Vec<CteBinding>,
+    scalars: Vec<ScalarBinding>,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let source: bh_types.Block = match q.from.clone() {
+        .Some(base_ref) => {
+            if q.joins.len() > 0u64 {
+                let left = resolve_join_source(base_ref, q, db, ctes, scalars, qs, mut stats, mut trace)?
+                for j in q.joins.clone() {
+                    let right = resolve_join_source(j.right, q, db, ctes, scalars, qs, mut stats, mut trace)?
+                    left = exec_join_step(left, right, j, qs.join_use_nulls, mut stats, mut trace)?
+                }
+                left
+            } else {
+                resolve_single_source(base_ref, q, db, ctes, scalars, qs, mut stats, mut trace)?
+            }
+        }
+        .None => dummy_select_source(),
+    }
+    exec_source_query(q, source, mut stats, mut trace)?
+}
+
+priv fn exec_cte_definition(
+    cq: bh_ast.SelectQuery,
+    db: str,
+    ctes: Vec<CteBinding>,
+    scalars: Vec<ScalarBinding>,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let cq_qs = if cq.settings.len() > 0u64 {
+        parse_query_settings_base(cq.settings, qs)?
+    } else {
+        qs.clone()
+    }
+    let cq_sub = subst_scalar_query(cq, scalars)
+    exec_select_with_scope(cq_sub, db, ctes, scalars, cq_qs, mut stats, mut trace)?
+}
+
+priv fn exec_select_with_scope(
+    q_in: bh_ast.SelectQuery,
+    db: str,
+    outer_ctes: Vec<CteBinding>,
+    outer_scalars: Vec<ScalarBinding>,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let ctes = clone_cte_bindings(outer_ctes)
+    let scalars = clone_scalar_bindings(outer_scalars)
+    for item in q_in.with_clauses.clone() {
+        match item.clone() {
+            bh_ast.WithItem.Cte { name, query } => {
+                let cq = query.get().clone()
+                let blk = exec_cte_definition(
+                    cq, db, ctes, scalars, qs, mut stats, mut trace
+                )?
+                ctes.push(CteBinding { name: name.clone(), block: blk })
+            }
+            bh_ast.WithItem.Scalar { expr, alias } => {
+                let expanded = subst_scalar_expr(expr, scalars)
+                scalars.push(ScalarBinding { name: alias.clone(), expr: expanded })
+            }
+        }
+    }
+    let q_sub = subst_scalar_query(q_in, scalars)
+    let branches = q_sub.unions.clone()
+    if branches.len() > 0u64 {
+        let first = q_sub.clone()
+        first.unions = []
+        first.with_clauses = []
+        first.settings = []
+        let acc = exec_query_no_scope(first, db, ctes, scalars, qs, mut stats, mut trace)?
+        for ub in branches {
+            let mode_resolved = resolve_union_mode(ub.mode, qs)?
+            let b_query = ub.query.get().clone()
+            let b_clean = b_query.clone()
+            b_clean.with_clauses = b_query.with_clauses.clone()
+            let b_block = exec_select_with_scope(
+                b_clean, db, ctes, scalars, qs, mut stats, mut trace
+            )?
+            acc = combine_union_blocks(acc, b_block, mode_resolved)?
+        }
+        return acc
+    }
+    let q = q_sub
+    q.with_clauses = []
+    q.settings = []
+    exec_query_no_scope(q, db, ctes, scalars, qs, mut stats, mut trace)?
+}
+
+priv fn exec_relational_select(
+    q: bh_ast.SelectQuery,
+    db: str,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    exec_select_with_scope(q, db, [], [], qs, mut stats, mut trace)?
+}

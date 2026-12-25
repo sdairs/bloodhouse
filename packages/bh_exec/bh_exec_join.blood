@@ -1,0 +1,832 @@
+// Parallel in-memory partitioned hash join engine.
+namespace bh_exec
+
+@derive(Copy)
+priv struct JoinPair {
+    left: u64
+    right: u64
+}
+
+@derive(Copy)
+priv struct JoinOutRow {
+    left: u64
+    right: u64
+    has_left: bool
+    has_right: bool
+}
+
+priv struct JoinKeySpec {
+    left: bh_ast.Expr
+    right: bh_ast.Expr
+}
+
+priv struct UsingKeySpec {
+    name: str
+    left_idx: u64
+    right_idx: u64
+}
+
+priv struct JoinOutColSpec {
+    source: u64 // 0 = left, 1 = right, 2 = coalesced USING key
+    left_idx: u64
+    right_idx: u64
+    name: str
+    dtype: bh_types.DataType
+}
+
+priv struct JoinWorkerResult {
+    pairs: Vec<JoinPair>
+    right_matched: Vec<u8>
+}
+
+priv fn join_ident_resolves(block: bh_types.Block, name: str) -> bool {
+    match block_column_index(block, name) {
+        .Some(_) => return true,
+        .None => (),
+    }
+    match find_block_tuple_path(block, name) {
+        .Some(_) => return true,
+        .None => (),
+    }
+    let base = strip_qualifier(name)
+    if name.contains(".") {
+        let parts = split_dotted_name(name)
+        if parts.len() >= 3u64 {
+            let suffix = join_ident_parts(parts, parts.len() - 2u64, 2u64)
+            match block_column_index(block, suffix) {
+                .Some(_) => return true,
+                .None => (),
+            }
+        }
+        // A coalesced USING key may live as an unqualified column after an earlier join.
+        match block_column_index(block, base) {
+            .Some(_) => return true,
+            .None => false,
+        }
+    } else {
+        match block_column_index(block, base) {
+            .Some(_) => true,
+            .None => {
+                let i = 0u64
+                while i < block.columns.len() {
+                    if strip_qualifier(block.columns[i].name.clone()) == base {
+                        return true
+                    }
+                    i += 1u64
+                }
+                false
+            }
+        }
+    }
+}
+
+priv fn join_collect_idents(e: bh_ast.Expr, mut out: Vec<str>) {
+    match e {
+        bh_ast.Expr.Lit(_) => (),
+        bh_ast.Expr.Ident(name) => out.push(name.clone()),
+        bh_ast.Expr.Star => (),
+        bh_ast.Expr.Subquery(_) => (),
+        bh_ast.Expr.Unary { expr: inner, .. } => join_collect_idents(inner.get().clone(), mut out),
+        bh_ast.Expr.Binary { left: l, right: r, .. } => {
+            join_collect_idents(l.get().clone(), mut out)
+            join_collect_idents(r.get().clone(), mut out)
+        }
+        bh_ast.Expr.Call { args, .. } => {
+            for a in args {
+                join_collect_idents(a, mut out)
+            }
+        }
+        bh_ast.Expr.Alias { expr: inner, .. } => join_collect_idents(inner.get().clone(), mut out),
+        bh_ast.Expr.Cast { expr: inner, .. } => join_collect_idents(inner.get().clone(), mut out),
+        bh_ast.Expr.Tuple(items) => {
+            for item in items {
+                join_collect_idents(item, mut out)
+            }
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, .. } => {
+            join_collect_idents(x.get().clone(), mut out)
+            join_collect_idents(lo.get().clone(), mut out)
+            join_collect_idents(hi.get().clone(), mut out)
+        }
+    }
+}
+
+// 0 = none/constant, 1 = left only, 2 = right only, 3 = ambiguous/both
+priv fn join_expr_side(e: bh_ast.Expr, left: bh_types.Block, right: bh_types.Block) -> u64 {
+    let idents: Vec<str> = []
+    join_collect_idents(e, mut idents)
+    let side = 0u64
+    for name in idents {
+        let in_l = join_ident_resolves(left, name)
+        let in_r = join_ident_resolves(right, name)
+        if in_l && in_r {
+            side |= 3u64
+        } else if in_l {
+            side |= 1u64
+        } else if in_r {
+            side |= 2u64
+        } else {
+            side |= 3u64
+        }
+    }
+    side
+}
+
+priv fn join_find_plain_col(block: bh_types.Block, name: str) -> Option<u64> {
+    match block_column_index(block, name) {
+        .Some(i) => Option.Some(i),
+        .None => {
+            let i = 0u64
+            while i < block.columns.len() {
+                if strip_qualifier(block.columns[i].name.clone()) == name {
+                    return Option.Some(i)
+                }
+                i += 1u64
+            }
+            Option.None
+        }
+    }
+}
+
+priv fn encode_join_key_columns(cols: Vec<bh_types.Column>, rows: u64) -> (Vec<str>, Vec<u8>) {
+    let keys: Vec<str> = Vec.with_capacity(rows)
+    let valid: Vec<u8> = Vec.with_capacity(rows)
+    let r = 0u64
+    while r < rows {
+        let key = ""
+        let ok = 1u8
+        for c in cols {
+            let f = c.data.get_field(r)
+            if f is .Null {
+                ok = 0u8
+            }
+            append_field_key(mut key, f)
+        }
+        keys.push(key)
+        valid.push(ok)
+        r += 1u64
+    }
+    (keys, valid)
+}
+
+priv fn filter_join_residual_pairs(
+    pairs_in: Vec<JoinPair>,
+    left: bh_types.Block,
+    right: bh_types.Block,
+    residuals: Vec<bh_ast.Expr>
+) -> Vec<JoinPair> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    if residuals.len() == 0u64 || pairs_in.len() == 0u64 {
+        let passthrough: Vec<JoinPair> = Vec.with_capacity(pairs_in.len())
+        for p in pairs_in {
+            passthrough.push(JoinPair { left: p.left, right: p.right })
+        }
+        return passthrough
+    }
+    let lids: Vec<u64> = Vec.with_capacity(pairs_in.len())
+    let rids: Vec<u64> = Vec.with_capacity(pairs_in.len())
+    for p in pairs_in.clone() {
+        lids.push(p.left)
+        rids.push(p.right)
+    }
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(left.columns.len() + right.columns.len())
+    for c in left.columns {
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(lids.view_of())
+        })
+    }
+    for c in right.columns {
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(rids.view_of())
+        })
+    }
+    let combined = bh_types.Block { columns: cols, rows: pairs_in.len() }
+    let pass: Vec<u8> = Vec.filled(pairs_in.len(), 1u8)
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    for expr in residuals.clone() {
+        let ctx = EvalCtx {
+            out_rows: combined.rows
+            agg_block: Option.None
+            aliases: []
+            alias_depth: 0u64
+        }
+        let cond = eval_expr(expr, combined, ctx, mut stats, mut trace)?
+        let i = 0u64
+        while i < pairs_in.len() {
+            if pass[i] != 0u8 && !field_truthy(cond.data.get_field(i)) {
+                pass[i] = 0u8
+            }
+            i += 1u64
+        }
+    }
+    let out: Vec<JoinPair> = Vec.with_capacity(pairs_in.len())
+    let i = 0u64
+    while i < pairs_in.len() {
+        if pass[i] != 0u8 {
+            out.push(JoinPair { left: pairs_in[i].left, right: pairs_in[i].right })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn join_probe_worker(
+    left_block: bh_types.Block,
+    right_block: bh_types.Block,
+    left_keys: Vec<str>,
+    left_valid: Vec<u8>,
+    right_keys: Vec<str>,
+    right_valid: Vec<u8>,
+    residuals: Vec<bh_ast.Expr>,
+    any_mode: bool,
+    left_start: u64,
+    left_end: u64
+) -> JoinWorkerResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let head = std.OrderedMap.new<str, u64>()
+    let next: Vec<u64> = Vec.filled(right_keys.len(), std.u64.MAX)
+    let ri = right_keys.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        if right_valid[ri] != 0u8 {
+            let k = right_keys[ri].clone()
+            let prev: u64 = match head.get_cloned(k.clone()) {
+                .Some(p) => p,
+                .None => std.u64.MAX,
+            }
+            next[ri] = prev
+            head.insert(k, ri)
+        }
+    }
+    let cand: Vec<JoinPair> = []
+    let li = left_start
+    while li < left_end {
+        if left_valid[li] != 0u8 {
+            let k = left_keys[li].clone()
+            match head.get_cloned(k) {
+                .Some(start_node) => {
+                    let node = start_node
+                    while node != std.u64.MAX {
+                        cand.push(JoinPair { left: li, right: node })
+                        node = next[node]
+                    }
+                }
+                .None => (),
+            }
+        }
+        li += 1u64
+    }
+    let filtered = filter_join_residual_pairs(
+        cand, left_block.clone_block(), right_block.clone_block(), residuals
+    )?
+    let selected: Vec<JoinPair> = if any_mode {
+        let seen_left: Vec<u8> = Vec.filled(left_block.rows, 0u8)
+        let out: Vec<JoinPair> = []
+        for p in filtered {
+            if seen_left[p.left] == 0u8 {
+                seen_left[p.left] = 1u8
+                out.push(JoinPair { left: p.left, right: p.right })
+            }
+        }
+        out
+    } else {
+        filtered
+    }
+    let matched: Vec<u8> = Vec.filled(right_block.rows, 0u8)
+    for p in selected.clone() {
+        matched[p.right] = 1u8
+    }
+    JoinWorkerResult { pairs: selected, right_matched: matched }
+}
+
+priv fn join_analyze_constraint(
+    left: bh_types.Block,
+    right: bh_types.Block,
+    constraint: bh_ast.JoinConstraint
+) -> (Vec<JoinKeySpec>, Vec<bh_ast.Expr>, Vec<UsingKeySpec>) fails { Error } {
+    let keys: Vec<JoinKeySpec> = []
+    let residuals: Vec<bh_ast.Expr> = []
+    let using: Vec<UsingKeySpec> = []
+    match constraint {
+        bh_ast.JoinConstraint.None => (),
+        bh_ast.JoinConstraint.Using(cols) => {
+            for c in cols {
+                let maybe_l = join_find_plain_col(left, c)
+                let maybe_r = join_find_plain_col(right, c)
+                let li = match maybe_l {
+                    .Some(i) => i,
+                    .None => fail Error { code: 47u32, msg: "unknown USING column: $c" },
+                }
+                let ri = match maybe_r {
+                    .Some(i) => i,
+                    .None => fail Error { code: 47u32, msg: "unknown USING column: $c" },
+                }
+                let lname = left.columns[li].name.clone()
+                let rname = right.columns[ri].name.clone()
+                keys.push(JoinKeySpec {
+                    left: bh_ast.Expr.Ident(lname)
+                    right: bh_ast.Expr.Ident(rname)
+                })
+                using.push(UsingKeySpec { name: c.clone(), left_idx: li, right_idx: ri })
+            }
+        }
+        bh_ast.JoinConstraint.On(expr) => {
+            let conjuncts: Vec<bh_ast.Expr> = []
+            flatten_and_conjuncts(expr, mut conjuncts)
+            for c in conjuncts {
+                let matched = false
+                match c.clone() {
+                    bh_ast.Expr.Binary { op: bh_ast.BinaryOp.Eq, left: l, right: r } => {
+                        let sl = join_expr_side(l.get().clone(), left, right)
+                        let sr = join_expr_side(r.get().clone(), left, right)
+                        if sl == 1u64 && sr == 2u64 {
+                            keys.push(JoinKeySpec { left: l.get().clone(), right: r.get().clone() })
+                            matched = true
+                        } else if sl == 2u64 && sr == 1u64 {
+                            keys.push(JoinKeySpec { left: r.get().clone(), right: l.get().clone() })
+                            matched = true
+                        }
+                    }
+                    _ => (),
+                }
+                if !matched {
+                    residuals.push(c.clone())
+                }
+            }
+        }
+    }
+    (keys, residuals, using)
+}
+
+priv fn join_eval_key_columns(
+    block: bh_types.Block,
+    exprs: Vec<bh_ast.Expr>
+) -> Vec<bh_types.Column> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(exprs.len())
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    for e in exprs {
+        let ctx = EvalCtx {
+            out_rows: block.rows
+            agg_block: Option.None
+            aliases: []
+            alias_depth: 0u64
+        }
+        cols.push(eval_expr(e, block, ctx, mut stats, mut trace)?)
+    }
+    cols
+}
+
+priv fn join_can_unmatched_left(kind: bh_ast.JoinKind) -> bool {
+    match kind {
+        bh_ast.JoinKind.Right | bh_ast.JoinKind.Full => true,
+        _ => false,
+    }
+}
+
+priv fn join_can_unmatched_right(kind: bh_ast.JoinKind) -> bool {
+    match kind {
+        bh_ast.JoinKind.Left | bh_ast.JoinKind.Full => true,
+        _ => false,
+    }
+}
+
+priv fn join_is_semi_or_anti(kind: bh_ast.JoinKind) -> bool {
+    match kind {
+        bh_ast.JoinKind.LeftSemi | bh_ast.JoinKind.RightSemi
+        | bh_ast.JoinKind.LeftAnti | bh_ast.JoinKind.RightAnti => true,
+        _ => false,
+    }
+}
+
+priv fn join_wrap_nullable(dt: bh_types.DataType) -> bh_types.DataType {
+    if dtype_is_nullable(dt) {
+        dt
+    } else {
+        bh_types.DataType.Nullable(std.Box.new(dt.clone()))
+    }
+}
+
+priv fn join_column_in_indices(cols: Vec<UsingKeySpec>, idx: u64) -> bool {
+    for u in cols {
+        if u.left_idx == idx || u.right_idx == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_using_left_idx(cols: Vec<UsingKeySpec>, idx: u64) -> bool {
+    for u in cols {
+        if u.left_idx == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_using_right_idx(cols: Vec<UsingKeySpec>, idx: u64) -> bool {
+    for u in cols {
+        if u.right_idx == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_build_output_schema(
+    kind: bh_ast.JoinKind,
+    left: bh_types.Block,
+    right: bh_types.Block,
+    using_keys: Vec<UsingKeySpec>,
+    join_use_nulls: bool
+) -> Vec<JoinOutColSpec> {
+    let out: Vec<JoinOutColSpec> = []
+    if kind is .LeftSemi || kind is .LeftAnti {
+        let i = 0u64
+        while i < left.columns.len() {
+            let c = left.columns[i]
+            out.push(JoinOutColSpec {
+                source: 0u64
+                left_idx: i
+                right_idx: 0u64
+                name: c.name.clone()
+                dtype: c.dtype.clone()
+            })
+            i += 1u64
+        }
+        return out
+    }
+    if kind is .RightSemi || kind is .RightAnti {
+        let i = 0u64
+        while i < right.columns.len() {
+            let c = right.columns[i]
+            out.push(JoinOutColSpec {
+                source: 1u64
+                left_idx: 0u64
+                right_idx: i
+                name: c.name.clone()
+                dtype: c.dtype.clone()
+            })
+            i += 1u64
+        }
+        return out
+    }
+    let wrap_left = join_use_nulls && join_can_unmatched_left(kind)
+    let wrap_right = join_use_nulls && join_can_unmatched_right(kind)
+    if using_keys.len() > 0u64 {
+        for u in using_keys.clone() {
+            let ldt = left.columns[u.left_idx].dtype.clone()
+            let rdt = right.columns[u.right_idx].dtype.clone()
+            let common = natural_common_dtype(ldt, rdt)
+            out.push(JoinOutColSpec {
+                source: 2u64
+                left_idx: u.left_idx
+                right_idx: u.right_idx
+                name: u.name.clone()
+                dtype: common
+            })
+        }
+        let i = 0u64
+        while i < left.columns.len() {
+            if !join_using_left_idx(using_keys, i) {
+                let c = left.columns[i]
+                let dt = if wrap_left { join_wrap_nullable(c.dtype) } else { c.dtype.clone() }
+                out.push(JoinOutColSpec {
+                    source: 0u64
+                    left_idx: i
+                    right_idx: 0u64
+                    name: c.name.clone()
+                    dtype: dt
+                })
+            }
+            i += 1u64
+        }
+        let j = 0u64
+        while j < right.columns.len() {
+            if !join_using_right_idx(using_keys, j) {
+                let c = right.columns[j]
+                let dt = if wrap_right { join_wrap_nullable(c.dtype) } else { c.dtype.clone() }
+                out.push(JoinOutColSpec {
+                    source: 1u64
+                    left_idx: 0u64
+                    right_idx: j
+                    name: c.name.clone()
+                    dtype: dt
+                })
+            }
+            j += 1u64
+        }
+        return out
+    }
+    let i = 0u64
+    while i < left.columns.len() {
+        let c = left.columns[i]
+        let dt = if wrap_left { join_wrap_nullable(c.dtype) } else { c.dtype.clone() }
+        out.push(JoinOutColSpec {
+            source: 0u64
+            left_idx: i
+            right_idx: 0u64
+            name: c.name.clone()
+            dtype: dt
+        })
+        i += 1u64
+    }
+    let j = 0u64
+    while j < right.columns.len() {
+        let c = right.columns[j]
+        let dt = if wrap_right { join_wrap_nullable(c.dtype) } else { c.dtype.clone() }
+        out.push(JoinOutColSpec {
+            source: 1u64
+            left_idx: 0u64
+            right_idx: j
+            name: c.name.clone()
+            dtype: dt
+        })
+        j += 1u64
+    }
+    out
+}
+
+priv fn join_build_output_rows(
+    kind: bh_ast.JoinKind,
+    left_rows: u64,
+    right_rows: u64,
+    pairs: Vec<JoinPair>,
+    left_matched: Vec<u8>,
+    right_matched: Vec<u8>
+) -> Vec<JoinOutRow> {
+    let out: Vec<JoinOutRow> = []
+    match kind {
+        bh_ast.JoinKind.LeftSemi => {
+            let li = 0u64
+            while li < left_rows {
+                if left_matched[li] != 0u8 {
+                    out.push(JoinOutRow { left: li, right: 0u64, has_left: true, has_right: false })
+                }
+                li += 1u64
+            }
+            return out
+        }
+        bh_ast.JoinKind.LeftAnti => {
+            let li = 0u64
+            while li < left_rows {
+                if left_matched[li] == 0u8 {
+                    out.push(JoinOutRow { left: li, right: 0u64, has_left: true, has_right: false })
+                }
+                li += 1u64
+            }
+            return out
+        }
+        bh_ast.JoinKind.RightSemi => {
+            let ri = 0u64
+            while ri < right_rows {
+                if right_matched[ri] != 0u8 {
+                    out.push(JoinOutRow { left: 0u64, right: ri, has_left: false, has_right: true })
+                }
+                ri += 1u64
+            }
+            return out
+        }
+        bh_ast.JoinKind.RightAnti => {
+            let ri = 0u64
+            while ri < right_rows {
+                if right_matched[ri] == 0u8 {
+                    out.push(JoinOutRow { left: 0u64, right: ri, has_left: false, has_right: true })
+                }
+                ri += 1u64
+            }
+            return out
+        }
+        bh_ast.JoinKind.Inner | bh_ast.JoinKind.Cross => {
+            for p in pairs {
+                out.push(JoinOutRow { left: p.left, right: p.right, has_left: true, has_right: true })
+            }
+            return out
+        }
+        bh_ast.JoinKind.Left => {
+            let pi = 0u64
+            let li = 0u64
+            while li < left_rows {
+                let did = false
+                while pi < pairs.len() && pairs[pi].left == li {
+                    let p = pairs[pi]
+                    out.push(JoinOutRow { left: p.left, right: p.right, has_left: true, has_right: true })
+                    did = true
+                    pi += 1u64
+                }
+                if !did {
+                    out.push(JoinOutRow { left: li, right: 0u64, has_left: true, has_right: false })
+                }
+                li += 1u64
+            }
+            return out
+        }
+        bh_ast.JoinKind.Right | bh_ast.JoinKind.Full => {
+            for p in pairs.clone() {
+                out.push(JoinOutRow { left: p.left, right: p.right, has_left: true, has_right: true })
+            }
+            if kind is .Full {
+                let li = 0u64
+                while li < left_rows {
+                    if left_matched[li] == 0u8 {
+                        out.push(JoinOutRow { left: li, right: 0u64, has_left: true, has_right: false })
+                    }
+                    li += 1u64
+                }
+            }
+            let ri = 0u64
+            while ri < right_rows {
+                if right_matched[ri] == 0u8 {
+                    out.push(JoinOutRow { left: 0u64, right: ri, has_left: false, has_right: true })
+                }
+                ri += 1u64
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub fn exec_join_step(
+    left: bh_types.Block,
+    right: bh_types.Block,
+    join: bh_ast.JoinClause,
+    join_use_nulls: bool,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let analyzed = join_analyze_constraint(left, right, join.constraint)?
+    let key_specs = analyzed.0
+    let residuals = analyzed.1
+    let using_keys = analyzed.2
+
+    let left_exprs: Vec<bh_ast.Expr> = Vec.with_capacity(key_specs.len())
+    let right_exprs: Vec<bh_ast.Expr> = Vec.with_capacity(key_specs.len())
+    for ks in key_specs {
+        left_exprs.push(ks.left.clone())
+        right_exprs.push(ks.right.clone())
+    }
+    let raw_l_keys = join_eval_key_columns(left, left_exprs)?
+    let raw_r_keys = join_eval_key_columns(right, right_exprs)?
+    let l_key_cols: Vec<bh_types.Column> = Vec.with_capacity(key_specs.len())
+    let r_key_cols: Vec<bh_types.Column> = Vec.with_capacity(key_specs.len())
+    let ki = 0u64
+    while ki < raw_l_keys.len() {
+        let lc = raw_l_keys[ki].clone()
+        let rc = raw_r_keys[ki].clone()
+        let common = natural_common_dtype(lc.dtype, rc.dtype)
+        l_key_cols.push(coerce_column_to(lc, common)?)
+        r_key_cols.push(coerce_column_to(rc, common)?)
+        ki += 1u64
+    }
+    let l_encoded = encode_join_key_columns(l_key_cols, left.rows)
+    let r_encoded = encode_join_key_columns(r_key_cols, right.rows)
+    let left_keys = l_encoded.0
+    let left_valid = l_encoded.1
+    let right_keys = r_encoded.0
+    let right_valid = r_encoded.1
+
+    let any_mode = join.strictness is bh_ast.JoinStrictness.Any
+    let threads = effective_threads()
+    let left_rows = left.rows
+    let right_rows = right.rows
+    let merged_pairs: Vec<JoinPair> = []
+    let merged_right_matched: Vec<u8> = Vec.filled(right_rows, 0u8)
+
+    if left_rows >= 16_384u64 && threads > 1u64 {
+        let workers = min_u64(threads, left_rows)
+        let chunk = (left_rows + workers - 1u64) / workers
+        let left_snapshot = left.clone_block()
+        let right_snapshot = right.clone_block()
+        let lk_snapshot = left_keys.clone()
+        let lv_snapshot = left_valid.clone()
+        let rk_snapshot = right_keys.clone()
+        let rv_snapshot = right_valid.clone()
+        let res_snapshot = residuals.clone()
+        let raw_results: Vec<std.Result<JoinWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<JoinWorkerResult, Error>>(
+                workers,
+                workers,
+                |wi: u64| -> std.Result<JoinWorkerResult, Error> {
+                    let start = wi * chunk
+                    let end = min_u64(start + chunk, left_rows)
+                    if start >= end {
+                        return .Ok(JoinWorkerResult {
+                            pairs: []
+                            right_matched: Vec.filled(right_snapshot.rows, 0u8)
+                        })
+                    }
+                    try {
+                        .Ok(join_probe_worker(
+                            left_snapshot.clone_block(),
+                            right_snapshot.clone_block(),
+                            lk_snapshot.clone(),
+                            lv_snapshot.clone(),
+                            rk_snapshot.clone(),
+                            rv_snapshot.clone(),
+                            res_snapshot.clone(),
+                            any_mode,
+                            start,
+                            end
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        for raw in move raw_results {
+            match raw {
+                .Ok(res) => {
+                    for p in res.pairs {
+                        merged_pairs.push(JoinPair { left: p.left, right: p.right })
+                    }
+                    let ri = 0u64
+                    while ri < right_rows {
+                        if res.right_matched[ri] != 0u8 {
+                            merged_right_matched[ri] = 1u8
+                        }
+                        ri += 1u64
+                    }
+                }
+                .Err(e) => fail e,
+            }
+        }
+    } else {
+        let res = join_probe_worker(
+            left.clone_block(), right.clone_block(),
+            left_keys, left_valid,
+            right_keys, right_valid,
+            residuals, any_mode,
+            0u64, left_rows
+        )?
+        for p in res.pairs {
+            merged_pairs.push(JoinPair { left: p.left, right: p.right })
+        }
+        let ri = 0u64
+        while ri < right_rows {
+            if res.right_matched[ri] != 0u8 {
+                merged_right_matched[ri] = 1u8
+            }
+            ri += 1u64
+        }
+    }
+
+    let left_matched: Vec<u8> = Vec.filled(left_rows, 0u8)
+    for p in merged_pairs.clone() {
+        left_matched[p.left] = 1u8
+    }
+
+    let out_spec = join_build_output_schema(
+        join.kind, left, right, using_keys, join_use_nulls
+    )
+    let out_rows = join_build_output_rows(
+        join.kind, left_rows, right_rows, merged_pairs, left_matched, merged_right_matched
+    )
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(out_spec.len())
+    for spec in out_spec.clone() {
+        let spec_dt = spec.dtype.clone()
+        let data = bh_types.ColumnData.new_empty(spec_dt)
+        let r = 0u64
+        while r < out_rows.len() {
+            let row = out_rows[r]
+            let f: bh_types.Field = if spec.source == 2u64 {
+                if row.has_left {
+                    left.columns[spec.left_idx].data.get_field(row.left)
+                } else if row.has_right {
+                    right.columns[spec.right_idx].data.get_field(row.right)
+                } else {
+                    bh_types.Field.Null
+                }
+            } else if spec.source == 0u64 {
+                if row.has_left {
+                    left.columns[spec.left_idx].data.get_field(row.left)
+                } else {
+                    default_field(spec_dt)
+                }
+            } else {
+                if row.has_right {
+                    right.columns[spec.right_idx].data.get_field(row.right)
+                } else {
+                    default_field(spec_dt)
+                }
+            }
+            let cf = coerce_field(f, spec_dt)?
+            data.push_field(cf)
+            r += 1u64
+        }
+        out_cols.push(bh_types.Column {
+            name: spec.name.clone()
+            dtype: spec_dt
+            data: data
+        })
+    }
+    let final_block = bh_types.Block { columns: out_cols, rows: out_rows.len() }
+    let _ = stats.rows_read
+    stats.rows_read += final_block.rows
+    trace.rows_read += final_block.rows
+    final_block
+}
