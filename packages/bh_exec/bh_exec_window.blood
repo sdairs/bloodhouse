@@ -1,0 +1,1502 @@
+// Wave 6.4 analytical execution: Window functions, LIMIT BY, ARRAY JOIN.
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Query feature detection
+// ---------------------------------------------------------------------------
+
+priv fn expr_has_window(e: bh_ast.Expr) -> bool {
+    match e {
+        bh_ast.Expr.Lit(_) | bh_ast.Expr.Ident(_) | bh_ast.Expr.Star => false,
+        bh_ast.Expr.Subquery(_) => false,
+        bh_ast.Expr.Unary { expr: inner, .. } => expr_has_window(inner.get().clone()),
+        bh_ast.Expr.Binary { left: l, right: r, .. } => {
+            expr_has_window(l.get().clone()) || expr_has_window(r.get().clone())
+        }
+        bh_ast.Expr.Call { args, .. } => {
+            for a in args {
+                if expr_has_window(a) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Window { .. } => true,
+        bh_ast.Expr.Alias { expr: inner, .. } => expr_has_window(inner.get().clone()),
+        bh_ast.Expr.Cast { expr: inner, .. } => expr_has_window(inner.get().clone()),
+        bh_ast.Expr.Tuple(items) => {
+            for it in items {
+                if expr_has_window(it) {
+                    return true
+                }
+            }
+            false
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, .. } => {
+            expr_has_window(x.get().clone())
+                || expr_has_window(lo.get().clone())
+                || expr_has_window(hi.get().clone())
+        }
+    }
+}
+
+priv fn query_has_windows(q: bh_ast.SelectQuery) -> bool {
+    for e in q.projection {
+        if expr_has_window(e) {
+            return true
+        }
+    }
+    for o in q.order_by {
+        if expr_has_window(o.expr) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn query_has_analytical(q: bh_ast.SelectQuery) -> bool {
+    q.array_joins.len() > 0u64 || q.limit_by is .Some(_) || query_has_windows(q)
+}
+
+// ---------------------------------------------------------------------------
+// ARRAY JOIN
+// ---------------------------------------------------------------------------
+
+priv struct ArrayJoinItemEval {
+    pub alias: Option<str>
+    pub col: bh_types.Column
+    pub elem_dt: bh_types.DataType
+    pub replace_idx: Option<u64>
+    pub out_name: str
+}
+
+priv fn array_join_elem_dtype(dt: bh_types.DataType) -> bh_types.DataType fails { Error } {
+    let base = bh_types.unwrap_low_cardinality_type(dt)
+    match base {
+        .Array(inner) => inner.get().clone(),
+        .Map { key, value } => {
+            let fields: Vec<bh_types.TupleFieldType> = []
+            fields.push(bh_types.TupleFieldType { name: "", dtype: key.get().clone() })
+            fields.push(bh_types.TupleFieldType { name: "", dtype: value.get().clone() })
+            bh_types.DataType.Tuple(fields)
+        }
+        _ => fail Error { code: 43u32, msg: "ARRAY JOIN requires Array or Map column" },
+    }
+}
+
+priv fn array_join_field_len(f: bh_types.Field) -> u64 {
+    match f {
+        .Array(items) => items.len(),
+        .Map(entries) => entries.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn array_join_elem_field(f: bh_types.Field, j: u64, elem_dt: bh_types.DataType) -> bh_types.Field {
+    match f {
+        .Array(items) => {
+            if j < items.len() {
+                items[j].clone_field()
+            } else {
+                default_field(elem_dt)
+            }
+        }
+        .Map(entries) => {
+            if j < entries.len() {
+                let (k, v) = entries[j]
+                .Tuple([k.clone_field(), v.clone_field()])
+            } else {
+                default_field(elem_dt)
+            }
+        }
+        _ => default_field(elem_dt),
+    }
+}
+
+priv fn build_array_join_col(name: str, dt: bh_types.DataType, fields: Vec<bh_types.Field>) -> bh_types.Column {
+    let data = bh_types.ColumnData.new_empty(dt)
+    for f in fields {
+        data.push_field(f.clone_field())
+    }
+    bh_types.Column { name: name.clone(), dtype: dt.clone(), data: data }
+}
+
+priv fn apply_array_join_clause(
+    block: bh_types.Block,
+    clause: bh_ast.ArrayJoinClause,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let ctx = EvalCtx {
+        out_rows: block.rows
+        agg_block: .None
+        aliases: []
+        alias_depth: 0u64
+    }
+    let evals: Vec<ArrayJoinItemEval> = []
+    for item in clause.items.clone() {
+        let col = eval_expr(item.expr, block, ctx, mut stats, mut trace)?
+        let elem_dt = array_join_elem_dtype(col.dtype)?
+        let replace_idx: Option<u64> = match item.alias.clone() {
+            .Some(_) => Option.None,
+            .None => match item.expr.clone() {
+                bh_ast.Expr.Ident(n) => {
+                    match block_column_index(block, n) {
+                        .Some(i) => Option.Some(i),
+                        .None => match block_column_index(block, strip_qualifier(n)) {
+                            .Some(i) => Option.Some(i),
+                            .None => Option.None,
+                        },
+                    }
+                }
+                _ => Option.None,
+            },
+        }
+        let out_name = match item.alias.clone() {
+            .Some(a) => a.clone(),
+            .None => match replace_idx {
+                .Some(i) => block.columns[i].name.clone(),
+                .None => expr_output_name(item.expr),
+            },
+        }
+        evals.push(ArrayJoinItemEval {
+            alias: item.alias.clone()
+            col: col
+            elem_dt: elem_dt
+            replace_idx: replace_idx
+            out_name: out_name
+        })
+    }
+    let out_src_rows: Vec<u64> = []
+    let item_fields: Vec<Vec<bh_types.Field>> = []
+    let ei0 = 0u64
+    while ei0 < evals.len() {
+        item_fields.push([])
+        ei0 += 1u64
+    }
+    let r = 0u64
+    while r < block.rows {
+        let row_fields: Vec<bh_types.Field> = []
+        let row_lens: Vec<u64> = []
+        for ev in evals.clone() {
+            let f = ev.col.data.get_field(r)
+            let flen = array_join_field_len(f.clone_field())
+            row_fields.push(f)
+            row_lens.push(flen)
+        }
+        let len = if row_lens.len() > 0u64 { row_lens[0] } else { 0u64 }
+        let mismatch = false
+        let li = 1u64
+        while li < row_lens.len() {
+            if row_lens[li] != len {
+                mismatch = true
+            }
+            li += 1u64
+        }
+        if mismatch {
+            fail Error { code: 43u32, msg: "ARRAY JOIN arrays have different lengths" }
+        }
+        if len > 0u64 {
+            let j = 0u64
+            while j < len {
+                out_src_rows.push(r)
+                let ii = 0u64
+                while ii < evals.len() {
+                    item_fields[ii].push(array_join_elem_field(row_fields[ii].clone_field(), j, evals[ii].elem_dt.clone()))
+                    ii += 1u64
+                }
+                j += 1u64
+            }
+        } else if clause.is_left {
+            out_src_rows.push(r)
+            let ii = 0u64
+            while ii < evals.len() {
+                item_fields[ii].push(default_field(evals[ii].elem_dt.clone()))
+                ii += 1u64
+            }
+        }
+        r += 1u64
+    }
+    let out_cols: Vec<bh_types.Column> = []
+    let ci = 0u64
+    while ci < block.columns.len() {
+        let replaced_item: Option<u64> = {
+            let found: Option<u64> = Option.None
+            let ii = 0u64
+            while ii < evals.len() {
+                match evals[ii].replace_idx {
+                    .Some(idx) => if idx == ci {
+                        found = Option.Some(ii)
+                        break
+                    },
+                    .None => (),
+                }
+                ii += 1u64
+            }
+            found
+        }
+        match replaced_item {
+            .Some(ii) => {
+                let ev = evals[ii].clone()
+                out_cols.push(build_array_join_col(block.columns[ci].name.clone(), ev.elem_dt, item_fields[ii].clone()))
+            }
+            .None => {
+                let src = block.columns[ci].clone()
+                let data = src.data.take_indices(out_src_rows.view_of())
+                out_cols.push(bh_types.Column {
+                    name: src.name.clone()
+                    dtype: src.dtype.clone()
+                    data: data
+                })
+            }
+        }
+        ci += 1u64
+    }
+    let ii = 0u64
+    while ii < evals.len() {
+        if evals[ii].replace_idx is .None {
+            let ev = evals[ii].clone()
+            out_cols.push(build_array_join_col(ev.out_name, ev.elem_dt, item_fields[ii].clone()))
+        }
+        ii += 1u64
+    }
+    bh_types.Block { columns: out_cols, rows: out_src_rows.len() }
+}
+
+priv fn apply_array_joins(
+    block: bh_types.Block,
+    q: bh_ast.SelectQuery,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let cur = block.clone_block()
+    for clause in q.array_joins.clone() {
+        cur = apply_array_join_clause(cur, clause, mut stats, mut trace)?
+    }
+    cur.clone_block()
+}
+
+// ---------------------------------------------------------------------------
+// Window expression rewriting and spec resolution
+// ---------------------------------------------------------------------------
+
+priv struct WindowNode {
+    pub out_name: str
+    pub node: bh_ast.Expr
+}
+
+priv struct WindowTask {
+    pub out_name: str
+    pub func: str
+    pub args: Vec<bh_ast.Expr>
+    pub distinct: bool
+    pub partition_by: Vec<bh_ast.Expr>
+    pub order_by: Vec<bh_ast.OrderItem>
+    pub frame_kind: bh_ast.FrameKind
+    pub frame_start: bh_ast.FrameBound
+    pub frame_end: bh_ast.FrameBound
+}
+
+priv fn rewrite_window_expr(e: bh_ast.Expr, mut wins: Vec<WindowNode>) -> bh_ast.Expr {
+    match e.clone() {
+        bh_ast.Expr.Window { .. } => {
+            let i = 0u64
+            while i < wins.len() {
+                if wins[i].node == e {
+                    return bh_ast.Expr.Ident(wins[i].out_name.clone())
+                }
+                i += 1u64
+            }
+            let idx = wins.len()
+            let name = "__win_"
+            std.text.push_u64(mut name, idx)
+            wins.push(WindowNode { out_name: name.clone(), node: e.clone() })
+            bh_ast.Expr.Ident(name)
+        }
+        bh_ast.Expr.Unary { op, expr: inner } => {
+            bh_ast.Expr.Unary { op: op, expr: std.Box.new(rewrite_window_expr(inner.get().clone(), mut wins)) }
+        }
+        bh_ast.Expr.Binary { op, left: l, right: r } => {
+            bh_ast.Expr.Binary {
+                op: op
+                left: std.Box.new(rewrite_window_expr(l.get().clone(), mut wins))
+                right: std.Box.new(rewrite_window_expr(r.get().clone(), mut wins))
+            }
+        }
+        bh_ast.Expr.Call { name, args, distinct } => {
+            let new_args: Vec<bh_ast.Expr> = []
+            for a in args {
+                new_args.push(rewrite_window_expr(a, mut wins))
+            }
+            bh_ast.Expr.Call { name: name, args: new_args, distinct: distinct }
+        }
+        bh_ast.Expr.Alias { expr: inner, name } => {
+            bh_ast.Expr.Alias {
+                expr: std.Box.new(rewrite_window_expr(inner.get().clone(), mut wins))
+                name: name
+            }
+        }
+        bh_ast.Expr.Cast { expr: inner, target_type } => {
+            bh_ast.Expr.Cast {
+                expr: std.Box.new(rewrite_window_expr(inner.get().clone(), mut wins))
+                target_type: target_type
+            }
+        }
+        bh_ast.Expr.Tuple(items) => {
+            let new_items: Vec<bh_ast.Expr> = []
+            for it in items {
+                new_items.push(rewrite_window_expr(it, mut wins))
+            }
+            bh_ast.Expr.Tuple(new_items)
+        }
+        bh_ast.Expr.Between { expr: x, low: lo, high: hi, negated } => {
+            bh_ast.Expr.Between {
+                expr: std.Box.new(rewrite_window_expr(x.get().clone(), mut wins))
+                low: std.Box.new(rewrite_window_expr(lo.get().clone(), mut wins))
+                high: std.Box.new(rewrite_window_expr(hi.get().clone(), mut wins))
+                negated: negated
+            }
+        }
+        other => other,
+    }
+}
+
+priv fn rewrite_windows_projection(
+    projection: Vec<ProjItem>,
+    mut wins: Vec<WindowNode>
+) -> Vec<ProjItem> {
+    let out: Vec<ProjItem> = []
+    for item in projection {
+        out.push(ProjItem {
+            expr: rewrite_window_expr(item.expr, mut wins)
+            from_star: item.from_star
+        })
+    }
+    out
+}
+
+priv fn rewrite_windows_order(
+    order: Vec<bh_ast.OrderItem>,
+    mut wins: Vec<WindowNode>
+) -> Vec<bh_ast.OrderItem> {
+    let out: Vec<bh_ast.OrderItem> = []
+    for o in order {
+        out.push(bh_ast.OrderItem {
+            expr: rewrite_window_expr(o.expr, mut wins)
+            desc: o.desc
+            nulls_first: o.nulls_first
+        })
+    }
+    out
+}
+
+priv fn find_window_def_spec(q: bh_ast.SelectQuery, name: str) -> Option<bh_ast.WindowSpec> {
+    for def in q.windows {
+        if def.name == name {
+            return Option.Some(def.spec.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn merge_window_spec(base: bh_ast.WindowSpec, child: bh_ast.WindowSpec) -> bh_ast.WindowSpec {
+    let partition_by: Vec<bh_ast.Expr> = if child.partition_by.len() > 0u64 {
+        child.partition_by.clone()
+    } else {
+        base.partition_by.clone()
+    }
+    let order_by: Vec<bh_ast.OrderItem> = if child.order_by.len() > 0u64 {
+        child.order_by.clone()
+    } else {
+        base.order_by.clone()
+    }
+    let frame: Option<bh_ast.WindowFrame> = match child.frame.clone() {
+        .Some(f) => Option.Some(f),
+        .None => base.frame.clone(),
+    }
+    bh_ast.WindowSpec {
+        base_name: Option.None
+        partition_by: partition_by
+        order_by: order_by
+        frame: frame
+    }
+}
+
+priv fn resolve_named_window_spec(
+    name: str,
+    q: bh_ast.SelectQuery,
+    depth: u64
+) -> bh_ast.WindowSpec fails { Error } {
+    if depth >= 16u64 {
+        fail Error { code: 43u32, msg: "window definition recursion is too deep: $name" }
+    }
+    match find_window_def_spec(q, name) {
+        .Some(spec) => resolve_window_spec_inherit(spec, q, depth + 1u64)?,
+        .None => fail Error { code: 47u32, msg: "unknown window: $name" },
+    }
+}
+
+priv fn resolve_window_spec_inherit(
+    spec: bh_ast.WindowSpec,
+    q: bh_ast.SelectQuery,
+    depth: u64
+) -> bh_ast.WindowSpec fails { Error } {
+    if depth >= 16u64 {
+        fail Error { code: 43u32, msg: "window definition recursion is too deep" }
+    }
+    match spec.base_name.clone() {
+        .Some(base_name) => {
+            let base = resolve_named_window_spec(base_name, q, depth + 1u64)?
+            merge_window_spec(base, spec)
+        }
+        .None => spec,
+    }
+}
+
+priv fn subst_window_bound_alias(b: bh_ast.FrameBound, aliases: Vec<AliasDef>) -> bh_ast.FrameBound {
+    match b {
+        bh_ast.FrameBound.Preceding(e) => bh_ast.FrameBound.Preceding(std.Box.new(substitute_aliases(e.get().clone(), aliases, 0u64))),
+        bh_ast.FrameBound.Following(e) => bh_ast.FrameBound.Following(std.Box.new(substitute_aliases(e.get().clone(), aliases, 0u64))),
+        other => other.clone(),
+    }
+}
+
+priv fn resolve_window_tasks(
+    wins: Vec<WindowNode>,
+    q: bh_ast.SelectQuery,
+    aliases: Vec<AliasDef>
+) -> Vec<WindowTask> fails { Error } {
+    let out: Vec<WindowTask> = []
+    for wn in wins {
+        match wn.node {
+            bh_ast.Expr.Window { name, args, distinct, window_name, spec } => {
+                let base_opt: Option<bh_ast.WindowSpec> = match window_name {
+                    .Some(n) => Option.Some(resolve_named_window_spec(n, q, 0u64)?),
+                    .None => Option.None,
+                }
+                let inline_opt: Option<bh_ast.WindowSpec> = match spec {
+                    .Some(s) => Option.Some(resolve_window_spec_inherit(s, q, 0u64)?),
+                    .None => Option.None,
+                }
+                let resolved: bh_ast.WindowSpec = match base_opt {
+                    .Some(b) => match inline_opt {
+                        .Some(c) => merge_window_spec(b, c),
+                        .None => b,
+                    },
+                    .None => match inline_opt {
+                        .Some(c) => c,
+                        .None => bh_ast.WindowSpec { base_name: .None, partition_by: [], order_by: [], frame: .None },
+                    },
+                }
+                let new_args: Vec<bh_ast.Expr> = []
+                for a in args {
+                    new_args.push(substitute_aliases(a, aliases, 0u64))
+                }
+                let new_part: Vec<bh_ast.Expr> = []
+                for p in resolved.partition_by {
+                    new_part.push(substitute_aliases(p, aliases, 0u64))
+                }
+                let new_order: Vec<bh_ast.OrderItem> = []
+                for o in resolved.order_by {
+                    new_order.push(bh_ast.OrderItem {
+                        expr: substitute_aliases(o.expr, aliases, 0u64)
+                        desc: o.desc
+                        nulls_first: o.nulls_first
+                    })
+                }
+                let frame_kind = bh_ast.FrameKind.Rows
+                let frame_start = bh_ast.FrameBound.UnboundedPreceding
+                let frame_end = bh_ast.FrameBound.UnboundedFollowing
+                let fenum = match resolved.frame {
+                    .Some(f) => {
+                        frame_kind = f.kind
+                        frame_start = subst_window_bound_alias(f.start, aliases)
+                        frame_end = subst_window_bound_alias(f.end, aliases)
+                    }
+                    .None => {
+                        if new_order.len() > 0u64 {
+                            frame_kind = bh_ast.FrameKind.Range
+                            frame_start = bh_ast.FrameBound.UnboundedPreceding
+                            frame_end = bh_ast.FrameBound.CurrentRow
+                        } else {
+                            frame_kind = bh_ast.FrameKind.Rows
+                            frame_start = bh_ast.FrameBound.UnboundedPreceding
+                            frame_end = bh_ast.FrameBound.UnboundedFollowing
+                        }
+                    }
+                }
+                let _ = fenum
+                out.push(WindowTask {
+                    out_name: wn.out_name.clone()
+                    func: std.text.ascii_lower_str(name)
+                    args: new_args
+                    distinct: distinct
+                    partition_by: new_part
+                    order_by: new_order
+                    frame_kind: frame_kind
+                    frame_start: frame_start
+                    frame_end: frame_end
+                })
+            }
+            _ => fail Error { code: 43u32, msg: "expected window expression" },
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Window task expression materialization (aggregate window queries)
+// ---------------------------------------------------------------------------
+
+priv fn collect_window_leaf_exprs(tasks: Vec<WindowTask>) -> Vec<bh_ast.Expr> {
+    let out: Vec<bh_ast.Expr> = []
+    let add = true
+    for t in tasks {
+        for a in t.args {
+            match a {
+                bh_ast.Expr.Star => (),
+                _ => if !out.contains(a.clone()) { out.push(a.clone()) },
+            }
+        }
+        for p in t.partition_by {
+            if !out.contains(p.clone()) { out.push(p.clone()) }
+        }
+        for o in t.order_by {
+            if !out.contains(o.expr.clone()) { out.push(o.expr.clone()) }
+        }
+        match t.frame_start {
+            bh_ast.FrameBound.Preceding(e) => {
+                if !out.contains(e.get().clone()) { out.push(e.get().clone()) }
+            }
+            bh_ast.FrameBound.Following(e) => {
+                if !out.contains(e.get().clone()) { out.push(e.get().clone()) }
+            }
+            _ => (),
+        }
+        match t.frame_end {
+            bh_ast.FrameBound.Preceding(e) => {
+                if !out.contains(e.get().clone()) { out.push(e.get().clone()) }
+            }
+            bh_ast.FrameBound.Following(e) => {
+                if !out.contains(e.get().clone()) { out.push(e.get().clone()) }
+            }
+            _ => (),
+        }
+    }
+    let _ = add
+    out
+}
+
+priv fn window_leaf_name_for(e: bh_ast.Expr, leaves: Vec<bh_ast.Expr>) -> bh_ast.Expr {
+    let i = 0u64
+    while i < leaves.len() {
+        if leaves[i] == e {
+            let name = "__wexpr_"
+            std.text.push_u64(mut name, i)
+            return bh_ast.Expr.Ident(name)
+        }
+        i += 1u64
+    }
+    e.clone()
+}
+
+priv fn rewrite_window_task_leaves(task: WindowTask, leaves: Vec<bh_ast.Expr>) -> WindowTask {
+    let new_args: Vec<bh_ast.Expr> = []
+    for a in task.args {
+        match a.clone() {
+            bh_ast.Expr.Star => new_args.push(a.clone()),
+            _ => new_args.push(window_leaf_name_for(a, leaves)),
+        }
+    }
+    let new_part: Vec<bh_ast.Expr> = []
+    for p in task.partition_by {
+        new_part.push(window_leaf_name_for(p, leaves))
+    }
+    let new_order: Vec<bh_ast.OrderItem> = []
+    for o in task.order_by {
+        new_order.push(bh_ast.OrderItem {
+            expr: window_leaf_name_for(o.expr, leaves)
+            desc: o.desc
+            nulls_first: o.nulls_first
+        })
+    }
+    let new_start = match task.frame_start.clone() {
+        bh_ast.FrameBound.Preceding(e) => bh_ast.FrameBound.Preceding(std.Box.new(window_leaf_name_for(e.get().clone(), leaves))),
+        bh_ast.FrameBound.Following(e) => bh_ast.FrameBound.Following(std.Box.new(window_leaf_name_for(e.get().clone(), leaves))),
+        other => other.clone(),
+    }
+    let new_end = match task.frame_end.clone() {
+        bh_ast.FrameBound.Preceding(e) => bh_ast.FrameBound.Preceding(std.Box.new(window_leaf_name_for(e.get().clone(), leaves))),
+        bh_ast.FrameBound.Following(e) => bh_ast.FrameBound.Following(std.Box.new(window_leaf_name_for(e.get().clone(), leaves))),
+        other => other.clone(),
+    }
+    WindowTask {
+        out_name: task.out_name.clone()
+        func: task.func.clone()
+        args: new_args
+        distinct: task.distinct
+        partition_by: new_part
+        order_by: new_order
+        frame_kind: task.frame_kind
+        frame_start: new_start
+        frame_end: new_end
+    }
+}
+
+priv fn rewrite_all_window_tasks(tasks: Vec<WindowTask>, leaves: Vec<bh_ast.Expr>) -> Vec<WindowTask> {
+    let out: Vec<WindowTask> = []
+    for t in tasks {
+        out.push(rewrite_window_task_leaves(t, leaves))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Window evaluation helpers
+// ---------------------------------------------------------------------------
+
+priv fn window_range_dtype_ok(dt: bh_types.DataType) -> bool {
+    match dt {
+        .Nullable(inner) => window_range_dtype_ok(inner.get().clone()),
+        .LowCardinality(inner) => window_range_dtype_ok(inner.get().clone()),
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Int8 | .Int16 | .Int32 | .Int64
+        | .Float32 | .Float64
+        | .Date | .Date32 | .DateTime | .DateTime64 { .. }
+        | .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. }
+        | .Int128 | .UInt128 | .Bool => true,
+        _ => false,
+    }
+}
+
+priv fn field_bound_offset_u64(f: bh_types.Field) -> u64 fails { Error } {
+    match f {
+        .UInt64(x) => x,
+        .Int64(x) => {
+            if x < 0i64 {
+                fail Error { code: 43u32, msg: "window frame offset must be non-negative" }
+            }
+            x.to_u64()
+        }
+        .Null => fail Error { code: 43u32, msg: "window frame offset cannot be NULL" },
+        _ => {
+            let x = f.to_i64()
+            if x < 0i64 {
+                fail Error { code: 43u32, msg: "window frame offset must be non-negative" }
+            }
+            x.to_u64()
+        }
+    }
+}
+
+priv fn field_bound_offset_f64(f: bh_types.Field) -> f64 fails { Error } {
+    match f {
+        .Null => fail Error { code: 43u32, msg: "window frame offset cannot be NULL" },
+        _ => {
+            let x = f.to_f64()
+            if x < 0.0f64 {
+                fail Error { code: 43u32, msg: "window frame offset must be non-negative" }
+            }
+            x
+        }
+    }
+}
+
+priv fn eval_window_bound_expr(
+    e: bh_ast.Expr,
+    block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Field needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let ctx = EvalCtx {
+        out_rows: 1u64
+        agg_block: .None
+        aliases: []
+        alias_depth: 0u64
+    }
+    let col = eval_expr(e, block, ctx, mut stats, mut trace)?
+    if col.data.len() == 0u64 {
+        default_field(col.dtype)
+    } else {
+        col.data.get_field(0u64)
+    }
+}
+
+priv fn eval_window_bound_offset(
+    b: bh_ast.FrameBound,
+    block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<bh_types.Field> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    match b {
+        bh_ast.FrameBound.Preceding(e) => Option.Some(eval_window_bound_expr(e.get().clone(), block, mut stats, mut trace)?),
+        bh_ast.FrameBound.Following(e) => Option.Some(eval_window_bound_expr(e.get().clone(), block, mut stats, mut trace)?),
+        _ => Option.None,
+    }
+}
+
+priv fn range_find_start(vals: Vec<bh_types.Field>, threshold: f64, desc: bool) -> i64 {
+    let i = 0u64
+    while i < vals.len() {
+        let f = vals[i].clone_field()
+        if !field_is_null_sort_value(f.clone_field()) {
+            let x = f.to_f64()
+            if desc {
+                if x <= threshold {
+                    return i.to_i64()
+                }
+            } else {
+                if x >= threshold {
+                    return i.to_i64()
+                }
+            }
+        }
+        i += 1u64
+    }
+    vals.len().to_i64()
+}
+
+priv fn range_find_end(vals: Vec<bh_types.Field>, threshold: f64, desc: bool) -> i64 {
+    let i = vals.len()
+    while i > 0u64 {
+        i -= 1u64
+        let f = vals[i].clone_field()
+        if !field_is_null_sort_value(f.clone_field()) {
+            let x = f.to_f64()
+            if desc {
+                if x >= threshold {
+                    return i.to_i64()
+                }
+            } else {
+                if x <= threshold {
+                    return i.to_i64()
+                }
+            }
+        }
+    }
+    -1i64
+}
+
+priv fn window_frame_bounds(
+    task: WindowTask,
+    p: u64,
+    plen: u64,
+    sorted_keys: Vec<Vec<bh_types.Field>>,
+    peer_start: Vec<u64>,
+    peer_end: Vec<u64>,
+    start_off: Option<bh_types.Field>,
+    end_off: Option<bh_types.Field>,
+    order_dtype: Option<bh_types.DataType>,
+    desc: bool
+) -> (i64, i64) fails { Error } {
+    let plen_i = plen.to_i64()
+    let pi = p.to_i64()
+    match task.frame_kind {
+        bh_ast.FrameKind.Rows => {
+            let sraw: i64 = match task.frame_start.clone() {
+                bh_ast.FrameBound.UnboundedPreceding => 0i64,
+                bh_ast.FrameBound.UnboundedFollowing => plen_i,
+                bh_ast.FrameBound.CurrentRow => pi,
+                bh_ast.FrameBound.Preceding(_) => {
+                    let off = match start_off.clone() {
+                        .Some(f) => field_bound_offset_u64(f)?.to_i64(),
+                        .None => 0i64,
+                    }
+                    pi - off
+                }
+                bh_ast.FrameBound.Following(_) => {
+                    let off = match start_off.clone() {
+                        .Some(f) => field_bound_offset_u64(f)?.to_i64(),
+                        .None => 0i64,
+                    }
+                    pi + off
+                }
+            }
+            let eraw: i64 = match task.frame_end.clone() {
+                bh_ast.FrameBound.UnboundedPreceding => -1i64,
+                bh_ast.FrameBound.UnboundedFollowing => plen_i - 1i64,
+                bh_ast.FrameBound.CurrentRow => pi,
+                bh_ast.FrameBound.Preceding(_) => {
+                    let off = match end_off.clone() {
+                        .Some(f) => field_bound_offset_u64(f)?.to_i64(),
+                        .None => 0i64,
+                    }
+                    pi - off
+                }
+                bh_ast.FrameBound.Following(_) => {
+                    let off = match end_off.clone() {
+                        .Some(f) => field_bound_offset_u64(f)?.to_i64(),
+                        .None => 0i64,
+                    }
+                    pi + off
+                }
+            }
+            let s = sraw
+            if s < 0i64 { s = 0i64 }
+            if s > plen_i { s = plen_i }
+            let e = eraw
+            if e < -1i64 { e = -1i64 }
+            if e > plen_i - 1i64 { e = plen_i - 1i64 }
+            (s, e)
+        }
+        bh_ast.FrameKind.Range => {
+            let has_order = task.order_by.len() > 0u64
+            let cur_field: bh_types.Field = if has_order && sorted_keys.len() > 0u64 {
+                if p < sorted_keys.len() && sorted_keys[p].len() > 0u64 {
+                    sorted_keys[p][0].clone_field()
+                } else {
+                    .Null
+                }
+            } else {
+                .Null
+            }
+            let cur_null = has_order && field_is_null_sort_value(cur_field.clone_field())
+            let cur_val = if has_order { cur_field.to_f64() } else { 0.0f64 }
+            let vals: Vec<bh_types.Field> = if has_order {
+                let out: Vec<bh_types.Field> = []
+                for k in sorted_keys.clone() {
+                    if k.len() > 0u64 {
+                        out.push(k[0].clone_field())
+                    } else {
+                        out.push(.Null)
+                    }
+                }
+                out
+            } else {
+                []
+            }
+            let s: i64 = match task.frame_start.clone() {
+                bh_ast.FrameBound.UnboundedPreceding => 0i64,
+                bh_ast.FrameBound.UnboundedFollowing => plen_i,
+                bh_ast.FrameBound.CurrentRow => peer_start[p].to_i64(),
+                bh_ast.FrameBound.Preceding(_) | bh_ast.FrameBound.Following(_) => {
+                    if !has_order {
+                        fail Error { code: 43u32, msg: "RANGE frame with offset requires ORDER BY" }
+                    }
+                    if task.order_by.len() != 1u64 {
+                        fail Error { code: 43u32, msg: "RANGE frame with offset requires exactly one ORDER BY key" }
+                    }
+                    match order_dtype.clone() {
+                        .Some(dt) => if !window_range_dtype_ok(dt) {
+                            fail Error { code: 43u32, msg: "RANGE frame with offset requires numeric or date/time ORDER BY key" }
+                        },
+                        .None => fail Error { code: 43u32, msg: "RANGE frame with offset requires ORDER BY" },
+                    }
+                    if cur_null {
+                        peer_start[p].to_i64()
+                    } else {
+                        let off = match start_off.clone() {
+                            .Some(f) => field_bound_offset_f64(f)?,
+                            .None => 0.0f64,
+                        }
+                        let is_prec = match task.frame_start.clone() {
+                            bh_ast.FrameBound.Preceding(_) => true,
+                            _ => false,
+                        }
+                        let threshold = if is_prec {
+                            if desc { cur_val + off } else { cur_val - off }
+                        } else {
+                            if desc { cur_val - off } else { cur_val + off }
+                        }
+                        range_find_start(vals, threshold, desc)
+                    }
+                }
+            }
+            let e: i64 = match task.frame_end.clone() {
+                bh_ast.FrameBound.UnboundedPreceding => -1i64,
+                bh_ast.FrameBound.UnboundedFollowing => plen_i - 1i64,
+                bh_ast.FrameBound.CurrentRow => peer_end[p].to_i64(),
+                bh_ast.FrameBound.Preceding(_) | bh_ast.FrameBound.Following(_) => {
+                    if !has_order {
+                        fail Error { code: 43u32, msg: "RANGE frame with offset requires ORDER BY" }
+                    }
+                    if task.order_by.len() != 1u64 {
+                        fail Error { code: 43u32, msg: "RANGE frame with offset requires exactly one ORDER BY key" }
+                    }
+                    match order_dtype.clone() {
+                        .Some(dt) => if !window_range_dtype_ok(dt) {
+                            fail Error { code: 43u32, msg: "RANGE frame with offset requires numeric or date/time ORDER BY key" }
+                        },
+                        .None => fail Error { code: 43u32, msg: "RANGE frame with offset requires ORDER BY" },
+                    }
+                    if cur_null {
+                        peer_end[p].to_i64()
+                    } else {
+                        let off = match end_off.clone() {
+                            .Some(f) => field_bound_offset_f64(f)?,
+                            .None => 0.0f64,
+                        }
+                        let is_prec = match task.frame_end.clone() {
+                            bh_ast.FrameBound.Preceding(_) => true,
+                            _ => false,
+                        }
+                        let threshold = if is_prec {
+                            if desc { cur_val + off } else { cur_val - off }
+                        } else {
+                            if desc { cur_val - off } else { cur_val + off }
+                        }
+                        range_find_end(vals, threshold, desc)
+                    }
+                }
+            }
+            let sc = s
+            if sc < 0i64 { sc = 0i64 }
+            if sc > plen_i { sc = plen_i }
+            let ec = e
+            if ec < -1i64 { ec = -1i64 }
+            if ec > plen_i - 1i64 { ec = plen_i - 1i64 }
+            (sc, ec)
+        }
+    }
+}
+
+priv fn window_return_dtype(
+    task: WindowTask,
+    arg_cols: Vec<bh_types.Column>
+) -> bh_types.DataType needs { bh_funcs.Functions } fails { Error } {
+    let fnm = task.func.clone()
+    if fnm == "row_number" || fnm == "rank" || fnm == "dense_rank" || fnm == "ntile" || fnm == "count" {
+        return bh_types.DataType.UInt64
+    }
+    if fnm == "avg" {
+        return bh_types.DataType.Float64
+    }
+    if arg_cols.len() == 0u64 {
+        return bh_types.DataType.UInt64
+    }
+    let arg_dt = arg_cols[0].dtype.clone()
+    if fnm == "sum" {
+        return func_agg_return_type("sum", [arg_dt])?
+    }
+    if fnm == "min" || fnm == "max" {
+        return arg_dt
+    }
+    if fnm == "lag" || fnm == "lead" || fnm == "laginframe" || fnm == "leadinframe" {
+        if task.args.len() >= 3u64 {
+            let is_null_default = match task.args[2].clone() {
+                bh_ast.Expr.Lit(bh_ast.Literal.Null) => true,
+                _ => false,
+            }
+            if is_null_default && !dtype_is_nullable(arg_dt) {
+                return bh_types.DataType.Nullable(std.Box.new(arg_dt))
+            }
+        }
+        return arg_dt
+    }
+    arg_dt
+}
+
+priv fn compute_single_window(
+    task: WindowTask,
+    block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let fnm = task.func.clone()
+    let ctx = EvalCtx {
+        out_rows: block.rows
+        agg_block: .None
+        aliases: []
+        alias_depth: 0u64
+    }
+    // Evaluate argument columns.
+    let is_count_star = fnm == "count" && (task.args.len() == 0u64 || (task.args.len() == 1u64 && match task.args[0] {
+        bh_ast.Expr.Star => true,
+        _ => false,
+    }))
+    let arg_cols: Vec<bh_types.Column> = []
+    if !is_count_star {
+        for a in task.args.clone() {
+            match a {
+                bh_ast.Expr.Star => fail Error { code: 43u32, msg: "unexpected * in window function argument" },
+                _ => arg_cols.push(eval_expr(a, block, ctx, mut stats, mut trace)?),
+            }
+        }
+    }
+    if task.distinct {
+        fail Error { code: 43u32, msg: "DISTINCT is not supported in window functions" }
+    }
+    let ret_dt = window_return_dtype(task, arg_cols)?
+    let nrows = block.rows
+    if nrows == 0u64 {
+        return bh_types.Column { name: task.out_name.clone(), dtype: ret_dt.clone(), data: bh_types.ColumnData.new_empty(ret_dt) }
+    }
+    // Evaluate ORDER BY columns.
+    let order_cols: Vec<bh_types.Column> = []
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    for o in task.order_by.clone() {
+        order_cols.push(eval_expr(o.expr, block, ctx, mut stats, mut trace)?)
+        descs.push(o.desc)
+        match o.nulls_first {
+            .Some(v) => nulls_firsts.push(v),
+            .None => nulls_firsts.push(false),
+        }
+    }
+    let keys_per_row: Vec<Vec<bh_types.Field>> = []
+    let r0 = 0u64
+    while r0 < nrows {
+        let rowk: Vec<bh_types.Field> = []
+        for oc in order_cols.clone() {
+            rowk.push(oc.data.get_field(r0))
+        }
+        keys_per_row.push(rowk)
+        r0 += 1u64
+    }
+    // Evaluate PARTITION BY columns and build partitions.
+    let part_cols: Vec<bh_types.Column> = []
+    for p in task.partition_by.clone() {
+        part_cols.push(eval_expr(p, block, ctx, mut stats, mut trace)?)
+    }
+    let partitions: Vec<Vec<u64>> = []
+    if part_cols.len() == 0u64 {
+        let all: Vec<u64> = []
+        let r = 0u64
+        while r < nrows {
+            all.push(r)
+            r += 1u64
+        }
+        partitions.push(all)
+    } else {
+        let map = std.OrderedMap.new<str, u64>()
+        let r = 0u64
+        while r < nrows {
+            let key = row_key_from_columns(part_cols, r)
+            match map.get_cloned(key.clone()) {
+                .Some(pi) => partitions[pi].push(r),
+                .None => {
+                    let pi = partitions.len()
+                    map.insert(key, pi)
+                    partitions.push([r])
+                }
+            }
+            r += 1u64
+        }
+    }
+    let start_off = eval_window_bound_offset(task.frame_start, block, mut stats, mut trace)?
+    let end_off = eval_window_bound_offset(task.frame_end, block, mut stats, mut trace)?
+    let order_dtype: Option<bh_types.DataType> = if order_cols.len() > 0u64 {
+        Option.Some(order_cols[0].dtype.clone())
+    } else {
+        Option.None
+    }
+    let desc = if descs.len() > 0u64 { descs[0] } else { false }
+    let out_vals: Vec<bh_types.Field> = []
+    let ri = 0u64
+    while ri < nrows {
+        out_vals.push(default_field(ret_dt))
+        ri += 1u64
+    }
+    for part in partitions {
+        let plen = part.len()
+        if plen == 0u64 {
+            continue
+        }
+        let part_keys: Vec<Vec<bh_types.Field>> = []
+        for p in part.clone() {
+            part_keys.push(keys_per_row[p].clone())
+        }
+        let pos: Vec<u64> = []
+        let pi0 = 0u64
+        while pi0 < plen {
+            pos.push(pi0)
+            pi0 += 1u64
+        }
+        if order_cols.len() > 0u64 {
+            sort_indices_in_place(mut pos, part_keys, descs, nulls_firsts)
+        }
+        let sorted_rows: Vec<u64> = []
+        for p in pos {
+            sorted_rows.push(part[p])
+        }
+        let sorted_keys: Vec<Vec<bh_types.Field>> = []
+        for sr in sorted_rows.clone() {
+            sorted_keys.push(keys_per_row[sr].clone())
+        }
+        let peer_start: Vec<u64> = []
+        let peer_end: Vec<u64> = []
+        let pp = 0u64
+        while pp < plen {
+            peer_start.push(0u64)
+            peer_end.push(0u64)
+            pp += 1u64
+        }
+        let g = 0u64
+        while g < plen {
+            let h = g + 1u64
+            let hj = h
+            while hj < plen {
+                if order_cols.len() == 0u64 || compare_sort_keys(sorted_keys[g].clone(), sorted_keys[hj].clone(), descs, nulls_firsts) == .Equal {
+                    hj += 1u64
+                } else {
+                    break
+                }
+            }
+            let inner = g
+            let ini = inner
+            while ini < hj {
+                peer_start[ini] = g
+                peer_end[ini] = hj - 1u64
+                ini += 1u64
+            }
+            g = hj
+        }
+        let dense: Vec<u64> = []
+        let d = 0u64
+        while d < plen {
+            if d == 0u64 {
+                dense.push(1u64)
+            } else if peer_start[d] == d {
+                dense.push(dense[d - 1u64] + 1u64)
+            } else {
+                dense.push(dense[d - 1u64])
+            }
+            d += 1u64
+        }
+        // Sorted argument columns.
+        let sorted_args: Vec<bh_types.Column> = []
+        for ac in arg_cols.clone() {
+            let sdata = ac.data.take_indices(sorted_rows.view_of())
+            sorted_args.push(bh_types.Column { name: ac.name.clone(), dtype: ac.dtype.clone(), data: sdata })
+        }
+        let plen_i = plen.to_i64()
+        let p = 0u64
+        while p < plen {
+            let orig = sorted_rows[p]
+            let (fs, fe) = window_frame_bounds(
+                task, p, plen, sorted_keys, peer_start, peer_end,
+                start_off, end_off, order_dtype, desc
+            )?
+            let frame_ok = fs >= 0i64 && fe >= fs && fe < plen_i
+            let field_val: bh_types.Field = if fnm == "row_number" {
+                .UInt64(p + 1u64)
+            } else if fnm == "rank" {
+                .UInt64(peer_start[p] + 1u64)
+            } else if fnm == "dense_rank" {
+                .UInt64(dense[p])
+            } else if fnm == "ntile" {
+                let nval = if arg_cols.len() > 0u64 {
+                    field_bound_offset_u64(arg_cols[0].data.get_field(orig))?
+                } else {
+                    fail Error { code: 43u32, msg: "ntile requires an argument" }
+                }
+                if nval == 0u64 {
+                    fail Error { code: 43u32, msg: "ntile argument must be greater than zero" }
+                }
+                let base = plen / nval
+                let rem = plen % nval
+                let big_rows = rem * (base + 1u64)
+                let bucket: u64 = if p < big_rows {
+                    p / (base + 1u64) + 1u64
+                } else {
+                    if base == 0u64 {
+                        p + 1u64
+                    } else {
+                        rem + (p - big_rows) / base + 1u64
+                    }
+                }
+                .UInt64(bucket)
+            } else if fnm == "count" {
+                if is_count_star {
+                    if frame_ok {
+                        .UInt64((fe - fs + 1i64).to_u64())
+                    } else {
+                        .UInt64(0u64)
+                    }
+                } else if frame_ok && sorted_args.len() > 0u64 {
+                    let cnt = 0u64
+                    let i = fs
+                    while i <= fe {
+                        let f = sorted_args[0].data.get_field(i.to_u64())
+                        if f is .Null { } else { cnt += 1u64 }
+                        i += 1i64
+                    }
+                    .UInt64(cnt)
+                } else {
+                    .UInt64(0u64)
+                }
+            } else if fnm == "sum" || fnm == "avg" || fnm == "min" || fnm == "max" {
+                if frame_ok && sorted_args.len() > 0u64 {
+                    let nfg = (fe - fs + 1i64).to_u64()
+                    let sliced = sorted_args[0].data.slice(fs.to_u64(), (fe + 1i64).to_u64())
+                    let fcol = bh_types.Column { name: "v", dtype: arg_cols[0].dtype.clone(), data: sliced }
+                    let fval = func_eval_aggregate(fnm, [fcol], nfg)?
+                    if fnm == "avg" {
+                        match fval {
+                            .Null => .Float64(std.f64.NAN),
+                            _ => .Float64(fval.to_f64()),
+                        }
+                    } else {
+                        fval
+                    }
+                } else if fnm == "avg" {
+                    .Float64(std.f64.NAN)
+                } else {
+                    default_field(ret_dt)
+                }
+            } else if fnm == "lag" || fnm == "laginframe" || fnm == "lead" || fnm == "leadinframe" {
+                if arg_cols.len() == 0u64 {
+                    fail Error { code: 43u32, msg: "$fnm requires an argument" }
+                }
+                let off_i = if arg_cols.len() >= 2u64 {
+                    let off_f = arg_cols[1].data.get_field(orig)
+                    let off_u = field_bound_offset_u64(off_f)?
+                    off_u.to_i64()
+                } else {
+                    1i64
+                }
+                let is_lead = fnm == "lead" || fnm == "leadinframe"
+                let is_frame = fnm == "laginframe" || fnm == "leadinframe"
+                let target: i64 = if is_lead { p.to_i64() + off_i } else { p.to_i64() - off_i }
+                let valid = if is_frame {
+                    frame_ok && target >= fs && target <= fe
+                } else {
+                    is_lead && target >= 0i64 && target < plen_i
+                        || !is_lead && target >= 0i64 && target < plen_i
+                }
+                if valid {
+                    sorted_args[0].data.get_field(target.to_u64())
+                } else if arg_cols.len() >= 3u64 {
+                    arg_cols[2].data.get_field(orig)
+                } else {
+                    default_field(ret_dt)
+                }
+            } else if fnm == "first_value" {
+                if frame_ok && sorted_args.len() > 0u64 {
+                    sorted_args[0].data.get_field(fs.to_u64())
+                } else {
+                    default_field(ret_dt)
+                }
+            } else if fnm == "last_value" {
+                if frame_ok && sorted_args.len() > 0u64 {
+                    sorted_args[0].data.get_field(fe.to_u64())
+                } else {
+                    default_field(ret_dt)
+                }
+            } else if fnm == "nth_value" {
+                if arg_cols.len() < 2u64 {
+                    fail Error { code: 43u32, msg: "nth_value requires two arguments" }
+                }
+                let nfield = arg_cols[1].data.get_field(orig)
+                let nth = match nfield {
+                    .Null => 0i64,
+                    _ => nfield.to_i64(),
+                }
+                if frame_ok && nth >= 1i64 {
+                    let target = fs + nth - 1i64
+                    if target <= fe && target >= fs && sorted_args.len() > 0u64 {
+                        sorted_args[0].data.get_field(target.to_u64())
+                    } else {
+                        default_field(ret_dt)
+                    }
+                } else {
+                    default_field(ret_dt)
+                }
+            } else {
+                fail Error { code: 43u32, msg: "unsupported window function: $fnm" }
+            }
+            out_vals[orig] = field_val
+            p += 1u64
+        }
+    }
+    let data = bh_types.ColumnData.new_empty(ret_dt)
+    for f in out_vals {
+        data.push_field(f)
+    }
+    bh_types.Column { name: task.out_name.clone(), dtype: ret_dt, data: data }
+}
+
+priv fn compute_window_columns(
+    tasks: Vec<WindowTask>,
+    block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Vec<bh_types.Column> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let out: Vec<bh_types.Column> = []
+    for t in tasks {
+        out.push(compute_single_window(t, block.clone_block(), mut stats, mut trace)?)
+    }
+    out
+}
+
+priv fn compute_windows_for_query(
+    wins: Vec<WindowNode>,
+    block: bh_types.Block,
+    q: bh_ast.SelectQuery,
+    aliases: Vec<AliasDef>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Vec<bh_types.Column> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let tasks = resolve_window_tasks(wins, q, aliases)?
+    compute_window_columns(tasks, block, mut stats, mut trace)?
+}
+
+priv fn append_block_columns(block: bh_types.Block, extra: Vec<bh_types.Column>) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = []
+    for c in block.columns {
+        cols.push(c.clone())
+    }
+    for c in extra {
+        cols.push(c.clone())
+    }
+    bh_types.Block { columns: cols, rows: block.rows }
+}
+
+// ---------------------------------------------------------------------------
+// LIMIT BY
+// ---------------------------------------------------------------------------
+
+priv struct LimitByPlan {
+    pub limit: u64
+    pub offset: u64
+    pub keys: Vec<str>
+}
+
+priv fn prepare_limit_by(
+    q: bh_ast.SelectQuery,
+    result: bh_types.Block,
+    source: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<LimitByPlan> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    match q.limit_by.clone() {
+        .None => Option.None,
+        .Some(clause) => {
+            let result_names: Vec<str> = []
+            for c in result.columns.clone() {
+                result_names.push(c.name.clone())
+            }
+            let merged_cols: Vec<bh_types.Column> = []
+            if source.rows == result.rows {
+                for c in source.columns.clone() {
+                    if !result_names.contains(c.name.clone()) {
+                        merged_cols.push(clone_column(c))
+                    }
+                }
+            }
+            for c in result.columns.clone() {
+                merged_cols.push(clone_column(c))
+            }
+            let merged = bh_types.Block { columns: merged_cols, rows: result.rows }
+            let ctx = EvalCtx {
+                out_rows: result.rows
+                agg_block: .None
+                aliases: []
+                alias_depth: 0u64
+            }
+            let by_cols: Vec<bh_types.Column> = []
+            for b in clause.by.clone() {
+                by_cols.push(eval_expr(b, merged, ctx, mut stats, mut trace)?)
+            }
+            let keys: Vec<str> = []
+            let r = 0u64
+            while r < result.rows {
+                keys.push(row_key_from_columns(by_cols, r))
+                r += 1u64
+            }
+            Option.Some(LimitByPlan { limit: clause.limit, offset: clause.offset, keys: keys })
+        }
+    }
+}
+
+priv fn apply_limit_by_indices(idxs: Vec<u64>, plan: Option<LimitByPlan>) -> Vec<u64> {
+    match plan {
+        .None => idxs,
+        .Some(lp) => {
+            if lp.limit == 0u64 {
+                return []
+            }
+            let out: Vec<u64> = []
+            let counts = std.OrderedMap.new<str, u64>()
+            for idx in idxs {
+                let key = lp.keys[idx].clone()
+                let prev = match counts.get_cloned(key.clone()) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let seen = prev + 1u64
+                counts.insert(key, seen)
+                let cap = sat_add_u64(lp.offset, lp.limit)
+                if seen > lp.offset && seen <= cap {
+                    out.push(idx)
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn window_frame_bound_exprs(b: bh_ast.FrameBound) -> Vec<bh_ast.Expr> {
+    match b {
+        bh_ast.FrameBound.Preceding(e) => [e.get().clone()],
+        bh_ast.FrameBound.Following(e) => [e.get().clone()],
+        _ => [],
+    }
+}
+
+priv fn window_spec_exprs(spec: bh_ast.WindowSpec) -> Vec<bh_ast.Expr> {
+    let out: Vec<bh_ast.Expr> = []
+    for p in spec.partition_by {
+        out.push(p.clone())
+    }
+    for o in spec.order_by {
+        out.push(o.expr.clone())
+    }
+    match spec.frame {
+        .Some(f) => {
+            for e in window_frame_bound_exprs(f.start) {
+                out.push(e.clone())
+            }
+            for e in window_frame_bound_exprs(f.end) {
+                out.push(e.clone())
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+priv fn substitute_aliases_bound(
+    b: bh_ast.FrameBound,
+    aliases: Vec<AliasDef>,
+    depth: u64
+) -> bh_ast.FrameBound {
+    match b {
+        bh_ast.FrameBound.Preceding(e) => bh_ast.FrameBound.Preceding(std.Box.new(substitute_aliases(e.get().clone(), aliases, depth))),
+        bh_ast.FrameBound.Following(e) => bh_ast.FrameBound.Following(std.Box.new(substitute_aliases(e.get().clone(), aliases, depth))),
+        other => other.clone(),
+    }
+}
+
+priv fn substitute_aliases_window_spec(
+    spec: bh_ast.WindowSpec,
+    aliases: Vec<AliasDef>,
+    depth: u64
+) -> bh_ast.WindowSpec {
+    let new_part: Vec<bh_ast.Expr> = []
+    for p in spec.partition_by {
+        new_part.push(substitute_aliases(p, aliases, depth))
+    }
+    let new_order: Vec<bh_ast.OrderItem> = []
+    for o in spec.order_by {
+        new_order.push(bh_ast.OrderItem {
+            expr: substitute_aliases(o.expr, aliases, depth)
+            desc: o.desc
+            nulls_first: o.nulls_first
+        })
+    }
+    let new_frame: Option<bh_ast.WindowFrame> = match spec.frame.clone() {
+        .Some(f) => Option.Some(bh_ast.WindowFrame {
+            kind: f.kind
+            start: substitute_aliases_bound(f.start, aliases, depth)
+            end: substitute_aliases_bound(f.end, aliases, depth)
+        }),
+        .None => Option.None,
+    }
+    bh_ast.WindowSpec {
+        base_name: spec.base_name.clone()
+        partition_by: new_part
+        order_by: new_order
+        frame: new_frame
+    }
+}
