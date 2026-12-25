@@ -1,0 +1,710 @@
+/// ClickHouse HTTP URL/header parsing, compression negotiation, diagnostic headers, and error mapping.
+namespace bh_http
+
+/// Parsed ClickHouse HTTP request parameters and execution context.
+pub struct ParsedHttpParams {
+    pub query: Option<str>
+    pub database: str
+    pub default_format: Option<str>
+    pub query_id: str
+    pub user: str
+    pub password: str
+    pub enable_http_compression: bool
+    pub compress: bool
+    pub decompress: bool
+    pub wait_end_of_query: bool
+    pub send_progress_in_http_headers: bool
+    pub http_response_buffer_size: u64
+    pub ctx: bh_exec.QueryContext
+}
+
+/// HTTP compression codec negotiated for a request/response.
+@derive(Copy, Eq, Show)
+pub enum HttpCompression {
+    None
+    Gzip
+    Zstd
+}
+
+priv fn params_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decodes one URL component; malformed escapes stay literal and invalid UTF-8
+/// falls back to the original component losslessly.
+priv fn params_decode_component(raw: str, plus_as_space: bool) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '%' && i + 2u64 < bytes.len() {
+            let hi: Option<u8> = params_hex_digit(bytes[i + 1u64])
+            let lo: Option<u8> = params_hex_digit(bytes[i + 2u64])
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte(h * 16u8 + l)
+                i += 3u64
+                continue
+            }
+        }
+        if plus_as_space && b == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts one OWS-trimmed header value from CRLF- or LF-terminated header lines.
+pub fn header_lookup(raw_headers: str, name: str) -> Option<str> {
+    let text: str = raw_headers
+    let len: u64 = text.len()
+    let at: u64 = 0u64
+    while at < len {
+        let nl: u64 = try { text.find_from("\n", at)? } catch { std.NotFound {} => len }
+        let line_end: u64 = if nl > at && text.byte(nl - 1u64) == '\r' {
+            nl - 1u64
+        } else {
+            nl
+        }
+        let line: str = if line_end > at { text[at..line_end] } else { "" }
+        if line.len() > 0u64 {
+            let colon: u64 = try { line.find(":")? } catch { std.NotFound {} => line.len() }
+            if colon < line.len() && line[0u64..colon].trim().eq_ignore_ascii_case(name) {
+                return .Some(line[colon + 1u64..line.len()].trim().clone())
+            }
+        }
+        if nl >= len {
+            break
+        }
+        at = nl + 1u64
+    }
+    .None
+}
+
+/// Generates a fresh non-empty query identifier.
+pub fn generate_query_id() -> str {
+    let id: u64 = std.sync.next_unique_id()
+    let out: str = "q"
+    std.text.push_u64(mut out, id)
+    out
+}
+
+priv fn invalid_setting(key: str, value: str) -> bh_exec.Error {
+    bh_exec.Error { code: 115u32, msg: "Invalid value for setting $key: $value" }
+}
+
+priv fn parse_bool_setting(key: str, raw: str) -> bool fails { bh_exec.Error } {
+    let value: str = raw.trim()
+    if value.eq("1") || std.text.eq_ignore_ascii_case(value, "true") {
+        true
+    } else if value.eq("0") || std.text.eq_ignore_ascii_case(value, "false") {
+        false
+    } else {
+        fail invalid_setting(key, raw)
+    }
+}
+
+priv fn parse_u64_setting(key: str, raw: str) -> u64 fails { bh_exec.Error } {
+    try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        _ => fail invalid_setting(key, raw),
+    }
+}
+
+priv fn parse_execution_time_ms(raw: str) -> u64 fails { bh_exec.Error } {
+    let secs: f64 = try {
+        std.num.parse_f64(raw.trim())?
+    } catch {
+        _ => fail invalid_setting("max_execution_time", raw),
+    }
+    if secs < 0.0f64 || secs != secs {
+        fail invalid_setting("max_execution_time", raw)
+    }
+    let ms: f64 = secs * 1000.0f64
+    if ms > 18_446_744_073_709_551_615.0f64 {
+        fail invalid_setting("max_execution_time", raw)
+    }
+    ms.to_u64()
+}
+
+priv fn non_empty_or(raw: str, fallback: str) -> str {
+    if raw.len() > 0u64 { raw.clone() } else { fallback.clone() }
+}
+
+/// Parses URL parameters and raw HTTP header lines into [[ParsedHttpParams]], enforcing
+/// the strict ClickHouse setting allowlist (unknown keys fail with `Code: 115`).
+pub fn parse_http_params(raw_query: str, headers: str) -> ParsedHttpParams fails { bh_exec.Error } {
+    parse_http_params_with_options(
+        raw_query,
+        header_lookup(headers, "X-ClickHouse-Database"),
+        header_lookup(headers, "X-ClickHouse-Format"),
+        header_lookup(headers, "X-ClickHouse-Query-Id"),
+        header_lookup(headers, "X-ClickHouse-User"),
+        header_lookup(headers, "X-ClickHouse-Key"),
+    )?
+}
+
+/// Parses URL parameters using pre-extracted `X-ClickHouse-*` header values.
+pub fn parse_http_params_with_options(
+    raw_query: str,
+    hdr_database: Option<str>,
+    hdr_default_format: Option<str>,
+    hdr_query_id: Option<str>,
+    hdr_user: Option<str>,
+    hdr_key: Option<str>,
+) -> ParsedHttpParams fails { bh_exec.Error } {
+    let query: Option<str> = .None
+    let database: str = match hdr_database {
+        .Some(v) => non_empty_or(v, "default"),
+        .None => "default",
+    }
+    let default_format: Option<str> = match hdr_default_format {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    let query_id: str = match hdr_query_id {
+        .Some(v) => non_empty_or(v, ""),
+        .None => "",
+    }
+    let user: str = match hdr_user {
+        .Some(v) => non_empty_or(v, "default"),
+        .None => "default",
+    }
+    let password: str = match hdr_key {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let enable_http_compression: bool = false
+    let compress: bool = false
+    let decompress: bool = false
+    let wait_end_of_query: bool = false
+    let send_progress_in_http_headers: bool = false
+    let http_response_buffer_size: u64 = 1_048_576u64
+    let ctx: bh_exec.QueryContext = bh_exec.QueryContext {}
+
+    if raw_query.len() > 0u64 {
+        let pairs: Vec<str> = raw_query.split("&")
+        for pair_borrow in pairs {
+            let pair: str = pair_borrow.clone()
+            if pair.len() == 0u64 {
+                continue
+            }
+            let eq: u64 = try { pair.find("=")? } catch { std.NotFound {} => pair.len() }
+            let key: str = if eq < pair.len() {
+                params_decode_component(pair[0u64..eq], true)
+            } else {
+                params_decode_component(pair[0u64..pair.len()], true)
+            }
+            let value: str = if eq < pair.len() {
+                params_decode_component(pair[eq + 1u64..pair.len()], true)
+            } else {
+                ""
+            }
+
+            if key.eq("query") {
+                query = .Some(value)
+            } else if key.eq("database") {
+                database = non_empty_or(value, "default")
+            } else if key.eq("default_format") {
+                default_format = .Some(value)
+            } else if key.eq("query_id") {
+                query_id = if value.len() > 0u64 { value } else { query_id.clone() }
+            } else if key.eq("user") {
+                user = non_empty_or(value, "default")
+            } else if key.eq("password") {
+                password = value
+            } else if key.eq("enable_http_compression") {
+                enable_http_compression = parse_bool_setting(key, value)?
+            } else if key.eq("compress") {
+                compress = parse_bool_setting(key, value)?
+            } else if key.eq("decompress") {
+                decompress = parse_bool_setting(key, value)?
+            } else if key.eq("wait_end_of_query") {
+                wait_end_of_query = parse_bool_setting(key, value)?
+            } else if key.eq("send_progress_in_http_headers") {
+                send_progress_in_http_headers = parse_bool_setting(key, value)?
+            } else if key.eq("http_response_buffer_size") {
+                http_response_buffer_size = parse_u64_setting(key, value)?
+            } else if key.eq("session_id") {
+                ()
+            } else if key.eq("session_timeout") {
+                let _ = parse_u64_setting(key, value)?
+            } else if key.eq("session_check") {
+                let _ = parse_bool_setting(key, value)?
+            } else if key.eq("output_format_write_statistics") {
+                let _ = parse_bool_setting(key, value)?
+            } else if key.eq("date_time_input_format") {
+                ()
+            } else if key.eq("max_execution_time") {
+                ctx.max_execution_time_ms = parse_execution_time_ms(value)?
+            } else if key.eq("max_memory_usage") {
+                ctx.max_memory_usage = parse_u64_setting(key, value)?
+            } else if key.eq("max_threads") {
+                let n: u64 = parse_u64_setting(key, value)?
+                if n < 1u64 {
+                    fail invalid_setting(key, value)
+                }
+                ctx.max_threads = n
+            } else if key.eq("join_use_nulls") {
+                ctx.join_use_nulls = .Some(parse_bool_setting(key, value)?)
+            } else if key.eq("max_bytes_before_external_group_by") {
+                ctx.max_bytes_before_external_group_by = .Some(parse_u64_setting(key, value)?)
+            } else if key.eq("union_default_mode") {
+                if value.len() == 0u64 {
+                    ctx.union_default_mode = .Some("")
+                } else if std.text.eq_ignore_ascii_case(value, "all") {
+                    ctx.union_default_mode = .Some("ALL")
+                } else if std.text.eq_ignore_ascii_case(value, "distinct") {
+                    ctx.union_default_mode = .Some("DISTINCT")
+                } else {
+                    fail invalid_setting(key, value)
+                }
+            } else if key.eq("max_block_size") {
+                let n: u64 = parse_u64_setting(key, value)?
+                if n < 1u64 {
+                    fail invalid_setting(key, value)
+                }
+                ctx.max_block_size = n
+            } else if key.eq("readonly") {
+                let n: u64 = parse_u64_setting(key, value)?
+                if n > 2u64 {
+                    fail invalid_setting(key, value)
+                }
+                ctx.readonly_mode = n.to_u8()
+            } else {
+                fail bh_exec.Error {
+                    code: 115u32
+                    msg: "Unknown setting $key (UNKNOWN_SETTING)"
+                }
+            }
+        }
+    }
+
+    if query_id.len() == 0u64 {
+        query_id = generate_query_id()
+    }
+    ctx.database = database.clone()
+    ctx.query_id = query_id.clone()
+    ctx.user = user.clone()
+
+    ParsedHttpParams {
+        query: query.clone()
+        database: database.clone()
+        default_format: default_format.clone()
+        query_id: query_id.clone()
+        user: user.clone()
+        password: password.clone()
+        enable_http_compression: enable_http_compression
+        compress: compress
+        decompress: decompress
+        wait_end_of_query: wait_end_of_query
+        send_progress_in_http_headers: send_progress_in_http_headers
+        http_response_buffer_size: http_response_buffer_size
+        ctx: ctx
+    }
+}
+
+/// Parses a request `Content-Encoding` header into an [[HttpCompression]] codec.
+pub fn parse_content_encoding(hdr: Option<str>) -> HttpCompression fails { bh_exec.Error } {
+    let raw: str = match hdr {
+        .Some(v) => v.trim(),
+        .None => return .None,
+    }
+    if raw.len() == 0u64 || std.text.eq_ignore_ascii_case(raw, "identity") {
+        return .None
+    }
+    let lower: str = std.text.lower(raw)
+    if lower.eq("gzip") || lower.eq("x-gzip") {
+        .Gzip
+    } else if lower.eq("zstd") {
+        .Zstd
+    } else {
+        fail bh_exec.Error { code: 48u32, msg: "Unsupported Content-Encoding: $raw" }
+    }
+}
+
+/// Negotiates response compression from `Accept-Encoding` when HTTP compression is enabled.
+pub fn negotiate_accept_encoding(hdr: Option<str>, enable_http_compression: bool) -> HttpCompression {
+    if !enable_http_compression {
+        return .None
+    }
+    let raw: str = match hdr {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let gzip_q: f64 = 0.0f64
+    let zstd_q: f64 = 0.0f64
+    let wildcard_q: f64 = 0.0f64
+    let entries: Vec<str> = raw.split(",")
+    for entry in entries {
+        let parts: Vec<str> = entry.split(";")
+        if parts.len() == 0u64 {
+            continue
+        }
+        let name: str = std.text.lower(parts[0u64].trim())
+        if name.len() == 0u64 {
+            continue
+        }
+        let q: f64 = 1.0f64
+        let pi: u64 = 1u64
+        while pi < parts.len() {
+            let param: str = parts[pi].trim()
+            let eq: u64 = try { param.find("=")? } catch { std.NotFound {} => param.len() }
+            if eq < param.len() && std.text.eq_ignore_ascii_case(param[0u64..eq].trim(), "q") {
+                q = try {
+                    std.num.parse_f64(param[eq + 1u64..param.len()].trim())?
+                } catch {
+                    std.Malformed { .. } => 0.0f64,
+                }
+            }
+            pi += 1u64
+        }
+        if q <= 0.0f64 || q != q {
+            continue
+        }
+        if name.eq("gzip") || name.eq("x-gzip") {
+            if q > gzip_q {
+                gzip_q = q
+            }
+        } else if name.eq("zstd") {
+            if q > zstd_q {
+                zstd_q = q
+            }
+        } else if name.eq("*") {
+            if q > wildcard_q {
+                wildcard_q = q
+            }
+        }
+    }
+    if zstd_q > 0.0f64 && gzip_q > 0.0f64 {
+        if gzip_q > zstd_q {
+            .Gzip
+        } else {
+            .Zstd
+        }
+    } else if zstd_q > 0.0f64 {
+        .Zstd
+    } else if gzip_q > 0.0f64 {
+        .Gzip
+    } else if wildcard_q > 0.0f64 {
+        .Zstd
+    } else {
+        .None
+    }
+}
+
+/// HTTP `Content-Encoding` header value for a compression codec.
+pub fn content_encoding_name(enc: HttpCompression) -> Option<str> {
+    match enc {
+        .None => .None
+        .Gzip => .Some("gzip")
+        .Zstd => .Some("zstd")
+    }
+}
+
+/// Decompresses a bounded request body using HTTP encoding and/or ClickHouse native LZ4 framing.
+pub fn decompress_request_body(
+    body: [u8],
+    http_enc: HttpCompression,
+    native_lz4: bool,
+    max_bytes: u64,
+) -> Vec<u8> fails { bh_exec.Error } {
+    let decoded: Vec<u8> = match http_enc {
+        .None => {
+            let copy: Vec<u8> = Vec.with_capacity(body.len())
+            copy.push_bytes(body)
+            copy
+        }
+        .Gzip => try {
+            std.compress.gzip.decompress(body, max_bytes)?
+        } catch {
+            err => fail bh_exec.Error { code: 271u32, msg: "gzip decompression failed: ${std.text.show(err)}" },
+        },
+        .Zstd => try {
+            std.compress.zstd.decompress(body, max_bytes)?
+        } catch {
+            err => fail bh_exec.Error { code: 271u32, msg: "zstd decompression failed: ${std.text.show(err)}" },
+        },
+    }
+    if !native_lz4 {
+        return decoded
+    }
+    let src: [u8] = decoded.view_of()
+    if src.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let scratch: bh_codec.DecompressScratch = bh_codec.DecompressScratch.new()
+    let block_out: Vec<u8> = Vec.new<u8>()
+    let off: u64 = 0u64
+    while off < src.len() {
+        let remaining: [u8] = src[off..src.len()]
+        if remaining.len() < bh_codec.TOTAL_HEADER_SIZE {
+            fail bh_exec.Error { code: 271u32, msg: "truncated native LZ4 block header" }
+        }
+        let consumed: u64 = try {
+            bh_codec.decompress_block_into_vec_with_scratch(remaining, true, mut scratch, mut block_out)?
+        } catch {
+            err => fail bh_exec.Error { code: 271u32, msg: "native LZ4 decompression failed: ${err.msg}" },
+        }
+        if consumed == 0u64 || consumed > remaining.len() {
+            fail bh_exec.Error { code: 271u32, msg: "invalid native LZ4 block length" }
+        }
+        if block_out.len() > max_bytes || out.len() > max_bytes - block_out.len() {
+            fail bh_exec.Error { code: 271u32, msg: "decompressed request body exceeds limit" }
+        }
+        out.push_bytes(block_out.view_of())
+        off += consumed
+    }
+    out
+}
+
+/// Streaming response compressor applying optional ClickHouse native LZ4 framing and
+/// HTTP `gzip`/`zstd` encoding.
+pub struct ResponseCompressor {
+    priv http_enc: HttpCompression
+    priv native_lz4: bool
+    priv zstd_enc: Option<std.compress.zstd.Encoder>
+    priv wrote_any: bool
+}
+
+/// Constructs a response compressor for the negotiated encodings.
+pub fn ResponseCompressor.new(http_enc: HttpCompression, native_lz4: bool) -> ResponseCompressor {
+    let zstd_enc: Option<std.compress.zstd.Encoder> = if http_enc == .Zstd {
+        .Some(std.compress.zstd.Encoder.new())
+    } else {
+        .None
+    }
+    ResponseCompressor {
+        http_enc: http_enc
+        native_lz4: native_lz4
+        zstd_enc: zstd_enc
+        wrote_any: false
+    }
+}
+
+priv fn response_compressor_write(
+    mut c: ResponseCompressor,
+    chunk: [u8],
+    mut out: Vec<u8>,
+) -> () fails { bh_exec.Error } {
+    if chunk.len() == 0u64 {
+        return ()
+    }
+    match c.http_enc {
+        .None => {
+            out.push_bytes(chunk)
+            c.wrote_any = true
+        }
+        .Gzip => {
+            let _ = std.compress.gzip.compress_into(chunk, mut out)
+            c.wrote_any = true
+        }
+        .Zstd => {
+            match std.mem.replace(mut c.zstd_enc, Option<std.compress.zstd.Encoder>.None) {
+                .Some(enc) => {
+                    std.compress.zstd.Encoder.push(mut enc, chunk, mut out)
+                    std.compress.zstd.Encoder.flush(mut enc, mut out)
+                    c.zstd_enc = .Some(enc)
+                    c.wrote_any = true
+                }
+                .None => fail bh_exec.Error { code: 271u32, msg: "zstd encoder unavailable" },
+            }
+        }
+    }
+}
+
+/// Appends raw response bytes, framing native LZ4 blocks in `<= 1 MiB` chunks first.
+pub fn ResponseCompressor.push(
+    mut c: ResponseCompressor,
+    raw: [u8],
+    mut out: Vec<u8>,
+) -> () fails { bh_exec.Error } {
+    if raw.len() == 0u64 {
+        return ()
+    }
+    if c.native_lz4 {
+        let scratch: bh_codec.CodecScratch = bh_codec.CodecScratch.new()
+        let native: std.bytes.Bytes = std.bytes.Bytes.new()
+        let at: u64 = 0u64
+        while at < raw.len() {
+            let end: u64 = std.num.min(raw.len(), at + 1_048_576u64)
+            native.clear()
+            try {
+                bh_codec.compress_block_reusing(raw[at..end], bh_codec.Codec.Lz4, mut scratch, mut native)?
+            } catch {
+                err => fail bh_exec.Error { code: 271u32, msg: "native LZ4 compression failed: ${err.msg}" },
+            }
+            response_compressor_write(mut c, native.view_of(), mut out)?
+            at = end
+        }
+    } else {
+        response_compressor_write(mut c, raw, mut out)?
+    }
+}
+
+/// Finishes the response stream, emitting valid empty `gzip`/`zstd` frames when needed.
+pub fn ResponseCompressor.finish(
+    move c: ResponseCompressor,
+    mut out: Vec<u8>,
+) -> () fails { bh_exec.Error } {
+    let ResponseCompressor { http_enc, native_lz4, zstd_enc, wrote_any } = move c
+    let _ = native_lz4
+    match http_enc {
+        .None => ()
+        .Gzip => {
+            if !wrote_any {
+                let _ = std.compress.gzip.compress_into(b"", mut out)
+            }
+        }
+        .Zstd => {
+            match move zstd_enc {
+                .Some(enc) => {
+                    try {
+                        std.compress.zstd.Encoder.finish(move enc, mut out)?
+                    } catch {
+                        _ => fail bh_exec.Error { code: 271u32, msg: "zstd stream finish failed" },
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+/// Compresses a complete response body through [[ResponseCompressor]].
+pub fn compress_full_body(
+    raw: [u8],
+    http_enc: HttpCompression,
+    native_lz4: bool,
+) -> Vec<u8> fails { bh_exec.Error } {
+    let out: Vec<u8> = []
+    let comp: ResponseCompressor = ResponseCompressor.new(http_enc, native_lz4)
+    comp.push(raw, mut out)?
+    comp.finish(mut out)?
+    out
+}
+
+/// Maps a ClickHouse exception code to its HTTP status code.
+pub fn map_http_error_status(code: u32) -> u16 {
+    if code == 60u32 || code == 81u32 {
+        404u16
+    } else if code == 62u32
+        || code == 73u32
+        || code == 115u32
+        || code == 47u32
+        || code == 46u32
+        || code == 43u32
+        || code == 42u32
+        || code == 36u32
+        || code == 27u32
+        || code == 48u32
+        || code == 504u32
+        || code == 271u32
+    {
+        400u16
+    } else if code == 164u32 {
+        403u16
+    } else {
+        500u16
+    }
+}
+
+/// Formats a ClickHouse-compatible `X-ClickHouse-Summary` JSON object.
+pub fn format_summary_json(
+    read_rows: u64,
+    read_bytes: u64,
+    written_rows: u64,
+    written_bytes: u64,
+    result_rows: u64,
+    result_bytes: u64,
+) -> str {
+    let out: str = "{\"read_rows\":\""
+    std.text.push_u64(mut out, read_rows)
+    out.push("\",\"read_bytes\":\"")
+    std.text.push_u64(mut out, read_bytes)
+    out.push("\",\"written_rows\":\"")
+    std.text.push_u64(mut out, written_rows)
+    out.push("\",\"written_bytes\":\"")
+    std.text.push_u64(mut out, written_bytes)
+    out.push("\",\"result_rows\":\"")
+    std.text.push_u64(mut out, result_rows)
+    out.push("\",\"result_bytes\":\"")
+    std.text.push_u64(mut out, result_bytes)
+    out.push("\"}")
+    out
+}
+
+/// Builds CRLF-terminated ClickHouse diagnostic response headers for a successful query.
+pub fn build_query_headers_str(
+    query_id: str,
+    fmt: bh_formats.Format,
+    summary_json: str,
+    http_enc: HttpCompression,
+) -> str {
+    let out: str = "X-ClickHouse-Query-Id: "
+    out.push(query_id)
+    out.push("\r\nX-ClickHouse-Format: ")
+    out.push(bh_formats.format_name(fmt))
+    out.push("\r\nX-ClickHouse-Summary: ")
+    out.push(summary_json)
+    out.push("\r\nX-ClickHouse-Timezone: UTC\r\nX-ClickHouse-Server-Display-Name: bloodhouse\r\n")
+    match content_encoding_name(http_enc) {
+        .Some(name) => {
+            out.push("Content-Encoding: ")
+            out.push(name)
+            out.push("\r\nVary: Accept-Encoding\r\n")
+        }
+        .None => ()
+    }
+    out
+}
+
+/// Builds CRLF-terminated ClickHouse diagnostic response headers for an error response.
+pub fn build_error_headers_str(query_id: str, code: u32) -> str {
+    let out: str = "X-ClickHouse-Exception-Code: "
+    std.text.push_u64(mut out, code.to_u64())
+    out.push("\r\nX-ClickHouse-Query-Id: ")
+    out.push(query_id)
+    out.push("\r\nX-ClickHouse-Timezone: UTC\r\nX-ClickHouse-Server-Display-Name: bloodhouse\r\n")
+    out
+}
+
+/// Builds a streaming [[http.ResponseHead]] populated with ClickHouse diagnostic headers.
+pub fn build_streaming_response_head(
+    status: u16,
+    content_type: str,
+    query_id: str,
+    fmt: bh_formats.Format,
+    http_enc: HttpCompression,
+) -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.new(status)
+    let _ = head.headers.set("Content-Type", content_type) ?? ()
+    let _ = head.headers.set("X-ClickHouse-Query-Id", query_id) ?? ()
+    let _ = head.headers.set("X-ClickHouse-Format", bh_formats.format_name(fmt)) ?? ()
+    let _ = head.headers.set("X-ClickHouse-Timezone", "UTC") ?? ()
+    let _ = head.headers.set("X-ClickHouse-Server-Display-Name", "bloodhouse") ?? ()
+    match content_encoding_name(http_enc) {
+        .Some(name) => {
+            let _ = head.headers.set("Content-Encoding", name) ?? ()
+            let _ = head.headers.set("Vary", "Accept-Encoding") ?? ()
+        }
+        .None => ()
+    }
+    head
+}
