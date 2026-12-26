@@ -1,0 +1,463 @@
+/// Universal compressed block spill engine over ClickHouse `Native` blocks and raw bytes.
+///
+/// Every spill file is a stream of self-describing frames. Each frame is a 16-byte
+/// little-endian header (`magic`, `flags`, `raw_len`, `comp_len`) followed by exactly
+/// `comp_len` payload bytes. `flags` bit 0 marks an uncompressed payload (`comp_len == raw_len`);
+/// otherwise the payload is a raw LZ4 block that decompresses to `raw_len` bytes. Bits 8..15
+/// carry the payload kind (`0` = `Native` block, `1` = raw bytes).
+namespace bh_exec
+
+const SPILL_MAGIC: u32 = 0x5053_4842u32
+const SPILL_FRAME_RAW: u32 = 0x1u32
+const SPILL_KIND_BLOCK: u32 = 0u32
+const SPILL_KIND_RAW: u32 = 1u32
+const SPILL_MAX_RAW_LEN: u64 = 0x7fff_ffffu64
+const SPILL_PROBE_LEN: u64 = 16_384u64
+const SPILL_PROBE_THRESHOLD: u64 = 65_536u64
+
+/// Resolves the base directory used for spill scratch directories.
+pub fn resolve_spill_base_dir() -> str needs { ExecRuntime } {
+    match ExecRuntime.spill_dir() {
+        .Some(d) => if d.len() > 0u64 { d } else { "/tmp/bloodhouse_spill" },
+        .None => "/tmp/bloodhouse_spill",
+    }
+}
+
+/// Guaranteed-cleanup scratch directory scope for one operator.
+///
+/// No directory is created on disk until [[SpillArena.alloc_path]] runs. `cleanup` removes every
+/// tracked file and the scratch directory tree, and is safe to call repeatedly or when nothing
+/// was ever created.
+pub struct SpillArena {
+    pub dir: str
+    pub op_tag: str
+    pub created: bool
+    pub next_seq: u64
+    pub files: Vec<str>
+    pub total_disk_bytes: u64
+    pub total_raw_bytes: u64
+}
+
+priv fn spill_arena_new_with_stamp(
+    base_dir: str,
+    op_tag: str,
+    stamp: u64
+) -> SpillArena needs { std.sys.Fs } {
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(op_tag)
+    let leaf = "${op_tag}_"
+    std.text.push_i64(mut leaf, pid.to_i64())
+    std.text.push(mut leaf, "_")
+    std.text.push_u64(mut leaf, seed)
+    std.text.push(mut leaf, "_")
+    std.text.push_u64(mut leaf, stamp)
+    let dir = "$base_dir/$leaf"
+    SpillArena {
+        dir
+        op_tag: op_tag.clone()
+        created: false
+        next_seq: 0u64
+        files: []
+        total_disk_bytes: 0u64
+        total_raw_bytes: 0u64
+    }
+}
+
+/// Creates an arena under the resolved runtime spill base directory with a unique directory name.
+pub fn SpillArena.new(op_tag: str) -> SpillArena needs { ExecRuntime, std.sys.Fs } {
+    let base = resolve_spill_base_dir()
+    spill_arena_new_with_stamp(base, op_tag, ExecRuntime.monotonic_ns())
+}
+
+/// Creates an arena under an explicit base directory with a unique directory name.
+pub fn SpillArena.new_in(base_dir: str, op_tag: str) -> SpillArena needs { std.sys.Fs } {
+    spill_arena_new_with_stamp(base_dir, op_tag, 0u64)
+}
+
+/// Creates the arena scratch directory on first use.
+pub fn SpillArena.ensure_dir(mut a: SpillArena) -> () needs { std.sys.Fs } fails { Error } {
+    if a.created {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(a.dir)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill directory failed: $p" },
+    }
+    a.created = true
+    ()
+}
+
+/// Allocates a unique `.bhspill` path in the arena (creating the directory on first call).
+pub fn SpillArena.alloc_path(mut a: SpillArena, stem: str) -> str needs { std.sys.Fs } fails { Error } {
+    a.ensure_dir()?
+    let s = "${a.dir}/${stem}_"
+    std.text.push_u64(mut s, a.next_seq)
+    std.text.push(mut s, ".bhspill")
+    a.next_seq += 1u64
+    a.files.push(s.clone())
+    s
+}
+
+/// Removes one arena file quietly and stops tracking it.
+pub fn SpillArena.remove_file(mut a: SpillArena, path: str) -> () needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let kept: Vec<str> = []
+    let i = 0u64
+    while i < a.files.len() {
+        if a.files[i] != path {
+            kept.push(a.files[i].clone())
+        }
+        i += 1u64
+    }
+    a.files = kept
+    ()
+}
+
+/// Removes every tracked file and the scratch directory tree quietly.
+pub fn SpillArena.cleanup(mut a: SpillArena) -> () needs { std.sys.Fs } {
+    let i = 0u64
+    while i < a.files.len() {
+        let path = a.files[i].clone()
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+    a.files.clear()
+    let _ = try { std.sys.Fs.remove_tree(a.dir)?; true } catch { std.sys.IoError { .. } => false }
+    a.created = false
+    ()
+}
+
+/// Metadata snapshot for one spill writer.
+pub struct SpillFileMeta {
+    pub path: str
+    pub rows: u64
+    pub frames: u64
+    pub raw_bytes: u64
+    pub disk_bytes: u64
+}
+
+/// Streaming framed spill writer. Opens the file per frame so no descriptor is held across scopes.
+pub struct SpillBlockWriter {
+    pub path: str
+    pub has_written: bool
+    pub rows: u64
+    pub frames: u64
+    pub raw_bytes: u64
+    pub disk_bytes: u64
+    priv encode_buf: std.bytes.Bytes
+    priv comp_buf: Vec<u8>
+    priv probe_buf: Vec<u8>
+    priv lz: lz4.CompressScratch
+}
+
+/// Creates a writer that will truncate `path` on its first frame and append thereafter.
+pub fn SpillBlockWriter.new(path: str) -> SpillBlockWriter {
+    SpillBlockWriter {
+        path: path.clone()
+        has_written: false
+        rows: 0u64
+        frames: 0u64
+        raw_bytes: 0u64
+        disk_bytes: 0u64
+        encode_buf: std.bytes.Bytes.new()
+        comp_buf: []
+        probe_buf: []
+        lz: lz4.CompressScratch.new()
+    }
+}
+
+priv fn spill_write_file_frame(
+    path: str,
+    append: bool,
+    bytes: [u8]
+) -> () needs { std.sys.Fs } fails { Error } {
+    let how: std.sys.OpenHow = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+    let fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill open failed: $p" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill write failed: $p" },
+    }
+    ()
+}
+
+priv fn SpillBlockWriter.write_frame(
+    mut w: SpillBlockWriter,
+    raw: [u8],
+    kind: u32
+) -> () needs { std.sys.Fs } fails { Error } {
+    let raw_len = raw.len()
+    if raw_len > SPILL_MAX_RAW_LEN {
+        fail Error { code: 47u32, msg: "spill frame exceeds 2 GiB limit" }
+    }
+    let store_raw = true
+    if raw_len > 0u64 {
+        let skip = false
+        if raw_len >= SPILL_PROBE_THRESHOLD {
+            let mid_start = raw_len / 2u64 - (SPILL_PROBE_LEN / 2u64)
+            let sample: [u8] = raw[mid_start..mid_start + SPILL_PROBE_LEN]
+            let sample_bound: u64 = lz4.compress_bound(SPILL_PROBE_LEN)
+            if sample_bound == 0u64 {
+                fail Error { code: 47u32, msg: "spill compression bound failed" }
+            }
+            if w.probe_buf.len() < sample_bound {
+                w.probe_buf.resize_u8(sample_bound, 0u8)
+            }
+            let sample_comp: u64 = try {
+                lz4.compress_block_slice_accel(
+                    sample,
+                    mut w.probe_buf.slice_mut(0u64, sample_bound),
+                    8u32,
+                    mut w.lz
+                )?
+            } catch {
+                _ => fail Error { code: 47u32, msg: "spill compression failed" },
+            }
+            if sample_comp * 100u64 >= SPILL_PROBE_LEN * 88u64 {
+                skip = true
+            }
+        }
+        if !skip {
+            let bound: u64 = lz4.compress_bound(raw_len)
+            if bound == 0u64 {
+                fail Error { code: 47u32, msg: "spill compression bound failed" }
+            }
+            w.comp_buf.resize_u8(16u64 + bound, 0u8)
+            let written: u64 = try {
+                lz4.compress_block_slice_accel(
+                    raw,
+                    mut w.comp_buf.slice_mut(16u64, 16u64 + bound),
+                    8u32,
+                    mut w.lz
+                )?
+            } catch {
+                _ => fail Error { code: 47u32, msg: "spill compression failed" },
+            }
+            if written * 10u64 < raw_len * 9u64 {
+                w.comp_buf.put_u32_le(0u64, SPILL_MAGIC)
+                w.comp_buf.put_u32_le(4u64, kind << 8u32)
+                w.comp_buf.put_u32_le(8u64, raw_len.to_u32())
+                w.comp_buf.put_u32_le(12u64, written.to_u32())
+                w.comp_buf.resize_u8(16u64 + written, 0u8)
+                spill_write_file_frame(w.path, w.has_written, w.comp_buf.view_of())?
+                w.has_written = true
+                w.frames += 1u64
+                w.raw_bytes += raw_len
+                w.disk_bytes += 16u64 + written
+                store_raw = false
+            }
+        }
+    }
+    if store_raw {
+        w.probe_buf.resize_u8(16u64 + raw_len, 0u8)
+        w.probe_buf.put_u32_le(0u64, SPILL_MAGIC)
+        w.probe_buf.put_u32_le(4u64, (kind << 8u32) | SPILL_FRAME_RAW)
+        w.probe_buf.put_u32_le(8u64, raw_len.to_u32())
+        w.probe_buf.put_u32_le(12u64, raw_len.to_u32())
+        if raw_len > 0u64 {
+            w.probe_buf.copy_from_slice(16u64, raw, 0u64, raw_len)
+        }
+        spill_write_file_frame(w.path, w.has_written, w.probe_buf.view_of())?
+        w.has_written = true
+        w.frames += 1u64
+        w.raw_bytes += raw_len
+        w.disk_bytes += 16u64 + raw_len
+    }
+    ()
+}
+
+/// Encodes one `Native` block as a spill frame. Empty-row blocks are skipped.
+pub fn SpillBlockWriter.write_block(
+    mut w: SpillBlockWriter,
+    block: bh_types.Block
+) -> () needs { std.sys.Fs } fails { Error } {
+    if block.rows == 0u64 {
+        return
+    }
+    let rows = block.rows
+    w.encode_buf.clear()
+    try {
+        bh_formats.write_native_block(block, mut w.encode_buf)?
+    } catch {
+        bh_formats.Error { msg } => fail Error { code: 47u32, msg: msg },
+    }
+    w.write_frame(w.encode_buf.view_of(), SPILL_KIND_BLOCK)?
+    w.rows += rows
+    w.encode_buf.clear()
+    ()
+}
+
+/// Writes one raw-bytes frame.
+pub fn SpillBlockWriter.write_raw(
+    mut w: SpillBlockWriter,
+    payload: [u8]
+) -> () needs { std.sys.Fs } fails { Error } {
+    w.write_frame(payload, SPILL_KIND_RAW)?
+}
+
+/// Returns the writer's accumulated metadata.
+pub fn SpillBlockWriter.meta(w: SpillBlockWriter) -> SpillFileMeta {
+    SpillFileMeta {
+        path: w.path.clone()
+        rows: w.rows
+        frames: w.frames
+        raw_bytes: w.raw_bytes
+        disk_bytes: w.disk_bytes
+    }
+}
+
+/// Sequential spill frame reader. Opens the file per frame and never holds a descriptor.
+pub struct SpillBlockReader {
+    pub path: str
+    pub offset: u64
+    pub file_size: u64
+    pub frames_read: u64
+    priv header_buf: std.bytes.Bytes
+    priv payload_buf: std.bytes.Bytes
+    priv raw_buf: Vec<u8>
+}
+
+/// Opens a spill file for reading. A missing file yields an immediately exhausted reader.
+pub fn SpillBlockReader.open(path: str) -> SpillBlockReader needs { std.sys.Fs } fails { Error } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill stat failed: $p" },
+    }
+    let file_size: u64 = if present {
+        let fd = try {
+            std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill open failed: $p" },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.Fs.size(fd)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill size failed: $p" },
+        }
+    } else {
+        0u64
+    }
+    SpillBlockReader {
+        path: path.clone()
+        offset: 0u64
+        file_size
+        frames_read: 0u64
+        header_buf: std.bytes.Bytes.new()
+        payload_buf: std.bytes.Bytes.new()
+        raw_buf: []
+    }
+}
+
+/// Whether the reader reached the end of its spill file.
+pub fn SpillBlockReader.is_eof(r: SpillBlockReader) -> bool {
+    r.offset >= r.file_size
+}
+
+priv fn SpillBlockReader.next_frame(
+    mut r: SpillBlockReader,
+    expected_kind: u32
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if r.offset >= r.file_size {
+        return .None
+    }
+    if r.file_size - r.offset < 16u64 {
+        fail Error { code: 33u32, msg: "corrupt spill file: truncated header" }
+    }
+    let fd = try {
+        std.sys.Fs.open(r.path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill open failed: $p" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    r.header_buf.clear()
+    let hgot: u64 = try {
+        std.sys.Fs.read_at(fd, r.offset, 16u64, mut r.header_buf)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill read failed: $p" },
+    }
+    if hgot != 16u64 || r.header_buf.len() != 16u64 {
+        fail Error { code: 33u32, msg: "corrupt spill file: truncated header" }
+    }
+    let hdr: [u8] = r.header_buf.view_of()
+    let magic: u32 = std.bytes.load_u32_le(hdr, 0u64)
+    if magic != SPILL_MAGIC {
+        fail Error { code: 33u32, msg: "corrupt spill file: bad magic" }
+    }
+    let flags: u32 = std.bytes.load_u32_le(hdr, 4u64)
+    let raw_len: u64 = std.bytes.load_u32_le(hdr, 8u64).to_u64()
+    let comp_len: u64 = std.bytes.load_u32_le(hdr, 12u64).to_u64()
+    let kind: u32 = (flags >> 8u32) & 0xffu32
+    if kind != expected_kind {
+        fail Error { code: 33u32, msg: "corrupt spill file: unexpected payload kind" }
+    }
+    if raw_len > SPILL_MAX_RAW_LEN {
+        fail Error { code: 33u32, msg: "corrupt spill file: raw length exceeds 2 GiB limit" }
+    }
+    let payload_start = r.offset + 16u64
+    if comp_len > r.file_size - payload_start {
+        fail Error { code: 33u32, msg: "corrupt spill file: truncated payload" }
+    }
+    let is_raw = (flags & SPILL_FRAME_RAW) != 0u32
+    if is_raw && comp_len != raw_len {
+        fail Error { code: 33u32, msg: "corrupt spill file: raw frame length mismatch" }
+    }
+    r.payload_buf.clear()
+    let pgot: u64 = try {
+        std.sys.Fs.read_at(fd, payload_start, comp_len, mut r.payload_buf)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail Error { code: 47u32, msg: "spill read failed: $p" },
+    }
+    if pgot != comp_len || r.payload_buf.len() != comp_len {
+        fail Error { code: 33u32, msg: "corrupt spill file: truncated payload" }
+    }
+    r.offset = payload_start + comp_len
+    r.frames_read += 1u64
+    if is_raw {
+        return .Some(r.payload_buf.view_of().to_vec())
+    }
+    r.raw_buf.resize_u8(raw_len, 0u8)
+    let payload: [u8] = r.payload_buf.view_of()
+    let decompressed: u64 = try {
+        lz4.decompress_block_slice(payload, mut r.raw_buf.slice_mut(0u64, raw_len))?
+    } catch {
+        _ => fail Error { code: 33u32, msg: "corrupt spill file: lz4 decompression failed" },
+    }
+    if decompressed != raw_len {
+        fail Error { code: 33u32, msg: "corrupt spill file: decompressed size mismatch" }
+    }
+    .Some(r.raw_buf.view_of().to_vec())
+}
+
+/// Decodes and returns the next `Native` block frame, or `.None` at EOF.
+pub fn SpillBlockReader.next_block(
+    mut r: SpillBlockReader
+) -> Option<bh_types.Block> needs { std.sys.Fs } fails { Error } {
+    match r.next_frame(SPILL_KIND_BLOCK)? {
+        .None => .None,
+        .Some(raw) => {
+            let blocks: Vec<bh_types.Block> = try {
+                bh_formats.read_native_blocks(raw.view_of())?
+            } catch {
+                bh_formats.Error { msg } => fail Error { code: 33u32, msg: msg },
+            }
+            if blocks.len() == 0u64 {
+                fail Error { code: 33u32, msg: "corrupt spill file: empty Native block frame" }
+            }
+            .Some(blocks[0u64].clone_block())
+        },
+    }
+}
+
+/// Returns the next raw-bytes frame, or `.None` at EOF.
+pub fn SpillBlockReader.next_raw(
+    mut r: SpillBlockReader
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    r.next_frame(SPILL_KIND_RAW)?
+}
