@@ -1,0 +1,978 @@
+// O(P) monotonic-deque window `min`/`max` evaluator with ClickHouse 27.1
+// `NULL` and float `NaN` parity.
+//
+// NULLs are ignored. Float NaNs are ignored whenever the frame contains at
+// least one finite/Inf non-NULL value; a frame whose only non-NULL values are
+// NaN yields NaN. Typed signed/unsigned/float paths compare flat slices
+// directly; all other types use a zero-boxing index deque with
+// `sort_cmp_col_rows`.
+namespace bh_exec
+
+@derive(Copy, Eq)
+priv enum MmKind {
+    I64
+    U64
+    F64
+    Generic
+}
+
+priv fn mm_kind_for_dt(dt: bh_types.DataType) -> MmKind {
+    match dt {
+        .Nullable(inner) => mm_kind_for_dt(inner.get().clone()),
+        .Int8 | .Int16 | .Int32 | .Int64
+        | .Date32 | .DateTime64 { .. } | .Decimal32 { .. } | .Decimal64 { .. }
+        | .Enum8(_) | .Enum16(_) | .Interval(_) => .I64,
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Date | .DateTime | .Bool | .IPv4 => .U64,
+        .Float32 | .Float64 => .F64,
+        _ => .Generic
+    }
+}
+
+// 0 = ordinary finite/Inf value, 1 = NULL, 2 = float NaN.
+priv fn mm_row_kind(col: bh_types.ColumnData, row: u64) -> u8 {
+    match col {
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                1u8
+            } else {
+                mm_row_kind(std.Box.view(inner), row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 {
+                1u8
+            } else {
+                mm_row_kind(std.Box.view(lc.dict), di.to_u64())
+            }
+        }
+        .Float32(v) => if std.f32.is_nan(v[row]) { 2u8 } else { 0u8 },
+        .Float64(v) => if std.f64.is_nan(v[row]) { 2u8 } else { 0u8 },
+        .Nothing(_) => 1u8,
+        _ => 0u8
+    }
+}
+
+priv fn mm_read_i64_row(col: bh_types.ColumnData, row: u64) -> i64 {
+    match col {
+        .Nullable { inner, .. } => mm_read_i64_row(std.Box.view(inner), row),
+        .LowCardinality(lc) => mm_read_i64_row(
+            std.Box.view(lc.dict),
+            lc.indices[row].to_u64()
+        ),
+        .Int8(v) => v[row].to_i64(),
+        .Int16(v) => v[row].to_i64(),
+        .Int32(v) => v[row].to_i64(),
+        .Int64(v) => v[row],
+        .Date32(v) => v[row].to_i64(),
+        .DateTime64 { values, .. } => values[row],
+        .Decimal32 { values, .. } => values[row].to_i64(),
+        .Decimal64 { values, .. } => values[row],
+        .Enum8 { values, .. } => values[row].to_i64(),
+        .Enum16 { values, .. } => values[row].to_i64(),
+        .Interval { values, .. } => values[row],
+        _ => 0i64
+    }
+}
+
+priv fn mm_read_u64_row(col: bh_types.ColumnData, row: u64) -> u64 {
+    match col {
+        .Nullable { inner, .. } => mm_read_u64_row(std.Box.view(inner), row),
+        .LowCardinality(lc) => mm_read_u64_row(
+            std.Box.view(lc.dict),
+            lc.indices[row].to_u64()
+        ),
+        .UInt8(v) => v[row].to_u64(),
+        .UInt16(v) => v[row].to_u64(),
+        .UInt32(v) => v[row].to_u64(),
+        .UInt64(v) => v[row],
+        .Date(v) => v[row].to_u64(),
+        .DateTime(v) => v[row].to_u64(),
+        .Bool(v) => if v[row] != 0u8 { 1u64 } else { 0u64 },
+        .IPv4(v) => v[row].to_u64(),
+        _ => 0u64
+    }
+}
+
+priv fn mm_read_f64_row(col: bh_types.ColumnData, row: u64) -> f64 {
+    match col {
+        .Nullable { inner, .. } => mm_read_f64_row(std.Box.view(inner), row),
+        .LowCardinality(lc) => mm_read_f64_row(
+            std.Box.view(lc.dict),
+            lc.indices[row].to_u64()
+        ),
+        .Float32(v) => v[row].to_f64(),
+        .Float64(v) => v[row],
+        _ => 0.0f64
+    }
+}
+
+priv fn mm_better_i64(is_max: bool, cand: i64, best: i64) -> bool {
+    if is_max { cand > best } else { cand < best }
+}
+
+priv fn mm_better_u64(is_max: bool, cand: u64, best: u64) -> bool {
+    if is_max { cand > best } else { cand < best }
+}
+
+priv fn mm_better_f64(is_max: bool, cand: f64, best: f64) -> bool {
+    if is_max { cand > best } else { cand < best }
+}
+
+priv fn mm_better_col(
+    col: bh_types.ColumnData,
+    is_max: bool,
+    cand: u64,
+    best: u64
+) -> bool {
+    let o = sort_cmp_col_rows(col, cand, col, best, false, false)
+    if is_max { o == .Greater } else { o == .Less }
+}
+
+priv fn mm_prefix_bounds_ok(bounds: WinFrameBounds) -> bool {
+    let plen = bounds.starts.len()
+    if plen == 0u64 {
+        return true
+    }
+    if bounds.starts[0u64] != 0i64 {
+        return false
+    }
+    let last_end = bounds.ends[0u64]
+    let p = 1u64
+    while p < plen {
+        if bounds.starts[p] != 0i64 {
+            return false
+        }
+        if bounds.ends[p] < last_end {
+            return false
+        }
+        last_end = bounds.ends[p]
+        p += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Typed signed-64 path (Int8..Int64, Date32, DateTime64, Decimal32/64,
+// Enum8/16, Interval).
+// ---------------------------------------------------------------------------
+
+priv fn mm_slide_i64(
+    is_max: bool,
+    vals: [i64],
+    kinds: [u8],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = vals.len()
+    let plen_i = plen.to_i64()
+    let win: Vec<i64> = Vec.with_capacity(plen)
+    let dq: Vec<u64> = Vec.with_capacity(plen)
+    let dq_head = 0u64
+    let cur_r: i64 = -1i64
+    let has_prev = false
+    let prev_s = 0i64
+    let p = 0u64
+    while p < plen {
+        let s_raw = bounds.starts[p]
+        let e_raw = bounds.ends[p]
+        if s_raw > e_raw || e_raw < 0i64 || s_raw >= plen_i {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        let s = if s_raw < 0i64 { 0i64 } else { s_raw }
+        let e = if e_raw >= plen_i { plen_i - 1i64 } else { e_raw }
+        if s > e {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        if cur_r < 0i64 || s > cur_r || (has_prev && s < prev_s) || e < cur_r {
+            dq.clear()
+            dq_head = 0u64
+            cur_r = s - 1i64
+        }
+        while cur_r < e {
+            cur_r += 1i64
+            let idx = cur_r.to_u64()
+            if kinds[idx] == 0u8 {
+                let v = vals[idx]
+                while dq.len() > dq_head {
+                    let back_idx = dq[dq.len() - 1u64]
+                    let bv = vals[back_idx]
+                    let dominated = if is_max { bv <= v } else { bv >= v }
+                    if dominated {
+                        let _ = dq.pop() ?? idx
+                    } else {
+                        break
+                    }
+                }
+                dq.push(idx)
+            }
+        }
+        while dq_head < dq.len() && dq[dq_head] < s.to_u64() {
+            dq_head += 1u64
+        }
+        if dq_head == dq.len() {
+            dq.clear()
+            dq_head = 0u64
+        }
+        if dq_head < dq.len() {
+            win.push(dq[dq_head].to_i64())
+        } else {
+            win.push(-1i64)
+        }
+        prev_s = s
+        has_prev = true
+        p += 1u64
+    }
+    win
+}
+
+priv fn mm_eval_i64(
+    is_max: bool,
+    col: bh_types.ColumnData,
+    kinds: [u8],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = kinds.len()
+    let vals: Vec<i64> = Vec.with_capacity(plen)
+    let p = 0u64
+    while p < plen {
+        vals.push(mm_read_i64_row(col, p))
+        p += 1u64
+    }
+    let win: Vec<i64> = match bounds.pattern {
+        .WholePartition => {
+            let best = -1i64
+            let i = 0u64
+            while i < plen {
+                if kinds[i] == 0u8 {
+                    if best < 0i64 || mm_better_i64(is_max, vals[i], vals[best.to_u64()]) {
+                        best = i.to_i64()
+                    }
+                }
+                i += 1u64
+            }
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let j = 0u64
+            while j < plen {
+                out.push(best)
+                j += 1u64
+            }
+            out
+        }
+        .RunningPrefix => {
+            if !mm_prefix_bounds_ok(bounds) {
+                return mm_slide_i64(is_max, vals.view_of(), kinds, bounds)
+            }
+            let plen_i = plen.to_i64()
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let cur_r = -1i64
+            let best = -1i64
+            let q = 0u64
+            while q < plen {
+                let eraw = bounds.ends[q]
+                if eraw < 0i64 {
+                    out.push(-1i64)
+                } else {
+                    let e = if eraw >= plen_i { plen_i - 1i64 } else { eraw }
+                    while cur_r < e {
+                        cur_r += 1i64
+                        let idx = cur_r.to_u64()
+                        if kinds[idx] == 0u8 {
+                            if best < 0i64
+                                || mm_better_i64(is_max, vals[idx], vals[best.to_u64()]) {
+                                best = idx.to_i64()
+                            }
+                        }
+                    }
+                    out.push(best)
+                }
+                q += 1u64
+            }
+            out
+        }
+        .SlidingWindow => mm_slide_i64(is_max, vals.view_of(), kinds, bounds),
+    }
+    win
+}
+
+// ---------------------------------------------------------------------------
+// Typed unsigned-64 path (UInt8..UInt64, Date, DateTime, Bool, IPv4).
+// ---------------------------------------------------------------------------
+
+priv fn mm_slide_u64(
+    is_max: bool,
+    vals: [u64],
+    kinds: [u8],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = vals.len()
+    let plen_i = plen.to_i64()
+    let win: Vec<i64> = Vec.with_capacity(plen)
+    let dq: Vec<u64> = Vec.with_capacity(plen)
+    let dq_head = 0u64
+    let cur_r: i64 = -1i64
+    let has_prev = false
+    let prev_s = 0i64
+    let p = 0u64
+    while p < plen {
+        let s_raw = bounds.starts[p]
+        let e_raw = bounds.ends[p]
+        if s_raw > e_raw || e_raw < 0i64 || s_raw >= plen_i {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        let s = if s_raw < 0i64 { 0i64 } else { s_raw }
+        let e = if e_raw >= plen_i { plen_i - 1i64 } else { e_raw }
+        if s > e {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        if cur_r < 0i64 || s > cur_r || (has_prev && s < prev_s) || e < cur_r {
+            dq.clear()
+            dq_head = 0u64
+            cur_r = s - 1i64
+        }
+        while cur_r < e {
+            cur_r += 1i64
+            let idx = cur_r.to_u64()
+            if kinds[idx] == 0u8 {
+                let v = vals[idx]
+                while dq.len() > dq_head {
+                    let back_idx = dq[dq.len() - 1u64]
+                    let bv = vals[back_idx]
+                    let dominated = if is_max { bv <= v } else { bv >= v }
+                    if dominated {
+                        let _ = dq.pop() ?? idx
+                    } else {
+                        break
+                    }
+                }
+                dq.push(idx)
+            }
+        }
+        while dq_head < dq.len() && dq[dq_head] < s.to_u64() {
+            dq_head += 1u64
+        }
+        if dq_head == dq.len() {
+            dq.clear()
+            dq_head = 0u64
+        }
+        if dq_head < dq.len() {
+            win.push(dq[dq_head].to_i64())
+        } else {
+            win.push(-1i64)
+        }
+        prev_s = s
+        has_prev = true
+        p += 1u64
+    }
+    win
+}
+
+priv fn mm_eval_u64(
+    is_max: bool,
+    col: bh_types.ColumnData,
+    kinds: [u8],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = kinds.len()
+    let vals: Vec<u64> = Vec.with_capacity(plen)
+    let p = 0u64
+    while p < plen {
+        vals.push(mm_read_u64_row(col, p))
+        p += 1u64
+    }
+    let win: Vec<i64> = match bounds.pattern {
+        .WholePartition => {
+            let best = -1i64
+            let i = 0u64
+            while i < plen {
+                if kinds[i] == 0u8 {
+                    if best < 0i64 || mm_better_u64(is_max, vals[i], vals[best.to_u64()]) {
+                        best = i.to_i64()
+                    }
+                }
+                i += 1u64
+            }
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let j = 0u64
+            while j < plen {
+                out.push(best)
+                j += 1u64
+            }
+            out
+        }
+        .RunningPrefix => {
+            if !mm_prefix_bounds_ok(bounds) {
+                return mm_slide_u64(is_max, vals.view_of(), kinds, bounds)
+            }
+            let plen_i = plen.to_i64()
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let cur_r = -1i64
+            let best = -1i64
+            let q = 0u64
+            while q < plen {
+                let eraw = bounds.ends[q]
+                if eraw < 0i64 {
+                    out.push(-1i64)
+                } else {
+                    let e = if eraw >= plen_i { plen_i - 1i64 } else { eraw }
+                    while cur_r < e {
+                        cur_r += 1i64
+                        let idx = cur_r.to_u64()
+                        if kinds[idx] == 0u8 {
+                            if best < 0i64
+                                || mm_better_u64(is_max, vals[idx], vals[best.to_u64()]) {
+                                best = idx.to_i64()
+                            }
+                        }
+                    }
+                    out.push(best)
+                }
+                q += 1u64
+            }
+            out
+        }
+        .SlidingWindow => mm_slide_u64(is_max, vals.view_of(), kinds, bounds),
+    }
+    win
+}
+
+// ---------------------------------------------------------------------------
+// Typed float path (Float32/Float64) with ClickHouse 27.1 NaN parity.
+// ---------------------------------------------------------------------------
+
+priv fn mm_slide_f64(
+    is_max: bool,
+    vals: [f64],
+    kinds: [u8],
+    nan_prefix: [u64],
+    nan_indices: [u64],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = vals.len()
+    let plen_i = plen.to_i64()
+    let win: Vec<i64> = Vec.with_capacity(plen)
+    let dq: Vec<u64> = Vec.with_capacity(plen)
+    let dq_head = 0u64
+    let cur_r: i64 = -1i64
+    let has_prev = false
+    let prev_s = 0i64
+    let nan_ptr = 0u64
+    let p = 0u64
+    while p < plen {
+        let s_raw = bounds.starts[p]
+        let e_raw = bounds.ends[p]
+        if s_raw > e_raw || e_raw < 0i64 || s_raw >= plen_i {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        let s = if s_raw < 0i64 { 0i64 } else { s_raw }
+        let e = if e_raw >= plen_i { plen_i - 1i64 } else { e_raw }
+        if s > e {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        if has_prev && s < prev_s {
+            nan_ptr = 0u64
+        }
+        while nan_ptr < nan_indices.len() && nan_indices[nan_ptr] < s.to_u64() {
+            nan_ptr += 1u64
+        }
+        if cur_r < 0i64 || s > cur_r || (has_prev && s < prev_s) || e < cur_r {
+            dq.clear()
+            dq_head = 0u64
+            cur_r = s - 1i64
+        }
+        while cur_r < e {
+            cur_r += 1i64
+            let idx = cur_r.to_u64()
+            if kinds[idx] == 0u8 {
+                let v = vals[idx]
+                while dq.len() > dq_head {
+                    let back_idx = dq[dq.len() - 1u64]
+                    let bv = vals[back_idx]
+                    let dominated = if is_max { bv <= v } else { bv >= v }
+                    if dominated {
+                        let _ = dq.pop() ?? idx
+                    } else {
+                        break
+                    }
+                }
+                dq.push(idx)
+            }
+        }
+        while dq_head < dq.len() && dq[dq_head] < s.to_u64() {
+            dq_head += 1u64
+        }
+        if dq_head == dq.len() {
+            dq.clear()
+            dq_head = 0u64
+        }
+        if dq_head < dq.len() {
+            win.push(dq[dq_head].to_i64())
+        } else {
+            let nans = nan_prefix[(e + 1i64).to_u64()] - nan_prefix[s.to_u64()]
+            if nans > 0u64 {
+                win.push(nan_indices[nan_ptr].to_i64())
+            } else {
+                win.push(-1i64)
+            }
+        }
+        prev_s = s
+        has_prev = true
+        p += 1u64
+    }
+    win
+}
+
+priv fn mm_eval_f64(
+    is_max: bool,
+    col: bh_types.ColumnData,
+    kinds: [u8],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = kinds.len()
+    let vals: Vec<f64> = Vec.with_capacity(plen)
+    let nan_prefix: Vec<u64> = Vec.with_capacity(plen + 1u64)
+    nan_prefix.push(0u64)
+    let nan_indices: Vec<u64> = Vec.with_capacity(plen)
+    let acc = 0u64
+    let p = 0u64
+    while p < plen {
+        vals.push(mm_read_f64_row(col, p))
+        if kinds[p] == 2u8 {
+            acc += 1u64
+            nan_indices.push(p)
+        }
+        nan_prefix.push(acc)
+        p += 1u64
+    }
+    let win: Vec<i64> = match bounds.pattern {
+        .WholePartition => {
+            let best = -1i64
+            let i = 0u64
+            while i < plen {
+                if kinds[i] == 0u8 {
+                    if best < 0i64 || mm_better_f64(is_max, vals[i], vals[best.to_u64()]) {
+                        best = i.to_i64()
+                    }
+                }
+                i += 1u64
+            }
+            if best < 0i64 && nan_indices.len() > 0u64 {
+                best = nan_indices[0u64].to_i64()
+            }
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let j = 0u64
+            while j < plen {
+                out.push(best)
+                j += 1u64
+            }
+            out
+        }
+        .RunningPrefix => {
+            if !mm_prefix_bounds_ok(bounds) {
+                return mm_slide_f64(
+                    is_max,
+                    vals.view_of(),
+                    kinds,
+                    nan_prefix.view_of(),
+                    nan_indices.view_of(),
+                    bounds
+                )
+            }
+            let plen_i = plen.to_i64()
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let cur_r = -1i64
+            let best = -1i64
+            let nan_first = -1i64
+            let q = 0u64
+            while q < plen {
+                let eraw = bounds.ends[q]
+                if eraw < 0i64 {
+                    out.push(-1i64)
+                } else {
+                    let e = if eraw >= plen_i { plen_i - 1i64 } else { eraw }
+                    while cur_r < e {
+                        cur_r += 1i64
+                        let idx = cur_r.to_u64()
+                        if kinds[idx] == 0u8 {
+                            if best < 0i64
+                                || mm_better_f64(is_max, vals[idx], vals[best.to_u64()]) {
+                                best = idx.to_i64()
+                            }
+                        } else if kinds[idx] == 2u8 && nan_first < 0i64 {
+                            nan_first = idx.to_i64()
+                        }
+                    }
+                    if best >= 0i64 {
+                        out.push(best)
+                    } else {
+                        out.push(nan_first)
+                    }
+                }
+                q += 1u64
+            }
+            out
+        }
+        .SlidingWindow => mm_slide_f64(
+            is_max,
+            vals.view_of(),
+            kinds,
+            nan_prefix.view_of(),
+            nan_indices.view_of(),
+            bounds
+        ),
+    }
+    win
+}
+
+// ---------------------------------------------------------------------------
+// Generic zero-boxing index path (String, FixedString, Int128/UInt128,
+// Decimal128, UUID, IPv4/6, Array, Tuple, Map, LowCardinality, ...).
+// ---------------------------------------------------------------------------
+
+priv fn mm_slide_generic(
+    is_max: bool,
+    col: bh_types.ColumnData,
+    kinds: [u8],
+    nan_prefix: [u64],
+    nan_indices: [u64],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = kinds.len()
+    let plen_i = plen.to_i64()
+    let win: Vec<i64> = Vec.with_capacity(plen)
+    let dq: Vec<u64> = Vec.with_capacity(plen)
+    let dq_head = 0u64
+    let cur_r: i64 = -1i64
+    let has_prev = false
+    let prev_s = 0i64
+    let nan_ptr = 0u64
+    let p = 0u64
+    while p < plen {
+        let s_raw = bounds.starts[p]
+        let e_raw = bounds.ends[p]
+        if s_raw > e_raw || e_raw < 0i64 || s_raw >= plen_i {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        let s = if s_raw < 0i64 { 0i64 } else { s_raw }
+        let e = if e_raw >= plen_i { plen_i - 1i64 } else { e_raw }
+        if s > e {
+            win.push(-1i64)
+            p += 1u64
+            continue
+        }
+        if has_prev && s < prev_s {
+            nan_ptr = 0u64
+        }
+        while nan_ptr < nan_indices.len() && nan_indices[nan_ptr] < s.to_u64() {
+            nan_ptr += 1u64
+        }
+        if cur_r < 0i64 || s > cur_r || (has_prev && s < prev_s) || e < cur_r {
+            dq.clear()
+            dq_head = 0u64
+            cur_r = s - 1i64
+        }
+        while cur_r < e {
+            cur_r += 1i64
+            let idx = cur_r.to_u64()
+            if kinds[idx] == 0u8 {
+                while dq.len() > dq_head {
+                    let back_idx = dq[dq.len() - 1u64]
+                    let o = sort_cmp_col_rows(col, back_idx, col, idx, false, false)
+                    let dominated = if is_max {
+                        o == .Less || o == .Equal
+                    } else {
+                        o == .Greater || o == .Equal
+                    }
+                    if dominated {
+                        let _ = dq.pop() ?? idx
+                    } else {
+                        break
+                    }
+                }
+                dq.push(idx)
+            }
+        }
+        while dq_head < dq.len() && dq[dq_head] < s.to_u64() {
+            dq_head += 1u64
+        }
+        if dq_head == dq.len() {
+            dq.clear()
+            dq_head = 0u64
+        }
+        if dq_head < dq.len() {
+            win.push(dq[dq_head].to_i64())
+        } else {
+            let nans = nan_prefix[(e + 1i64).to_u64()] - nan_prefix[s.to_u64()]
+            if nans > 0u64 {
+                win.push(nan_indices[nan_ptr].to_i64())
+            } else {
+                win.push(-1i64)
+            }
+        }
+        prev_s = s
+        has_prev = true
+        p += 1u64
+    }
+    win
+}
+
+priv fn mm_eval_generic(
+    is_max: bool,
+    col: bh_types.ColumnData,
+    kinds: [u8],
+    bounds: WinFrameBounds
+) -> Vec<i64> {
+    let plen = kinds.len()
+    let nan_prefix: Vec<u64> = Vec.with_capacity(plen + 1u64)
+    nan_prefix.push(0u64)
+    let nan_indices: Vec<u64> = Vec.with_capacity(plen)
+    let acc = 0u64
+    let p = 0u64
+    while p < plen {
+        if kinds[p] == 2u8 {
+            acc += 1u64
+            nan_indices.push(p)
+        }
+        nan_prefix.push(acc)
+        p += 1u64
+    }
+    let win: Vec<i64> = match bounds.pattern {
+        .WholePartition => {
+            let best = -1i64
+            let i = 0u64
+            while i < plen {
+                if kinds[i] == 0u8 {
+                    if best < 0i64
+                        || mm_better_col(col, is_max, i, best.to_u64()) {
+                        best = i.to_i64()
+                    }
+                }
+                i += 1u64
+            }
+            if best < 0i64 && nan_indices.len() > 0u64 {
+                best = nan_indices[0u64].to_i64()
+            }
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let j = 0u64
+            while j < plen {
+                out.push(best)
+                j += 1u64
+            }
+            out
+        }
+        .RunningPrefix => {
+            if !mm_prefix_bounds_ok(bounds) {
+                return mm_slide_generic(
+                    is_max,
+                    col,
+                    kinds,
+                    nan_prefix.view_of(),
+                    nan_indices.view_of(),
+                    bounds
+                )
+            }
+            let plen_i = plen.to_i64()
+            let out: Vec<i64> = Vec.with_capacity(plen)
+            let cur_r = -1i64
+            let best = -1i64
+            let nan_first = -1i64
+            let q = 0u64
+            while q < plen {
+                let eraw = bounds.ends[q]
+                if eraw < 0i64 {
+                    out.push(-1i64)
+                } else {
+                    let e = if eraw >= plen_i { plen_i - 1i64 } else { eraw }
+                    while cur_r < e {
+                        cur_r += 1i64
+                        let idx = cur_r.to_u64()
+                        if kinds[idx] == 0u8 {
+                            if best < 0i64
+                                || mm_better_col(col, is_max, idx, best.to_u64()) {
+                                best = idx.to_i64()
+                            }
+                        } else if kinds[idx] == 2u8 && nan_first < 0i64 {
+                            nan_first = idx.to_i64()
+                        }
+                    }
+                    if best >= 0i64 {
+                        out.push(best)
+                    } else {
+                        out.push(nan_first)
+                    }
+                }
+                q += 1u64
+            }
+            out
+        }
+        .SlidingWindow => mm_slide_generic(
+            is_max,
+            col,
+            kinds,
+            nan_prefix.view_of(),
+            nan_indices.view_of(),
+            bounds
+        ),
+    }
+    win
+}
+
+// ---------------------------------------------------------------------------
+// Columnar output gather preserving the exact `ret_dt`
+// ---------------------------------------------------------------------------
+
+priv fn mm_gather_base(
+    col: bh_types.ColumnData,
+    idxs: [u64],
+    sentinel: u64
+) -> bh_types.ColumnData {
+    match col {
+        .Nullable { inner, nulls } => {
+            let mapped: Vec<u64> = Vec.with_capacity(idxs.len())
+            let i = 0u64
+            while i < idxs.len() {
+                let idx = idxs[i]
+                if idx != sentinel && nulls[idx] != 0u8 {
+                    mapped.push(sentinel)
+                } else {
+                    mapped.push(idx)
+                }
+                i += 1u64
+            }
+            mm_gather_base(std.Box.view(inner), mapped.view_of(), sentinel)
+        }
+        .LowCardinality(lc) => {
+            let mapped: Vec<u64> = Vec.with_capacity(idxs.len())
+            let i = 0u64
+            while i < idxs.len() {
+                let idx = idxs[i]
+                if idx == sentinel {
+                    mapped.push(sentinel)
+                } else {
+                    let di = lc.indices[idx].to_u64()
+                    if lc.is_nullable && di == 0u64 {
+                        mapped.push(sentinel)
+                    } else {
+                        mapped.push(di)
+                    }
+                }
+                i += 1u64
+            }
+            mm_gather_base(std.Box.view(lc.dict), mapped.view_of(), sentinel)
+        }
+        .Nothing(_) => .Nothing(idxs.len()),
+        _ => bh_types.take_indices_or_default_view(col, idxs, sentinel)
+    }
+}
+
+priv fn mm_build_output(
+    arg_col: bh_types.ColumnData,
+    ret_dt: bh_types.DataType,
+    win: [i64]
+) -> bh_types.ColumnData {
+    let plen = win.len()
+    let take: Vec<u64> = Vec.with_capacity(plen)
+    let p = 0u64
+    while p < plen {
+        let w = win[p]
+        if w < 0i64 {
+            take.push(std.u64.MAX)
+        } else {
+            take.push(w.to_u64())
+        }
+        p += 1u64
+    }
+    let base = mm_gather_base(arg_col, take.view_of(), std.u64.MAX)
+    let ret_nullable = match ret_dt {
+        .Nullable(_) => true,
+        _ => false,
+    }
+    let ret_inner_dt = match ret_dt.clone() {
+        .Nullable(inner) => inner.get().clone(),
+        _ => ret_dt.clone(),
+    }
+    if base.dtype() == ret_inner_dt {
+        if ret_nullable {
+            let nulls: Vec<u8> = Vec.with_capacity(plen)
+            let q = 0u64
+            while q < plen {
+                if win[q] < 0i64 {
+                    nulls.push(1u8)
+                } else {
+                    nulls.push(0u8)
+                }
+                q += 1u64
+            }
+            return .Nullable { inner: std.Box.new(base), nulls }
+        }
+        return base
+    }
+    // Fallback for LowCardinality or type-changing paths: exact `ret_dt`.
+    let out = bh_types.ColumnData.with_capacity(ret_dt, plen)
+    let def = bh_types.default_field_for_type(ret_dt)
+    let q = 0u64
+    while q < plen {
+        let w = win[q]
+        if w < 0i64 {
+            bh_types.ColumnData.push_field(mut out, def.clone_field())
+        } else {
+            let f = bh_types.ColumnData.get_field(arg_col, w.to_u64())
+            bh_types.ColumnData.push_field(mut out, f)
+        }
+        q += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Evaluates `min` (when `is_max == false`) or `max` (when `is_max == true`) for every row
+/// `p in 0..plen` in one sorted partition in strict O(P) time using a monotonic deque.
+/// `arg_col` is already in sorted partition order (length `plen`).
+pub fn win_eval_minmax_partition(
+    is_max: bool,
+    arg_col: bh_types.ColumnData,
+    arg_dt: bh_types.DataType,
+    ret_dt: bh_types.DataType,
+    bounds: WinFrameBounds
+) -> bh_types.ColumnData fails { Error } {
+    let plen = bounds.starts.len()
+    if bounds.ends.len() != plen {
+        fail Error { code: 43u32, msg: "window frame bounds length mismatch" }
+    }
+    if bh_types.ColumnData.len(arg_col) != plen {
+        fail Error { code: 43u32, msg: "window minmax argument length mismatch" }
+    }
+    if plen == 0u64 {
+        return bh_types.ColumnData.new_empty(ret_dt)
+    }
+    let kinds: Vec<u8> = Vec.with_capacity(plen)
+    let p = 0u64
+    while p < plen {
+        kinds.push(mm_row_kind(arg_col, p))
+        p += 1u64
+    }
+    let win: Vec<i64> = match mm_kind_for_dt(arg_dt) {
+        .I64 => mm_eval_i64(is_max, arg_col, kinds.view_of(), bounds),
+        .U64 => mm_eval_u64(is_max, arg_col, kinds.view_of(), bounds),
+        .F64 => mm_eval_f64(is_max, arg_col, kinds.view_of(), bounds),
+        .Generic => mm_eval_generic(is_max, arg_col, kinds.view_of(), bounds),
+    }
+    mm_build_output(arg_col, ret_dt, win.view_of())
+}
