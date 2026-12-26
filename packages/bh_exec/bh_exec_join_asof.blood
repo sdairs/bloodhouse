@@ -1,0 +1,1577 @@
+// Sorted-key nearest-match ASOF JOIN engine.
+//
+// Implements ClickHouse 27.1-parity INNER / LEFT ASOF JOIN over typed equi-key
+// groups with a sorted right ASOF key and binary-search nearest matching.
+// Probe is strictly read-only over `AsofJoinIndex`, parallelizes over row slices
+// through `std.sync.Shared<AsofJoinIndex>`, and spills via hash partitioning when
+// the build side exceeds the resolved join spill budget.
+namespace bh_exec
+
+const ASOF_SENTINEL: u64 = 0xffff_ffff_ffff_ffffu64
+const ASOF_SPILL_PARTS: u64 = 16u64
+
+/// Nearest-match inequality direction for the ASOF key (`left_asof <op> right_asof`).
+@derive(Copy, Eq, Show)
+pub enum AsofOp {
+    Ge
+    Gt
+    Le
+    Lt
+}
+
+/// One coalesced `USING` column carried into ASOF JOIN output assembly.
+pub struct AsofUsingSpec {
+    pub name: str
+    pub left_idx: u64
+    pub right_idx: u64
+    pub common_type: bh_types.DataType
+    pub left_hidden_name: str
+    pub right_hidden_name: str
+}
+
+/// Immutable probe-side index for sorted-key ASOF JOIN.
+pub struct AsofJoinIndex {
+    pub has_equi: bool
+    pub equi_kind: RHKeyKind
+    pub equi_types: Vec<bh_types.DataType>
+    pub equi_null_matches: Vec<u8>
+    pub asof_type: bh_types.DataType
+    pub key_table: RobinHoodKeyTable
+    // CSR groups: group g owns sorted_rows[group_offsets[g] .. group_offsets[g+1]]
+    pub group_offsets: Vec<u64>
+    pub sorted_rows: Vec<u64>
+    // Right ASOF column coerced to asof_type (indexed by original right row in sorted_rows)
+    pub right_asof_col: bh_types.ColumnData
+    pub right_block: bh_types.Block
+}
+
+priv struct AsofOutColSpec {
+    source: u64 // 0 = left, 1 = right, 2 = coalesced USING key
+    left_idx: u64
+    right_idx: u64
+    name: str
+    dtype: bh_types.DataType
+}
+
+priv fn asof_clone_index(idx: AsofJoinIndex) -> AsofJoinIndex {
+    let kt = idx.key_table
+    AsofJoinIndex {
+        has_equi: idx.has_equi
+        equi_kind: idx.equi_kind
+        equi_types: idx.equi_types.clone()
+        equi_null_matches: idx.equi_null_matches.clone()
+        asof_type: idx.asof_type.clone()
+        key_table: RobinHoodKeyTable {
+            kind: kt.kind
+            len: kt.len
+            cap: kt.cap
+            slots: kt.slots.clone()
+            psl: kt.psl.clone()
+            fp: kt.fp.clone()
+            u64_keys: kt.u64_keys.clone()
+            i64_keys: kt.i64_keys.clone()
+            pair_k0: kt.pair_k0.clone()
+            pair_k1: kt.pair_k1.clone()
+            arena: kt.arena.clone()
+            offsets: kt.offsets.clone()
+            lens: kt.lens.clone()
+            hashes: kt.hashes.clone()
+            scratch: std.bytes.Bytes.new()
+        }
+        group_offsets: idx.group_offsets.clone()
+        sorted_rows: idx.sorted_rows.clone()
+        right_asof_col: idx.right_asof_col.clone_data()
+        right_block: idx.right_block.clone_block()
+    }
+}
+
+priv struct AsofProbeWorkerResult {
+    left_idxs: Vec<u64>
+    right_idxs: Vec<u64>
+}
+
+priv fn asof_check_kind(kind: bh_ast.JoinKind) -> () fails { Error } {
+    match kind {
+        bh_ast.JoinKind.Inner | bh_ast.JoinKind.Left => (),
+        _ => fail Error { code: 48u32, msg: "ASOF JOIN only supports INNER and LEFT joins" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column coercion / NULL / NaN classification
+// ---------------------------------------------------------------------------
+
+priv fn asof_coerce_equi_cols(
+    raw: Vec<bh_types.Column>,
+    types: Vec<bh_types.DataType>
+) -> Vec<bh_types.ColumnData> needs { bh_funcs.Functions } fails { Error } {
+    if raw.len() != types.len() {
+        fail Error { code: 47u32, msg: "ASOF equi key count mismatch" }
+    }
+    let out: Vec<bh_types.ColumnData> = Vec.with_capacity(types.len())
+    let i = 0u64
+    while i < types.len() {
+        let c = coerce_column_to(clone_column(raw[i]), types[i].clone())?
+        out.push(c.data)
+        i += 1u64
+    }
+    out
+}
+
+priv fn asof_coerce_single_col(
+    raw: bh_types.Column,
+    dt: bh_types.DataType
+) -> bh_types.ColumnData needs { bh_funcs.Functions } fails { Error } {
+    let c = coerce_column_to(clone_column(raw), dt)?
+    c.data
+}
+
+priv fn asof_col_row_invalid(cd: bh_types.ColumnData, row: u64) -> bool {
+    match cd {
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                true
+            } else {
+                asof_col_row_invalid(std.Box.view(inner), row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 {
+                true
+            } else {
+                asof_col_row_invalid(std.Box.view(lc.dict), di.to_u64())
+            }
+        }
+        .Float32(v) => std.f32.is_nan(v[row]),
+        .Float64(v) => std.f64.is_nan(v[row]),
+        .Nothing(_) => true,
+        _ => false,
+    }
+}
+
+priv fn asof_valid_mask(
+    equi_cols: [bh_types.ColumnData],
+    equi_null_matches: [u8],
+    asof_col: bh_types.ColumnData,
+    rows: u64
+) -> Vec<u8> {
+    let valid: Vec<u8> = match rh_compute_valid_mask(equi_cols, rows, equi_null_matches) {
+        .Some(v) => v,
+        .None => Vec.filled<u8>(rows, 1u8),
+    }
+    let r = 0u64
+    while r < rows {
+        if asof_col_row_invalid(asof_col, r) {
+            valid[r] = 0u8
+        }
+        r += 1u64
+    }
+    valid
+}
+
+priv fn asof_clone_col_datas(cols: Vec<bh_types.ColumnData>) -> Vec<bh_types.ColumnData> {
+    let out: Vec<bh_types.ColumnData> = Vec.with_capacity(cols.len())
+    let i = 0u64
+    while i < cols.len() {
+        out.push(cols[i].clone_data())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Typed ascending sort of right rows per equi-key group
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn asof_tie_break(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn asof_cmp_u64(vals: [u64], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_i64(vals: [i64], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_u32(vals: [u32], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_i32(vals: [i32], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_u16(vals: [u16], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_f64(vals: [f64], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_f32(vals: [f32], a: u64, b: u64) -> Ordering {
+    let o: Ordering = if vals[a] < vals[b] {
+        .Less
+    } else if vals[a] > vals[b] {
+        .Greater
+    } else {
+        .Equal
+    }
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_cmp_generic(col: bh_types.ColumnData, a: u64, b: u64) -> Ordering {
+    let o = sort_cmp_col_rows(col, a, col, b, false, false)
+    if o != .Equal { o } else { asof_tie_break(a, b) }
+}
+
+priv fn asof_introsort_range(
+    mut rows: Vec<u64>,
+    start: u64,
+    end: u64,
+    cmp: (u64, u64) -> Ordering
+) {
+    let len = end - start
+    if len <= 1u64 {
+        return
+    }
+    let work: Vec<(u64, u64, u64)> = []
+    work.push((start, end, sort_core_intro_depth(len)))
+    while work.len() > 0u64 {
+        let last = work.len() - 1u64
+        let task = work[last]
+        let _ = work.pop() ?? task
+        let s0 = task.0
+        let e0 = task.1
+        let depth = task.2
+        let cur_len = e0 - s0
+        if cur_len <= 1u64 {
+            continue
+        }
+        if cur_len <= 24u64 {
+            sort_core_insertion_range(mut rows, s0, e0, cmp)
+            continue
+        }
+        if depth == 0u64 {
+            sort_core_heapsort_range(mut rows, s0, e0, cmp)
+            continue
+        }
+        let mid = s0 + cur_len / 2u64
+        if cmp(rows[mid], rows[s0]) == .Less {
+            std.Vec.swap(mut rows, s0, mid)
+        }
+        if cmp(rows[e0 - 1u64], rows[mid]) == .Less {
+            std.Vec.swap(mut rows, mid, e0 - 1u64)
+        }
+        if cmp(rows[mid], rows[s0]) == .Less {
+            std.Vec.swap(mut rows, s0, mid)
+        }
+        std.Vec.swap(mut rows, mid, e0 - 1u64)
+        let pivot = rows[e0 - 1u64]
+        let i = s0
+        let j = s0
+        while j < e0 - 1u64 {
+            if cmp(rows[j], pivot) == .Less {
+                std.Vec.swap(mut rows, i, j)
+                i += 1u64
+            }
+            j += 1u64
+        }
+        std.Vec.swap(mut rows, i, e0 - 1u64)
+        let rstart = i + 1u64
+        let llen = i - s0
+        let rlen = e0 - rstart
+        let d = depth - 1u64
+        if llen < rlen {
+            if rlen > 1u64 {
+                work.push((rstart, e0, d))
+            }
+            if llen > 1u64 {
+                work.push((s0, i, d))
+            }
+        } else {
+            if llen > 1u64 {
+                work.push((s0, i, d))
+            }
+            if rlen > 1u64 {
+                work.push((rstart, e0, d))
+            }
+        }
+    }
+}
+
+priv fn asof_sort_group_slice(
+    mut rows: Vec<u64>,
+    start: u64,
+    end: u64,
+    col: bh_types.ColumnData
+) {
+    match col {
+        .UInt64(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_u64(v.view_of(), a, b) }
+        ),
+        .Int64(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_i64(v.view_of(), a, b) }
+        ),
+        .Float64(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_f64(v.view_of(), a, b) }
+        ),
+        .Float32(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_f32(v.view_of(), a, b) }
+        ),
+        .Int32(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_i32(v.view_of(), a, b) }
+        ),
+        .UInt32(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_u32(v.view_of(), a, b) }
+        ),
+        .Date(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_u16(v.view_of(), a, b) }
+        ),
+        .DateTime(v) => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_u32(v.view_of(), a, b) }
+        ),
+        .DateTime64 { values, .. } => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_i64(values.view_of(), a, b) }
+        ),
+        .Decimal64 { values, .. } => asof_introsort_range(
+            mut rows, start, end, { a, b => asof_cmp_i64(values.view_of(), a, b) }
+        ),
+        _ => {
+            let fc = col.clone_data()
+            asof_introsort_range(
+                mut rows, start, end, { a, b => asof_cmp_generic(fc, a, b) }
+            )
+        }
+    }
+}
+
+priv fn asof_sort_groups(
+    mut sorted_rows: Vec<u64>,
+    group_offsets: Vec<u64>,
+    right_asof_col: bh_types.ColumnData
+) {
+    let g = 0u64
+    while g + 1u64 < group_offsets.len() {
+        let s = group_offsets[g]
+        let e = group_offsets[g + 1u64]
+        if e - s > 1u64 {
+            asof_sort_group_slice(mut sorted_rows, s, e, right_asof_col)
+        }
+        g += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Index build
+// ---------------------------------------------------------------------------
+
+pub fn asof_build_index(
+    right_block: bh_types.Block,
+    raw_right_equi: Vec<bh_types.Column>,
+    raw_right_asof: bh_types.Column,
+    equi_types: Vec<bh_types.DataType>,
+    equi_null_matches: Vec<u8>,
+    asof_type: bh_types.DataType
+) -> AsofJoinIndex needs { bh_funcs.Functions, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let rows = right_block.rows
+    let has_equi = equi_types.len() > 0u64
+    let equi_kind = rh_select_join_key_kind(equi_types.view_of(), equi_null_matches.view_of())
+    let equi_datas = asof_coerce_equi_cols(raw_right_equi, equi_types.clone())?
+    let right_asof_col = asof_coerce_single_col(raw_right_asof, asof_type.clone())?
+    let valid = asof_valid_mask(equi_datas.view_of(), equi_null_matches.view_of(), right_asof_col, rows)
+
+    let ids: Vec<u32> = Vec.with_capacity(rows)
+    let flags: Vec<u8> = Vec.with_capacity(rows)
+    let key_table = RobinHoodKeyTable.with_capacity(equi_kind, if has_equi { rows } else { 0u64 })
+    if has_equi {
+        key_table.insert_block_with_valid(
+            equi_datas.view_of(), rows, .Some(valid.view_of()), mut ids, mut flags
+        )
+    }
+
+    let valid_count = 0u64
+    let r = 0u64
+    while r < rows {
+        if valid[r] != 0u8 {
+            valid_count += 1u64
+        }
+        r += 1u64
+    }
+    let num_groups = if has_equi {
+        key_table.len
+    } else if valid_count > 0u64 {
+        1u64
+    } else {
+        0u64
+    }
+    let counts: Vec<u64> = Vec.filled<u64>(num_groups, 0u64)
+    if has_equi {
+        r = 0u64
+        while r < rows {
+            if valid[r] != 0u8 {
+                let gid = ids[r].to_u64()
+                if gid < num_groups {
+                    counts[gid] += 1u64
+                }
+            }
+            r += 1u64
+        }
+    } else if num_groups == 1u64 {
+        counts[0u64] = valid_count
+    }
+    let group_offsets: Vec<u64> = Vec.with_capacity(num_groups + 1u64)
+    group_offsets.push(0u64)
+    let acc = 0u64
+    let gi = 0u64
+    while gi < num_groups {
+        acc += counts[gi]
+        group_offsets.push(acc)
+        gi += 1u64
+    }
+    let cursor: Vec<u64> = Vec.with_capacity(num_groups)
+    gi = 0u64
+    while gi < num_groups {
+        cursor.push(group_offsets[gi])
+        gi += 1u64
+    }
+    let sorted_rows: Vec<u64> = Vec.filled<u64>(valid_count, 0u64)
+    r = 0u64
+    while r < rows {
+        if valid[r] != 0u8 {
+            let gid = if has_equi { ids[r].to_u64() } else { 0u64 }
+            if gid < num_groups {
+                let pos = cursor[gid]
+                sorted_rows[pos] = r
+                cursor[gid] = pos + 1u64
+            }
+        }
+        r += 1u64
+    }
+    asof_sort_groups(mut sorted_rows, group_offsets, right_asof_col)
+    AsofJoinIndex {
+        has_equi
+        equi_kind
+        equi_types: equi_types.clone()
+        equi_null_matches: equi_null_matches.clone()
+        asof_type: asof_type.clone()
+        key_table
+        group_offsets
+        sorted_rows
+        right_asof_col
+        right_block: right_block.clone_block()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe: binary search, tie handling, optional residuals
+// ---------------------------------------------------------------------------
+
+// First position in [s, e) with right_asof > left_asof.
+priv fn asof_bound_gt(
+    right_col: bh_types.ColumnData,
+    sorted_rows: [u64],
+    left_col: bh_types.ColumnData,
+    li: u64,
+    s: u64,
+    e: u64
+) -> u64 {
+    let lo = s
+    let hi = e
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rr = sorted_rows[mid]
+        let o = sort_cmp_col_rows(right_col, rr, left_col, li, false, false)
+        if o == .Greater {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    lo
+}
+
+// First position in [s, e) with right_asof >= left_asof.
+priv fn asof_bound_ge(
+    right_col: bh_types.ColumnData,
+    sorted_rows: [u64],
+    left_col: bh_types.ColumnData,
+    li: u64,
+    s: u64,
+    e: u64
+) -> u64 {
+    let lo = s
+    let hi = e
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rr = sorted_rows[mid]
+        let o = sort_cmp_col_rows(right_col, rr, left_col, li, false, false)
+        if o == .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// First position in [s, e) whose right_asof is not less than the pivot row's value.
+priv fn asof_same_lower_bound(
+    right_col: bh_types.ColumnData,
+    sorted_rows: [u64],
+    s: u64,
+    e: u64,
+    pivot_row: u64
+) -> u64 {
+    let lo = s
+    let hi = e
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rr = sorted_rows[mid]
+        let o = sort_cmp_col_rows(right_col, rr, right_col, pivot_row, false, false)
+        if o == .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// First position in [s, e) whose right_asof is strictly greater than the pivot row's value.
+priv fn asof_same_upper_bound(
+    right_col: bh_types.ColumnData,
+    sorted_rows: [u64],
+    s: u64,
+    e: u64,
+    pivot_row: u64
+) -> u64 {
+    let lo = s
+    let hi = e
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rr = sorted_rows[mid]
+        let o = sort_cmp_col_rows(right_col, rr, right_col, pivot_row, false, false)
+        if o == .Greater {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    lo
+}
+
+priv fn asof_pair_passes_residuals(
+    left_block: bh_types.Block,
+    li: u64,
+    right_block: bh_types.Block,
+    rr: u64,
+    residuals: Vec<bh_plan.BoundExpr>
+) -> bool needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    let ncols = left_block.columns.len() + right_block.columns.len()
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let lidxs: Vec<u64> = [li]
+    let ridxs: Vec<u64> = [rr]
+    let i = 0u64
+    while i < left_block.columns.len() {
+        let c = left_block.columns[i]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(lidxs.view_of())
+        })
+        i += 1u64
+    }
+    let j = 0u64
+    while j < right_block.columns.len() {
+        let c = right_block.columns[j]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(ridxs.view_of())
+        })
+        j += 1u64
+    }
+    let combined = bh_types.Block { columns: cols, rows: 1u64 }
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let ri = 0u64
+    while ri < residuals.len() {
+        let cond = eval_bound_expr(residuals[ri], combined, 1u64, mut stats, mut trace)?
+        if !field_truthy(cond.data.get_field(0u64)) {
+            return false
+        }
+        ri += 1u64
+    }
+    true
+}
+
+priv fn asof_find_right(
+    idx: AsofJoinIndex,
+    left_block: bh_types.Block,
+    left_asof: bh_types.ColumnData,
+    li: u64,
+    gs: u64,
+    ge: u64,
+    op: AsofOp,
+    residuals: Vec<bh_plan.BoundExpr>
+) -> Option<u64> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    let rc = idx.right_asof_col
+    let srows = idx.sorted_rows.view_of()
+    let best_opt: Option<u64> = match op {
+        .Ge => {
+            let p = asof_bound_gt(rc, srows, left_asof, li, gs, ge)
+            if p > gs { .Some(p - 1u64) } else { .None }
+        }
+        .Gt => {
+            let p = asof_bound_ge(rc, srows, left_asof, li, gs, ge)
+            if p > gs { .Some(p - 1u64) } else { .None }
+        }
+        .Le => {
+            let p = asof_bound_ge(rc, srows, left_asof, li, gs, ge)
+            if p < ge { .Some(p) } else { .None }
+        }
+        .Lt => {
+            let p = asof_bound_gt(rc, srows, left_asof, li, gs, ge)
+            if p < ge { .Some(p) } else { .None }
+        }
+    }
+    match best_opt {
+        .None => Option.None,
+        .Some(pos) => {
+            let dir_back = op is .Ge || op is .Gt
+            if residuals.len() == 0u64 {
+                if dir_back {
+                    let pivot = idx.sorted_rows[pos]
+                    let lo = asof_same_lower_bound(idx.right_asof_col, srows, gs, pos + 1u64, pivot)
+                    Option.Some(idx.sorted_rows[lo])
+                } else {
+                    Option.Some(idx.sorted_rows[pos])
+                }
+            } else if dir_back {
+                let cur_hi = pos
+                let found = false
+                let ans = 0u64
+                while true {
+                    let pivot = idx.sorted_rows[cur_hi]
+                    let cluster_start = asof_same_lower_bound(
+                        idx.right_asof_col, srows, gs, cur_hi + 1u64, pivot
+                    )
+                    let j = cluster_start
+                    while j <= cur_hi {
+                        let rr = idx.sorted_rows[j]
+                        if asof_pair_passes_residuals(
+                            left_block, li, idx.right_block, rr, residuals
+                        )? {
+                            ans = rr
+                            found = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if found {
+                        break
+                    }
+                    if cluster_start == gs {
+                        break
+                    }
+                    cur_hi = cluster_start - 1u64
+                }
+                if found { Option.Some(ans) } else { Option.None }
+            } else {
+                let cur_lo = pos
+                let found = false
+                let ans = 0u64
+                while cur_lo < ge {
+                    let pivot = idx.sorted_rows[cur_lo]
+                    let cluster_end = asof_same_upper_bound(
+                        idx.right_asof_col, srows, cur_lo, ge, pivot
+                    )
+                    let j = cur_lo
+                    while j < cluster_end {
+                        let rr = idx.sorted_rows[j]
+                        if asof_pair_passes_residuals(
+                            left_block, li, idx.right_block, rr, residuals
+                        )? {
+                            ans = rr
+                            found = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if found {
+                        break
+                    }
+                    cur_lo = cluster_end
+                }
+                if found { Option.Some(ans) } else { Option.None }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe core / parallel workers
+// ---------------------------------------------------------------------------
+
+priv fn asof_probe_core(
+    idx: AsofJoinIndex,
+    left_block: bh_types.Block,
+    left_equi: Vec<bh_types.ColumnData>,
+    left_asof: bh_types.ColumnData,
+    kind: bh_ast.JoinKind,
+    op: AsofOp,
+    residuals: Vec<bh_plan.BoundExpr>,
+    row_offset: u64
+) -> AsofProbeWorkerResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let rows = left_block.rows
+    let valid = asof_valid_mask(
+        left_equi.view_of(), idx.equi_null_matches.view_of(), left_asof, rows
+    )
+    let group_ids: Vec<u32> = Vec.with_capacity(rows)
+    if idx.has_equi {
+        let scratch = std.bytes.Bytes.new()
+        idx.key_table.probe_block_with_valid(
+            left_equi.view_of(), rows, .Some(valid.view_of()), mut scratch, mut group_ids
+        )
+    }
+    let out_left: Vec<u64> = Vec.with_capacity(rows)
+    let out_right: Vec<u64> = Vec.with_capacity(rows)
+    let li = 0u64
+    while li < rows {
+        let rr_val = ASOF_SENTINEL
+        if valid[li] != 0u8 {
+            let group_opt: Option<u64> = if idx.has_equi {
+                let gid = group_ids[li]
+                if gid == std.u32.MAX {
+                    Option.None
+                } else {
+                    Option.Some(gid.to_u64())
+                }
+            } else if idx.group_offsets.len() > 1u64 {
+                Option.Some(0u64)
+            } else {
+                Option.None
+            }
+            match group_opt {
+                .Some(g) => {
+                    if g + 1u64 < idx.group_offsets.len() {
+                        let gs = idx.group_offsets[g]
+                        let ge = idx.group_offsets[g + 1u64]
+                        if gs < ge {
+                            match asof_find_right(
+                                idx, left_block, left_asof, li, gs, ge, op, residuals
+                            )? {
+                                .Some(rr) => rr_val = rr,
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+                .None => (),
+            }
+        }
+        if rr_val != ASOF_SENTINEL {
+            out_left.push(row_offset + li)
+            out_right.push(rr_val)
+        } else if kind is bh_ast.JoinKind.Left {
+            out_left.push(row_offset + li)
+            out_right.push(ASOF_SENTINEL)
+        }
+        li += 1u64
+    }
+    AsofProbeWorkerResult { left_idxs: out_left, right_idxs: out_right }
+}
+
+priv fn asof_probe_worker(
+    sh: view std.sync.Shared<AsofJoinIndex>,
+    left_block: bh_types.Block,
+    left_equi: Vec<bh_types.ColumnData>,
+    left_asof: bh_types.ColumnData,
+    kind: bh_ast.JoinKind,
+    op: AsofOp,
+    residuals: Vec<bh_plan.BoundExpr>,
+    start: u64,
+    end: u64
+) -> std.Result<AsofProbeWorkerResult, Error> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } {
+    let len = end - start
+    let lslice = left_block.slice_rows(start, len)
+    let le_slice: Vec<bh_types.ColumnData> = Vec.with_capacity(left_equi.len())
+    let i = 0u64
+    while i < left_equi.len() {
+        le_slice.push(left_equi[i].slice(start, end))
+        i += 1u64
+    }
+    let la_slice = left_asof.slice(start, end)
+    std.sync.Shared.with<AsofJoinIndex, std.Result<AsofProbeWorkerResult, Error>>(
+        sh,
+        |idx: AsofJoinIndex| -> std.Result<AsofProbeWorkerResult, Error> {
+            let res: std.Result<AsofProbeWorkerResult, Error> = try {
+                .Ok(asof_probe_core(
+                    idx, lslice, le_slice, la_slice, kind, op, residuals, start
+                )?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            res
+        }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Output schema and vectorized assembly
+// ---------------------------------------------------------------------------
+
+priv fn asof_append_hidden_columns(
+    mut out: Vec<AsofOutColSpec>,
+    left: bh_types.Block,
+    right: bh_types.Block,
+    wrap_left: bool,
+    wrap_right: bool
+) {
+    let i = 0u64
+    while i < left.columns.len() {
+        if join_column_is_hidden_qualified(left, i) {
+            let c = left.columns[i]
+            let dt = if wrap_left { join_wrap_nullable(c.dtype.clone()) } else { c.dtype.clone() }
+            out.push(AsofOutColSpec {
+                source: 0u64
+                left_idx: i
+                right_idx: 0u64
+                name: c.name.clone()
+                dtype: dt
+            })
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < right.columns.len() {
+        if join_column_is_hidden_qualified(right, j) {
+            let c = right.columns[j]
+            let dt = if wrap_right { join_wrap_nullable(c.dtype.clone()) } else { c.dtype.clone() }
+            out.push(AsofOutColSpec {
+                source: 1u64
+                left_idx: 0u64
+                right_idx: j
+                name: c.name.clone()
+                dtype: dt
+            })
+        }
+        j += 1u64
+    }
+}
+
+priv fn asof_build_out_schema(
+    kind: bh_ast.JoinKind,
+    left: bh_types.Block,
+    right: bh_types.Block,
+    using_keys: Vec<AsofUsingSpec>,
+    join_use_nulls: bool,
+    include_qualified_keys: bool
+) -> Vec<AsofOutColSpec> {
+    let out: Vec<AsofOutColSpec> = []
+    let wrap_left = join_use_nulls && join_can_unmatched_left(kind)
+    let wrap_right = join_use_nulls && join_can_unmatched_right(kind)
+    if using_keys.len() > 0u64 {
+        let i = 0u64
+        while i < left.columns.len() {
+            if include_qualified_keys && join_column_is_hidden_qualified(left, i) {
+                i += 1u64
+                continue
+            }
+            let uidx = using_keys.len()
+            let ui = 0u64
+            while ui < using_keys.len() {
+                if using_keys[ui].left_idx == i {
+                    uidx = ui
+                    break
+                }
+                ui += 1u64
+            }
+            if uidx < using_keys.len() {
+                let u = using_keys[uidx]
+                out.push(AsofOutColSpec {
+                    source: 2u64
+                    left_idx: u.left_idx
+                    right_idx: u.right_idx
+                    name: u.name.clone()
+                    dtype: join_coalesced_dtype(u.common_type, kind, join_use_nulls)
+                })
+            } else {
+                let c = left.columns[i]
+                let dt = if wrap_left { join_wrap_nullable(c.dtype.clone()) } else { c.dtype.clone() }
+                out.push(AsofOutColSpec {
+                    source: 0u64
+                    left_idx: i
+                    right_idx: 0u64
+                    name: c.name.clone()
+                    dtype: dt
+                })
+            }
+            i += 1u64
+        }
+        let j = 0u64
+        while j < right.columns.len() {
+            if include_qualified_keys && join_column_is_hidden_qualified(right, j) {
+                j += 1u64
+                continue
+            }
+            let uidx = using_keys.len()
+            let ui = 0u64
+            while ui < using_keys.len() {
+                if using_keys[ui].right_idx == j {
+                    uidx = ui
+                    break
+                }
+                ui += 1u64
+            }
+            if uidx >= using_keys.len() {
+                let c = right.columns[j]
+                let dt = if wrap_right { join_wrap_nullable(c.dtype.clone()) } else { c.dtype.clone() }
+                out.push(AsofOutColSpec {
+                    source: 1u64
+                    left_idx: 0u64
+                    right_idx: j
+                    name: c.name.clone()
+                    dtype: dt
+                })
+            }
+            j += 1u64
+        }
+        if include_qualified_keys {
+            asof_append_hidden_columns(mut out, left, right, wrap_left, wrap_right)
+            let ui = 0u64
+            while ui < using_keys.len() {
+                let u = using_keys[ui]
+                if u.left_hidden_name.len() > 0u64 {
+                    let base_dt = u.common_type.clone()
+                    let dt = if wrap_left { join_wrap_nullable(base_dt) } else { base_dt }
+                    out.push(AsofOutColSpec {
+                        source: 0u64
+                        left_idx: u.left_idx
+                        right_idx: 0u64
+                        name: u.left_hidden_name.clone()
+                        dtype: dt
+                    })
+                }
+                if u.right_hidden_name.len() > 0u64 {
+                    let base_dt = u.common_type.clone()
+                    let dt = if wrap_right { join_wrap_nullable(base_dt) } else { base_dt }
+                    out.push(AsofOutColSpec {
+                        source: 1u64
+                        left_idx: 0u64
+                        right_idx: u.right_idx
+                        name: u.right_hidden_name.clone()
+                        dtype: dt
+                    })
+                }
+                ui += 1u64
+            }
+        }
+        return out
+    }
+    let i = 0u64
+    while i < left.columns.len() {
+        if include_qualified_keys && join_column_is_hidden_qualified(left, i) {
+            i += 1u64
+            continue
+        }
+        let c = left.columns[i]
+        let dt = if wrap_left { join_wrap_nullable(c.dtype.clone()) } else { c.dtype.clone() }
+        out.push(AsofOutColSpec {
+            source: 0u64
+            left_idx: i
+            right_idx: 0u64
+            name: c.name.clone()
+            dtype: dt
+        })
+        i += 1u64
+    }
+    let j = 0u64
+    while j < right.columns.len() {
+        if include_qualified_keys && join_column_is_hidden_qualified(right, j) {
+            j += 1u64
+            continue
+        }
+        let c = right.columns[j]
+        let dt = if wrap_right { join_wrap_nullable(c.dtype.clone()) } else { c.dtype.clone() }
+        out.push(AsofOutColSpec {
+            source: 1u64
+            left_idx: 0u64
+            right_idx: j
+            name: c.name.clone()
+            dtype: dt
+        })
+        j += 1u64
+    }
+    if include_qualified_keys {
+        asof_append_hidden_columns(mut out, left, right, wrap_left, wrap_right)
+    }
+    out
+}
+
+priv fn asof_materialize_output(
+    left_block: bh_types.Block,
+    right_block: bh_types.Block,
+    kind: bh_ast.JoinKind,
+    using_keys: Vec<AsofUsingSpec>,
+    join_use_nulls: bool,
+    include_qualified_keys: bool,
+    left_idxs: Vec<u64>,
+    right_idxs: Vec<u64>
+) -> bh_types.Block needs { bh_funcs.Functions } fails { Error } {
+    let specs = asof_build_out_schema(
+        kind, left_block, right_block, using_keys, join_use_nulls, include_qualified_keys
+    )
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(specs.len())
+    let i = 0u64
+    while i < specs.len() {
+        let spec = specs[i]
+        let data: bh_types.ColumnData = if spec.source == 2u64 {
+            let lc = left_block.columns[spec.left_idx]
+            let rc = right_block.columns[spec.right_idx]
+            let ld = if lc.dtype == spec.dtype {
+                lc.data.clone_data()
+            } else {
+                coerce_column_to(clone_column(lc), spec.dtype.clone())?.data
+            }
+            let rd = if rc.dtype == spec.dtype {
+                rc.data.clone_data()
+            } else {
+                coerce_column_to(clone_column(rc), spec.dtype.clone())?.data
+            }
+            bh_types.take_coalesced_indices(
+                ld, rd, left_idxs.view_of(), right_idxs.view_of(), ASOF_SENTINEL, false
+            )
+        } else if spec.source == 0u64 {
+            let c = left_block.columns[spec.left_idx]
+            if c.dtype == spec.dtype {
+                c.data.take_indices(left_idxs.view_of())
+            } else {
+                let co = coerce_column_to(clone_column(c), spec.dtype.clone())?
+                co.data.take_indices(left_idxs.view_of())
+            }
+        } else {
+            let c = right_block.columns[spec.right_idx]
+            if c.dtype == spec.dtype {
+                c.data.take_indices_nullable(right_idxs.view_of(), ASOF_SENTINEL, false)
+            } else {
+                let co = coerce_column_to(clone_column(c), spec.dtype.clone())?
+                co.data.take_indices_nullable(right_idxs.view_of(), ASOF_SENTINEL, false)
+            }
+        }
+        out_cols.push(bh_types.Column {
+            name: spec.name.clone()
+            dtype: spec.dtype.clone()
+            data
+        })
+        i += 1u64
+    }
+    bh_types.Block { columns: out_cols, rows: left_idxs.len() }
+}
+
+// ---------------------------------------------------------------------------
+// Public probe entry point
+// ---------------------------------------------------------------------------
+
+pub fn asof_probe_block(
+    idx: AsofJoinIndex,
+    left_block: bh_types.Block,
+    raw_left_equi: Vec<bh_types.Column>,
+    raw_left_asof: bh_types.Column,
+    kind: bh_ast.JoinKind,
+    op: AsofOp,
+    residuals: Vec<bh_plan.BoundExpr>,
+    using_keys: Vec<AsofUsingSpec>,
+    join_use_nulls: bool,
+    include_qualified_keys: bool,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry } fails { Error } {
+    asof_check_kind(kind)?
+    ExecGuard.check_cancelled_or_timeout()?
+    let left_rows = left_block.rows
+    let left_equi = asof_coerce_equi_cols(raw_left_equi, idx.equi_types.clone())?
+    let left_asof = asof_coerce_single_col(raw_left_asof, idx.asof_type.clone())?
+    let threads = effective_threads()
+    if left_rows >= 16_384u64 && threads > 1u64 {
+        let right_for_out = idx.right_block.clone_block()
+        let shared_idx = std.sync.Shared.new<AsofJoinIndex>(asof_clone_index(idx))
+        let workers = min_u64(threads, left_rows)
+        let chunk = (left_rows + workers - 1u64) / workers
+        let left_snapshot = left_block.clone_block()
+        let le_snapshot = asof_clone_col_datas(left_equi)
+        let la_snapshot = left_asof.clone_data()
+        let res_snapshot = residuals.clone()
+        let raw_results: Vec<std.Result<AsofProbeWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<AsofProbeWorkerResult, Error>>(
+                workers,
+                workers,
+                |wi: u64| -> std.Result<AsofProbeWorkerResult, Error> {
+                    let start = wi * chunk
+                    let end = min_u64(start + chunk, left_rows)
+                    if start >= end {
+                        return .Ok(AsofProbeWorkerResult { left_idxs: [], right_idxs: [] })
+                    }
+                    asof_probe_worker(
+                        shared_idx,
+                        left_snapshot.clone_block(),
+                        asof_clone_col_datas(le_snapshot),
+                        la_snapshot.clone_data(),
+                        kind,
+                        op,
+                        res_snapshot.clone(),
+                        start,
+                        end
+                    )
+                }
+            )
+        std.sync.Shared.release<AsofJoinIndex>(move shared_idx)
+        let merged_left: Vec<u64> = Vec.with_capacity(left_rows)
+        let merged_right: Vec<u64> = Vec.with_capacity(left_rows)
+        for raw in move raw_results {
+            match raw {
+                .Ok(res) => {
+                    let i = 0u64
+                    while i < res.left_idxs.len() {
+                        merged_left.push(res.left_idxs[i])
+                        merged_right.push(res.right_idxs[i])
+                        i += 1u64
+                    }
+                }
+                .Err(e) => fail e,
+            }
+        }
+        let out = asof_materialize_output(
+            left_block, right_for_out, kind, using_keys, join_use_nulls,
+            include_qualified_keys, merged_left, merged_right
+        )?
+        stats.rows_read += out.rows
+        trace.rows_read += out.rows
+        return out
+    }
+    let res = asof_probe_core(
+        idx, left_block, left_equi, left_asof, kind, op, residuals, 0u64
+    )?
+    let out = asof_materialize_output(
+        left_block, idx.right_block, kind, using_keys, join_use_nulls,
+        include_qualified_keys, res.left_idxs, res.right_idxs
+    )?
+    stats.rows_read += out.rows
+    trace.rows_read += out.rows
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Spill-partitioned ASOF JOIN
+// ---------------------------------------------------------------------------
+
+priv fn asof_unique_marker_name(left: bh_types.Block, right: bh_types.Block) -> str {
+    let base = "__bh_asof_left_row__"
+    let candidate = base.clone()
+    let suffix = 0u64
+    while true {
+        let clash = false
+        let i = 0u64
+        while i < left.columns.len() {
+            if left.columns[i].name == candidate {
+                clash = true
+                break
+            }
+            i += 1u64
+        }
+        if !clash {
+            let j = 0u64
+            while j < right.columns.len() {
+                if right.columns[j].name == candidate {
+                    clash = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if !clash {
+            return candidate
+        }
+        suffix += 1u64
+        candidate = base.clone()
+        std.text.push(mut candidate, "_")
+        std.text.push_u64(mut candidate, suffix)
+    }
+    base
+}
+
+priv fn asof_empty_schema_block(block: bh_types.Block) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(block.columns.len())
+    let i = 0u64
+    while i < block.columns.len() {
+        let c = block.columns[i]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: bh_types.ColumnData.new_empty(c.dtype.clone())
+        })
+        i += 1u64
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn asof_read_partition(
+    path: str,
+    fallback_schema: bh_types.Block
+) -> bh_types.Block needs { std.sys.Fs } fails { Error } {
+    let rdr = SpillBlockReader.open(path.clone())?
+    let out = fallback_schema.slice_rows(0u64, 0u64)
+    let has = false
+    let more = true
+    while more {
+        match rdr.next_block()? {
+            .Some(b) => {
+                if !has {
+                    out = b
+                    has = true
+                } else {
+                    out = bh_types.Block.concat(out, b)
+                }
+            }
+            .None => more = false,
+        }
+    }
+    out
+}
+
+priv fn asof_split_partition_block(
+    block: bh_types.Block,
+    base_ncols: u64,
+    num_equi: u64
+) -> (bh_types.Block, Vec<bh_types.Column>, bh_types.Column) fails { Error } {
+    if block.columns.len() != base_ncols + num_equi + 1u64 {
+        fail Error { code: 47u32, msg: "ASOF spill partition schema mismatch" }
+    }
+    let base_cols: Vec<bh_types.Column> = Vec.with_capacity(base_ncols)
+    let i = 0u64
+    while i < base_ncols {
+        let c = block.columns[i]
+        base_cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.clone_data()
+        })
+        i += 1u64
+    }
+    let equi_cols: Vec<bh_types.Column> = Vec.with_capacity(num_equi)
+    let k = 0u64
+    while k < num_equi {
+        let c = block.columns[base_ncols + k]
+        equi_cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.clone_data()
+        })
+        k += 1u64
+    }
+    let ac = block.columns[base_ncols + num_equi]
+    let asof_col = bh_types.Column {
+        name: ac.name.clone()
+        dtype: ac.dtype.clone()
+        data: ac.data.clone_data()
+    }
+    (bh_types.Block { columns: base_cols, rows: block.rows }, equi_cols, asof_col)
+}
+
+pub fn asof_join_blocks_spillable(
+    left_block: bh_types.Block,
+    right_block: bh_types.Block,
+    raw_left_equi: Vec<bh_types.Column>,
+    raw_right_equi: Vec<bh_types.Column>,
+    raw_left_asof: bh_types.Column,
+    raw_right_asof: bh_types.Column,
+    equi_types: Vec<bh_types.DataType>,
+    equi_null_matches: Vec<u8>,
+    asof_type: bh_types.DataType,
+    kind: bh_ast.JoinKind,
+    op: AsofOp,
+    residuals: Vec<bh_plan.BoundExpr>,
+    using_keys: Vec<AsofUsingSpec>,
+    join_use_nulls: bool,
+    include_qualified_keys: bool,
+    budget: SpillBudget,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry } fails { Error } {
+    asof_check_kind(kind)?
+    ExecGuard.check_cancelled_or_timeout()?
+    let tracker_opt = ExecGuard.memory_tracker()
+    let should_spill = equi_types.len() > 0u64
+        && budget.enabled
+        && budget.should_spill(bh_types.Block.approx_bytes(right_block), tracker_opt)
+    release_tracker_opt(move tracker_opt)
+    if !should_spill {
+        let idx = asof_build_index(
+            right_block, raw_right_equi, raw_right_asof,
+            equi_types, equi_null_matches, asof_type
+        )?
+        return asof_probe_block(
+            idx, left_block, raw_left_equi, raw_left_asof,
+            kind, op, residuals, using_keys, join_use_nulls,
+            include_qualified_keys, mut stats, mut trace
+        )?
+    }
+    let t0 = bh_trace.now_ns()
+    let num_equi = equi_types.len()
+    let equi_kind = rh_select_join_key_kind(equi_types.view_of(), equi_null_matches.view_of())
+    let l_equi = asof_coerce_equi_cols(raw_left_equi, equi_types.clone())?
+    let r_equi = asof_coerce_equi_cols(raw_right_equi, equi_types.clone())?
+    let l_asof = asof_coerce_single_col(raw_left_asof, asof_type.clone())?
+    let r_asof = asof_coerce_single_col(raw_right_asof, asof_type.clone())?
+    let l_orig_ncols = left_block.columns.len()
+    let r_orig_ncols = right_block.columns.len()
+    let marker_name = asof_unique_marker_name(left_block, right_block)
+    let l_base_ncols = l_orig_ncols + 1u64
+
+    let l_scatter_cols: Vec<bh_types.Column> =
+        Vec.with_capacity(l_base_ncols + num_equi + 1u64)
+    let li = 0u64
+    while li < l_orig_ncols {
+        let c = left_block.columns[li]
+        l_scatter_cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.clone_data()
+        })
+        li += 1u64
+    }
+    let marker_vals: Vec<u64> = Vec.with_capacity(left_block.rows)
+    let mr = 0u64
+    while mr < left_block.rows {
+        marker_vals.push(mr)
+        mr += 1u64
+    }
+    l_scatter_cols.push(bh_types.Column {
+        name: marker_name.clone()
+        dtype: bh_types.DataType.UInt64
+        data: bh_types.ColumnData.UInt64(marker_vals)
+    })
+    let lk = 0u64
+    while lk < num_equi {
+        l_scatter_cols.push(bh_types.Column {
+            name: "__bh_asof_left_eq_${lk}"
+            dtype: equi_types[lk].clone()
+            data: l_equi[lk].clone_data()
+        })
+        lk += 1u64
+    }
+    l_scatter_cols.push(bh_types.Column {
+        name: "__bh_asof_left_key"
+        dtype: asof_type.clone()
+        data: l_asof.clone_data()
+    })
+    let left_scatter = bh_types.Block { columns: l_scatter_cols, rows: left_block.rows }
+    let left_empty_schema = asof_empty_schema_block(left_scatter)
+
+    let r_scatter_cols: Vec<bh_types.Column> =
+        Vec.with_capacity(r_orig_ncols + num_equi + 1u64)
+    let ri = 0u64
+    while ri < r_orig_ncols {
+        let c = right_block.columns[ri]
+        r_scatter_cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.clone_data()
+        })
+        ri += 1u64
+    }
+    let rk = 0u64
+    while rk < num_equi {
+        r_scatter_cols.push(bh_types.Column {
+            name: "__bh_asof_right_eq_${rk}"
+            dtype: equi_types[rk].clone()
+            data: r_equi[rk].clone_data()
+        })
+        rk += 1u64
+    }
+    r_scatter_cols.push(bh_types.Column {
+        name: "__bh_asof_right_key"
+        dtype: asof_type.clone()
+        data: r_asof.clone_data()
+    })
+    let right_scatter = bh_types.Block { columns: r_scatter_cols, rows: right_block.rows }
+    let right_empty_schema = asof_empty_schema_block(right_scatter)
+
+    let l_valid_opt = rh_compute_valid_mask(
+        l_equi.view_of(), left_block.rows, equi_null_matches.view_of()
+    )
+    let l_valid: Vec<u8> = match l_valid_opt {
+        .Some(v) => v,
+        .None => Vec.filled<u8>(left_block.rows, 1u8),
+    }
+    let r_valid_opt = rh_compute_valid_mask(
+        r_equi.view_of(), right_block.rows, equi_null_matches.view_of()
+    )
+    let r_valid: Vec<u8> = match r_valid_opt {
+        .Some(v) => v,
+        .None => Vec.filled<u8>(right_block.rows, 1u8),
+    }
+    let l_parts = rh_compute_join_partitions(
+        equi_kind, l_equi.view_of(), left_block.rows,
+        .Some(l_valid.view_of()), ASOF_SPILL_PARTS, 0u64
+    )
+    let r_parts = rh_compute_join_partitions(
+        equi_kind, r_equi.view_of(), right_block.rows,
+        .Some(r_valid.view_of()), ASOF_SPILL_PARTS, 0u64
+    )
+    let arena = SpillArena.new("asof_join")
+    defer arena.cleanup()
+    let lrouter = SpillPartitionRouter.new(
+        mut arena, "asof_left", ASOF_SPILL_PARTS, 1_000_000u64, 64_000_000u64
+    )?
+    let rrouter = SpillPartitionRouter.new(
+        mut arena, "asof_right", ASOF_SPILL_PARTS, 1_000_000u64, 64_000_000u64
+    )?
+    let mem = OpMemAccount.new()
+    defer mem.release_all()
+    lrouter.scatter_block(left_scatter, l_parts.view_of(), mut mem)?
+    lrouter.flush_all(mut mem)?
+    rrouter.scatter_block(right_scatter, r_parts.view_of(), mut mem)?
+    rrouter.flush_all(mut mem)?
+    trace.spill_bytes += lrouter.total_disk_bytes + rrouter.total_disk_bytes
+
+    let partition_outputs: Vec<bh_types.Block> = []
+    let p = 0u64
+    while p < ASOF_SPILL_PARTS {
+        let lpath = lrouter.paths[p].clone()
+        let rpath = rrouter.paths[p].clone()
+        let lblk = asof_read_partition(lpath.clone(), left_empty_schema)?
+        if lblk.rows > 0u64 {
+            let rblk = asof_read_partition(rpath.clone(), right_empty_schema)?
+            let lsplit = asof_split_partition_block(lblk, l_base_ncols, num_equi)?
+            let rsplit = asof_split_partition_block(rblk, r_orig_ncols, num_equi)?
+            let pidx = asof_build_index(
+                rsplit.0, rsplit.1, rsplit.2, equi_types,
+                equi_null_matches, asof_type
+            )?
+            let pout = asof_probe_block(
+                pidx, lsplit.0, lsplit.1, lsplit.2, kind, op,
+                residuals, using_keys, join_use_nulls,
+                include_qualified_keys, mut stats, mut trace
+            )?
+            if pout.rows > 0u64 {
+                partition_outputs.push(pout)
+            }
+        }
+        arena.remove_file(lpath)
+        arena.remove_file(rpath)
+        p += 1u64
+    }
+    if partition_outputs.len() == 0u64 {
+        let out = asof_materialize_output(
+            left_block, right_block, kind, using_keys, join_use_nulls,
+            include_qualified_keys, [], []
+        )?
+        trace.spill_ns += bh_trace.elapsed_since(t0)
+        return out
+    }
+    let acc = partition_outputs[0u64].clone_block()
+    let pi = 1u64
+    while pi < partition_outputs.len() {
+        acc = bh_types.Block.concat(acc, partition_outputs[pi].clone_block())
+        pi += 1u64
+    }
+    let marker_ci = match block_column_index(acc, marker_name.clone()) {
+        .Some(i) => i,
+        .None => fail Error { code: 47u32, msg: "ASOF spill marker column missing" },
+    }
+    let marker_data = acc.columns[marker_ci].data
+    let marker_slots: Vec<u64> = Vec.filled<u64>(left_block.rows, ASOF_SENTINEL)
+    let rr = 0u64
+    while rr < acc.rows {
+        match marker_data.get_field(rr) {
+            .UInt64(m) => {
+                if m < marker_slots.len() {
+                    marker_slots[m] = rr
+                }
+            }
+            _ => (),
+        }
+        rr += 1u64
+    }
+    let order: Vec<u64> = Vec.with_capacity(acc.rows)
+    let m = 0u64
+    while m < left_block.rows {
+        let slot = marker_slots[m]
+        if slot != ASOF_SENTINEL {
+            order.push(slot)
+        }
+        m += 1u64
+    }
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(acc.columns.len() - 1u64)
+    let ci = 0u64
+    while ci < acc.columns.len() {
+        if ci != marker_ci {
+            let c = acc.columns[ci]
+            out_cols.push(bh_types.Column {
+                name: c.name.clone()
+                dtype: c.dtype.clone()
+                data: c.data.take_indices(order.view_of())
+            })
+        }
+        ci += 1u64
+    }
+    let out = bh_types.Block { columns: out_cols, rows: order.len() }
+    trace.spill_ns += bh_trace.elapsed_since(t0)
+    out
+}
