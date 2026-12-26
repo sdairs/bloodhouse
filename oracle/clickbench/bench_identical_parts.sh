@@ -14,8 +14,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 REMOTE="rust-worker"
 REMOTE_DIR_OVERRIDE=""
 CODEC="zstd_t64"
-MODE="both"
+MODE="gate"
 QUERIES="all"
+SPILL_SUBSET_QUERIES="8,9,12,13,14,15,16,17,18,28,32,33,34"
 TIMEOUT="600"
 RUNS="3"
 SKIP_BUILD=0
@@ -39,7 +40,7 @@ Options:
   --remote HOST       SSH host (default: ${REMOTE})
   --remote-dir PATH   Remote work/build dir (default: \$HOME/builds/bloodhouse/p5_w5a)
   --codec CODEC       zstd_t64 (from ch_100m_db) or lz4 (default: zstd_t64)
-  --mode MODE         inmem, spill, or both (default: both)
+  --mode MODE         gate, inmem, spill, spill-subset, or both (default: gate)
   --queries SPEC      Query indices for run_clickbench.py (default: all)
   --timeout SECS      Per-query timeout in seconds (default: ${TIMEOUT})
   --runs N            Number of hot runs per engine/mode (default: ${RUNS})
@@ -57,8 +58,11 @@ Options:
   -h, --help          Show this help
 
 Modes:
-  inmem: --threads 18 --max-bytes-before-external-group-by 25769803776
-  spill: --threads 18 --max-bytes-before-external-group-by 3221225472
+  gate:         43/43 inmem + 13-query 3 GiB spill-subset (default phase gate)
+  inmem:        --threads 18 --max-bytes-before-external-group-by 25769803776 (24 GiB no-spill cap)
+  spill:        --threads 18 --max-bytes-before-external-group-by 3221225472 (3 GiB spill, all queries)
+  spill-subset: 3 GiB spill on 13 sentinel+spilling queries (8,9,12-18,28,32-34)
+  both:         full 43/43 inmem + full 43/43 3 GiB spill (milestone scoreboard)
 EOF
 }
 
@@ -147,8 +151,8 @@ case "$CODEC" in
     *) echo "error: --codec must be zstd_t64 or lz4 (got: ${CODEC})" >&2; exit 2 ;;
 esac
 case "$MODE" in
-    inmem|spill|both) ;;
-    *) echo "error: --mode must be inmem, spill, or both (got: ${MODE})" >&2; exit 2 ;;
+    gate|inmem|spill|spill-subset|both) ;;
+    *) echo "error: --mode must be gate, inmem, spill, spill-subset, or both (got: ${MODE})" >&2; exit 2 ;;
 esac
 case "$LTO_MODE" in
     off|thin|full) ;;
@@ -271,7 +275,7 @@ for arg in \
     "$SKIP_CH" "$SUT_ARGS" "$REPORT_DIR" \
     "$REFRESH_CH" "$REUSE_DB" "$SKIP_CHECK_TABLE" "$REBUILD_LZ4_PARTS" \
     "$NO_CH_BASELINE" "$SHARED_BASELINES_DIR" "$SHARED_LZ4_PARTS_DIR" \
-    "$SYNC_BUILD_S"; do
+    "$SYNC_BUILD_S" "$SPILL_SUBSET_QUERIES"; do
     quoted_args+="$(printf '%q' "$arg") "
 done
 
@@ -302,6 +306,7 @@ NO_CH_BASELINE="${19}"
 SHARED_BASELINES_DIR="${20}"
 SHARED_LZ4_PARTS_DIR="${21}"
 SYNC_BUILD_S="${22}"
+SPILL_SUBSET_QUERIES="${23}"
 REMOTE_START_S="$(date +%s)"
 
 REPO_DIR="$REMOTE_ROOT"
@@ -957,8 +962,8 @@ echo "==> setup_and_check_table_s=${SETUP_AND_CHECK_TABLE_S}"
 MODES=()
 case "$MODE" in
     inmem) MODES=(inmem) ;;
-    spill) MODES=(spill) ;;
-    both) MODES=(inmem spill) ;;
+    spill|spill-subset) MODES=(spill) ;;
+    gate|both) MODES=(inmem spill) ;;
 esac
 
 FAIL=0
@@ -966,10 +971,14 @@ BH_INMEM_S=0
 BH_SPILL_S=0
 for mode in "${MODES[@]}"; do
     MODE_T0="$(date +%s)"
+    MODE_QUERIES="$QUERIES"
     if [[ "$mode" == "inmem" ]]; then
         MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 25769803776"
     else
         MODE_ARGS="--threads 18 --max-bytes-before-external-group-by 3221225472"
+        if [[ "$QUERIES" == "all" && ( "$MODE" == "gate" || "$MODE" == "spill-subset" ) ]]; then
+            MODE_QUERIES="$SPILL_SUBSET_QUERIES"
+        fi
     fi
     EFFECTIVE_SUT_ARGS="$MODE_ARGS"
     if [[ -n "$SUT_ARGS" ]]; then
@@ -978,7 +987,7 @@ for mode in "${MODES[@]}"; do
     BH_RUN_FILES=()
     for ((r = 1; r <= RUNS; r++)); do
         bh_out="$REPORT_DIR/bh_${mode}_run${r}.json"
-        echo "==> BloodHouse ${CODEC} mode=${mode} run ${r}/${RUNS}"
+        echo "==> BloodHouse ${CODEC} mode=${mode} queries=${MODE_QUERIES} run ${r}/${RUNS}"
         cmd=(
             python3 oracle/clickbench/run_clickbench.py
             --sut "$SUT_BIN"
@@ -986,7 +995,7 @@ for mode in "${MODES[@]}"; do
             --data-dir "$DATA_DIR"
             --scale 100m
             --format parquet
-            --queries "$QUERIES"
+            --queries "$MODE_QUERIES"
             --timeout "$TIMEOUT"
             --reuse-sut-dir "$BH_DB"
             --oracle-cache-dir "$ORACLE_REF"
@@ -1190,11 +1199,11 @@ for idx in sorted(query_indices):
             continue
         match = next((r for r in report.get("results", []) if r.get("query_index") == idx), None)
         val = match.get("sut_ms") if match else None
-        row.append("FAIL" if match is None or match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
+        row.append("-" if match is None else "FAIL" if match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
     if ch_report is not None:
         match = next((r for r in ch_report.get("results", []) if r.get("query_index") == idx), None)
         val = match.get("oracle_ms") if match else None
-        row.append("FAIL" if match is None or match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
+        row.append("-" if match is None else "FAIL" if match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
     for mode in modes:
         report = bh_reports.get(mode)
         if report is None:

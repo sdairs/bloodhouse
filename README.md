@@ -33,7 +33,7 @@ BloodHouse directly attaches ClickHouse 27.1's exact on-disk **`ZSTD + T64 + Spa
 
 | Configuration (Same 27 `ZSTD+T64+Sparse` Parts) | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH Total | GeoMean vs CH | Faster than CH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **BloodHouse (24 GiB In-Mem)** | **43/43** | **12.12** | **179.7** | **1,248.9** | **8.40 GiB** | **1.41×** | **0.99×** | **21 / 43** |
+| **BloodHouse (In-Mem, no spill)** | **43/43** | **12.12** | **179.7** | **1,248.9** | **8.40 GiB** | **1.41×** | **0.99×** | **21 / 43** |
 | **BloodHouse (3 GiB External Spill)** | **43/43** | **21.90** | **188.9** | **3,141.1** | **3.31 GiB** | **2.55×** | **1.14×** | **20 / 43** |
 | Stock ClickHouse 27.1.1.1793 (same 27 parts) | 43/43 | 8.58 | 127.4 | 796.1 | 6.30 GiB | 1.00× | 1.000× | — |
 

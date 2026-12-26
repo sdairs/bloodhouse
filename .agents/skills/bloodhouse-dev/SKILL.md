@@ -33,7 +33,7 @@ Scripts handle deterministic mechanics; **you** decide which checks actually buy
 | `run_stateless.py` (v1 + v2) | Local | ~12 s | ClickHouse `0_stateless` SQL parity |
 | `fuzz_diff.py --seeds 1000` + `fuzz_clickbench_mutants.py --count 200` | Local | ~60–70 s | Differential SQL & anti-cheating mutant parity |
 | Targeted 100M probe (`--queries 33,34 --runs 1 --skip-build --reuse-db`) | `rust-worker` | ~5–10 s | Fast 100M latency / RSS spot-check |
-| 100M Identical-Parts (`bench_identical_parts.sh --codec zstd_t64`) | `rust-worker` | ~2–3 min | 43/43 100M parity, In-Mem & 3 GiB Spill RSS (uses cached CH 27.1 baseline) |
+| 100M Identical-Parts Gate (`bench_identical_parts.sh --codec zstd_t64`) | `rust-worker` | ~1.5–2 min | 43/43 100M In-Mem parity + 13-query 3 GiB Spill sentinel/RSS check (default `--mode gate`, cached CH 27.1 baseline) |
 | 2-stage PGO build (`--pgo` / `scripts/build_pgo.sh`) | `rust-worker` | +3–4 min | Extra ~5–10% codegen speed for final perf scoreboards only |
 | 100M Fresh Ingest & Merge (`bench_ingest_merge.sh --scale 100m`) | `rust-worker` | ~11–12 min | 100 Parquet files -> MergeTree compaction & peak RSS |
 
@@ -45,9 +45,9 @@ Scripts handle deterministic mechanics; **you** decide which checks actually buy
 
 | Change Type | Intermediate Wave Gate | Final Phase / Release Gate |
 |---|---|---|
-| **SQL / Types / Functions / Planner feature** (e.g., Phase 6: `JOIN`, CTEs, window functions, new types, functions) | Local only (~2 min): `blood check`, `blood test`, `blood lint`, `0_stateless`, `fuzz_diff`, 1M ClickBench (`43/43`), plus targeted bidirectional ClickHouse tests for the new feature | Local full gates + **1×** 100M `zstd_t64` regression check (`--runs 1` or `3`, cached CH baseline). **Skip** `--pgo`, **skip** `lz4` rewrite, **skip** 100M ingest unless storage/ingest code changed. |
-| **Storage / Codec / MergeTree / Partition change** | Local gates + targeted bidirectional ClickHouse 27.1 `ATTACH PART` + `CHECK TABLE = 1` + stress test | Local full gates + 100M `zstd_t64` identical-parts (`CHECK TABLE = 1`) + `bench_ingest_merge.sh` (**10m** during iteration, **100m** once at phase end if ingest/merge changed). |
-| **Query / Spill Performance Optimization** | Local gates + targeted 100M probe (`--queries <affected> --runs 1 --reuse-db`, **no `--pgo`** while iterating!) | Full 100M `zstd_t64` (`--runs 3`, cached CH baseline; add `--pgo` only when measuring final headline numbers, and `--codec lz4` only if testing codec-vs-engine isolation). |
+| **SQL / Types / Functions / Planner feature** (e.g., Phase 6: `JOIN`, CTEs, window functions, new types, functions) | Local only (~2 min): `blood check`, `blood test`, `blood lint`, `0_stateless`, `fuzz_diff`, 1M ClickBench (`43/43`), plus targeted bidirectional ClickHouse tests for the new feature | Local full gates + **1×** 100M `zstd_t64` regression check (`--mode gate --runs 1`, cached CH baseline). **Skip** `--pgo`, **skip** `--mode both`, **skip** `lz4` rewrite, **skip** 100M ingest unless storage/ingest code changed. |
+| **Storage / Codec / MergeTree / Partition change** | Local gates + targeted bidirectional ClickHouse 27.1 `ATTACH PART` + `CHECK TABLE = 1` + stress test | Local full gates + 100M `zstd_t64` identical-parts (`--mode gate`, `CHECK TABLE = 1`) + `bench_ingest_merge.sh` (**10m** during iteration, **100m** once at phase end if ingest/merge changed). |
+| **Query / Spill Performance Optimization** | Local gates + targeted 100M probe (`--mode spill-subset --runs 1 --reuse-db` or `--queries <affected>`, **no `--pgo`** while iterating!) | Full 100M `zstd_t64` (`--mode both --runs 3`, cached CH baseline; add `--pgo` only when measuring final headline numbers, and `--codec lz4` only if testing codec-vs-engine isolation). |
 | **Connectivity / Formats / HTTP / CLI** (e.g., Phase 7) | Local gates + protocol/format interop tests against `clickhouse` / Arrow / Parquet clients | Local full gates + smoke 100M query check only if execution paths were touched. |
 
 ---
@@ -73,18 +73,18 @@ Stock **ClickHouse `27.1.1.1793`** on `rust-worker` is a fixed oracle. Its timin
 ## 4. Fast Remote 100M Recipes (`rust-worker`)
 
 ```bash
-# 1. Fast spot-check of specific queries after a fix (reuses existing remote DB & binary: ~5–10s)
+# 1. Fast spill/RSS verification on all 13 sentinel+spilling queries (~15–20s; or pass --queries 33,34 for ~5–10s)
 bash oracle/clickbench/bench_identical_parts.sh \
   --remote-dir ~/builds/bloodhouse/<phase> \
-  --codec zstd_t64 --mode spill --queries 33,34 --runs 1 \
+  --codec zstd_t64 --mode spill-subset --runs 1 \
   --skip-build --reuse-db
 
-# 2. Rebuild + fast 1-run sanity check across all 43 queries (~1.5 min total)
+# 2. Rebuild + routine phase gate: 43/43 In-Mem + 13-query 3 GiB Spill (~1 min total)
 bash oracle/clickbench/bench_identical_parts.sh \
   --remote-dir ~/builds/bloodhouse/<phase> \
-  --codec zstd_t64 --mode both --runs 1 --reuse-db
+  --codec zstd_t64 --mode gate --runs 1 --reuse-db
 
-# 3. Full phase-end 3-run scoreboard (fresh CHECK TABLE + cached CH 27.1 baseline: ~2.5–3 min)
+# 3. Full milestone 3-run scoreboard (43/43 In-Mem + 43/43 Spill, fresh CHECK TABLE + cached CH 27.1: ~2.5–3 min)
 bash oracle/clickbench/bench_identical_parts.sh \
   --remote-dir ~/builds/bloodhouse/<phase> \
   --codec zstd_t64 --mode both --runs 3
