@@ -1,0 +1,1077 @@
+// Phase 15 `EXISTS (SELECT ...)` / `NOT EXISTS (SELECT ...)` execution engine.
+//
+// Uncorrelated predicates use the early-stop `LIMIT 1` path. Correlated
+// predicates use an O(N + M) Robin Hood hash-indexed equi-lookup when every
+// correlated predicate is an equi-key pair; otherwise they fall back to
+// per-row outer substitution into a cloned `BoundSelect`.
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Source-id collection and expression reference classification
+// ---------------------------------------------------------------------------
+
+priv fn exists_collect_source_ids(src: bh_plan.BoundSource, mut out: Vec<u64>) {
+    match src {
+        .One { source_id }
+        | .Table { source_id, .. }
+        | .System { source_id, .. }
+        | .TableFunction { source_id, .. } => {
+            if !out.contains(source_id) {
+                out.push(source_id)
+            }
+        }
+        .Subquery { source_id, query, .. } => {
+            if !out.contains(source_id) {
+                out.push(source_id)
+            }
+            exists_collect_source_ids(query.get().source.clone(), mut out)
+        }
+        .CteRef { source_id, cte_query, .. } => {
+            if !out.contains(source_id) {
+                out.push(source_id)
+            }
+            exists_collect_source_ids(cte_query.get().source.clone(), mut out)
+        }
+        .Join { source_id, left, right, .. } => {
+            if !out.contains(source_id) {
+                out.push(source_id)
+            }
+            exists_collect_source_ids(left.get().clone(), mut out)
+            exists_collect_source_ids(right.get().clone(), mut out)
+        }
+    }
+}
+
+priv fn exists_collect_select_source_ids(q: bh_plan.BoundSelect, mut out: Vec<u64>) {
+    exists_collect_source_ids(q.source, mut out)
+    for cte in q.ctes.clone() {
+        exists_collect_select_source_ids(cte.query.get().clone(), mut out)
+    }
+    for br in q.unions.clone() {
+        exists_collect_select_source_ids(br.query.get().clone(), mut out)
+    }
+}
+
+priv fn exists_exprs_flags(
+    exprs: Vec<bh_plan.BoundExpr>,
+    inner_sids: Vec<u64>
+) -> (bool, bool) {
+    let hi = false
+    let ho = false
+    for e in exprs {
+        let (i, o) = exists_expr_flags(e, inner_sids)
+        if i {
+            hi = true
+        }
+        if o {
+            ho = true
+        }
+    }
+    (hi, ho)
+}
+
+priv fn exists_expr_opt_flags(
+    eopt: Option<bh_plan.BoundExpr>,
+    inner_sids: Vec<u64>
+) -> (bool, bool) {
+    match eopt {
+        .Some(e) => exists_expr_flags(e, inner_sids),
+        .None => (false, false),
+    }
+}
+
+priv fn exists_expr_flags(
+    e: bh_plan.BoundExpr,
+    inner_sids: Vec<u64>
+) -> (bool, bool) {
+    match e {
+        .Constant { .. } => (false, false),
+        .Column { cref, .. } => {
+            let is_inner = inner_sids.contains(cref.source_id)
+            (is_inner, !is_inner)
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. } => {
+            exists_expr_flags(expr.get().clone(), inner_sids)
+        }
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            let (li, lo) = exists_expr_flags(left.get().clone(), inner_sids)
+            let (ri, ro) = exists_expr_flags(right.get().clone(), inner_sids)
+            (li || ri, lo || ro)
+        }
+        .FuncCall { args, .. } | .AggCall { args, .. } => {
+            exists_exprs_flags(args, inner_sids)
+        }
+        .WindowCall { args, partition_by, order_by, .. } => {
+            let (ai, ao) = exists_exprs_flags(args, inner_sids)
+            let (pi, po) = exists_exprs_flags(partition_by, inner_sids)
+            let hi = ai || pi
+            let ho = ao || po
+            let hi2 = hi
+            let ho2 = ho
+            let ob: Vec<bh_plan.BoundExpr> = Vec.with_capacity(order_by.len())
+            for item in order_by {
+                ob.push(item.expr.clone())
+            }
+            let (oi, oo) = exists_exprs_flags(ob, inner_sids)
+            (hi2 || oi, ho2 || oo)
+        }
+        .Tuple { items, .. } => exists_exprs_flags(items, inner_sids),
+        .Between { expr, low, high, .. } => {
+            let (ei, eo) = exists_expr_flags(expr.get().clone(), inner_sids)
+            let (li, lo) = exists_expr_flags(low.get().clone(), inner_sids)
+            let (hi, ho) = exists_expr_flags(high.get().clone(), inner_sids)
+            (ei || li || hi, eo || lo || ho)
+        }
+        .InList { expr, list, .. } => {
+            let (ei, eo) = exists_expr_flags(expr.get().clone(), inner_sids)
+            let (li, lo) = exists_exprs_flags(list, inner_sids)
+            (ei || li, eo || lo)
+        }
+        .InSubquery { expr, subquery, .. } => {
+            let (ei, eo) = exists_expr_flags(expr.get().clone(), inner_sids)
+            let (si, so) = exists_select_flags(subquery.get().clone(), inner_sids)
+            (ei || si, eo || so)
+        }
+        .ScalarSubquery { subquery, .. } => {
+            exists_select_flags(subquery.get().clone(), inner_sids)
+        }
+    }
+}
+
+priv fn exists_source_flags(
+    src: bh_plan.BoundSource,
+    inner_sids: Vec<u64>
+) -> (bool, bool) {
+    match src {
+        .One { .. } | .Table { .. } | .System { .. } => (false, false),
+        .TableFunction { args, .. } => exists_exprs_flags(args, inner_sids),
+        .Subquery { query, .. } => exists_select_flags(query.get().clone(), inner_sids),
+        .CteRef { cte_query, .. } => exists_select_flags(cte_query.get().clone(), inner_sids),
+        .Join { left, right, constraint, .. } => {
+            let (li, lo) = exists_source_flags(left.get().clone(), inner_sids)
+            let (ri, ro) = exists_source_flags(right.get().clone(), inner_sids)
+            let (ci, co) = match constraint {
+                .None => (false, false),
+                .On(e) => exists_expr_flags(e, inner_sids),
+                .Using(_) => (false, false),
+            }
+            (li || ri || ci, lo || ro || co)
+        }
+    }
+}
+
+priv fn exists_select_flags(
+    q: bh_plan.BoundSelect,
+    inner_sids: Vec<u64>
+) -> (bool, bool) {
+    let hi = false
+    let ho = false
+
+    let (si, so) = exists_source_flags(q.source, inner_sids)
+    if si { hi = true }
+    if so { ho = true }
+
+    for cte in q.ctes.clone() {
+        let (ci, co) = exists_select_flags(cte.query.get().clone(), inner_sids)
+        if ci { hi = true }
+        if co { ho = true }
+    }
+    for aj in q.array_joins.clone() {
+        for item in aj.items {
+            let (ai, ao) = exists_expr_flags(item.expr, inner_sids)
+            if ai { hi = true }
+            if ao { ho = true }
+        }
+    }
+
+    let (pi, po) = exists_expr_opt_flags(q.prewhere, inner_sids)
+    if pi { hi = true }
+    if po { ho = true }
+
+    let (wi, wo) = exists_expr_opt_flags(q.where_clause, inner_sids)
+    if wi { hi = true }
+    if wo { ho = true }
+
+    let (gi, go) = exists_exprs_flags(q.group_by, inner_sids)
+    if gi { hi = true }
+    if go { ho = true }
+
+    let (hi2, ho2) = exists_expr_opt_flags(q.having, inner_sids)
+    if hi2 { hi = true }
+    if ho2 { ho = true }
+
+    let proj_exprs: Vec<bh_plan.BoundExpr> = Vec.with_capacity(q.projection.len())
+    for item in q.projection.clone() {
+        proj_exprs.push(item.expr.clone())
+    }
+    let (pri, pro) = exists_exprs_flags(proj_exprs, inner_sids)
+    if pri { hi = true }
+    if pro { ho = true }
+
+    let ob_exprs: Vec<bh_plan.BoundExpr> = Vec.with_capacity(q.order_by.len())
+    for item in q.order_by.clone() {
+        ob_exprs.push(item.expr.clone())
+    }
+    let (obi, obo) = exists_exprs_flags(ob_exprs, inner_sids)
+    if obi { hi = true }
+    if obo { ho = true }
+
+    match q.limit_by.clone() {
+        .Some(lb) => {
+            let (li, lo) = exists_exprs_flags(lb.by, inner_sids)
+            if li { hi = true }
+            if lo { ho = true }
+        }
+        .None => ()
+    }
+
+    for br in q.unions.clone() {
+        let (ui, uo) = exists_select_flags(br.query.get().clone(), inner_sids)
+        if ui { hi = true }
+        if uo { ho = true }
+    }
+
+    (hi, ho)
+}
+
+/// True when any non-`WHERE` part of the subquery references an outer column.
+priv fn exists_non_where_has_outer(
+    q: bh_plan.BoundSelect,
+    inner_sids: Vec<u64>
+) -> bool {
+    let (_, so) = exists_source_flags(q.source, inner_sids)
+    if so {
+        return true
+    }
+    for cte in q.ctes.clone() {
+        let (_, co) = exists_select_flags(cte.query.get().clone(), inner_sids)
+        if co {
+            return true
+        }
+    }
+    for aj in q.array_joins.clone() {
+        for item in aj.items {
+            let (_, ao) = exists_expr_flags(item.expr, inner_sids)
+            if ao {
+                return true
+            }
+        }
+    }
+    let (_, po) = exists_expr_opt_flags(q.prewhere, inner_sids)
+    if po {
+        return true
+    }
+    // Projection is replaced with the key expressions and ORDER BY is cleared
+    // for the equi fast path, so outer references there are harmless.
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Predicate splitting and folding
+// ---------------------------------------------------------------------------
+
+priv fn exists_split_conjuncts(e: bh_plan.BoundExpr, mut out: Vec<bh_plan.BoundExpr>) {
+    match e.clone() {
+        .Binary { op: .And, left, right, .. } => {
+            exists_split_conjuncts(left.get().clone(), mut out)
+            exists_split_conjuncts(right.get().clone(), mut out)
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+priv fn exists_fold_and(conjuncts: Vec<bh_plan.BoundExpr>) -> Option<bh_plan.BoundExpr> {
+    if conjuncts.len() == 0u64 {
+        return Option.None
+    }
+    let acc = conjuncts[0u64].clone()
+    let i = 1u64
+    while i < conjuncts.len() {
+        acc = bh_plan.BoundExpr.Binary {
+            op: bh_ast.BinaryOp.And
+            left: std.Box.new(acc)
+            right: std.Box.new(conjuncts[i].clone())
+            dtype: bh_types.DataType.UInt8
+        }
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Outer-reference substitution for the general fallback
+// ---------------------------------------------------------------------------
+
+priv fn exists_outer_field(
+    block: bh_types.Block,
+    cref: bh_plan.ColumnRef,
+    row: u64
+) -> bh_types.Field fails { Error } {
+    let idx: Option<u64> = .None
+    match cref.qualifier.clone() {
+        .Some(q) => {
+            let qn: str = if cref.name.contains(".") {
+                cref.name.clone()
+            } else {
+                "${q}.${cref.name}"
+            }
+            idx = block_column_index(block, qn)
+        }
+        .None => ()
+    }
+    if idx.is_none() {
+        idx = block_column_index(block, cref.name)
+    }
+    let base = strip_qualifier(cref.name)
+    if idx.is_none() {
+        idx = block_column_index(block, base)
+    }
+    if idx.is_none() {
+        idx = block_column_index_stripped(block, base)
+    }
+    match idx {
+        .Some(ci) => {
+            let col = block.columns[ci]
+            let n = col.data.len()
+            if row < n {
+                col.data.get_field(row)
+            } else {
+                .Null
+            }
+        }
+        .None => {
+            fail Error { code: 47u32, msg: "unknown outer column: ${cref.name}" }
+        }
+    }
+}
+
+priv fn exists_rewrite_exprs_outer(
+    exprs: Vec<bh_plan.BoundExpr>,
+    outer_block: bh_types.Block,
+    row: u64,
+    inner_sids: Vec<u64>
+) -> Vec<bh_plan.BoundExpr> fails { Error } {
+    let out: Vec<bh_plan.BoundExpr> = Vec.with_capacity(exprs.len())
+    for e in exprs {
+        out.push(exists_rewrite_expr_outer(e, outer_block, row, inner_sids)?)
+    }
+    out
+}
+
+priv fn exists_rewrite_expr_opt_outer(
+    eopt: Option<bh_plan.BoundExpr>,
+    outer_block: bh_types.Block,
+    row: u64,
+    inner_sids: Vec<u64>
+) -> Option<bh_plan.BoundExpr> fails { Error } {
+    match eopt.clone() {
+        .Some(e) => Option.Some(
+            exists_rewrite_expr_outer(e, outer_block, row, inner_sids)?
+        ),
+        .None => Option.None,
+    }
+}
+
+priv fn exists_rewrite_expr_outer(
+    e: bh_plan.BoundExpr,
+    outer_block: bh_types.Block,
+    row: u64,
+    inner_sids: Vec<u64>
+) -> bh_plan.BoundExpr fails { Error } {
+    match e.clone() {
+        .Constant { value, dtype } => bh_plan.BoundExpr.Constant { value: value, dtype: dtype },
+        .Column { cref, dtype } => {
+            if inner_sids.contains(cref.source_id) {
+                bh_plan.BoundExpr.Column { cref: cref, dtype: dtype }
+            } else {
+                let fld = exists_outer_field(outer_block, cref, row)?
+                bh_plan.BoundExpr.Constant { value: fld, dtype: dtype }
+            }
+        }
+        .Unary { op, expr, dtype } => bh_plan.BoundExpr.Unary {
+            op: op
+            expr: std.Box.new(
+                exists_rewrite_expr_outer(
+                    expr.get().clone(), outer_block, row, inner_sids
+                )?
+            )
+            dtype: dtype
+        }
+        .Binary { op, left, right, dtype } => {
+            let nl = exists_rewrite_expr_outer(
+                left.get().clone(), outer_block, row, inner_sids
+            )?
+            let nr = exists_rewrite_expr_outer(
+                right.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundExpr.Binary {
+                op: op
+                left: std.Box.new(nl)
+                right: std.Box.new(nr)
+                dtype: dtype
+            }
+        }
+        .IsDistinctFrom { left, right, negated } => {
+            let nl = exists_rewrite_expr_outer(
+                left.get().clone(), outer_block, row, inner_sids
+            )?
+            let nr = exists_rewrite_expr_outer(
+                right.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundExpr.IsDistinctFrom {
+                left: std.Box.new(nl)
+                right: std.Box.new(nr)
+                negated: negated
+            }
+        }
+        .FuncCall { name, args, dtype, is_deterministic } => {
+            let nargs = exists_rewrite_exprs_outer(args, outer_block, row, inner_sids)?
+            bh_plan.BoundExpr.FuncCall {
+                name: name
+                args: nargs
+                dtype: dtype
+                is_deterministic: is_deterministic
+            }
+        }
+        .AggCall { name, args, distinct, dtype } => {
+            let nargs = exists_rewrite_exprs_outer(args, outer_block, row, inner_sids)?
+            bh_plan.BoundExpr.AggCall {
+                name: name
+                args: nargs
+                distinct: distinct
+                dtype: dtype
+            }
+        }
+        .WindowCall {
+            name, args, distinct, partition_by, order_by, frame, dtype
+        } => {
+            let nargs = exists_rewrite_exprs_outer(
+                args, outer_block, row, inner_sids
+            )?
+            let npart = exists_rewrite_exprs_outer(
+                partition_by, outer_block, row, inner_sids
+            )?
+            let norder: Vec<bh_plan.BoundOrderItem> = Vec.with_capacity(order_by.len())
+            for item in order_by {
+                let ne = exists_rewrite_expr_outer(
+                    item.expr, outer_block, row, inner_sids
+                )?
+                norder.push(bh_plan.BoundOrderItem {
+                    expr: ne
+                    desc: item.desc
+                    nulls_first: item.nulls_first
+                })
+            }
+            bh_plan.BoundExpr.WindowCall {
+                name: name
+                args: nargs
+                distinct: distinct
+                partition_by: npart
+                order_by: norder
+                frame: frame
+                dtype: dtype
+            }
+        }
+        .Cast { expr, target_type, target_type_name } => bh_plan.BoundExpr.Cast {
+            expr: std.Box.new(
+                exists_rewrite_expr_outer(
+                    expr.get().clone(), outer_block, row, inner_sids
+                )?
+            )
+            target_type: target_type
+            target_type_name: target_type_name
+        }
+        .Tuple { items, dtype } => {
+            let nitems = exists_rewrite_exprs_outer(items, outer_block, row, inner_sids)?
+            bh_plan.BoundExpr.Tuple { items: nitems, dtype: dtype }
+        }
+        .Between { expr, low, high, negated, dtype } => {
+            let ne = exists_rewrite_expr_outer(
+                expr.get().clone(), outer_block, row, inner_sids
+            )?
+            let nl = exists_rewrite_expr_outer(
+                low.get().clone(), outer_block, row, inner_sids
+            )?
+            let nh = exists_rewrite_expr_outer(
+                high.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundExpr.Between {
+                expr: std.Box.new(ne)
+                low: std.Box.new(nl)
+                high: std.Box.new(nh)
+                negated: negated
+                dtype: dtype
+            }
+        }
+        .InList { expr, list, negated, dtype } => {
+            let ne = exists_rewrite_expr_outer(
+                expr.get().clone(), outer_block, row, inner_sids
+            )?
+            let nl = exists_rewrite_exprs_outer(list, outer_block, row, inner_sids)?
+            bh_plan.BoundExpr.InList {
+                expr: std.Box.new(ne)
+                list: nl
+                negated: negated
+                dtype: dtype
+            }
+        }
+        .InSubquery { expr, subquery, negated, dtype } => {
+            let ne = exists_rewrite_expr_outer(
+                expr.get().clone(), outer_block, row, inner_sids
+            )?
+            let nsq = exists_rewrite_select_outer(
+                subquery.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundExpr.InSubquery {
+                expr: std.Box.new(ne)
+                subquery: std.Box.new(nsq)
+                negated: negated
+                dtype: dtype
+            }
+        }
+        .ScalarSubquery { subquery, dtype } => {
+            let nsq = exists_rewrite_select_outer(
+                subquery.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundExpr.ScalarSubquery {
+                subquery: std.Box.new(nsq)
+                dtype: dtype
+            }
+        }
+        .Alias { expr, name } => bh_plan.BoundExpr.Alias {
+            expr: std.Box.new(
+                exists_rewrite_expr_outer(
+                    expr.get().clone(), outer_block, row, inner_sids
+                )?
+            )
+            name: name
+        }
+    }
+}
+
+priv fn exists_rewrite_source_outer(
+    src: bh_plan.BoundSource,
+    outer_block: bh_types.Block,
+    row: u64,
+    inner_sids: Vec<u64>
+) -> bh_plan.BoundSource fails { Error } {
+    match src.clone() {
+        .TableFunction { source_id, name, args, alias, schema } => {
+            let nargs = exists_rewrite_exprs_outer(
+                args, outer_block, row, inner_sids
+            )?
+            bh_plan.BoundSource.TableFunction {
+                source_id: source_id
+                name: name
+                args: nargs
+                alias: alias
+                schema: schema
+            }
+        }
+        .Subquery { source_id, query, alias, schema } => {
+            let nq = exists_rewrite_select_outer(
+                query.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundSource.Subquery {
+                source_id: source_id
+                query: std.Box.new(nq)
+                alias: alias
+                schema: schema
+            }
+        }
+        .CteRef { source_id, name, alias, cte_query, schema } => {
+            let nq = exists_rewrite_select_outer(
+                cte_query.get().clone(), outer_block, row, inner_sids
+            )?
+            bh_plan.BoundSource.CteRef {
+                source_id: source_id
+                name: name
+                alias: alias
+                cte_query: std.Box.new(nq)
+                schema: schema
+            }
+        }
+        .Join {
+            source_id, left, right, kind, strictness, constraint, schema
+        } => {
+            let nl = exists_rewrite_source_outer(
+                left.get().clone(), outer_block, row, inner_sids
+            )?
+            let nr = exists_rewrite_source_outer(
+                right.get().clone(), outer_block, row, inner_sids
+            )?
+            let nc = match constraint {
+                .None => bh_plan.BoundJoinConstraint.None,
+                .On(e) => bh_plan.BoundJoinConstraint.On(
+                    exists_rewrite_expr_outer(e, outer_block, row, inner_sids)?
+                ),
+                .Using(u) => bh_plan.BoundJoinConstraint.Using(u),
+            }
+            bh_plan.BoundSource.Join {
+                source_id: source_id
+                left: std.Box.new(nl)
+                right: std.Box.new(nr)
+                kind: kind
+                strictness: strictness
+                constraint: nc
+                schema: schema
+            }
+        }
+        .One { source_id } => bh_plan.BoundSource.One { source_id: source_id },
+        .Table {
+            source_id, database, table, alias, engine, schema, order_by, partition_by
+        } => bh_plan.BoundSource.Table {
+            source_id: source_id
+            database: database
+            table: table
+            alias: alias
+            engine: engine
+            schema: schema
+            order_by: order_by
+            partition_by: partition_by
+        },
+        .System { source_id, table, alias, schema } => bh_plan.BoundSource.System {
+            source_id: source_id
+            table: table
+            alias: alias
+            schema: schema
+        },
+    }
+}
+
+priv fn exists_rewrite_select_outer(
+    q: bh_plan.BoundSelect,
+    outer_block: bh_types.Block,
+    row: u64,
+    inner_sids: Vec<u64>
+) -> bh_plan.BoundSelect fails { Error } {
+    let out = q.clone()
+
+    out.source = exists_rewrite_source_outer(
+        q.source, outer_block, row, inner_sids
+    )?
+
+    let nctes: Vec<bh_plan.BoundCte> = Vec.with_capacity(q.ctes.len())
+    for cte in q.ctes.clone() {
+        let nq = exists_rewrite_select_outer(
+            cte.query.get().clone(), outer_block, row, inner_sids
+        )?
+        nctes.push(bh_plan.BoundCte { name: cte.name, query: std.Box.new(nq) })
+    }
+    out.ctes = nctes
+
+    let najs: Vec<bh_plan.BoundArrayJoin> = Vec.with_capacity(q.array_joins.len())
+    for aj in q.array_joins.clone() {
+        let nitems: Vec<bh_plan.BoundArrayJoinItem> = Vec.with_capacity(aj.items.len())
+        for item in aj.items {
+            let ne = exists_rewrite_expr_outer(
+                item.expr, outer_block, row, inner_sids
+            )?
+            nitems.push(bh_plan.BoundArrayJoinItem {
+                expr: ne
+                alias: item.alias
+                elem_type: item.elem_type
+            })
+        }
+        najs.push(bh_plan.BoundArrayJoin {
+            is_left: aj.is_left
+            items: nitems
+        })
+    }
+    out.array_joins = najs
+
+    out.prewhere = exists_rewrite_expr_opt_outer(
+        q.prewhere, outer_block, row, inner_sids
+    )?
+    out.where_clause = exists_rewrite_expr_opt_outer(
+        q.where_clause, outer_block, row, inner_sids
+    )?
+    out.group_by = exists_rewrite_exprs_outer(
+        q.group_by, outer_block, row, inner_sids
+    )?
+    out.having = exists_rewrite_expr_opt_outer(
+        q.having, outer_block, row, inner_sids
+    )?
+
+    let nproj: Vec<bh_plan.BoundProjectionItem> = Vec.with_capacity(q.projection.len())
+    for item in q.projection.clone() {
+        let ne = exists_rewrite_expr_outer(
+            item.expr, outer_block, row, inner_sids
+        )?
+        nproj.push(bh_plan.BoundProjectionItem {
+            expr: ne
+            output_name: item.output_name
+        })
+    }
+    out.projection = nproj
+
+    let norder: Vec<bh_plan.BoundOrderItem> = Vec.with_capacity(q.order_by.len())
+    for item in q.order_by.clone() {
+        let ne = exists_rewrite_expr_outer(
+            item.expr, outer_block, row, inner_sids
+        )?
+        norder.push(bh_plan.BoundOrderItem {
+            expr: ne
+            desc: item.desc
+            nulls_first: item.nulls_first
+        })
+    }
+    out.order_by = norder
+
+    match q.limit_by.clone() {
+        .Some(lb) => {
+            let nby = exists_rewrite_exprs_outer(
+                lb.by, outer_block, row, inner_sids
+            )?
+            out.limit_by = Option.Some(bh_plan.BoundLimitBy {
+                limit: lb.limit
+                offset: lb.offset
+                by: nby
+            })
+        }
+        .None => ()
+    }
+
+    let nunions: Vec<bh_plan.BoundUnionBranch> = Vec.with_capacity(q.unions.len())
+    for br in q.unions.clone() {
+        let nq = exists_rewrite_select_outer(
+            br.query.get().clone(), outer_block, row, inner_sids
+        )?
+        nunions.push(bh_plan.BoundUnionBranch {
+            mode: br.mode
+            query: std.Box.new(nq)
+        })
+    }
+    out.unions = nunions
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Correlated equi-lookup fast path (O(N + M))
+// ---------------------------------------------------------------------------
+
+priv fn exists_eval_equi(
+    subquery: bh_plan.BoundSelect,
+    negated: bool,
+    outer_block: bh_types.Block,
+    out_rows: u64,
+    inner_only: Vec<bh_plan.BoundExpr>,
+    outer_keys: Vec<bh_plan.BoundExpr>,
+    inner_keys: Vec<bh_plan.BoundExpr>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let nkeys = inner_keys.len()
+
+    let proj: Vec<bh_plan.BoundProjectionItem> = Vec.with_capacity(nkeys)
+    let schema: Vec<bh_plan.OutputColumn> = Vec.with_capacity(nkeys)
+    let ki = 0u64
+    while ki < nkeys {
+        let e = inner_keys[ki].clone()
+        let nm = "__corr_k"
+        std.text.push_u64(mut nm, ki)
+        let dt = bh_plan.BoundExpr.dtype(e)
+        proj.push(bh_plan.BoundProjectionItem {
+            expr: e
+            output_name: nm.clone()
+        })
+        schema.push(bh_plan.OutputColumn {
+            name: nm
+            dtype: dt
+        })
+        ki += 1u64
+    }
+
+    let inner_q = subquery.clone()
+    inner_q.projection = proj
+    inner_q.output_schema = schema
+    inner_q.where_clause = exists_fold_and(inner_only)
+    inner_q.order_by = []
+    inner_q.order_by_all = false
+    inner_q.distinct = false
+
+    let inner_blk = exec_bound_subquery_block(inner_q, mut stats, mut trace)?
+    if inner_blk.columns.len() != nkeys {
+        fail Error { code: 43u32, msg: "EXISTS key projection mismatch" }
+    }
+
+    let outer_cols: Vec<bh_types.Column> = Vec.with_capacity(nkeys)
+    let oi = 0u64
+    while oi < nkeys {
+        let oe = outer_keys[oi].clone()
+        outer_cols.push(eval_bound_expr(
+            oe, outer_block, out_rows, mut stats, mut trace
+        )?)
+        oi += 1u64
+    }
+
+    let inner_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(nkeys)
+    let outer_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(nkeys)
+    let common_types: Vec<bh_types.DataType> = Vec.with_capacity(nkeys)
+    let ci = 0u64
+    while ci < nkeys {
+        let ic = inner_blk.columns[ci]
+        let oc = outer_cols[ci]
+        let common = bh_types.common_supertype(ic.dtype, oc.dtype)
+        common_types.push(common.clone())
+        let ic_c = coerce_column_to(clone_column(ic), common)?
+        let oc_c = coerce_column_to(clone_column(oc), common)?
+        inner_datas.push(ic_c.data)
+        outer_datas.push(oc_c.data)
+        ci += 1u64
+    }
+
+    let null_matches: Vec<u8> = Vec.filled<u8>(nkeys, 0u8)
+    let kind = rh_select_join_key_kind(common_types.view_of(), null_matches.view_of())
+
+    let inner_mask_opt = rh_compute_valid_mask(
+        inner_datas.view_of(), inner_blk.rows, null_matches.view_of()
+    )
+    let inner_has_mask = inner_mask_opt.is_some()
+    let inner_mask_vec: Vec<u8> = match inner_mask_opt {
+        .Some(v) => v,
+        .None => [],
+    }
+    let inner_valid_opt: Option<[u8]> = if inner_has_mask {
+        Option.Some(inner_mask_vec.view_of())
+    } else {
+        Option.None
+    }
+
+    let table = RobinHoodKeyTable.with_capacity(kind, inner_blk.rows)
+    let ids: Vec<u32> = []
+    let flags: Vec<u8> = []
+    table.insert_block_with_valid(
+        inner_datas.view_of(), inner_blk.rows, inner_valid_opt, mut ids, mut flags
+    )
+
+    let outer_mask_opt = rh_compute_valid_mask(
+        outer_datas.view_of(), out_rows, null_matches.view_of()
+    )
+    let outer_has_mask = outer_mask_opt.is_some()
+    let outer_mask_vec: Vec<u8> = match outer_mask_opt {
+        .Some(v) => v,
+        .None => [],
+    }
+    let outer_valid_opt: Option<[u8]> = if outer_has_mask {
+        Option.Some(outer_mask_vec.view_of())
+    } else {
+        Option.None
+    }
+
+    let scratch = std.bytes.Bytes.new()
+    let out_ids: Vec<u32> = []
+    table.probe_block_with_valid(
+        outer_datas.view_of(), out_rows, outer_valid_opt, mut scratch, mut out_ids
+    )
+
+    let bits: Vec<u8> = Vec.with_capacity(out_rows)
+    let r = 0u64
+    while r < out_rows {
+        let matched = out_ids[r] != std.u32.MAX
+        let bit: u8 = if negated {
+            if matched { 0u8 } else { 1u8 }
+        } else {
+            if matched { 1u8 } else { 0u8 }
+        }
+        bits.push(bit)
+        r += 1u64
+    }
+    bh_types.Column {
+        name: "exists"
+        dtype: bh_types.DataType.UInt8
+        data: bh_types.ColumnData.UInt8(bits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// General correlated fallback (per-row substitution)
+// ---------------------------------------------------------------------------
+
+priv fn exists_eval_per_row(
+    subquery: bh_plan.BoundSelect,
+    negated: bool,
+    outer_block: bh_types.Block,
+    inner_sids: Vec<u64>,
+    out_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let bits: Vec<u8> = Vec.with_capacity(out_rows)
+    let r = 0u64
+    while r < out_rows {
+        ExecGuard.check_cancelled_or_timeout()?
+        let rq = exists_rewrite_select_outer(
+            subquery, outer_block, r, inner_sids
+        )?
+        let cur_limit = rq.limit
+        let keep_zero = match cur_limit {
+            .Some(v) => v == 0u64,
+            .None => false,
+        }
+        if !keep_zero {
+            rq.limit = Option.Some(1u64)
+        }
+        if rq.offset.is_none() {
+            rq.order_by = []
+        }
+        let res = exec_bound_subquery_block(rq, mut stats, mut trace)?
+        let has_row = res.rows > 0u64
+        let bit: u8 = if negated {
+            if has_row { 0u8 } else { 1u8 }
+        } else {
+            if has_row { 1u8 } else { 0u8 }
+        }
+        bits.push(bit)
+        r += 1u64
+    }
+    bh_types.Column {
+        name: "exists"
+        dtype: bh_types.DataType.UInt8
+        data: bh_types.ColumnData.UInt8(bits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn eval_exists_uncorrelated(
+    subquery: bh_plan.BoundSelect,
+    negated: bool,
+    out_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let q = subquery.clone()
+    let cur_limit = q.limit
+    let keep_zero = match cur_limit {
+        .Some(v) => v == 0u64,
+        .None => false,
+    }
+    if !keep_zero {
+        q.limit = Option.Some(1u64)
+    }
+    if q.offset.is_none() {
+        q.order_by = []
+        q.order_by_all = false
+    }
+    let sub_blk = exec_bound_subquery_block(q, mut stats, mut trace)?
+    let has_row = sub_blk.rows > 0u64
+    let bit: u8 = if negated {
+        if has_row { 0u8 } else { 1u8 }
+    } else {
+        if has_row { 1u8 } else { 0u8 }
+    }
+    bh_types.Column {
+        name: "exists"
+        dtype: bh_types.DataType.UInt8
+        data: bh_types.ColumnData.UInt8(Vec.filled<u8>(out_rows, bit))
+    }
+}
+
+pub fn eval_exists_correlated(
+    subquery: bh_plan.BoundSelect,
+    negated: bool,
+    outer_block: bh_types.Block,
+    out_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let inner_sids: Vec<u64> = []
+    exists_collect_select_source_ids(subquery, mut inner_sids)
+
+    let fast_eligible = subquery.group_by.len() == 0u64
+        && !subquery.group_by_all
+        && subquery.having.is_none()
+        && subquery.limit.is_none()
+        && subquery.offset.is_none()
+        && subquery.limit_by.is_none()
+        && subquery.unions.len() == 0u64
+        && subquery.where_clause.is_some()
+
+    if fast_eligible {
+        let w = match subquery.where_clause.clone() {
+            .Some(e) => e,
+            .None => bh_plan.BoundExpr.Constant {
+                value: bh_types.Field.UInt64(1u64)
+                dtype: bh_types.DataType.UInt8
+            },
+        }
+        let conjuncts: Vec<bh_plan.BoundExpr> = []
+        exists_split_conjuncts(w, mut conjuncts)
+
+        let inner_only: Vec<bh_plan.BoundExpr> = []
+        let outer_keys: Vec<bh_plan.BoundExpr> = []
+        let inner_keys: Vec<bh_plan.BoundExpr> = []
+        let other_corr_count = 0u64
+
+        for c in conjuncts {
+            let (has_inner, has_outer) = exists_expr_flags(c, inner_sids)
+            if !has_outer {
+                inner_only.push(c.clone())
+            } else {
+                let classified = false
+                match c.clone() {
+                    .Binary { op: .Eq, left, right, .. } => {
+                        let (li, lo) = exists_expr_flags(left.get().clone(), inner_sids)
+                        let (ri, ro) = exists_expr_flags(right.get().clone(), inner_sids)
+                        if !li && lo && !ro && ri {
+                            outer_keys.push(left.get().clone())
+                            inner_keys.push(right.get().clone())
+                            classified = true
+                        } else if !ri && ro && !lo && li {
+                            outer_keys.push(right.get().clone())
+                            inner_keys.push(left.get().clone())
+                            classified = true
+                        }
+                    }
+                    _ => ()
+                }
+                if !classified {
+                    other_corr_count += 1u64
+                }
+            }
+        }
+
+        if inner_keys.len() > 0u64
+            && other_corr_count == 0u64
+            && !exists_non_where_has_outer(subquery, inner_sids) {
+            return exists_eval_equi(
+                subquery, negated, outer_block, out_rows,
+                inner_only, outer_keys, inner_keys, mut stats, mut trace
+            )?
+        }
+    }
+
+    exists_eval_per_row(
+        subquery, negated, outer_block, inner_sids, out_rows, mut stats, mut trace
+    )?
+}
+
+pub fn eval_exists_subquery_fast(
+    subquery: bh_plan.BoundSelect,
+    negated: bool,
+    is_correlated: bool,
+    block: bh_types.Block,
+    out_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if !is_correlated {
+        eval_exists_uncorrelated(subquery, negated, out_rows, mut stats, mut trace)?
+    } else {
+        eval_exists_correlated(subquery, negated, block, out_rows, mut stats, mut trace)?
+    }
+}
