@@ -1,0 +1,755 @@
+/// O(N + M) spillable typed hash-set `IN (SELECT ...)` engine.
+///
+/// Reuses Phase 14's typed [[RobinHoodKeyTable]] and Phase 15's
+/// [[SpillPartitionRouter]] so scalar and tuple `IN` / `NOT IN` probes run in
+/// linear time, fall back to hash-partitioned spill under memory pressure, and
+/// preserve ClickHouse 27.1 `transform_null_in = 0` NULL semantics.
+namespace bh_exec
+
+const IN_SUBQUERY_SPILL_PARTS: u64 = 32u64
+const IN_SUBQUERY_ROUTER_FLUSH_ROWS: u64 = 8_192u64
+const IN_SUBQUERY_ROUTER_FLUSH_BYTES: u64 = 2_097_152u64
+
+// ---------------------------------------------------------------------------
+// Immutable prepared hash set
+// ---------------------------------------------------------------------------
+
+/// Immutable typed hash set built once from the RHS of an `IN (SELECT ...)`.
+///
+/// Contains only plain owned data (`Portable + Shareable`), so it can live in
+/// `std.sync.Shared<PreparedInSet>` and be probed read-only from parallel lanes.
+pub struct PreparedInSet {
+    pub key_kind: RHKeyKind
+    pub common_types: Vec<bh_types.DataType>
+    pub table: RobinHoodKeyTable
+    pub is_empty: bool
+}
+
+priv fn in_sub_coerce_cols(
+    cols: Vec<bh_types.Column>,
+    common_types: Vec<bh_types.DataType>
+) -> Vec<bh_types.Column> needs { bh_funcs.Functions } fails { Error } {
+    if cols.len() != common_types.len() {
+        fail Error { code: 43u32, msg: "IN column count mismatch" }
+    }
+    let out: Vec<bh_types.Column> = Vec.with_capacity(cols.len())
+    let i = 0u64
+    while i < cols.len() {
+        let c = cols[i]
+        let target = common_types[i].clone()
+        if c.dtype == target {
+            out.push(clone_column(c))
+        } else {
+            out.push(coerce_column_to(clone_column(c), target)?)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Builds a fresh immutable [[PreparedInSet]] from one or more RHS key columns.
+///
+/// `null_matches` is all zeros (`transform_null_in = 0`): any RHS row with a
+/// NULL in any key column is skipped rather than inserted.
+pub fn PreparedInSet.build_from_cols(
+    rhs_cols: Vec<bh_types.Column>,
+    rhs_rows: u64,
+    common_types: Vec<bh_types.DataType>
+) -> PreparedInSet needs { bh_funcs.Functions, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let ncols = common_types.len()
+    if rhs_cols.len() != ncols {
+        fail Error { code: 43u32, msg: "IN set column count mismatch" }
+    }
+    let null_matches = Vec.filled<u8>(ncols, 0u8)
+    let key_kind = rh_select_join_key_kind(common_types.view_of(), null_matches.view_of())
+    if ncols == 0u64 || rhs_rows == 0u64 {
+        return PreparedInSet {
+            key_kind
+            common_types: common_types.clone()
+            table: RobinHoodKeyTable.new(key_kind)
+            is_empty: true
+        }
+    }
+    let coerced = in_sub_coerce_cols(rhs_cols, common_types)?
+    let key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(ncols)
+    let ci = 0u64
+    while ci < ncols {
+        key_datas.push(coerced[ci].data.clone_data())
+        ci += 1u64
+    }
+    let table = RobinHoodKeyTable.with_capacity(key_kind, rhs_rows)
+    let mask_opt = rh_compute_valid_mask(key_datas.view_of(), rhs_rows, null_matches.view_of())
+    let has_mask = mask_opt.is_some()
+    let mask_vec: Vec<u8> = match mask_opt {
+        .Some(v) => v
+        .None => []
+    }
+    let valid_opt: Option<[u8]> = if has_mask { .Some(mask_vec.view_of()) } else { .None }
+    let ids: Vec<u32> = []
+    let flags: Vec<u8> = []
+    table.insert_block_with_valid(key_datas.view_of(), rhs_rows, valid_opt, mut ids, mut flags)
+    let is_empty = table.len == 0u64
+    PreparedInSet {
+        key_kind
+        common_types: common_types.clone()
+        table
+        is_empty
+    }
+}
+
+/// Probes `left_cols` against `set` strictly read-only (caller-local scratch)
+/// and returns a dense `1`/`0` match vector (`1` = found, `0` = not found or
+/// non-matchable NULL key). Coerces LHS columns to `set.common_types`.
+pub fn PreparedInSet.probe_cols(
+    set: PreparedInSet,
+    left_cols: Vec<bh_types.Column>,
+    left_rows: u64
+) -> Vec<u8> needs { bh_funcs.Functions, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let ncols = set.common_types.len()
+    if left_cols.len() != ncols {
+        fail Error { code: 43u32, msg: "IN probe column count mismatch" }
+    }
+    if left_rows == 0u64 {
+        return []
+    }
+    if set.is_empty || ncols == 0u64 || set.table.cap == 0u64 {
+        return Vec.filled<u8>(left_rows, 0u8)
+    }
+    let coerced = in_sub_coerce_cols(left_cols, set.common_types)?
+    let key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(ncols)
+    let ci = 0u64
+    while ci < ncols {
+        key_datas.push(coerced[ci].data.clone_data())
+        ci += 1u64
+    }
+    let null_matches = Vec.filled<u8>(ncols, 0u8)
+    let mask_opt = rh_compute_valid_mask(key_datas.view_of(), left_rows, null_matches.view_of())
+    let has_mask = mask_opt.is_some()
+    let mask_vec: Vec<u8> = match mask_opt {
+        .Some(v) => v
+        .None => []
+    }
+    let valid_opt: Option<[u8]> = if has_mask { .Some(mask_vec.view_of()) } else { .None }
+    let scratch = std.bytes.Bytes.new()
+    let out_ids: Vec<u32> = []
+    set.table.probe_block_with_valid(
+        key_datas.view_of(), left_rows, valid_opt, mut scratch, mut out_ids
+    )
+    let matches: Vec<u8> = Vec.with_capacity(left_rows)
+    let r = 0u64
+    while r < left_rows {
+        if out_ids[r] != std.u32.MAX {
+            matches.push(1u8)
+        } else {
+            matches.push(0u8)
+        }
+        r += 1u64
+    }
+    matches
+}
+
+// ---------------------------------------------------------------------------
+// Spillable block evaluator
+// ---------------------------------------------------------------------------
+
+priv fn in_sub_rhs_estimate(cols: Vec<bh_types.Column>, rows: u64) -> u64 {
+    let data_bytes = 0u64
+    let i = 0u64
+    while i < cols.len() {
+        data_bytes += bh_types.ColumnData.approx_bytes(cols[i].data)
+        i += 1u64
+    }
+    // Robin Hood table overhead: slots (4B) + psl (1B) + fp (1B) at <= 0.8
+    // load, plus dense keys (~8B/row scalar, more for strings/composites).
+    data_bytes + rows * 24u64 + 64u64
+}
+
+/// Evaluates `left_cols IN rhs_cols` over whole blocks in O(N + M) time.
+///
+/// Computes the per-column `common_supertype`, coerces both sides, and uses an
+/// in-memory [[PreparedInSet]] when the RHS fits the budget. Over budget, RHS
+/// and annotated LHS blocks are hash-partitioned into 32 spill partitions and
+/// replayed one partition at a time with immediate per-partition file cleanup.
+pub fn eval_in_cols_spillable(
+    left_cols: Vec<bh_types.Column>,
+    left_rows: u64,
+    rhs_cols: Vec<bh_types.Column>,
+    rhs_rows: u64,
+    budget: SpillBudget
+) -> Vec<u8> needs { bh_funcs.Functions, ExecRuntime, ExecGuard, std.sys.Fs } fails { Error } {
+    let ncols = left_cols.len()
+    if rhs_cols.len() != ncols {
+        fail Error { code: 43u32, msg: "IN column count mismatch" }
+    }
+    if ncols == 0u64 || left_rows == 0u64 {
+        return Vec.filled<u8>(left_rows, 0u8)
+    }
+    let common_types: Vec<bh_types.DataType> = Vec.with_capacity(ncols)
+    let ci0 = 0u64
+    while ci0 < ncols {
+        common_types.push(bh_types.common_supertype(
+            left_cols[ci0].dtype.clone(), rhs_cols[ci0].dtype.clone()
+        ))
+        ci0 += 1u64
+    }
+    let lhs_c = in_sub_coerce_cols(left_cols, common_types)?
+    if rhs_rows == 0u64 {
+        return Vec.filled<u8>(left_rows, 0u8)
+    }
+    let rhs_c = in_sub_coerce_cols(rhs_cols, common_types)?
+    let rhs_bytes = in_sub_rhs_estimate(rhs_c, rhs_rows)
+    let within_budget = !budget.enabled || rhs_bytes < budget.soft_bytes
+    if within_budget {
+        let mem = OpMemAccount.new()
+        defer mem.release_all()
+        mem.sync_to(rhs_bytes, budget.enabled)?
+        let set = PreparedInSet.build_from_cols(rhs_c, rhs_rows, common_types)?
+        mem.sync_to(set.table.estimated_bytes(), budget.enabled)?
+        return PreparedInSet.probe_cols(set, lhs_c, left_rows)?
+    }
+
+    // Spill path: hash-partition both sides into 32 temporary partition files.
+    let arena = SpillArena.new("in_subquery")
+    defer arena.cleanup()
+    let mem = OpMemAccount.new()
+    defer mem.release_all()
+
+    let null_matches = Vec.filled<u8>(ncols, 0u8)
+    let key_kind = rh_select_join_key_kind(common_types.view_of(), null_matches.view_of())
+
+    // Move coerced RHS key data out of the columns, compute partition ids,
+    // then move the same storage back into the RHS block.
+    let rhs_key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(ncols)
+    let ci1 = 0u64
+    while ci1 < ncols {
+        let c = std.mem.replace(
+            mut rhs_c[ci1],
+            bh_types.Column {
+                name: ""
+                dtype: bh_types.DataType.Nothing
+                data: bh_types.ColumnData.Nothing(0u64)
+            }
+        )
+        rhs_key_datas.push(c.data)
+        ci1 += 1u64
+    }
+    let rhs_mask_opt = rh_compute_valid_mask(
+        rhs_key_datas.view_of(), rhs_rows, null_matches.view_of()
+    )
+    let rhs_has_mask = rhs_mask_opt.is_some()
+    let rhs_mask_vec: Vec<u8> = match rhs_mask_opt {
+        .Some(v) => v
+        .None => []
+    }
+    let rhs_valid_opt: Option<[u8]> = if rhs_has_mask {
+        .Some(rhs_mask_vec.view_of())
+    } else {
+        .None
+    }
+    let rhs_parts = rh_compute_join_partitions(
+        key_kind, rhs_key_datas.view_of(), rhs_rows, rhs_valid_opt,
+        IN_SUBQUERY_SPILL_PARTS, 0u64
+    )
+    let rhs_block_cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let ci2 = 0u64
+    while ci2 < ncols {
+        let d = std.mem.replace(mut rhs_key_datas[ci2], bh_types.ColumnData.Nothing(0u64))
+        rhs_block_cols.push(bh_types.Column {
+            name: "__bh_in_rhs_${ci2}"
+            dtype: common_types[ci2].clone()
+            data: d
+        })
+        ci2 += 1u64
+    }
+    let rhs_block = bh_types.Block { columns: rhs_block_cols, rows: rhs_rows }
+
+    let lhs_key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(ncols)
+    let ci3 = 0u64
+    while ci3 < ncols {
+        let c = std.mem.replace(
+            mut lhs_c[ci3],
+            bh_types.Column {
+                name: ""
+                dtype: bh_types.DataType.Nothing
+                data: bh_types.ColumnData.Nothing(0u64)
+            }
+        )
+        lhs_key_datas.push(c.data)
+        ci3 += 1u64
+    }
+    let lhs_mask_opt = rh_compute_valid_mask(
+        lhs_key_datas.view_of(), left_rows, null_matches.view_of()
+    )
+    let lhs_has_mask = lhs_mask_opt.is_some()
+    let lhs_mask_vec: Vec<u8> = match lhs_mask_opt {
+        .Some(v) => v
+        .None => []
+    }
+    let lhs_valid_opt: Option<[u8]> = if lhs_has_mask {
+        .Some(lhs_mask_vec.view_of())
+    } else {
+        .None
+    }
+    let lhs_parts = rh_compute_join_partitions(
+        key_kind, lhs_key_datas.view_of(), left_rows, lhs_valid_opt,
+        IN_SUBQUERY_SPILL_PARTS, 0u64
+    )
+    let lhs_block_cols: Vec<bh_types.Column> = Vec.with_capacity(ncols + 1u64)
+    let ci4 = 0u64
+    while ci4 < ncols {
+        let d = std.mem.replace(mut lhs_key_datas[ci4], bh_types.ColumnData.Nothing(0u64))
+        lhs_block_cols.push(bh_types.Column {
+            name: "__bh_in_lhs_${ci4}"
+            dtype: common_types[ci4].clone()
+            data: d
+        })
+        ci4 += 1u64
+    }
+    let row_idx_vals: Vec<u64> = Vec.with_capacity(left_rows)
+    let ri = 0u64
+    while ri < left_rows {
+        row_idx_vals.push(ri)
+        ri += 1u64
+    }
+    lhs_block_cols.push(bh_types.Column {
+        name: "__bh_row_idx"
+        dtype: bh_types.DataType.UInt64
+        data: bh_types.ColumnData.UInt64(row_idx_vals)
+    })
+    let lhs_block = bh_types.Block { columns: lhs_block_cols, rows: left_rows }
+
+    let rhs_router = SpillPartitionRouter.new(
+        mut arena, "in_rhs", IN_SUBQUERY_SPILL_PARTS,
+        IN_SUBQUERY_ROUTER_FLUSH_ROWS, IN_SUBQUERY_ROUTER_FLUSH_BYTES
+    )?
+    let lhs_router = SpillPartitionRouter.new(
+        mut arena, "in_lhs", IN_SUBQUERY_SPILL_PARTS,
+        IN_SUBQUERY_ROUTER_FLUSH_ROWS, IN_SUBQUERY_ROUTER_FLUSH_BYTES
+    )?
+    rhs_router.scatter_block(rhs_block, rhs_parts.view_of(), mut mem)?
+    rhs_router.flush_all(mut mem)?
+    lhs_router.scatter_block(lhs_block, lhs_parts.view_of(), mut mem)?
+    lhs_router.flush_all(mut mem)?
+
+    let matches = Vec.filled<u8>(left_rows, 0u8)
+    let scratch = std.bytes.Bytes.new()
+    let p = 0u64
+    while p < IN_SUBQUERY_SPILL_PARTS {
+        ExecGuard.check_cancelled_or_timeout()?
+        let rpath = rhs_router.paths[p].clone()
+        let lpath = lhs_router.paths[p].clone()
+        let ptable = RobinHoodKeyTable.new(key_kind)
+        if rhs_router.writers[p].frames > 0u64 {
+            let rreader = SpillBlockReader.open(rpath)?
+            let reading = true
+            while reading {
+                match rreader.next_block()? {
+                    .Some(rblk) => {
+                        let kcols: Vec<bh_types.ColumnData> = Vec.with_capacity(ncols)
+                        let ki = 0u64
+                        while ki < ncols {
+                            kcols.push(rblk.columns[ki].data.clone_data())
+                            ki += 1u64
+                        }
+                        let m_opt = rh_compute_valid_mask(
+                            kcols.view_of(), rblk.rows, null_matches.view_of()
+                        )
+                        let has_m = m_opt.is_some()
+                        let m_vec: Vec<u8> = match m_opt {
+                            .Some(v) => v
+                            .None => []
+                        }
+                        let v_opt: Option<[u8]> = if has_m {
+                            .Some(m_vec.view_of())
+                        } else {
+                            .None
+                        }
+                        let ids: Vec<u32> = []
+                        let flags: Vec<u8> = []
+                        ptable.insert_block_with_valid(
+                            kcols.view_of(), rblk.rows, v_opt, mut ids, mut flags
+                        )
+                    }
+                    .None => reading = false,
+                }
+            }
+        }
+        if ptable.len > 0u64 && lhs_router.writers[p].frames > 0u64 {
+            let held = ptable.estimated_bytes()
+            mem.add(held, true)?
+            let lreader = SpillBlockReader.open(lpath)?
+            let lreading = true
+            while lreading {
+                ExecGuard.check_cancelled_or_timeout()?
+                match lreader.next_block()? {
+                    .Some(lblk) => {
+                        let kcols: Vec<bh_types.ColumnData> = Vec.with_capacity(ncols)
+                        let ki = 0u64
+                        while ki < ncols {
+                            kcols.push(lblk.columns[ki].data.clone_data())
+                            ki += 1u64
+                        }
+                        let m_opt = rh_compute_valid_mask(
+                            kcols.view_of(), lblk.rows, null_matches.view_of()
+                        )
+                        let has_m = m_opt.is_some()
+                        let m_vec: Vec<u8> = match m_opt {
+                            .Some(v) => v
+                            .None => []
+                        }
+                        let v_opt: Option<[u8]> = if has_m {
+                            .Some(m_vec.view_of())
+                        } else {
+                            .None
+                        }
+                        let out_ids: Vec<u32> = []
+                        ptable.probe_block_with_valid(
+                            kcols.view_of(), lblk.rows, v_opt, mut scratch, mut out_ids
+                        )
+                        let rr = 0u64
+                        while rr < lblk.rows {
+                            if out_ids[rr] != std.u32.MAX {
+                                match lblk.columns[ncols].data.get_field(rr) {
+                                    .UInt64(orig) => {
+                                        if orig < matches.len() {
+                                            matches[orig] = 1u8
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            rr += 1u64
+                        }
+                    }
+                    .None => lreading = false,
+                }
+            }
+            mem.sub(held)
+        }
+        arena.remove_file(rpath)
+        arena.remove_file(lpath)
+        p += 1u64
+    }
+    matches
+}
+
+// ---------------------------------------------------------------------------
+// BoundExpr entry point
+// ---------------------------------------------------------------------------
+
+priv fn in_sub_unpack_tuple_column(
+    col: bh_types.Column,
+    expected: u64
+) -> Option<Vec<bh_types.Column>> {
+    let base_dt = dtype_inner(col.dtype)
+    let field_dts: Vec<bh_types.TupleFieldType> = match base_dt {
+        .Tuple(fs) => fs,
+        _ => return Option.None
+    }
+    if field_dts.len() != expected {
+        return Option.None
+    }
+    match col.data {
+        .Tuple(tc) => {
+            if tc.fields.len() != expected {
+                return Option.None
+            }
+            let out: Vec<bh_types.Column> = Vec.with_capacity(expected)
+            let i = 0u64
+            while i < expected {
+                let nm = if i < tc.field_names.len() { tc.field_names[i].clone() } else { "" }
+                out.push(bh_types.Column {
+                    name: nm
+                    dtype: field_dts[i].dtype.clone()
+                    data: tc.fields[i].clone_data()
+                })
+                i += 1u64
+            }
+            Option.Some(out)
+        }
+        .Nullable { inner, nulls } => {
+            match std.Box.view(inner) {
+                .Tuple(tc) => {
+                    if tc.fields.len() != expected {
+                        return Option.None
+                    }
+                    let out: Vec<bh_types.Column> = Vec.with_capacity(expected)
+                    let i = 0u64
+                    while i < expected {
+                        let nm = if i < tc.field_names.len() {
+                            tc.field_names[i].clone()
+                        } else {
+                            ""
+                        }
+                        let inner_dt = field_dts[i].dtype.clone()
+                        out.push(bh_types.Column {
+                            name: nm
+                            dtype: bh_types.DataType.Nullable(std.Box.new(inner_dt))
+                            data: bh_types.ColumnData.Nullable {
+                                inner: std.Box.new(tc.fields[i].clone_data())
+                                nulls: nulls.clone()
+                            }
+                        })
+                        i += 1u64
+                    }
+                    Option.Some(out)
+                }
+                _ => Option.None
+            }
+        }
+        _ => Option.None
+    }
+}
+
+/// Direct `BoundExpr` execution entry point for `BoundExpr.InSubquery`.
+///
+/// Handles both scalar `x IN (SELECT y ...)` and tuple
+/// `(a, b) IN (SELECT x, y ...)` / `(a, b) IN (SELECT tuple(x, y) ...)`
+/// expressions using [[eval_in_cols_spillable]] with the ambient join spill
+/// budget. Output follows ClickHouse 27.1 NULL semantics:
+/// `Nullable(UInt8)` iff the scalar LHS dtype is nullable; NULL LHS rows yield
+/// NULL even under `NOT IN`, while RHS NULL rows are never inserted and thus
+/// never match.
+pub fn eval_in_subquery_fast(
+    left: bh_plan.BoundExpr,
+    subquery: bh_plan.BoundSelect,
+    negated: bool,
+    block: bh_types.Block,
+    out_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match left.clone() {
+        .Tuple { items, .. } => {
+            let left_cols: Vec<bh_types.Column> = Vec.with_capacity(items.len())
+            for item in items {
+                left_cols.push(eval_bound_expr(item, block, out_rows, mut stats, mut trace)?)
+            }
+            let expected = left_cols.len()
+            if expected == 0u64 {
+                let vals = Vec.filled<u8>(out_rows, if negated { 1u8 } else { 0u8 })
+                return bh_types.Column {
+                    name: "in"
+                    dtype: bh_types.DataType.UInt8
+                    data: bh_types.ColumnData.UInt8(vals)
+                }
+            }
+            let sub_block = eval_bound_subquery_for_tuple(
+                subquery, expected, mut stats, mut trace
+            )?
+            let rhs_cols: Vec<bh_types.Column> = Vec.with_capacity(expected)
+            if sub_block.columns.len() == expected {
+                let ci = 0u64
+                while ci < expected {
+                    rhs_cols.push(clone_column(sub_block.columns[ci]))
+                    ci += 1u64
+                }
+            } else if sub_block.columns.len() == 1u64 {
+                match in_sub_unpack_tuple_column(sub_block.columns[0], expected) {
+                    .Some(cols) => {
+                        let ci = 0u64
+                        while ci < cols.len() {
+                            rhs_cols.push(clone_column(cols[ci]))
+                            ci += 1u64
+                        }
+                    }
+                    .None => fail Error {
+                        code: 43u32
+                        msg: "subquery in IN must return one column of tuples matching left arity"
+                    },
+                }
+            } else {
+                fail Error {
+                    code: 43u32
+                    msg: "subquery in IN must return one column"
+                }
+            }
+            let budget = spill_budget_for_join()
+            let matches = eval_in_cols_spillable(
+                left_cols, out_rows, rhs_cols, sub_block.rows, budget
+            )?
+            let vals: Vec<u8> = Vec.with_capacity(out_rows)
+            let r = 0u64
+            while r < out_rows {
+                let v = matches[r]
+                vals.push(if negated {
+                    if v == 0u8 { 1u8 } else { 0u8 }
+                } else {
+                    v
+                })
+                r += 1u64
+            }
+            return bh_types.Column {
+                name: "in"
+                dtype: bh_types.DataType.UInt8
+                data: bh_types.ColumnData.UInt8(vals)
+            }
+        }
+        _ => ()
+    }
+
+    let left_col = eval_bound_expr(left, block, out_rows, mut stats, mut trace)?
+    let sub_block = exec_bound_subquery_block(subquery, mut stats, mut trace)?
+    if sub_block.columns.len() != 1u64 {
+        fail Error { code: 43u32, msg: "subquery in IN must return one column" }
+    }
+    let rhs_cols: Vec<bh_types.Column> = [clone_column(sub_block.columns[0])]
+    let budget = spill_budget_for_join()
+    let matches = eval_in_cols_spillable(
+        [clone_column(left_col)], out_rows, rhs_cols, sub_block.rows, budget
+    )?
+    let nullable = dtype_is_nullable(left_col.dtype)
+    let inner: Vec<u8> = Vec.with_capacity(out_rows)
+    let nulls: Vec<u8> = Vec.with_capacity(out_rows)
+    let r = 0u64
+    while r < out_rows {
+        let lf = left_col.data.get_field(r)
+        if lf is .Null {
+            inner.push(0u8)
+            if nullable {
+                nulls.push(1u8)
+            }
+        } else {
+            let v = matches[r]
+            let out_v = if negated {
+                if v == 0u8 { 1u8 } else { 0u8 }
+            } else {
+                v
+            }
+            inner.push(out_v)
+            if nullable {
+                nulls.push(0u8)
+            }
+        }
+        r += 1u64
+    }
+    let result_dt: bh_types.DataType = if nullable {
+        bh_types.DataType.Nullable(std.Box.new(bh_types.DataType.UInt8))
+    } else {
+        bh_types.DataType.UInt8
+    }
+    let data: bh_types.ColumnData = if nullable {
+        bh_types.ColumnData.Nullable {
+            inner: std.Box.new(bh_types.ColumnData.UInt8(inner))
+            nulls: nulls
+        }
+    } else {
+        bh_types.ColumnData.UInt8(inner)
+    }
+    bh_types.Column { name: "in", dtype: result_dt, data: data }
+}
+
+// ---------------------------------------------------------------------------
+// Query-scoped SubqueryCache
+// ---------------------------------------------------------------------------
+
+/// One cached immutable IN hash-set keyed by [[subquery_cache_key]].
+pub struct SubqueryCacheEntry {
+    pub key: str
+    pub set: std.sync.Shared<PreparedInSet>
+}
+
+/// Query-scoped cache for uncorrelated `IN` hash-sets and `EXISTS` results.
+///
+/// Intended to live inside `std.sync.Shared<std.sync.Mutex<SubqueryCache>>`;
+/// `Shared<PreparedInSet>` makes lookups O(1) zero-copy shares across parallel
+/// lanes. `SubqueryCache` is linear because the entries own `Shared` handles;
+/// release it with [[SubqueryCache.release]] or, when wrapped in a shared
+/// mutex, [[release_subquery_cache]].
+pub struct SubqueryCache {
+    pub in_sets: Vec<SubqueryCacheEntry>
+    pub exists_results: Map<str, bool>
+}
+
+pub fn SubqueryCache.new() -> SubqueryCache {
+    SubqueryCache {
+        in_sets: Vec.new_linear<SubqueryCacheEntry>()
+        exists_results: Map.new()
+    }
+}
+
+/// Releases every cached `Shared<PreparedInSet>` handle and the cache itself.
+pub fn SubqueryCache.release(move c: SubqueryCache) {
+    let SubqueryCache { in_sets, exists_results } = c
+    let _ = exists_results
+    Vec.drain_with<SubqueryCacheEntry>(move in_sets, |move e: SubqueryCacheEntry| {
+        let SubqueryCacheEntry { key, set } = e
+        let _ = key
+        std.sync.Shared.release<PreparedInSet>(move set)
+    })
+}
+
+/// Releases a `Shared<Mutex<SubqueryCache>>` on its final reference.
+pub fn release_subquery_cache(move c: std.sync.Shared<std.sync.Mutex<SubqueryCache>>) {
+    std.sync.Shared.release_mutex_with<SubqueryCache>(
+        move c,
+        |move cache: SubqueryCache| {
+            SubqueryCache.release(move cache)
+        },
+    )
+}
+
+/// Returns a zero-copy shared handle to a cached IN set, if present.
+pub fn SubqueryCache.lookup_in_set(
+    c: SubqueryCache,
+    key: str
+) -> Option<std.sync.Shared<PreparedInSet>> {
+    let i = 0u64
+    while i < c.in_sets.len() {
+        if c.in_sets[i].key == key {
+            return Option.Some(c.in_sets[i].set.share())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Inserts a prepared IN set under `key` (releasing a duplicate incoming set).
+pub fn SubqueryCache.insert_in_set(
+    mut c: SubqueryCache,
+    key: str,
+    move set: std.sync.Shared<PreparedInSet>
+) -> () {
+    let i = 0u64
+    while i < c.in_sets.len() {
+        if c.in_sets[i].key == key {
+            std.sync.Shared.release<PreparedInSet>(move set)
+            return ()
+        }
+        i += 1u64
+    }
+    c.in_sets.push_linear(SubqueryCacheEntry {
+        key: key.clone()
+        set: move set
+    })
+}
+
+pub fn SubqueryCache.lookup_exists(c: SubqueryCache, key: str) -> Option<bool> {
+    c.exists_results.lookup(key.clone())
+}
+
+pub fn SubqueryCache.insert_exists(mut c: SubqueryCache, key: str, result: bool) -> () {
+    c.exists_results.insert(key.clone(), result)
+}
+
+/// Deterministic cache key combining the raw `BoundSelect` AST and its
+/// resolved output schema (names + dtypes).
+pub fn subquery_cache_key(subquery: bh_plan.BoundSelect) -> str {
+    let raw = std.text.show(subquery.raw_query.clone())
+    let out = std.text.with_capacity(raw.len() + 64u64)
+    std.text.push(mut out, raw)
+    std.text.push(mut out, "|schema:")
+    let i = 0u64
+    while i < subquery.output_schema.len() {
+        std.text.push(mut out, subquery.output_schema[i].name)
+        std.text.push(mut out, ":")
+        std.text.push(mut out, bh_types.type_name(subquery.output_schema[i].dtype.clone()))
+        std.text.push(mut out, ";")
+        i += 1u64
+    }
+    out
+}
