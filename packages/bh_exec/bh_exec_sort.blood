@@ -1,0 +1,843 @@
+/// Bounded-memory parallel columnar external merge-sort engine.
+///
+/// Runs are sorted in memory per chunk and spilled as compressed `.bhspill`
+/// frames when the operator budget is exceeded. Final output is produced by a
+/// bounded pull-based streaming K-way merge cursor that merges at most
+/// `SORT_MAX_MERGE_WAY` runs at a time, using 32-way intermediate merge passes
+/// when more runs exist.
+namespace bh_exec
+
+/// Chunk size written per `.bhspill` frame by sorted-run writers.
+pub const SORT_RUN_CHUNK_ROWS: u64 = 65_536u64
+/// Chunk size emitted by [[KWayMergeCursor]] per pull.
+pub const SORT_MERGE_OUT_ROWS: u64 = 32_768u64
+/// Maximum number of open runs merged in one merge pass.
+pub const SORT_MAX_MERGE_WAY: u64 = 32u64
+
+/// One sorted run: either resident blocks or a spilled run file path.
+pub enum SortedRun {
+    InMemory(Vec<bh_types.Block>)
+    Spilled(str)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn sort_empty_schema_block(block: bh_types.Block) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(block.columns.len())
+    let ci = 0u64
+    while ci < block.columns.len() {
+        let c = block.columns[ci]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: bh_types.ColumnData.new_empty(c.dtype)
+        })
+        ci += 1u64
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn sort_strip_cols(move block: bh_types.Block, num_out_cols: u64) -> bh_types.Block {
+    if num_out_cols > 0u64 && num_out_cols < block.columns.len() {
+        block.columns.truncate(num_out_cols)
+    }
+    block
+}
+
+priv fn sort_clone_opt_block(opt: Option<bh_types.Block>) -> Option<bh_types.Block> {
+    match opt {
+        .Some(b) => .Some(b.clone_block()),
+        .None => .None,
+    }
+}
+
+priv fn sort_clone_run(run: SortedRun) -> SortedRun {
+    match run {
+        .InMemory(blocks) => {
+            let out: Vec<bh_types.Block> = Vec.with_capacity(blocks.len())
+            let i = 0u64
+            while i < blocks.len() {
+                out.push(blocks[i].clone_block())
+                i += 1u64
+            }
+            SortedRun.InMemory(out)
+        }
+        .Spilled(path) => SortedRun.Spilled(path.clone())
+    }
+}
+
+priv fn sort_key_cols_from_block(
+    block: bh_types.Block,
+    key_col_idxs: [u64]
+) -> Vec<bh_types.ColumnData> {
+    let cols: Vec<bh_types.ColumnData> = Vec.with_capacity(key_col_idxs.len())
+    let i = 0u64
+    while i < key_col_idxs.len() {
+        let ci = key_col_idxs[i]
+        cols.push(block.columns[ci].data.clone_data())
+        i += 1u64
+    }
+    cols
+}
+
+// ---------------------------------------------------------------------------
+// Sorted run construction
+// ---------------------------------------------------------------------------
+
+/// Concatenates `blocks` and sorts in memory by `key_col_idxs`, returning a single sorted `Block`.
+pub fn sort_blocks_in_memory(
+    blocks: Vec<bh_types.Block>,
+    key_col_idxs: [u64],
+    descs: [bool],
+    nulls_firsts: [bool]
+) -> bh_types.Block {
+    if blocks.len() == 0u64 {
+        return bh_types.Block.empty()
+    }
+    let acc = bh_types.Block.empty()
+    let have = false
+    let i = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if !have {
+            acc = b.clone_block()
+            have = true
+        } else if b.rows > 0u64 {
+            if acc.columns.len() == 0u64 && acc.rows == 0u64 {
+                acc = b.clone_block()
+            } else if acc.columns.len() == b.columns.len() {
+                acc = bh_types.Block.concat(acc, b.clone_block())
+            }
+        } else if acc.columns.len() == 0u64 && b.columns.len() > 0u64 {
+            acc = sort_empty_schema_block(b)
+        }
+        i += 1u64
+    }
+    if acc.rows <= 1u64 {
+        return acc
+    }
+    let key_cols = sort_key_cols_from_block(acc, key_col_idxs)
+    sort_block_by_key_cols(acc, key_cols.view_of(), descs, nulls_firsts)
+}
+
+/// Concatenates `blocks`, sorts by `key_col_idxs`, and writes sorted `SORT_RUN_CHUNK_ROWS`
+/// frames to a new spill file in `arena`, returning `SortedRun.Spilled(path)` and disk bytes written.
+pub fn sort_blocks_to_spill_run(
+    blocks: Vec<bh_types.Block>,
+    key_col_idxs: [u64],
+    descs: [bool],
+    nulls_firsts: [bool],
+    mut arena: SpillArena,
+    stem: str
+) -> (SortedRun, u64) needs { std.sys.Fs, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let sorted = sort_blocks_in_memory(blocks, key_col_idxs, descs, nulls_firsts)
+    let path = arena.alloc_path(stem)?
+    let w = SpillBlockWriter.new(path)
+    let total = sorted.rows
+    let off = 0u64
+    while off < total {
+        let remain = total - off
+        let len = if remain < SORT_RUN_CHUNK_ROWS { remain } else { SORT_RUN_CHUNK_ROWS }
+        let chunk = bh_types.Block.slice_rows(sorted, off, len)
+        w.write_block(chunk)?
+        off += len
+    }
+    let meta = w.meta()
+    (SortedRun.Spilled(path), meta.disk_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming K-way merge cursor
+// ---------------------------------------------------------------------------
+
+/// Pull-based streaming K-way merge cursor over `<= SORT_MAX_MERGE_WAY` sorted runs.
+pub struct KWayMergeCursor {
+    priv key_col_idxs: Vec<u64>
+    priv descs: Vec<bool>
+    priv nulls_firsts: Vec<bool>
+    priv num_out_cols: u64
+    priv schema_sample: Option<bh_types.Block>
+    priv is_spilled: Vec<bool>
+    priv spill_paths: Vec<str>
+    priv readers: Vec<SpillBlockReader>
+    priv mem_blocks: Vec<Vec<bh_types.Block>>
+    priv mem_block_idx: Vec<u64>
+    priv cur_blocks: Vec<bh_types.Block>
+    priv cur_pos: Vec<u64>
+    priv cur_bytes: Vec<u64>
+    priv heap: Vec<u64>
+    priv mem: OpMemAccount
+    priv finished: bool
+}
+
+priv fn sort_cursor_cmp_runs(cur: KWayMergeCursor, ra: u64, rb: u64) -> Ordering {
+    let pa = cur.cur_pos[ra]
+    let pb = cur.cur_pos[rb]
+    let nkeys = cur.key_col_idxs.len()
+    let i = 0u64
+    while i < nkeys {
+        let ci = cur.key_col_idxs[i]
+        let desc = if i < cur.descs.len() && cur.descs[i] { true } else { false }
+        let nf = if i < cur.nulls_firsts.len() && cur.nulls_firsts[i] { true } else { false }
+        let col_a = cur.cur_blocks[ra].columns[ci].data
+        let col_b = cur.cur_blocks[rb].columns[ci].data
+        let o = sort_cmp_col_rows(col_a, pa, col_b, pb, desc, nf)
+        if o != .Equal {
+            return o
+        }
+        i += 1u64
+    }
+    if ra < rb {
+        .Less
+    } else if ra > rb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sort_cursor_sift_down(mut cur: KWayMergeCursor, start: u64) {
+    let n = cur.heap.len()
+    let i = start
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= n {
+            break
+        }
+        let r = l + 1u64
+        let best = i
+        if sort_cursor_cmp_runs(cur, cur.heap[l], cur.heap[best]) == .Less {
+            best = l
+        }
+        if r < n && sort_cursor_cmp_runs(cur, cur.heap[r], cur.heap[best]) == .Less {
+            best = r
+        }
+        if best == i {
+            break
+        }
+        std.Vec.swap(mut cur.heap, i, best)
+        i = best
+    }
+}
+
+priv fn KWayMergeCursor.fetch_next_block(
+    mut cur: KWayMergeCursor,
+    r: u64
+) -> Option<bh_types.Block> needs { std.sys.Fs } fails { Error } {
+    if cur.is_spilled[r] {
+        let found: Option<bh_types.Block> = .None
+        let more = true
+        while more {
+            match cur.readers[r].next_block()? {
+                .Some(blk) => {
+                    if blk.rows > 0u64 {
+                        found = .Some(blk)
+                        more = false
+                    }
+                }
+                .None => more = false,
+            }
+        }
+        found
+    } else {
+        let found: Option<bh_types.Block> = .None
+        let more = true
+        while more && cur.mem_block_idx[r] < cur.mem_blocks[r].len() {
+            let idx = cur.mem_block_idx[r]
+            cur.mem_block_idx[r] = idx + 1u64
+            let blk = std.mem.replace(mut cur.mem_blocks[r][idx], bh_types.Block.empty())
+            if blk.rows > 0u64 {
+                found = .Some(blk)
+                more = false
+            }
+        }
+        found
+    }
+}
+
+pub fn KWayMergeCursor.open(
+    runs: Vec<SortedRun>,
+    key_col_idxs: Vec<u64>,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>,
+    num_out_cols: u64,
+    schema_sample: Option<bh_types.Block>
+) -> KWayMergeCursor needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let is_spilled: Vec<bool> = Vec.with_capacity(runs.len())
+    let spill_paths: Vec<str> = Vec.with_capacity(runs.len())
+    let readers: Vec<SpillBlockReader> = Vec.with_capacity(runs.len())
+    let mem_blocks: Vec<Vec<bh_types.Block>> = Vec.with_capacity(runs.len())
+    let mem_block_idx: Vec<u64> = Vec.with_capacity(runs.len())
+    let cur_blocks: Vec<bh_types.Block> = Vec.with_capacity(runs.len())
+    let cur_pos: Vec<u64> = Vec.with_capacity(runs.len())
+    let cur_bytes: Vec<u64> = Vec.with_capacity(runs.len())
+    let dummy_reader_path = "/__bh_exec_sort_in_memory_no_reader__"
+
+    for run in runs {
+        match run {
+            .InMemory(blocks) => {
+                is_spilled.push(false)
+                spill_paths.push("")
+                readers.push(SpillBlockReader.open(dummy_reader_path)?)
+                let mbs: Vec<bh_types.Block> = Vec.with_capacity(blocks.len())
+                let bi = 0u64
+                while bi < blocks.len() {
+                    mbs.push(blocks[bi].clone_block())
+                    bi += 1u64
+                }
+                mem_blocks.push(mbs)
+                mem_block_idx.push(0u64)
+                cur_blocks.push(bh_types.Block.empty())
+                cur_pos.push(0u64)
+                cur_bytes.push(0u64)
+            }
+            .Spilled(path) => {
+                is_spilled.push(true)
+                spill_paths.push(path.clone())
+                readers.push(SpillBlockReader.open(path)?)
+                let mbs: Vec<bh_types.Block> = []
+                mem_blocks.push(mbs)
+                mem_block_idx.push(0u64)
+                cur_blocks.push(bh_types.Block.empty())
+                cur_pos.push(0u64)
+                cur_bytes.push(0u64)
+            }
+        }
+    }
+
+    let cur = KWayMergeCursor {
+        key_col_idxs: key_col_idxs.clone()
+        descs: descs.clone()
+        nulls_firsts: nulls_firsts.clone()
+        num_out_cols
+        schema_sample: sort_clone_opt_block(schema_sample)
+        is_spilled
+        spill_paths
+        readers
+        mem_blocks
+        mem_block_idx
+        cur_blocks
+        cur_pos
+        cur_bytes
+        heap: []
+        mem: OpMemAccount.new()
+        finished: false
+    }
+
+    let num_runs = cur.is_spilled.len()
+    let r = 0u64
+    while r < num_runs {
+        match cur.fetch_next_block(r)? {
+            .Some(blk) => {
+                let bbytes = bh_types.Block.approx_bytes(blk)
+                cur.mem.add(bbytes, true)?
+                cur.cur_blocks[r] = blk
+                cur.cur_pos[r] = 0u64
+                cur.cur_bytes[r] = bbytes
+                cur.heap.push(r)
+            }
+            .None => ()
+        }
+        r += 1u64
+    }
+    if cur.heap.len() > 0u64 && cur.cur_blocks[0u64].columns.len() == 0u64 {
+        let schema_idx = 0u64
+        let found_schema = false
+        let j = 0u64
+        while j < num_runs && !found_schema {
+            if cur.cur_blocks[j].columns.len() > 0u64 {
+                schema_idx = j
+                found_schema = true
+            }
+            j += 1u64
+        }
+        if found_schema {
+            let schema_empty = sort_empty_schema_block(cur.cur_blocks[schema_idx])
+            cur.cur_blocks[0u64] = schema_empty
+        }
+    }
+    let hn = cur.heap.len()
+    let hi = hn / 2u64
+    let hdown = hi
+    while hdown > 0u64 {
+        hdown -= 1u64
+        sort_cursor_sift_down(mut cur, hdown)
+    }
+    cur
+}
+
+pub fn KWayMergeCursor.next_block(
+    mut cur: KWayMergeCursor,
+    max_rows: u64,
+    mut arena: SpillArena
+) -> Option<bh_types.Block> needs { std.sys.Fs, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if max_rows == 0u64 {
+        return .None
+    }
+    if cur.heap.len() == 0u64 {
+        cur.finished = true
+        return .None
+    }
+
+    if cur.heap.len() == 1u64 {
+        let r = cur.heap[0u64]
+        let rows = cur.cur_blocks[r].rows
+        let pos = cur.cur_pos[r]
+        let avail = rows - pos
+        let take = if avail < max_rows { avail } else { max_rows }
+        let exhausted = pos + take >= rows
+        let out = if pos == 0u64 && take == rows {
+            let oldb = cur.cur_bytes[r]
+            cur.cur_bytes[r] = 0u64
+            cur.mem.sub(oldb)
+            std.mem.replace(mut cur.cur_blocks[r], bh_types.Block.empty())
+        } else {
+            let piece = bh_types.Block.slice_rows(cur.cur_blocks[r], pos, take)
+            cur.cur_pos[r] = pos + take
+            if exhausted {
+                let oldb = cur.cur_bytes[r]
+                cur.cur_bytes[r] = 0u64
+                cur.mem.sub(oldb)
+                let _ = std.mem.replace(mut cur.cur_blocks[r], bh_types.Block.empty())
+            }
+            piece
+        }
+        if exhausted {
+            match cur.fetch_next_block(r)? {
+                .Some(blk) => {
+                    let bbytes = bh_types.Block.approx_bytes(blk)
+                    cur.mem.add(bbytes, true)?
+                    cur.cur_blocks[r] = blk
+                    cur.cur_pos[r] = 0u64
+                    cur.cur_bytes[r] = bbytes
+                }
+                .None => {
+                    let _ = cur.heap.pop() ?? 0u64
+                    cur.finished = true
+                    if cur.is_spilled[r] && cur.spill_paths[r].len() > 0u64 {
+                        arena.remove_file(cur.spill_paths[r])
+                        cur.spill_paths[r] = ""
+                    }
+                }
+            }
+        }
+        return .Some(sort_strip_cols(move out, cur.num_out_cols))
+    }
+
+    let out_parts: Vec<bh_types.Block> = []
+    let pick_runs: Vec<u32> = []
+    let pick_rows: Vec<u32> = []
+    let total_picked = 0u64
+    while total_picked < max_rows && cur.heap.len() > 0u64 {
+        let r = cur.heap[0u64]
+        let pos = cur.cur_pos[r]
+        pick_runs.push(r.to_u32())
+        pick_rows.push(pos.to_u32())
+        cur.cur_pos[r] = pos + 1u64
+        total_picked += 1u64
+        let rows = cur.cur_blocks[r].rows
+        if cur.cur_pos[r] < rows {
+            sort_cursor_sift_down(mut cur, 0u64)
+        } else {
+            if pick_runs.len() > 0u64 {
+                let part = bh_types.Block.gather_rows(
+                    cur.cur_blocks.view_of(),
+                    pick_runs.view_of(),
+                    pick_rows.view_of()
+                )
+                out_parts.push(part)
+                pick_runs.clear()
+                pick_rows.clear()
+            }
+            let oldb = cur.cur_bytes[r]
+            cur.cur_bytes[r] = 0u64
+            cur.mem.sub(oldb)
+            let schema_empty = sort_empty_schema_block(cur.cur_blocks[r])
+            let _ = std.mem.replace(mut cur.cur_blocks[r], move schema_empty)
+            match cur.fetch_next_block(r)? {
+                .Some(blk) => {
+                    let bbytes = bh_types.Block.approx_bytes(blk)
+                    cur.mem.add(bbytes, true)?
+                    cur.cur_blocks[r] = blk
+                    cur.cur_pos[r] = 0u64
+                    cur.cur_bytes[r] = bbytes
+                    sort_cursor_sift_down(mut cur, 0u64)
+                }
+                .None => {
+                    let last = cur.heap.len() - 1u64
+                    std.Vec.swap(mut cur.heap, 0u64, last)
+                    let _ = cur.heap.pop() ?? 0u64
+                    if cur.heap.len() > 0u64 {
+                        sort_cursor_sift_down(mut cur, 0u64)
+                    }
+                    if cur.is_spilled[r] && cur.spill_paths[r].len() > 0u64 {
+                        arena.remove_file(cur.spill_paths[r])
+                        cur.spill_paths[r] = ""
+                    }
+                }
+            }
+        }
+    }
+    if pick_runs.len() > 0u64 {
+        let part = bh_types.Block.gather_rows(
+            cur.cur_blocks.view_of(),
+            pick_runs.view_of(),
+            pick_rows.view_of()
+        )
+        out_parts.push(part)
+        pick_runs.clear()
+        pick_rows.clear()
+    }
+    if out_parts.len() == 0u64 {
+        return .None
+    }
+    let acc = std.mem.replace(mut out_parts[0u64], bh_types.Block.empty())
+    let pi = 1u64
+    while pi < out_parts.len() {
+        let part = std.mem.replace(mut out_parts[pi], bh_types.Block.empty())
+        acc = bh_types.Block.concat(acc, part)
+        pi += 1u64
+    }
+    return .Some(sort_strip_cols(move acc, cur.num_out_cols))
+}
+
+pub fn KWayMergeCursor.close(
+    mut cur: KWayMergeCursor,
+    mut arena: SpillArena
+) -> () needs { std.sys.Fs, ExecGuard } {
+    cur.mem.release_all()
+    let i = 0u64
+    while i < cur.is_spilled.len() {
+        if cur.is_spilled[i] && cur.spill_paths[i].len() > 0u64 {
+            arena.remove_file(cur.spill_paths[i])
+            cur.spill_paths[i] = ""
+        }
+        i += 1u64
+    }
+    cur.cur_blocks.clear()
+    cur.mem_blocks.clear()
+    cur.heap.clear()
+    cur.cur_pos.clear()
+    cur.cur_bytes.clear()
+    cur.finished = true
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// High-level external sorter
+// ---------------------------------------------------------------------------
+
+/// High-level bounded-memory external sorter with spill-run generation and
+/// multi-pass K-way merge.
+pub struct ExternalSorter {
+    pub key_col_idxs: Vec<u64>
+    pub descs: Vec<bool>
+    pub nulls_firsts: Vec<bool>
+    pub num_out_cols: u64
+    pub budget: SpillBudget
+    pub arena: SpillArena
+    pub mem: OpMemAccount
+    pub pending_blocks: Vec<bh_types.Block>
+    pub pending_rows: u64
+    pub pending_bytes: u64
+    pub runs: Vec<SortedRun>
+    pub schema_sample: Option<bh_types.Block>
+    pub spill_disk_bytes: u64
+    pub spill_ns: u64
+    pub spill_count: u64
+}
+
+priv fn sort_sorter_new(
+    move arena: SpillArena,
+    key_col_idxs: Vec<u64>,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>,
+    num_out_cols: u64,
+    budget: SpillBudget
+) -> ExternalSorter {
+    let runs: Vec<SortedRun> = []
+    let pending_blocks: Vec<bh_types.Block> = []
+    ExternalSorter {
+        key_col_idxs: key_col_idxs.clone()
+        descs: descs.clone()
+        nulls_firsts: nulls_firsts.clone()
+        num_out_cols
+        budget
+        arena
+        mem: OpMemAccount.new()
+        pending_blocks
+        pending_rows: 0u64
+        pending_bytes: 0u64
+        runs
+        schema_sample: .None
+        spill_disk_bytes: 0u64
+        spill_ns: 0u64
+        spill_count: 0u64
+    }
+}
+
+/// Creates an external sorter using the ambient runtime spill base directory.
+pub fn ExternalSorter.new(
+    key_col_idxs: Vec<u64>,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>,
+    num_out_cols: u64,
+    budget: SpillBudget
+) -> ExternalSorter needs { ExecRuntime, std.sys.Fs } {
+    let arena = SpillArena.new("sort")
+    sort_sorter_new(
+        move arena,
+        key_col_idxs,
+        descs,
+        nulls_firsts,
+        num_out_cols,
+        budget
+    )
+}
+
+/// Creates an external sorter using an explicit spill base directory.
+pub fn ExternalSorter.new_in(
+    base_dir: str,
+    key_col_idxs: Vec<u64>,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>,
+    num_out_cols: u64,
+    budget: SpillBudget
+) -> ExternalSorter needs { std.sys.Fs } {
+    let arena = SpillArena.new_in(base_dir, "sort")
+    sort_sorter_new(
+        move arena,
+        key_col_idxs,
+        descs,
+        nulls_firsts,
+        num_out_cols,
+        budget
+    )
+}
+
+priv fn sort_should_spill(budget: SpillBudget, held_bytes: u64) -> bool needs { ExecGuard } {
+    let t_opt = ExecGuard.memory_tracker()
+    let trigger = budget.should_spill(held_bytes, t_opt)
+    match move t_opt {
+        .Some(t) => bh_storage.MemoryTracker.release_shared(move t),
+        .None => (),
+    }
+    trigger
+}
+
+priv fn ExternalSorter.flush_pending_to_spill(
+    mut s: ExternalSorter
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    if s.pending_blocks.len() == 0u64 {
+        return ()
+    }
+    let start_ns = bh_trace.now_ns()
+    let keys = s.key_col_idxs.clone()
+    let descs = s.descs.clone()
+    let nfs = s.nulls_firsts.clone()
+    let empty_blocks: Vec<bh_types.Block> = []
+    let blocks = std.mem.replace(mut s.pending_blocks, move empty_blocks)
+    let (run, disk_bytes) = sort_blocks_to_spill_run(
+        blocks,
+        keys.view_of(),
+        descs.view_of(),
+        nfs.view_of(),
+        mut s.arena,
+        "sort_run"
+    )?
+    s.mem.sub(s.pending_bytes)
+    s.pending_rows = 0u64
+    s.pending_bytes = 0u64
+    s.runs.push(run)
+    s.spill_count += 1u64
+    s.spill_disk_bytes += disk_bytes
+    s.spill_ns += bh_trace.elapsed_since(start_ns)
+    ()
+}
+
+/// Adds one input block to the sorter, spilling pending blocks when over budget.
+pub fn ExternalSorter.feed_block(
+    mut s: ExternalSorter,
+    block: bh_types.Block
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if s.schema_sample.is_none() && block.columns.len() > 0u64 {
+        s.schema_sample = .Some(sort_empty_schema_block(block))
+    }
+    if block.rows == 0u64 {
+        return ()
+    }
+    let blk = block.clone_block()
+    let bbytes = bh_types.Block.approx_bytes(blk)
+    s.mem.add(bbytes, s.budget.enabled)?
+    let rows = blk.rows
+    s.pending_blocks.push(blk)
+    s.pending_rows += rows
+    s.pending_bytes += bbytes
+    if sort_should_spill(s.budget, s.mem.held_bytes) {
+        s.flush_pending_to_spill()?
+    }
+    ()
+}
+
+/// Registers a pre-sorted run produced elsewhere (for example by parallel scan workers).
+pub fn ExternalSorter.add_presorted_run(
+    mut s: ExternalSorter,
+    run: SortedRun,
+    disk_bytes: u64,
+    spill_ns: u64
+) -> () {
+    let spilled = match run {
+        .Spilled(_) => true,
+        .InMemory(_) => false,
+    }
+    s.runs.push(sort_clone_run(run))
+    s.spill_disk_bytes += disk_bytes
+    s.spill_ns += spill_ns
+    if spilled || disk_bytes > 0u64 {
+        s.spill_count += 1u64
+    }
+    ()
+}
+
+priv fn sort_drain_pending_in_memory(
+    mut s: ExternalSorter
+) -> bh_types.Block needs { ExecGuard } {
+    let empty_blocks: Vec<bh_types.Block> = []
+    let pending = std.mem.replace(mut s.pending_blocks, move empty_blocks)
+    let sorted = sort_blocks_in_memory(
+        pending,
+        s.key_col_idxs.view_of(),
+        s.descs.view_of(),
+        s.nulls_firsts.view_of()
+    )
+    s.mem.sub(s.pending_bytes)
+    s.pending_rows = 0u64
+    s.pending_bytes = 0u64
+    sorted
+}
+
+priv fn sort_merge_runs_to_spill(
+    mut s: ExternalSorter,
+    batch: Vec<SortedRun>
+) -> (SortedRun, u64) needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let keys = s.key_col_idxs.clone()
+    let descs = s.descs.clone()
+    let nfs = s.nulls_firsts.clone()
+    let path = s.arena.alloc_path("sort_merge")?
+    let w = SpillBlockWriter.new(path)
+    let no_sample: Option<bh_types.Block> = .None
+    let cur = KWayMergeCursor.open(batch, keys, descs, nfs, 0u64, no_sample)?
+    defer cur.close(mut s.arena)
+    let more = true
+    while more {
+        match cur.next_block(SORT_RUN_CHUNK_ROWS, mut s.arena)? {
+            .Some(blk) => w.write_block(blk)?,
+            .None => more = false,
+        }
+    }
+    let meta = w.meta()
+    (SortedRun.Spilled(path), meta.disk_bytes)
+}
+
+/// Opens a merge cursor over all produced runs, performing bounded 32-way
+/// intermediate merges when more than `SORT_MAX_MERGE_WAY` runs exist.
+pub fn ExternalSorter.open_merge_cursor(
+    mut s: ExternalSorter
+) -> KWayMergeCursor needs { std.sys.Fs, ExecGuard } fails { Error } {
+    if s.pending_blocks.len() > 0u64 {
+        if s.runs.len() == 0u64 {
+            let sorted = sort_drain_pending_in_memory(mut s)
+            let one: Vec<bh_types.Block> = []
+            one.push(sorted)
+            s.runs.push(SortedRun.InMemory(one))
+        } else if s.spill_count > 0u64 {
+            s.flush_pending_to_spill()?
+        } else {
+            let sorted = sort_drain_pending_in_memory(mut s)
+            let one: Vec<bh_types.Block> = []
+            one.push(sorted)
+            s.runs.push(SortedRun.InMemory(one))
+        }
+    }
+    while s.runs.len() > SORT_MAX_MERGE_WAY {
+        let empty_runs: Vec<SortedRun> = []
+        let old_runs = std.mem.replace(mut s.runs, move empty_runs)
+        let count = if old_runs.len() < SORT_MAX_MERGE_WAY {
+            old_runs.len()
+        } else {
+            SORT_MAX_MERGE_WAY
+        }
+        let batch: Vec<SortedRun> = Vec.with_capacity(count)
+        let rest: Vec<SortedRun> = Vec.with_capacity(old_runs.len() - count)
+        let idx = 0u64
+        for run in move old_runs {
+            if idx < count {
+                batch.push(run)
+            } else {
+                rest.push(run)
+            }
+            idx += 1u64
+        }
+        s.runs = rest
+        let start_ns = bh_trace.now_ns()
+        let (run, disk_bytes) = sort_merge_runs_to_spill(mut s, batch)?
+        s.runs.push(run)
+        s.spill_count += 1u64
+        s.spill_disk_bytes += disk_bytes
+        s.spill_ns += bh_trace.elapsed_since(start_ns)
+    }
+    let keys = s.key_col_idxs.clone()
+    let descs = s.descs.clone()
+    let nfs = s.nulls_firsts.clone()
+    let sample = sort_clone_opt_block(s.schema_sample)
+    KWayMergeCursor.open(s.runs, keys, descs, nfs, s.num_out_cols, sample)?
+}
+
+/// Streams merged sorted blocks into `sink`, stopping immediately at the sink limit.
+pub fn ExternalSorter.finish_to_sink(
+    mut s: ExternalSorter,
+    mut sink: PipeSink,
+    mut trace: bh_trace.TraceMetrics
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    let cur = s.open_merge_cursor()?
+    defer cur.close(mut s.arena)
+    if s.runs.len() == 0u64 && s.schema_sample is .Some(sample) {
+        let sample_empty = sample.clone_block()
+        let empty_out = sort_strip_cols(move sample_empty, s.num_out_cols)
+        let _ = pipe_sink_push(mut sink, move empty_out)?
+    }
+    let more = true
+    while more {
+        match cur.next_block(SORT_MERGE_OUT_ROWS, mut s.arena)? {
+            .Some(blk) => {
+                let stop = pipe_sink_push(mut sink, move blk)?
+                if stop {
+                    more = false
+                }
+            }
+            .None => more = false,
+        }
+    }
+    trace.spill_bytes += s.spill_disk_bytes
+    trace.spill_ns += s.spill_ns
+    ()
+}
+
+/// Releases accounted memory, buffered blocks, and every arena spill file.
+pub fn ExternalSorter.cleanup(
+    mut s: ExternalSorter
+) -> () needs { std.sys.Fs, ExecGuard } {
+    s.mem.release_all()
+    s.pending_blocks.clear()
+    s.pending_rows = 0u64
+    s.pending_bytes = 0u64
+    s.runs.clear()
+    s.schema_sample = .None
+    s.arena.cleanup()
+    ()
+}
