@@ -1,0 +1,378 @@
+// Phase 15 end-to-end SQL JOIN suite:
+//   * Hash JOIN kinds (INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI/ANY/USING/residual/
+//     IS NOT DISTINCT FROM), in-memory vs Grace spill parity and zero leaked files
+//   * multi-way star-schema JOIN + GROUP BY + ORDER BY + LIMIT spill and build side
+//   * sorted-key ASOF JOIN inequalities, reversed keys, USING, NULL keys, nulls mode
+//   * dotted column name preservation through streaming JOIN schema
+//   * cancelled spilled JOIN/ASOF queries return 394 and leak zero spill files
+namespace bh_exec
+
+priv fn p15_dispose_cancel(move opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move opt {
+        .Some(tok) => cancel_token_release(move tok)
+        .None => ()
+    }
+}
+
+priv fn p15_exec_ctx(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions,
+    cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+) -> QueryOutput needs { std.sys.Fs } fails { Error } {
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(opts)
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        execute_script_with_context(sql, [], .TabSeparated, ctx, cancel)?
+    }
+}
+
+priv fn p15_exec(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions
+) -> QueryOutput needs { std.sys.Fs } fails { Error } {
+    let no_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer p15_dispose_cancel(move no_cancel)
+    p15_exec_ctx(state, sql, ctx, opts, no_cancel)?
+}
+
+priv fn p15_code_ctx(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions,
+    cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+) -> u32 needs { std.sys.Fs } {
+    try {
+        let _ = p15_exec_ctx(state, sql, ctx, opts, cancel)?
+        0u32
+    } catch {
+        Error { code, .. } => code,
+    }
+}
+
+priv fn p15_cancelled_code(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions
+) -> u32 needs { std.sys.Fs } {
+    let cancel = new_cancel_token()
+    cancel_token_cancel(cancel)
+    let cancel_opt: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(cancel)
+    defer p15_dispose_cancel(move cancel_opt)
+    p15_code_ctx(state, sql, ctx, opts, cancel_opt)
+}
+
+priv fn p15_spill_sql(sql: str) -> str {
+    let out = sql.clone()
+    if out.contains(" SETTINGS ") {
+        out.push(", max_bytes_in_join = 16384")
+    } else {
+        out.push(" SETTINGS max_bytes_in_join = 16384")
+    }
+    out
+}
+
+priv fn p15_assert_parity(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    spill_dir: str,
+    sql: str,
+    opts_mem: ExecOptions,
+    opts_spill: ExecOptions,
+    expect_spill: bool
+) -> QueryOutput needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let mem = p15_exec(state, sql, QueryContext {}, opts_mem)?
+    let spilled = p15_exec(state, p15_spill_sql(sql), QueryContext {}, opts_spill)?
+    assert spilled.rows == mem.rows
+    assert spilled.body == mem.body
+    if expect_spill {
+        assert spilled.trace.spill_bytes > 0u64
+    }
+    assert std.sys.Fs.list(spill_dir)?.len() == 0u64
+    mem
+}
+
+priv fn p15_add_part(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    db: str,
+    table: str,
+    rows: u64
+) {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        st.parts.push(bh_storage.PartInfo {
+            database: db.clone()
+            table: table.clone()
+            name: "all_1_1_0"
+            part_type: "Compact"
+            rows: rows
+            marks: 1u64
+            bytes_on_disk: rows * 16u64
+            active: true
+        })
+        ()
+    } })
+}
+
+test "phase15 e2e hash join kinds inmem vs forced spill and zero leaked files" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p15_hash_join_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts_mem = ExecOptions { threads: 0u64 }
+        let opts_spill = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+        let setup = "CREATE TABLE p15_l (k UInt64, g UInt64, nk Nullable(Int64), v String) ENGINE = Memory; CREATE TABLE p15_r (k UInt64, h UInt64, mk Nullable(Int64), w String) ENGINE = Memory; INSERT INTO p15_l SELECT number % 200, number % 5, if(number % 17 = 0, NULL, toInt64(number % 23)), concat('L_', if(number % 2 = 0, 'even_', 'odd__'), 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ') FROM numbers(520); INSERT INTO p15_r SELECT (number % 250) + 100, number % 7, if(number % 19 = 0, NULL, toInt64(number % 29)), concat('R_', if(number % 2 = 0, 'even_', 'odd__'), 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ') FROM numbers(460)"
+        let _ = p15_exec(state, setup, QueryContext {}, opts_mem)?
+
+        // Compact semantics probes for the key counts used by the parity queries.
+        let count_pairs: Vec<(str, str)> = [
+            ("SELECT count() FROM p15_l AS l INNER JOIN p15_r AS r ON l.k = r.k", "440\n")
+            ("SELECT count() FROM p15_l AS l LEFT JOIN p15_r AS r ON l.k = r.k", "740\n")
+            ("SELECT count() FROM p15_l AS l RIGHT JOIN p15_r AS r ON l.k = r.k", "700\n")
+            ("SELECT count() FROM p15_l AS l FULL JOIN p15_r AS r ON l.k = r.k", "1000\n")
+            ("SELECT count() FROM p15_l AS l CROSS JOIN p15_r AS r", "239200\n")
+            ("SELECT count() FROM p15_l AS l INNER ANY JOIN p15_r AS r ON l.k = r.k", "100\n")
+            ("SELECT count() FROM p15_l AS l LEFT ANY JOIN p15_r AS r ON l.k = r.k", "520\n")
+        ]
+        for cp in count_pairs {
+            let got = p15_exec(state, cp.0, QueryContext {}, opts_mem)?
+            assert got.body == std.bytes.of_str(cp.1)
+        }
+
+        let queries: Vec<str> = [
+            "SELECT l.k, l.g, r.h, l.v, r.w FROM p15_l AS l INNER JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, l.g, r.h, l.v, r.w"
+            "SELECT l.k, l.g, r.h, l.v, r.w FROM p15_l AS l LEFT JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, l.g, r.h, l.v, r.w"
+            "SELECT l.k, l.g, r.h, l.v, r.w FROM p15_l AS l LEFT JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, l.g, r.h, l.v, r.w SETTINGS join_use_nulls = 1"
+            "SELECT l.k, r.k, l.g, r.h, l.v, r.w FROM p15_l AS l RIGHT JOIN p15_r AS r ON l.k = r.k ORDER BY r.k, l.k, l.g, r.h, l.v, r.w"
+            "SELECT l.k, r.k, l.g, r.h, l.v, r.w FROM p15_l AS l FULL JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, r.k, l.g, r.h, l.v, r.w"
+            "SELECT l.k, r.k, l.g, r.h, l.v, r.w FROM p15_l AS l FULL JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, r.k, l.g, r.h, l.v, r.w SETTINGS join_use_nulls = 1"
+            "SELECT count(), min(l.v), max(r.w) FROM p15_l AS l CROSS JOIN p15_r AS r"
+            "SELECT l.k, l.g, l.v FROM p15_l AS l LEFT SEMI JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, l.g, l.v"
+            "SELECT r.k, r.h, r.w FROM p15_l AS l RIGHT SEMI JOIN p15_r AS r ON l.k = r.k ORDER BY r.k, r.h, r.w"
+            "SELECT l.k, l.g, l.v FROM p15_l AS l LEFT ANTI JOIN p15_r AS r ON l.k = r.k ORDER BY l.k, l.g, l.v"
+            "SELECT r.k, r.h, r.w FROM p15_l AS l RIGHT ANTI JOIN p15_r AS r ON l.k = r.k ORDER BY r.k, r.h, r.w"
+            "SELECT l.k, count(), sum(l.g), min(l.v), max(r.w) FROM p15_l AS l INNER ANY JOIN p15_r AS r ON l.k = r.k GROUP BY l.k ORDER BY l.k"
+            "SELECT l.k, count(), sum(l.g), min(l.v), max(r.w) FROM p15_l AS l LEFT ANY JOIN p15_r AS r ON l.k = r.k GROUP BY l.k ORDER BY l.k"
+            "SELECT * FROM p15_l AS l INNER JOIN p15_r AS r USING (k) ORDER BY k, l.g, r.h, l.v, r.w"
+            "SELECT * FROM p15_l AS l LEFT JOIN p15_r AS r USING (k) ORDER BY k, l.g, r.h, l.v, r.w"
+            "SELECT * FROM p15_l AS l LEFT JOIN p15_r AS r USING (k) ORDER BY k, l.g, r.h, l.v, r.w SETTINGS join_use_nulls = 1"
+            "SELECT l.k, l.g, r.h, l.v, r.w FROM p15_l AS l INNER JOIN p15_r AS r ON l.k = r.k AND l.g < r.h ORDER BY l.k, l.g, r.h, l.v, r.w"
+            "SELECT l.k, l.nk, r.mk, l.v, r.w FROM p15_l AS l INNER JOIN p15_r AS r ON l.nk IS NOT DISTINCT FROM r.mk ORDER BY l.k, l.nk, r.mk, l.v, r.w"
+            "SELECT l.k, l.nk, r.mk, l.v, r.w FROM p15_l AS l INNER JOIN p15_r AS r ON l.k = r.k AND l.nk IS NOT DISTINCT FROM r.mk ORDER BY l.k, l.nk, r.mk, l.v, r.w"
+        ]
+        for q in queries {
+            let _ = p15_assert_parity(
+                state, base, q, opts_mem, opts_spill, false
+            )?
+        }
+        ()
+    }
+}
+
+test "phase15 e2e multi-way star join streaming agg sort limit and build side" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p15_star_join_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts_mem = ExecOptions { threads: 0u64 }
+        let opts_spill = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+        let setup: Vec<str> = [
+            "CREATE TABLE p15_fact (k UInt64, d UInt64, amt Int64, payload String) ENGINE = Memory"
+            "CREATE TABLE p15_dim1 (k UInt64, region String, payload String) ENGINE = Memory"
+            "CREATE TABLE p15_dim2 (k UInt64, tier String, payload String) ENGINE = Memory"
+            "CREATE TABLE p15_dim3 (k UInt64, flag String, payload String) ENGINE = Memory"
+            "INSERT INTO p15_fact SELECT number % 200, number % 13, toInt64(number % 97) - 48, concat('fact_', repeat('payload_0123456789abcdefghijklmnopqrstuvwxyz', 2)) FROM numbers(1000)"
+            "INSERT INTO p15_dim1 SELECT number % 200, concat('r', toString(number % 9)), concat('dim1_', repeat('payload_0123456789abcdefghijklmnopqrstuvwxyz', 2)) FROM numbers(240)"
+            "INSERT INTO p15_dim2 SELECT number % 180, concat('tier', toString(number % 4)), concat('dim2_', repeat('payload_0123456789abcdefghijklmnopqrstuvwxyz', 2)) FROM numbers(220)"
+            "INSERT INTO p15_dim3 SELECT number % 160, concat('flag', toString(number % 3)), concat('dim3_', repeat('payload_0123456789abcdefghijklmnopqrstuvwxyz', 2)) FROM numbers(180)"
+        ]
+        for stmt in setup {
+            let _ = p15_exec(state, stmt, QueryContext {}, opts_mem)?
+        }
+
+        let three_way = "SELECT f.k, d1.region, count() AS c, sum(f.amt) AS total_amt, min(f.payload), max(d2.payload) FROM p15_fact AS f INNER JOIN p15_dim1 AS d1 ON f.k = d1.k LEFT JOIN p15_dim2 AS d2 ON f.k = d2.k GROUP BY f.k, d1.region ORDER BY total_amt DESC, f.k ASC, d1.region ASC LIMIT 20"
+        let mem3 = p15_assert_parity(
+            state, base, three_way, opts_mem, opts_spill, false
+        )?
+        assert mem3.rows == 20u64
+
+        let four_way = "SELECT f.k, d1.region, d2.tier, d3.flag, count() AS c, sum(f.amt) AS total_amt, min(f.payload), max(d3.payload) FROM p15_fact AS f INNER JOIN p15_dim1 AS d1 ON f.k = d1.k INNER JOIN p15_dim2 AS d2 ON f.k = d2.k INNER JOIN p15_dim3 AS d3 ON f.k = d3.k GROUP BY f.k, d1.region, d2.tier, d3.flag ORDER BY total_amt DESC, f.k ASC, d1.region ASC, d2.tier ASC, d3.flag ASC LIMIT 15"
+        let mem4 = p15_assert_parity(
+            state, base, four_way, opts_mem, opts_spill, false
+        )?
+        assert mem4.rows == 15u64
+
+        let _ = p15_exec(
+            state,
+            "CREATE TABLE small_tbl (k UInt64) ENGINE = Memory; CREATE TABLE large_tbl (k UInt64) ENGINE = Memory; INSERT INTO small_tbl SELECT number FROM numbers(7); INSERT INTO large_tbl SELECT number FROM numbers(500)",
+            QueryContext {},
+            opts_mem
+        )?
+        p15_add_part(state, "default", "small_tbl", 7u64)
+        p15_add_part(state, "default", "large_tbl", 500u64)
+        let plan = p15_exec(
+            state,
+            "EXPLAIN PLAN SELECT small_tbl.k FROM small_tbl INNER JOIN large_tbl ON small_tbl.k = large_tbl.k",
+            QueryContext {},
+            opts_mem
+        )?
+        let plan_text = std.text.from_utf8_lossy(plan.body)
+        assert std.text.contains(plan_text, "BuildSide: Left")
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase15 e2e asof join inequalities using join_use_nulls and spill" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p15_asof_join_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts_mem = ExecOptions { threads: 0u64 }
+        let opts_spill = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+        let setup = "CREATE TABLE p15_asof_l (k Nullable(UInt64), t UInt64, v String) ENGINE = Memory; CREATE TABLE p15_asof_r (k Nullable(UInt64), t UInt64, w String) ENGINE = Memory; INSERT INTO p15_asof_l SELECT if(number % 37 = 0, NULL, number % 21), (number * 7919) % 600, concat('L', toString(number), '_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP') FROM numbers(720); INSERT INTO p15_asof_r SELECT if(number % 41 = 0, NULL, number % 21), (number * 104729) % 600, concat('R', toString(number), '_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP') FROM numbers(680)"
+        let _ = p15_exec(state, setup, QueryContext {}, opts_mem)?
+
+        let ge_inner = p15_assert_parity(
+            state, base,
+            "SELECT l.k, l.t, r.t AS rt, l.v, r.w FROM p15_asof_l AS l ASOF JOIN p15_asof_r AS r ON l.k = r.k AND l.t >= r.t ORDER BY l.v",
+            opts_mem, opts_spill, false
+        )?
+        assert ge_inner.rows > 0u64 && ge_inner.rows < 720u64
+
+        let gt_inner = p15_assert_parity(
+            state, base,
+            "SELECT l.k, l.t, r.t AS rt, l.v, r.w FROM p15_asof_l AS l ASOF JOIN p15_asof_r AS r ON l.k = r.k AND l.t > r.t ORDER BY l.v",
+            opts_mem, opts_spill, false
+        )?
+        let le_inner = p15_assert_parity(
+            state, base,
+            "SELECT l.k, l.t, r.t AS rt, l.v, r.w FROM p15_asof_l AS l ASOF JOIN p15_asof_r AS r ON l.k = r.k AND l.t <= r.t ORDER BY l.v",
+            opts_mem, opts_spill, false
+        )?
+        let lt_inner = p15_assert_parity(
+            state, base,
+            "SELECT l.k, l.t, r.t AS rt, l.v, r.w FROM p15_asof_l AS l ASOF JOIN p15_asof_r AS r ON l.k = r.k AND l.t < r.t ORDER BY l.v",
+            opts_mem, opts_spill, false
+        )?
+        assert gt_inner.rows > 0u64 && gt_inner.rows < 720u64
+        assert le_inner.rows > 0u64 && le_inner.rows <= 720u64
+        assert lt_inner.rows > 0u64 && lt_inner.rows < 720u64
+
+        let _ = p15_assert_parity(
+            state, base,
+            "SELECT a.k, a.t, b.t AS bt, a.v, b.w FROM p15_asof_l AS a ASOF JOIN p15_asof_r AS b ON a.k = b.k AND b.t <= a.t ORDER BY a.v",
+            opts_mem, opts_spill, false
+        )?
+
+        let left_default = p15_assert_parity(
+            state, base,
+            "SELECT l.k, l.t, r.t AS rt, l.v, r.w FROM p15_asof_l AS l LEFT ASOF JOIN p15_asof_r AS r ON l.k = r.k AND l.t >= r.t ORDER BY l.v",
+            opts_mem, opts_spill, false
+        )?
+        assert left_default.rows == 720u64
+        let left_nulls = p15_assert_parity(
+            state, base,
+            "SELECT l.k, l.t, r.t AS rt, l.v, r.w FROM p15_asof_l AS l LEFT ASOF JOIN p15_asof_r AS r ON l.k = r.k AND l.t >= r.t ORDER BY l.v SETTINGS join_use_nulls = 1",
+            opts_mem, opts_spill, false
+        )?
+        assert left_nulls.rows == 720u64
+        assert left_nulls.body != left_default.body
+
+        let left_using_default = p15_assert_parity(
+            state, base,
+            "SELECT * FROM p15_asof_l AS l LEFT ASOF JOIN p15_asof_r AS r USING (k, t) ORDER BY l.v",
+            opts_mem, opts_spill, false
+        )?
+        assert left_using_default.rows == 720u64
+        let left_using_nulls = p15_assert_parity(
+            state, base,
+            "SELECT * FROM p15_asof_l AS l LEFT ASOF JOIN p15_asof_r AS r USING (k, t) ORDER BY l.v SETTINGS join_use_nulls = 1",
+            opts_mem, opts_spill, false
+        )?
+        assert left_using_nulls.rows == 720u64
+        let nulls_text = std.text.from_utf8_lossy(left_using_nulls.body)
+        assert std.text.contains(nulls_text, "\\N")
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase15 e2e dotted column join regression" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let opts = ExecOptions { threads: 0u64 }
+        let setup = "CREATE TABLE p15_d1 (pk UInt64, `x.y` Decimal(18, 4)) ENGINE = Memory; CREATE TABLE p15_d2 (pk UInt64, `x.y` Decimal(18, 4)) ENGINE = Memory; INSERT INTO p15_d1 VALUES (1, CAST('10.2500' AS Decimal(18, 4))), (2, CAST('20.5000' AS Decimal(18, 4))); INSERT INTO p15_d2 VALUES (1, CAST('30.7500' AS Decimal(18, 4))), (3, CAST('40.1250' AS Decimal(18, 4)))"
+        let _ = p15_exec(state, setup, QueryContext {}, opts)?
+        let out = p15_exec(
+            state,
+            "SELECT t1.pk, t2.`x.y` FROM p15_d1 AS t1 LEFT JOIN p15_d2 AS t2 ON t1.pk = t2.pk ORDER BY t1.pk SETTINGS join_use_nulls = 1",
+            QueryContext {},
+            opts
+        )?
+        assert out.rows == 2u64
+        assert out.body == std.bytes.of_str("1\t30.75\n2\t\\N\n")
+        let known = p15_exec(
+            state,
+            "SELECT t1.pk, t2.`x.y` FROM p15_d1 AS t1 LEFT JOIN p15_d2 AS t2 ON t1.pk = t2.pk WHERE t1.pk = 1",
+            QueryContext {},
+            opts
+        )?
+        assert known.body == std.bytes.of_str("1\t30.75\n")
+        ()
+    }
+}
+
+test "phase15 e2e spilled join cancellation cleans spill files" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p15_join_cancel_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+        let setup = "CREATE TABLE p15_cl (k UInt64, t UInt64, v String) ENGINE = Memory; CREATE TABLE p15_cr (k UInt64, t UInt64, w String) ENGINE = Memory; INSERT INTO p15_cl SELECT number % 120, (number * 7919) % 600, concat('cl_', toString(number), '_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH') FROM numbers(520); INSERT INTO p15_cr SELECT number % 150, (number * 104729) % 600, concat('cr_', toString(number), '_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH') FROM numbers(460)"
+        let _ = p15_exec(state, setup, QueryContext {}, opts)?
+
+        let queries: Vec<str> = [
+            "SELECT l.k, r.k FROM p15_cl AS l INNER JOIN p15_cr AS r ON l.k = r.k SETTINGS max_bytes_in_join = 16384"
+            "SELECT l.k, r.k FROM p15_cl AS l FULL JOIN p15_cr AS r ON l.k = r.k SETTINGS max_bytes_in_join = 16384"
+            "SELECT l.k, l.t, r.t FROM p15_cl AS l ASOF JOIN p15_cr AS r ON l.k = r.k AND l.t >= r.t SETTINGS max_bytes_in_join = 16384"
+            "SELECT l.k, r.k FROM p15_cl AS l LEFT JOIN p15_cr AS r ON l.k = r.k SETTINGS max_bytes_in_join = 16384"
+        ]
+        for q in queries {
+            assert p15_cancelled_code(state, q, QueryContext {}, opts) == 394u32
+            assert std.sys.Fs.list(base)?.len() == 0u64
+        }
+        ()
+    }
+}

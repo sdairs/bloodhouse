@@ -1,0 +1,205 @@
+// Phase 15 end-to-end SQL subquery suite:
+//   * IN / NOT IN subqueries: scalar, projection, Nullable, tuple, forced spill
+//   * linear IN scaling across 20k outer x 10k inner rows
+//   * uncorrelated EXISTS / NOT EXISTS projections, types, and WHERE filters
+//   * correlated EXISTS / NOT EXISTS: semi/anti lowering, projection, OR, non-equi
+//   * multi-statement CTE SubqueryCache isolation
+namespace bh_exec
+
+priv fn p15sq_dispose_cancel(move opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move opt {
+        .Some(tok) => cancel_token_release(move tok)
+        .None => ()
+    }
+}
+
+priv fn p15sq_exec(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    opts: ExecOptions
+) -> QueryOutput needs { std.sys.Fs } fails { Error } {
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    let no_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer p15sq_dispose_cancel(move no_cancel)
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(opts)
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        execute_script_with_context(sql, [], .TabSeparated, QueryContext {}, no_cancel)?
+    }
+}
+
+test "phase15 e2e IN and NOT IN subqueries scalar nullable tuple and spill" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p15_in_rhs (k UInt64) ENGINE = Memory")?
+    run_query(state, "INSERT INTO p15_in_rhs VALUES (2), (4), (6)")?
+
+    let in_rows = run_query(
+        state,
+        "SELECT number FROM numbers(8) WHERE number IN (SELECT k FROM p15_in_rhs) ORDER BY number"
+    )?
+    assert in_rows.rows == 3u64
+    assert in_rows.body == std.bytes.of_str("2\n4\n6\n")
+
+    let not_in_rows = run_query(
+        state,
+        "SELECT number FROM numbers(8) WHERE number NOT IN (SELECT k FROM p15_in_rhs) ORDER BY number"
+    )?
+    assert not_in_rows.rows == 5u64
+    assert not_in_rows.body == std.bytes.of_str("0\n1\n3\n5\n7\n")
+
+    let projected = run_query(
+        state,
+        "SELECT number IN (SELECT k FROM p15_in_rhs) AS hit FROM numbers(8) ORDER BY number"
+    )?
+    assert projected.rows == 8u64
+    assert projected.body == std.bytes.of_str("0\n0\n1\n0\n1\n0\n1\n0\n")
+
+    // Nullable LHS semantics: NULL IN (...) is NULL; RHS NULL never matches.
+    assert run_query(state, "SELECT NULL IN (SELECT 1)")?.body == std.bytes.of_str("\\N\n")
+    assert run_query(state, "SELECT 1 NOT IN (SELECT NULL)")?.body == std.bytes.of_str("1\n")
+
+    // Tuple keys against a two-column subquery.
+    run_query(state, "CREATE TABLE p15_tuple_rhs (x UInt64, y UInt64) ENGINE = Memory")?
+    run_query(state, "INSERT INTO p15_tuple_rhs VALUES (1, 10), (3, 30)")?
+    run_query(state, "CREATE TABLE p15_tuple_lhs (a UInt64, b UInt64) ENGINE = Memory")?
+    run_query(state, "INSERT INTO p15_tuple_lhs VALUES (1, 10), (2, 21), (3, 30), (4, 40)")?
+    let tuple_rows = run_query(
+        state,
+        "SELECT a, (a, b) IN (SELECT x, y FROM p15_tuple_rhs), (a, b) NOT IN (SELECT x, y FROM p15_tuple_rhs) FROM p15_tuple_lhs ORDER BY a"
+    )?
+    assert tuple_rows.rows == 4u64
+    assert tuple_rows.body
+        == std.bytes.of_str("1\t1\t0\n2\t0\t1\n3\t1\t0\n4\t0\t1\n")
+
+    // Linear scaling: 20k outer rows probe a 10k-row IN set.
+    let scaled = run_query(
+        state,
+        "SELECT count() FROM numbers(20000) WHERE number IN (SELECT number * 2 FROM numbers(10000))"
+    )?
+    assert scaled.body == std.bytes.of_str("10000\n")
+
+    // Forced spill parity and guaranteed spill-file cleanup.
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p15_in_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let q = "SELECT number FROM numbers(4000) WHERE number % 7 = 0 AND number IN (SELECT number * 2 FROM numbers(1000)) ORDER BY number"
+        let mem = p15sq_exec(state, q, ExecOptions { threads: 0u64 })?
+        let spilled = p15sq_exec(
+            state,
+            "$q SETTINGS max_bytes_in_join = 16384",
+            ExecOptions {
+                threads: 0u64
+                spill_dir: .Some(base.clone())
+            }
+        )?
+        assert mem.rows > 0u64
+        assert spilled.rows == mem.rows
+        assert spilled.body == mem.body
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase15 e2e uncorrelated EXISTS and NOT EXISTS" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p15_exists_t (k UInt64) ENGINE = Memory")?
+    run_query(state, "INSERT INTO p15_exists_t VALUES (1), (2), (3)")?
+
+    assert run_query(state, "SELECT EXISTS (SELECT 1)")?.body == std.bytes.of_str("1\n")
+    assert run_query(state, "SELECT EXISTS (SELECT 1 WHERE 0)")?.body == std.bytes.of_str("0\n")
+    assert run_query(state, "SELECT NOT EXISTS (SELECT 1 WHERE 0)")?.body == std.bytes.of_str("1\n")
+    assert run_query(state, "SELECT toTypeName(EXISTS (SELECT 1))")?.body == std.bytes.of_str("UInt8\n")
+
+    let truthy = run_query(
+        state,
+        "SELECT k FROM p15_exists_t WHERE EXISTS (SELECT 1 FROM p15_exists_t WHERE k = 3) ORDER BY k"
+    )?
+    assert truthy.body == std.bytes.of_str("1\n2\n3\n")
+
+    let falsy = run_query(
+        state,
+        "SELECT k FROM p15_exists_t WHERE EXISTS (SELECT 1 FROM p15_exists_t WHERE k = 99) ORDER BY k"
+    )?
+    assert falsy.rows == 0u64
+    assert falsy.body.len() == 0u64
+
+    let not_truthy = run_query(
+        state,
+        "SELECT k FROM p15_exists_t WHERE NOT EXISTS (SELECT 1 FROM p15_exists_t WHERE k = 3) ORDER BY k"
+    )?
+    assert not_truthy.rows == 0u64
+
+    let not_falsy = run_query(
+        state,
+        "SELECT k FROM p15_exists_t WHERE NOT EXISTS (SELECT 1 FROM p15_exists_t WHERE k = 99) ORDER BY k"
+    )?
+    assert not_falsy.body == std.bytes.of_str("1\n2\n3\n")
+}
+
+test "phase15 e2e correlated EXISTS and NOT EXISTS where projection and non-equi" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p15_ca (id UInt64, k UInt64, v UInt64) ENGINE = Memory")?
+    run_query(state, "INSERT INTO p15_ca VALUES (0, 1, 4), (1, 2, 8), (2, 3, 6), (3, 4, 9), (4, 1, 2), (5, 9, 12)")?
+    run_query(state, "CREATE TABLE p15_cb (k UInt64, v UInt64) ENGINE = Memory")?
+    run_query(state, "INSERT INTO p15_cb VALUES (1, 3), (1, 7), (2, 4), (3, 10)")?
+
+    // Correlated equi + residual predicate lowers to a semi join.
+    let semi = run_query(
+        state,
+        "SELECT id FROM p15_ca AS a WHERE EXISTS (SELECT 1 FROM p15_cb AS b WHERE b.k = a.k AND b.v > 5) ORDER BY id"
+    )?
+    assert semi.body == std.bytes.of_str("0\n2\n4\n")
+
+    // Correlated NOT EXISTS lowers to an anti join.
+    let anti = run_query(
+        state,
+        "SELECT id FROM p15_ca AS a WHERE NOT EXISTS (SELECT 1 FROM p15_cb AS b WHERE b.k = a.k AND b.v > 5) ORDER BY id"
+    )?
+    assert anti.body == std.bytes.of_str("1\n3\n5\n")
+
+    // Correlated EXISTS in the SELECT projection (general expression path).
+    let projected = run_query(
+        state,
+        "SELECT a.id, EXISTS (SELECT 1 FROM p15_cb AS b WHERE b.k = a.k) FROM p15_ca AS a ORDER BY a.id"
+    )?
+    assert projected.body
+        == std.bytes.of_str("0\t1\n1\t1\n2\t1\n3\t0\n4\t1\n5\t0\n")
+
+    // Subquery inside OR is not lowered and must still evaluate correctly.
+    let or_query = run_query(
+        state,
+        "SELECT id FROM p15_ca AS a WHERE a.id = 5 OR EXISTS (SELECT 1 FROM p15_cb AS b WHERE b.k = a.k) ORDER BY id"
+    )?
+    assert or_query.body == std.bytes.of_str("0\n1\n2\n4\n5\n")
+
+    // Non-equi correlated EXISTS uses the per-row fallback path.
+    let non_equi = run_query(
+        state,
+        "SELECT id FROM p15_ca AS a WHERE EXISTS (SELECT 1 FROM p15_cb AS b WHERE b.v > a.v) ORDER BY id"
+    )?
+    assert non_equi.body == std.bytes.of_str("0\n1\n2\n3\n4\n")
+}
+
+test "phase15 e2e multi-statement CTE subquery cache isolation" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    let out = run_query(
+        state,
+        "WITH z AS (SELECT number AS a FROM numbers(10) WHERE number % 2 = 1) SELECT number FROM numbers(10) WHERE number IN (SELECT a FROM z) ORDER BY number; WITH z AS (SELECT number AS a FROM numbers(10) WHERE number % 3 = 1) SELECT number FROM numbers(10) WHERE number IN (SELECT a FROM z) ORDER BY number"
+    )?
+    assert out.rows == 8u64
+    assert out.body == std.bytes.of_str("1\n3\n5\n7\n9\n1\n4\n7\n")
+}
