@@ -48,6 +48,7 @@ pub struct BoundAggPlan {
     pub has_computed_exprs: bool
     pub in_order_prefix_len: u64
     pub scalar_fast_count: bool
+    pub topk_order: Option<bh_agg.TopKKeyOrder>
 }
 
 /// Optional fused HAVING + TopK(cap) pushdown into 256-bucket two-level finalization.
@@ -1181,6 +1182,59 @@ priv fn ban_intern_eval_expr(
 // Public plan construction
 // ---------------------------------------------------------------------------
 
+/// Lowers a logical-key Top-K order spec onto dynamic aggregate key indices.
+/// Constant group keys cannot change ordering and are skipped; derived keys
+/// conservatively reject pushdown because they cannot be ranked from raw keys.
+priv fn ban_translate_topk_spec(
+    spec: Option<bh_plan.AggTopKSpec>,
+    key_slots: Vec<BoundGroupKeySlot>,
+    dyn_key_types: Vec<bh_types.DataType>
+) -> Option<bh_agg.TopKKeyOrder> {
+    let s = match spec.clone() {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    if s.key_order_idxs.len() != s.key_dirs.len() {
+        return Option.None
+    }
+    if s.limit == 0u64 {
+        return Option.None
+    }
+    let out_idxs: Vec<u64> = []
+    let out_dirs: Vec<bh_agg.TopKKeyDir> = []
+    let i = 0u64
+    while i < s.key_order_idxs.len() {
+        let logical_idx = s.key_order_idxs[i]
+        if logical_idx >= key_slots.len() {
+            return Option.None
+        }
+        let dir = s.key_dirs[i]
+        match key_slots[logical_idx].clone() {
+            BoundGroupKeySlot.Dynamic(di) => {
+                if di >= dyn_key_types.len() {
+                    return Option.None
+                }
+                out_idxs.push(di)
+                out_dirs.push(bh_agg.TopKKeyDir {
+                    desc: dir.desc
+                    nulls_first: dir.nulls_first
+                })
+            }
+            BoundGroupKeySlot.Const { .. } => ()
+            BoundGroupKeySlot.Derived { .. } => return Option.None,
+        }
+        i += 1u64
+    }
+    if out_idxs.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(bh_agg.TopKKeyOrder {
+        limit: s.limit
+        key_order_idxs: out_idxs
+        key_dirs: out_dirs
+    })
+}
+
 /// Lowers every valid `bh_plan.AggSpec` into a `BoundAggPlan`.
 /// Never returns an `Option`; invalid aggregate shapes fail with an `Error`.
 pub fn build_bound_agg_plan(
@@ -1283,6 +1337,12 @@ pub fn build_bound_agg_plan(
         key_types.push(dt)
     }
 
+    let topk_order = ban_translate_topk_spec(
+        agg_spec.topk_keys.clone(),
+        key_slots.clone(),
+        dyn_key_types.clone()
+    )
+
     let eval_exprs: Vec<bh_plan.BoundExpr> = []
     let key_eval_idxs: Vec<u64> = []
     for ke in dyn_key_exprs.clone() {
@@ -1324,6 +1384,7 @@ pub fn build_bound_agg_plan(
         has_computed_exprs: has_computed_exprs
         in_order_prefix_len: agg_spec.in_order_prefix_len
         scalar_fast_count: agg_spec.scalar_fast_count
+        topk_order: topk_order
     }
 }
 
@@ -1656,6 +1717,105 @@ pub fn bound_agg_eval_chunk(
     bound_agg_eval_chunk_owned(plan, work.clone_block(), mut stats, mut trace)?
 }
 
+priv fn ban_release_topk_gate_opt(move gate: Option<std.sync.Shared<bh_agg.TopKKeyGate>>) {
+    match move gate {
+        .Some(g) => bh_agg.TopKKeyGate.release_shared(move g)
+        .None => ()
+    }
+}
+
+priv fn ban_update_evaluated_gate_opt(
+    mut agg: bh_agg.Aggregator,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    rows: u64,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    soft_ratio_pct: u64,
+    min_worker_spill_bytes: u64,
+    gate: Option<std.sync.Shared<bh_agg.TopKKeyGate>>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    use_topk: bool
+) -> ()
+    needs { std.sys.Fs }
+    fails { Error } {
+    let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
+        tracker,
+        |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
+            try {
+                if use_topk {
+                    match gate {
+                        .Some(g) => {
+                            agg.update_block_topk(
+                                key_cols, arg_cols, rows, g, mut local_snap
+                            )?
+                            agg.sync_memory_tracker(mt)
+                        }
+                        .None => ()
+                    }
+                } else {
+                    agg.update_block_with_tracker(
+                        key_cols, arg_cols, rows, mt, soft_ratio_pct, min_worker_spill_bytes
+                    )?
+                }
+                std.Result<(), Error>.Ok(())
+            } catch {
+                bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
+            }
+        }
+    )
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ban_feed_owned_core(
+    mut agg: bh_agg.Aggregator,
+    plan: BoundAggPlan,
+    move work: bh_types.Block,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    soft_ratio_pct: u64,
+    min_worker_spill_bytes: u64,
+    gate: Option<std.sync.Shared<bh_agg.TopKKeyGate>>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if work.rows == 0u64 {
+        return
+    }
+    let use_topk = plan.topk_order.is_some() && gate.is_some()
+    if work.rows > 8192u64 && plan.has_computed_exprs && !block_has_wide_strings(work) {
+        let start = 0u64
+        while start < work.rows {
+            let remain = work.rows - start
+            let len = if remain > 4096u64 { 4096u64 } else { remain }
+            let part_rows = len
+            let part = bh_types.Block.slice_rows(work, start, len)
+            let (key_cols, arg_cols) = bound_agg_eval_chunk_owned(
+                plan, move part, mut stats, mut trace
+            )?
+            ban_update_evaluated_gate_opt(
+                mut agg, key_cols, arg_cols, part_rows, tracker,
+                soft_ratio_pct, min_worker_spill_bytes, gate, mut local_snap, use_topk
+            )?
+            start += len
+        }
+        return
+    }
+    let work_rows = work.rows
+    let (key_cols, arg_cols) = bound_agg_eval_chunk_owned(
+        plan, move work, mut stats, mut trace
+    )?
+    ban_update_evaluated_gate_opt(
+        mut agg, key_cols, arg_cols, work_rows, tracker,
+        soft_ratio_pct, min_worker_spill_bytes, gate, mut local_snap, use_topk
+    )?
+}
+
 /// Feeds one upstream chunk into `agg` while synchronizing `tracker` memory accounting.
 pub fn bound_agg_feed_tracked(
     mut agg: bh_agg.Aggregator,
@@ -1669,59 +1829,14 @@ pub fn bound_agg_feed_tracked(
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
-    ExecGuard.check_cancelled_or_timeout()?
-    if work.rows == 0u64 {
-        return
-    }
-    if work.rows > 8192u64 && plan.has_computed_exprs && !block_has_wide_strings(work) {
-        let start = 0u64
-        while start < work.rows {
-            let remain = work.rows - start
-            let len = if remain > 4096u64 { 4096u64 } else { remain }
-            let part = bh_types.Block.slice_rows(work, start, len)
-            let (key_cols, arg_cols) = bound_agg_eval_chunk(plan, part, mut stats, mut trace)?
-            let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
-                tracker,
-                |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
-                    try {
-                        agg.update_block_with_tracker(
-                            key_cols, arg_cols, len, mt, soft_ratio_pct, min_worker_spill_bytes
-                        )?
-                        std.Result<(), Error>.Ok(())
-                    } catch {
-                        bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
-                    }
-                }
-            )
-            match res {
-                .Ok(()) => ()
-                .Err(e) => fail e,
-            }
-            start += len
-        }
-        return
-    }
-    let (key_cols, arg_cols) = bound_agg_eval_chunk(plan, work, mut stats, mut trace)?
-    let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
-        tracker,
-        |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
-            try {
-                agg.update_block_with_tracker(
-                    key_cols, arg_cols, work.rows, mt, soft_ratio_pct, min_worker_spill_bytes
-                )?
-                std.Result<(), Error>.Ok(())
-            } catch {
-                bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
-            }
-        }
-    )
-    match res {
-        .Ok(()) => ()
-        .Err(e) => fail e,
-    }
+    bound_agg_feed_tracked_owned(
+        mut agg, plan, move work.clone_block(), tracker,
+        soft_ratio_pct, min_worker_spill_bytes, mut stats, mut trace
+    )?
 }
 
 /// Feeds one owned upstream chunk into `agg` while synchronizing `tracker` memory accounting.
+/// Top-K plans create a temporary local gate/snapshot when no shared gate is supplied.
 pub fn bound_agg_feed_tracked_owned(
     mut agg: bh_agg.Aggregator,
     plan: BoundAggPlan,
@@ -1734,61 +1849,50 @@ pub fn bound_agg_feed_tracked_owned(
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
-    ExecGuard.check_cancelled_or_timeout()?
-    if work.rows == 0u64 {
-        return
-    }
-    if work.rows > 8192u64 && plan.has_computed_exprs && !block_has_wide_strings(work) {
-        let start = 0u64
-        while start < work.rows {
-            let remain = work.rows - start
-            let len = if remain > 4096u64 { 4096u64 } else { remain }
-            let part = bh_types.Block.slice_rows(work, start, len)
-            let (key_cols, arg_cols) = bound_agg_eval_chunk_owned(
-                plan, move part, mut stats, mut trace
+    match plan.topk_order.clone() {
+        .Some(order) => {
+            let gate = bh_agg.TopKKeyGate.new_shared(order, plan.dyn_key_types.clone())
+            defer bh_agg.TopKKeyGate.release_shared(move gate)
+            let snap = bh_agg.TopKThresholdSnap.empty()
+            bound_agg_feed_tracked_gate_owned(
+                mut agg, plan, move work, tracker, soft_ratio_pct,
+                min_worker_spill_bytes, gate, mut snap, mut stats, mut trace
             )?
-            let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
-                tracker,
-                |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
-                    try {
-                        agg.update_block_with_tracker(
-                            key_cols, arg_cols, len, mt, soft_ratio_pct, min_worker_spill_bytes
-                        )?
-                        std.Result<(), Error>.Ok(())
-                    } catch {
-                        bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
-                    }
-                }
-            )
-            match res {
-                .Ok(()) => ()
-                .Err(e) => fail e,
-            }
-            start += len
         }
-        return
+        .None => {
+            let snap = bh_agg.TopKThresholdSnap.empty()
+            let no_gate: Option<std.sync.Shared<bh_agg.TopKKeyGate>> = Option.None
+            defer ban_release_topk_gate_opt(move no_gate)
+            ban_feed_owned_core(
+                mut agg, plan, move work, tracker, soft_ratio_pct,
+                min_worker_spill_bytes, no_gate, mut snap, mut stats, mut trace
+            )?
+        }
     }
-    let work_rows = work.rows
-    let (key_cols, arg_cols) = bound_agg_eval_chunk_owned(
-        plan, move work, mut stats, mut trace
+}
+
+/// Feeds one owned upstream chunk into `agg` through a shared Top-K gate while
+/// synchronizing `tracker` memory accounting. Non-TopK plans fall back to normal updates.
+pub fn bound_agg_feed_tracked_gate_owned(
+    mut agg: bh_agg.Aggregator,
+    plan: BoundAggPlan,
+    move work: bh_types.Block,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    soft_ratio_pct: u64,
+    min_worker_spill_bytes: u64,
+    gate: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let held = Option.Some(std.sync.Shared.share<bh_agg.TopKKeyGate>(gate))
+    defer ban_release_topk_gate_opt(move held)
+    ban_feed_owned_core(
+        mut agg, plan, move work, tracker, soft_ratio_pct,
+        min_worker_spill_bytes, held, mut local_snap, mut stats, mut trace
     )?
-    let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
-        tracker,
-        |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
-            try {
-                agg.update_block_with_tracker(
-                    key_cols, arg_cols, work_rows, mt, soft_ratio_pct, min_worker_spill_bytes
-                )?
-                std.Result<(), Error>.Ok(())
-            } catch {
-                bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
-            }
-        }
-    )
-    match res {
-        .Ok(()) => ()
-        .Err(e) => fail e,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,12 +1904,19 @@ pub fn new_bound_agg_instance(
     plan: BoundAggPlan,
     cfg: bh_agg.AggConfig
 ) -> bh_agg.Aggregator fails { Error } {
+    let forced_cfg = bh_agg.AggConfig {
+        two_level_threshold: cfg.two_level_threshold
+        max_bytes_before_external_group_by: cfg.max_bytes_before_external_group_by
+        spill_dir: cfg.spill_dir.clone()
+        spill_prefix: cfg.spill_prefix.clone()
+        topk: plan.topk_order.clone()
+    }
     let specs: Vec<bh_agg.AggSpec> = Vec.with_capacity(plan.defs.len())
     for d in plan.defs {
         specs.push(ban_clone_agg_spec(d.spec))
     }
     try {
-        bh_agg.Aggregator.new_with_config(plan.dyn_key_types, specs, cfg)?
+        bh_agg.Aggregator.new_with_config(plan.dyn_key_types, specs, forced_cfg)?
     } catch {
         bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
     }
@@ -2540,6 +2651,16 @@ priv fn ban_finalize_core(
         }
         i0 += 1u64
     }
+    let topk_active = plan.topk_order.is_some()
+    // Top-K config forces two_level_threshold = u64.MAX and disables AoS/spill,
+    // so reaching this path indicates a broken invariant that would otherwise
+    // silently truncate or misorder the result.
+    if topk_active && (any_two_level || any_spilled) {
+        fail Error {
+            code: 43u32
+            msg: "internal error: Top-K aggregate entered two-level or spilled finalization"
+        }
+    }
     if any_spilled {
         let di = 0u64
         while di < aggs.len() {
@@ -2555,7 +2676,7 @@ priv fn ban_finalize_core(
         let owned = std.mem.take(mut aggs)
         let any_parallel_uniq = false
         let any_parallel_keyed_uniq = false
-        if threads > 1u64 && owned.len() > 1u64 {
+        if !topk_active && threads > 1u64 && owned.len() > 1u64 {
             let qwi = 0u64
             while qwi < owned.len() {
                 if owned[qwi].has_parallel_uniq_merge() {
@@ -2567,7 +2688,7 @@ priv fn ban_finalize_core(
                 qwi += 1u64
             }
         }
-        let dst = if any_parallel_uniq {
+        let dst = if !topk_active && any_parallel_uniq {
             let pwi = 0u64
             while pwi < owned.len() {
                 if owned[pwi].groups_count() > 0u64 {
@@ -2639,7 +2760,7 @@ priv fn ban_finalize_core(
             }
             dst_agg.finish_uniq_buckets(move merged_shards)
             dst_agg
-        } else if any_parallel_keyed_uniq {
+        } else if !topk_active && any_parallel_keyed_uniq {
             let km = try {
                 bh_agg.prepare_keyed_uniq_merge(move owned)?
             } catch {
@@ -2711,6 +2832,16 @@ priv fn ban_finalize_core(
             }
             km.finish(move heavy_results, move small_results)
         } else {
+            let merge_compact_limit = match plan.topk_order.clone() {
+                .Some(order) => if order.limit > std.u64.MAX / 2u64 {
+                    std.u64.MAX
+                } else {
+                    order.limit * 2u64
+                },
+                .None => std.u64.MAX,
+            }
+            let merge_no_gate: Option<std.sync.Shared<bh_agg.TopKKeyGate>> = Option.None
+            defer ban_release_topk_gate_opt(move merge_no_gate)
             while owned.len() > 1u64 {
                 let maybe_src: Option<bh_agg.Aggregator> = try {
                     Option.Some(owned.pop()?)
@@ -2724,6 +2855,14 @@ priv fn ban_finalize_core(
                         } catch {
                             bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
                         }
+                        if topk_active && owned[0u64].groups_count() > merge_compact_limit {
+                            let snap = bh_agg.TopKThresholdSnap.empty()
+                            try {
+                                owned[0u64].compact_topk(merge_no_gate, mut snap)?
+                            } catch {
+                                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                            }
+                        }
                     }
                     .None => ()
                 }
@@ -2736,6 +2875,16 @@ priv fn ban_finalize_core(
             match maybe_dst {
                 .Some(d) => d,
                 .None => fail Error { code: 43u32, msg: "aggregation produced no worker state" },
+            }
+        }
+        if topk_active {
+            let snap = bh_agg.TopKThresholdSnap.empty()
+            let final_no_gate: Option<std.sync.Shared<bh_agg.TopKKeyGate>> = Option.None
+            defer ban_release_topk_gate_opt(move final_no_gate)
+            try {
+                dst.compact_topk(final_no_gate, mut snap)?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
             }
         }
         trace.groups_created += dst.groups_count()
