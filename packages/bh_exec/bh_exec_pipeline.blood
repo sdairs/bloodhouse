@@ -2033,16 +2033,10 @@ priv fn exec_physical_inner(
                 match lane_res.clone() {
                     .Some(r) => r,
                     .None => {
-                        // Generic materialized input feeding one aggregator.
-                        let in_blk = exec_physical_to_block(
-                            frame.base_input, src_opt, db, qs,
-                            mut stats, mut trace
-                        )?
+                        // Streaming input feeding one aggregator chunk-by-chunk.
                         let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
                             ExecRuntime.max_bytes_before_external_group_by()
                         )
-                        let shared_tracker = new_agg_memory_tracker(total_budget)
-                        defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
                         let (high_water, _, min_spill) =
                             agg_spill_policy(total_budget, 1u64)
                         let agg_cfg = agg_config_for_worker(
@@ -2052,34 +2046,42 @@ priv fn exec_physical_inner(
                         let agg = new_bound_agg_instance(
                             agg_plan, agg_cfg
                         )?
-                        let feed_err: Option<Error> = try {
-                            if in_blk.rows > 0u64 {
-                                bound_agg_feed_tracked(
-                                    mut agg, agg_plan, in_blk,
-                                    shared_tracker, high_water, min_spill,
-                                    mut stats, mut trace
-                                )?
-                            }
-                            Option.None
+                        let shared_tracker = new_agg_memory_tracker(total_budget)
+                        let agg_sink = pipe_sink_agg(
+                            move agg, agg_plan, move shared_tracker,
+                            high_water, min_spill
+                        )
+                        let run_res: std.Result<(), Error> = try {
+                            exec_physical_into_sink(
+                                frame.base_input.clone(), src_opt, db, qs,
+                                mut agg_sink, mut stats, mut trace
+                            )?
+                            .Ok(())
                         } catch {
-                            Error { code, msg } => Option.Some(Error { code: code, msg: msg }),
+                            Error { code, msg } => .Err(Error { code: code, msg: msg }),
                         }
-                        match feed_err {
-                            .Some(e) => {
-                                std.sync.Shared.with<bh_storage.MemoryTracker, ()>(
-                                    shared_tracker,
-                                    |mt: bh_storage.MemoryTracker| {
-                                        agg.release_tracked_memory(mt)
-                                    }
-                                )
-                                agg.cleanup_spill_files()
+                        match run_res {
+                            .Ok(()) => (),
+                            .Err(e) => {
+                                pipe_sink_cleanup_and_release(move agg_sink)
                                 fail e
                             }
-                            .None => ()
                         }
+                        let st = match pipe_sink_take_agg_state(move agg_sink) {
+                            .Some(v) => v,
+                            .None => fail Error { code: 394u32, msg: "agg sink state missing" },
+                        }
+                        let AggSinkState {
+                            agg,
+                            plan: _,
+                            tracker,
+                            high_water: _,
+                            min_spill: _,
+                        } = move st
+                        defer bh_storage.MemoryTracker.release_shared(move tracker)
                         let aggs: Vec<bh_agg.Aggregator> = [agg]
                         finalize_bound_aggs(
-                            agg_plan, mut aggs, shared_tracker,
+                            agg_plan, mut aggs, tracker,
                             fusion, mut stats, mut trace
                         )?
                     }
@@ -2825,12 +2827,10 @@ priv fn exec_stateless_dispatch(
             return ()
         }
         .Join { left, right, spec } => {
-            let joined = exec_join_node_pipeline(
-                left.get().clone(), right.get().clone(), spec,
-                src_opt, db, qs, mut stats, mut trace
+            exec_join_to_sink(
+                left.get().clone(), right.get().clone(), spec, ops,
+                src_opt, db, qs, mut sink, mut stats, mut trace
             )?
-            let out = apply_stateless_ops(joined, ops, mut stats, mut trace)?
-            let _ = pipe_sink_push(mut sink, move out)?
             return ()
         }
         _ => {
@@ -2844,6 +2844,619 @@ priv fn exec_stateless_dispatch(
             return ()
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Hash JOIN build/probe execution through PipeSink
+// ---------------------------------------------------------------------------
+
+/// Resolves the effective left/right output prefixes for a join plan without
+/// materializing either input side.
+priv fn pipeline_resolve_join_aliases(
+    left_raw: bh_types.Block,
+    right_raw: bh_types.Block,
+    left: bh_plan.PhysicalPlan,
+    right: bh_plan.PhysicalPlan,
+    spec: bh_plan.JoinSpec,
+    src_opt: Option<bh_plan.BoundSource>
+) -> (str, str) {
+    let bound_aliases: Option<(str, str)> = Option.None
+    match unwrap_bound_source_to_join(src_opt) {
+        .Some(pair) => {
+            let (ls, rs) = pair
+            bound_aliases = Option.Some((
+                bound_source_alias(ls),
+                bound_source_alias(rs)
+            ))
+        }
+        .None => ()
+    }
+    let left_alias = if spec.left_alias.len() > 0u64 {
+        spec.left_alias.clone()
+    } else {
+        match bound_aliases.clone() {
+            .Some((la, _)) => la,
+            .None => {
+                let left_q_opt = pdrv_spec_left_qualifier(spec.clone())
+                let right_q_opt = pdrv_spec_right_qualifier(spec.clone())
+                let pairs: Vec<(str, str)> = []
+                match spec.residual_expr.clone() {
+                    .Some(res) => pdrv_expr_qual_base_pairs(res, mut pairs),
+                    .None => ()
+                }
+                let left_q = left_q_opt
+                let right_q = right_q_opt
+                if left_q.is_none() {
+                    let pi = 0u64
+                    while pi < pairs.len() {
+                        let base = pairs[pi].1.clone()
+                        let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                        let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                        if in_l && !in_r {
+                            left_q = Option.Some(pairs[pi].0.clone())
+                            break
+                        }
+                        pi += 1u64
+                    }
+                }
+                if right_q.is_none() {
+                    let pi = 0u64
+                    while pi < pairs.len() {
+                        let base = pairs[pi].1.clone()
+                        let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                        let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                        if in_r && !in_l {
+                            right_q = Option.Some(pairs[pi].0.clone())
+                            break
+                        }
+                        pi += 1u64
+                    }
+                }
+                match left_q {
+                    .Some(q) => q,
+                    .None => pdrv_phys_source_alias(left.clone()),
+                }
+            }
+        }
+    }
+    let right_alias = if spec.right_alias.len() > 0u64 {
+        spec.right_alias.clone()
+    } else {
+        match bound_aliases.clone() {
+            .Some((_, ra)) => ra,
+            .None => {
+                let left_q_opt = pdrv_spec_left_qualifier(spec.clone())
+                let right_q_opt = pdrv_spec_right_qualifier(spec.clone())
+                let pairs: Vec<(str, str)> = []
+                match spec.residual_expr.clone() {
+                    .Some(res) => pdrv_expr_qual_base_pairs(res, mut pairs),
+                    .None => ()
+                }
+                let left_q = left_q_opt
+                let right_q = right_q_opt
+                if left_q.is_none() {
+                    let pi = 0u64
+                    while pi < pairs.len() {
+                        let base = pairs[pi].1.clone()
+                        let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                        let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                        if in_l && !in_r {
+                            left_q = Option.Some(pairs[pi].0.clone())
+                            break
+                        }
+                        pi += 1u64
+                    }
+                }
+                if right_q.is_none() {
+                    let pi = 0u64
+                    while pi < pairs.len() {
+                        let base = pairs[pi].1.clone()
+                        let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                        let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                            || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                        if in_r && !in_l {
+                            right_q = Option.Some(pairs[pi].0.clone())
+                            break
+                        }
+                        pi += 1u64
+                    }
+                }
+                match right_q {
+                    .Some(q) => q,
+                    .None => pdrv_phys_source_alias(right.clone()),
+                }
+            }
+        }
+    }
+    (left_alias, right_alias)
+}
+
+/// Builds USING key descriptors for a join output schema from typed samples.
+priv fn pipeline_join_using_specs(
+    left: bh_types.Block,
+    right: bh_types.Block,
+    using_cols: Vec<bh_plan.UsingColumnBinding>
+) -> Option<Vec<HashJoinUsingSpec>> {
+    let out: Vec<HashJoinUsingSpec> = []
+    for u in using_cols {
+        let res: std.Result<HashJoinUsingSpec, Error> = try {
+            let parts = join_using_spec_from_binding(
+                left.clone_block(), right.clone_block(), u.clone()
+            )?
+            .Ok(parts.0)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match res {
+            .Ok(v) => out.push(v),
+            .Err(_) => return Option.None,
+        }
+    }
+    Option.Some(out)
+}
+
+/// Computes a typed 0-row schema block for `phys` without executing it.
+/// Returns `.None` when the output schema cannot be known statically.
+priv fn pipeline_physical_empty_block(
+    phys: bh_plan.PhysicalPlan,
+    db: str
+) -> Option<bh_types.Block> needs { bh_storage.TableStore } {
+    pipeline_physical_empty_block_with(phys, db, false)
+}
+
+priv fn pipeline_physical_empty_block_with(
+    phys: bh_plan.PhysicalPlan,
+    db: str,
+    join_use_nulls: bool
+) -> Option<bh_types.Block> needs { bh_storage.TableStore } {
+    match phys.clone() {
+        .Scan(scan_spec) => {
+            let scan_db = if scan_spec.database.len() > 0u64 {
+                scan_spec.database.clone()
+            } else {
+                db.clone()
+            }
+            let ts_opt: Option<bh_storage.TableSpec> = try {
+                Option.Some(bh_storage.TableStore.table_spec(
+                    scan_db, scan_spec.table.clone()
+                )?)
+            } catch {
+                bh_storage.Error { .. } => Option.None,
+            }
+            match ts_opt {
+                .None => Option.None,
+                .Some(ts) => {
+                    let full: Vec<bh_plan.OutputColumn> = []
+                    for c in ts.columns.clone() {
+                        full.push(bh_plan.OutputColumn {
+                            name: c.name.clone()
+                            dtype: c.dtype.clone()
+                        })
+                    }
+                    let size_pairs = scan_spec.size_subcols.clone()
+                    for pair in size_pairs.clone() {
+                        let has = false
+                        for oc in full.clone() {
+                            if oc.name == pair.1 {
+                                has = true
+                            }
+                        }
+                        if !has {
+                            full.push(bh_plan.OutputColumn {
+                                name: pair.1.clone()
+                                dtype: bh_types.DataType.UInt64
+                            })
+                        }
+                    }
+                    if scan_spec.projected_columns.len() == 0u64 {
+                        return Option.Some(bh_types.Block.empty())
+                    }
+                    let wanted: Vec<str> = []
+                    for n in scan_spec.projected_columns.clone() {
+                        let mapped = bsn_map_size_name(n, size_pairs.clone())
+                        let base = strip_qualifier(mapped)
+                        if !wanted.contains(base.clone()) {
+                            wanted.push(base.clone())
+                        }
+                    }
+                    let sel: Vec<bh_plan.OutputColumn> = []
+                    for oc in full.clone() {
+                        if wanted.contains(oc.name.clone()) {
+                            sel.push(oc.clone())
+                        }
+                    }
+                    Option.Some(pipeline_empty_block(sel))
+                }
+            }
+        }
+        .SystemScan { schema, projected_columns, .. } => {
+            if projected_columns.len() == 0u64 {
+                return Option.Some(pipeline_empty_block(schema))
+            }
+            let sel: Vec<bh_plan.OutputColumn> = []
+            for n in projected_columns.clone() {
+                let simple = strip_qualifier(n)
+                let found = false
+                for oc in schema.clone() {
+                    if oc.name == simple {
+                        sel.push(oc.clone())
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    return Option.None
+                }
+            }
+            Option.Some(pipeline_empty_block(sel))
+        }
+        .TableFuncScan { name, schema, .. } => {
+            let _ = name
+            if schema.len() == 0u64 {
+                return Option.None
+            }
+            Option.Some(pipeline_empty_block(schema))
+        }
+        .One => {
+            let sch: Vec<bh_plan.OutputColumn> = [
+                bh_plan.OutputColumn {
+                    name: "dummy"
+                    dtype: bh_types.DataType.UInt8
+                },
+            ]
+            Option.Some(pipeline_empty_block(sch))
+        }
+        .Filter { input, .. } => pipeline_physical_empty_block_with(
+            input.get().clone(), db, join_use_nulls
+        ),
+        .Project { output_schema, .. } => Option.Some(pipeline_empty_block(output_schema)),
+        .Window { output_schema, .. } => Option.Some(pipeline_empty_block(output_schema)),
+        .Sort { input, .. } => pipeline_physical_empty_block_with(
+            input.get().clone(), db, join_use_nulls
+        ),
+        .Distinct { input } => pipeline_physical_empty_block_with(
+            input.get().clone(), db, join_use_nulls
+        ),
+        .LimitBy { input, .. } => pipeline_physical_empty_block_with(
+            input.get().clone(), db, join_use_nulls
+        ),
+        .Limit { input, .. } => pipeline_physical_empty_block_with(
+            input.get().clone(), db, join_use_nulls
+        ),
+        .Union { output_schema, .. } => Option.Some(pipeline_empty_block(output_schema)),
+        .Join { left, right, spec } => {
+            let left_plan = left.get().clone()
+            let right_plan = right.get().clone()
+            let left_opt = pipeline_physical_empty_block_with(
+                left_plan.clone(), db, join_use_nulls
+            )
+            let right_opt = pipeline_physical_empty_block_with(
+                right_plan.clone(), db, join_use_nulls
+            )
+            let left_raw = match move left_opt {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let right_raw = match move right_opt {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let (left_alias, right_alias) = pipeline_resolve_join_aliases(
+                left_raw.clone_block(), right_raw.clone_block(),
+                left_plan.clone(), right_plan.clone(), spec.clone(),
+                Option.None
+            )
+            let left_is_join = match left_plan.clone() {
+                .Join { .. } => true,
+                _ => false,
+            }
+            let right_is_join = match right_plan.clone() {
+                .Join { .. } => true,
+                _ => false,
+            }
+            let left_blk = if !left_is_join && left_alias.len() > 0u64 {
+                prefix_block_columns(left_raw, left_alias)
+            } else {
+                left_raw
+            }
+            let right_blk = if !right_is_join && right_alias.len() > 0u64 {
+                prefix_block_columns(right_raw, right_alias)
+            } else {
+                right_raw
+            }
+            let using_specs = match pipeline_join_using_specs(
+                left_blk.clone_block(), right_blk.clone_block(),
+                spec.using_cols.clone()
+            ) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let out_cols = htj_build_output_schema(
+                spec.kind, left_blk, right_blk, using_specs,
+                join_use_nulls, true
+            )
+            let cols: Vec<bh_types.Column> = Vec.with_capacity(out_cols.len())
+            for oc in out_cols {
+                cols.push(empty_column(oc.name.clone(), oc.dtype.clone()))
+            }
+            Option.Some(bh_types.Block { columns: cols, rows: 0u64 })
+        }
+        .ArrayJoin { .. } | .Aggregate { .. } => Option.None,
+    }
+}
+
+/// Streams a Hash JOIN end-to-end: the build side feeds a
+/// [[GraceHashJoinOperator]] through a `JoinBuild` sink, then the probe side
+/// streams chunks directly through stacked `JoinProbeStep`s into `sink`.
+priv fn exec_join_to_sink(
+    left: bh_plan.PhysicalPlan,
+    right: bh_plan.PhysicalPlan,
+    spec: bh_plan.JoinSpec,
+    ops: Vec<StatelessOp>,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let left_src_opt: Option<bh_plan.BoundSource> = Option.None
+    let right_src_opt: Option<bh_plan.BoundSource> = Option.None
+    match unwrap_bound_source_to_join(src_opt) {
+        .Some(pair) => {
+            let (ls, rs) = pair
+            left_src_opt = Option.Some(ls.clone())
+            right_src_opt = Option.Some(rs.clone())
+        }
+        .None => ()
+    }
+    let is_hash = spec.strictness != bh_ast.JoinStrictness.Asof
+    let left_raw_opt: Option<bh_types.Block> = if is_hash {
+        pipeline_physical_empty_block_with(
+            left.clone(), db, qs.join_use_nulls
+        )
+    } else {
+        Option.None
+    }
+    let right_raw_opt: Option<bh_types.Block> = if is_hash {
+        pipeline_physical_empty_block_with(
+            right.clone(), db, qs.join_use_nulls
+        )
+    } else {
+        Option.None
+    }
+    let have_schemas = left_raw_opt is .Some(_) && right_raw_opt is .Some(_)
+    if !have_schemas {
+        let joined = exec_join_node_pipeline(
+            left.clone(), right.clone(), spec.clone(),
+            src_opt, db, qs, mut stats, mut trace
+        )?
+        let out = apply_stateless_ops(joined, ops.clone(), mut stats, mut trace)?
+        let _ = pipe_sink_push(mut sink, move out)?
+        return ()
+    }
+    let left_raw = match move left_raw_opt {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let right_raw = match move right_raw_opt {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let (left_alias, right_alias) = pipeline_resolve_join_aliases(
+        left_raw.clone_block(), right_raw.clone_block(),
+        left.clone(), right.clone(), spec.clone(), src_opt
+    )
+    let left_is_join = match left.clone() {
+        .Join { .. } => true,
+        _ => false,
+    }
+    let right_is_join = match right.clone() {
+        .Join { .. } => true,
+        _ => false,
+    }
+    let left_empty = if !left_is_join && left_alias.len() > 0u64 {
+        prefix_block_columns(left_raw, left_alias.clone())
+    } else {
+        left_raw
+    }
+    let right_empty = if !right_is_join && right_alias.len() > 0u64 {
+        prefix_block_columns(right_raw, right_alias.clone())
+    } else {
+        right_raw
+    }
+    let cfg = join_prepare_grace_config(
+        left_empty, right_empty, spec.clone(), qs.join_use_nulls, true,
+        spill_budget_for_join()
+    )?
+    let build_is_left = cfg.build_is_left
+    let op = GraceHashJoinOperator.new(cfg)
+    let build_plan = if build_is_left {
+        left.clone()
+    } else {
+        right.clone()
+    }
+    let probe_plan = if build_is_left {
+        right.clone()
+    } else {
+        left.clone()
+    }
+    let build_src = if build_is_left {
+        left_src_opt.clone()
+    } else {
+        right_src_opt.clone()
+    }
+    let probe_src = if build_is_left {
+        right_src_opt
+    } else {
+        left_src_opt
+    }
+    let build_prefix = if build_is_left {
+        if left_is_join { "" } else { left_alias.clone() }
+    } else {
+        if right_is_join { "" } else { right_alias.clone() }
+    }
+    let probe_prefix = if build_is_left {
+        if right_is_join { "" } else { right_alias.clone() }
+    } else {
+        if left_is_join { "" } else { left_alias.clone() }
+    }
+    let build_sink = pipe_sink_join_build(move op, build_prefix)
+    let build_res: std.Result<(), Error> = try {
+        exec_physical_into_sink(
+            build_plan, build_src, db, qs,
+            mut build_sink, mut stats, mut trace
+        )?
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match build_res {
+        .Err(e) => {
+            pipe_sink_cleanup_and_release(move build_sink)
+            fail e
+        }
+        .Ok(()) => ()
+    }
+    let op = match pipe_sink_take_join_build(move build_sink) {
+        .Some(v) => v,
+        .None => fail Error { code: 394u32, msg: "join build state missing" },
+    }
+    let fb_res: std.Result<(), Error> = try {
+        op.finish_build()?
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match fb_res {
+        .Err(e) => {
+            op.cleanup()
+            fail e
+        }
+        .Ok(()) => ()
+    }
+    pipe_sink_push_join_probe(mut sink, JoinProbeStep {
+        op: move op
+        prefix_alias: probe_prefix
+        post_ops: ops.clone()
+    })
+    let probe_res: std.Result<(), Error> = try {
+        exec_physical_into_sink(
+            probe_plan, probe_src, db, qs,
+            mut sink, mut stats, mut trace
+        )?
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match probe_res {
+        .Err(e) => {
+            match pipe_sink_pop_join_probe(mut sink) {
+                .Some(step) => {
+                    let JoinProbeStep {
+                        op,
+                        prefix_alias: _,
+                        post_ops: _,
+                    } = move step
+                    op.cleanup()
+                }
+                .None => ()
+            }
+            fail e
+        }
+        .Ok(()) => ()
+    }
+    let step_opt = pipe_sink_pop_join_probe(mut sink)
+    let step = match move step_opt {
+        .Some(v) => v,
+        .None => fail Error { code: 394u32, msg: "join probe step missing" },
+    }
+    let JoinProbeStep { op, prefix_alias: _, post_ops } = move step
+    let tail_tmp = pipe_sink_collect(Option.None, Option.None)
+    let tail_err: Option<Error> = Option.None
+    if !sink.reached_limit {
+        let fin_res: std.Result<(), Error> = try {
+            op.finish(mut tail_tmp, mut stats, mut trace)?
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match fin_res {
+            .Ok(()) => (),
+            .Err(e) => tail_err = Option.Some(e),
+        }
+    }
+    let emitted = pipe_sink_take_collected_and_release(move tail_tmp)
+    let idx = 0u64
+    while idx < emitted.len() && !sink.reached_limit && tail_err is .None {
+        let blk = std.mem.replace(mut emitted[idx], bh_types.Block.empty())
+        idx += 1u64
+        let ops_res: std.Result<bh_types.Block, Error> = try {
+            .Ok(apply_stateless_ops(
+                blk, post_ops.clone(), mut stats, mut trace
+            )?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match ops_res {
+            .Ok(transformed) => {
+                let push_res: std.Result<bool, Error> = try {
+                    .Ok(pipe_sink_push(mut sink, move transformed)?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+                match push_res {
+                    .Ok(_) => (),
+                    .Err(e) => tail_err = Option.Some(e),
+                }
+            }
+            .Err(e) => tail_err = Option.Some(e),
+        }
+    }
+    if tail_err is .None && sink.schema_sample.is_none() && sink.emitted_rows == 0u64 {
+        let out_cols = op.out_cols.clone()
+        let cols: Vec<bh_types.Column> = Vec.with_capacity(out_cols.len())
+        for oc in out_cols {
+            cols.push(empty_column(oc.name.clone(), oc.dtype.clone()))
+        }
+        let empty_blk = bh_types.Block { columns: cols, rows: 0u64 }
+        let schema_res: std.Result<bh_types.Block, Error> = try {
+            .Ok(apply_stateless_ops(
+                empty_blk, post_ops.clone(), mut stats, mut trace
+            )?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match schema_res {
+            .Ok(sb) => {
+                let push_res: std.Result<bool, Error> = try {
+                    .Ok(pipe_sink_push(mut sink, move sb)?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+                match push_res {
+                    .Ok(_) => (),
+                    .Err(e) => tail_err = Option.Some(e),
+                }
+            }
+            .Err(e) => tail_err = Option.Some(e),
+        }
+    }
+    op.cleanup()
+    match tail_err {
+        .Some(e) => fail e,
+        .None => ()
+    }
+    ()
 }
 
 // ---------------------------------------------------------------------------
