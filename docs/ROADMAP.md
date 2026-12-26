@@ -10,7 +10,7 @@ Short index of upcoming phase charters, deferred backlog items, and permanent no
 
 | Phase | System | Charter | Status |
 |---|---|---|---|
-| **13** | **Unified Parallel-Lane Execution Engine, Direct `BoundExpr` Eval & Universal `bh_agg`** | [phase13_parallel_pipeline_plan.md](phase13_parallel_pipeline_plan.md) | **In Progress** |
+| **13** | **Unified Parallel-Lane Execution Engine, Direct `BoundExpr` Eval & Universal `bh_agg`** | [phase13_parallel_pipeline_plan.md](phase13_parallel_pipeline_plan.md) | **Complete** (`43/43` 100M `zstd_t64` In-Mem `13.46 s` / 3 GiB Spill `24.01 s` / `3.38 GiB` peak RSS, `623/713` `0_stateless` `v4` (`+5`, `0` reg), `16/16` HTTP `:8123`, `0` `Passthrough` `SELECT` bypasses) |
 | **14** | **Shared Robin Hood Hash & Universal Spill (`ORDER BY`, `DISTINCT`, `LIMIT BY`)** | [phase14_hash_spill_operators_plan.md](phase14_hash_spill_operators_plan.md) | Planned |
 | **15** | **Parallel & Spillable Hash `JOIN` + Subqueries (`IN`/`EXISTS`/`ASOF`)** | [phase15_hash_join_subqueries_plan.md](phase15_hash_join_subqueries_plan.md) | Planned |
 | **16** | **Parallel `O(N)` `WINDOW` Engine & `QUALIFY`** | [phase16_window_qualify_plan.md](phase16_window_qualify_plan.md) | Planned |
