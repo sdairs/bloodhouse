@@ -23,12 +23,47 @@ pub enum PipeSinkKind {
     Collect
     Stream
     Insert
+    Sort
 }
 
 /// Result returned when a [[PipeSink]] finishes.
 pub struct PipeSinkResult {
     pub block: bh_types.Block
     pub total_rows: u64
+}
+
+/// State for an in-line bounded `Sort` sink.
+pub struct SortSinkState {
+    pub sorter: ExternalSorter
+    pub spec: ParallelSortSpec
+    pub initialized: bool
+    pub num_out_cols: u64
+    pub lb_by_idxs: Vec<u64>
+    pub lb_by_dtypes: Vec<bh_types.DataType>
+}
+
+/// In-thread operator stage chained directly inside [[PipeSink]].
+pub enum PipeStage {
+    Stateless(Vec<StatelessOp>)
+    Distinct {
+        op: Option<DistinctOperator>
+        spec_opt: Option<ParallelSortSpec>
+        project_schema: Option<Vec<bh_plan.OutputColumn>>
+        keep_extra_cols: bool
+        initialized: bool
+        num_out_cols: u64
+        sort_key_idxs: Vec<u64>
+        descs: Vec<bool>
+        nulls_firsts: Vec<bool>
+        lb_by_idxs: Vec<u64>
+        lb_by_dtypes: Vec<bh_types.DataType>
+    }
+    LimitBy {
+        op: Option<LimitByOperator>
+        spec: ParallelSortSpec
+        clause: bh_plan.BoundLimitBy
+        initialized: bool
+    }
 }
 
 /// Unified chunk sink supporting Collect, HTTP StreamEvent streaming, and batched INSERT.
@@ -46,6 +81,8 @@ pub linear struct PipeSink {
     pub insert_target: Option<InsertSinkTarget>
     pub insert_buf: Option<bh_types.Block>
     pub insert_flushes: u64
+    pub sort_state: Option<SortSinkState>
+    pub stages: Vec<PipeStage>
 }
 
 /// Releases an optional stream sink on every exit path.
@@ -77,6 +114,8 @@ pub fn pipe_sink_collect(limit: Option<u64>, offset: Option<u64>) -> PipeSink {
         insert_target: .None
         insert_buf: .None
         insert_flushes: 0u64
+        sort_state: .None
+        stages: []
     }
 }
 
@@ -105,6 +144,8 @@ pub fn pipe_sink_stream(
         insert_target: .None
         insert_buf: .None
         insert_flushes: 0u64
+        sort_state: .None
+        stages: []
     }
 }
 
@@ -133,6 +174,40 @@ pub fn pipe_sink_insert(
         insert_target: .Some(target.clone())
         insert_buf: .None
         insert_flushes: 0u64
+        sort_state: .None
+        stages: []
+    }
+}
+
+/// Creates a bounded in-thread `Sort` sink feeding an [[ExternalSorter]].
+pub fn pipe_sink_sort(
+    spec: ParallelSortSpec,
+    budget: SpillBudget
+) -> PipeSink needs { ExecRuntime, std.sys.Fs } {
+    let sorter = ExternalSorter.new([], [], [], 0u64, budget)
+    PipeSink {
+        kind: .Sort
+        limit: .None
+        offset: 0u64
+        skipped_rows: 0u64
+        emitted_rows: 0u64
+        total_rows: 0u64
+        reached_limit: false
+        collected: []
+        schema_sample: .None
+        stream_sink: .None
+        insert_target: .None
+        insert_buf: .None
+        insert_flushes: 0u64
+        sort_state: .Some(SortSinkState {
+            sorter: sorter
+            spec: spec.clone()
+            initialized: false
+            num_out_cols: 0u64
+            lb_by_idxs: []
+            lb_by_dtypes: []
+        })
+        stages: []
     }
 }
 
@@ -152,6 +227,8 @@ pub fn pipe_sink_release(move ps: PipeSink) {
         insert_target: _,
         insert_buf: _,
         insert_flushes: _,
+        sort_state: _,
+        stages: _,
     } = ps
     pipe_sink_release_stream_opt(move stream_sink)
 }
@@ -191,6 +268,378 @@ priv fn align_insert_chunk(
     align_block_to_spec(chunk, target.spec, target.target_idxs)?
 }
 
+/// Cleans up any operator state held by one [[PipeStage]].
+priv fn pipe_stage_cleanup(move stage: PipeStage) needs { std.sys.Fs, ExecGuard } {
+    match move stage {
+        .Stateless(_) => ()
+        .Distinct { op, .. } => match move op {
+            .Some(d) => d.cleanup(),
+            .None => ()
+        }
+        .LimitBy { op, .. } => match move op {
+            .Some(lb) => lb.cleanup(),
+            .None => ()
+        }
+    }
+}
+
+/// Cleans up every stage in a stack.
+pub fn pipe_sink_stages_cleanup(
+    mut stages: Vec<PipeStage>
+) -> () needs { std.sys.Fs, ExecGuard } {
+    let more = true
+    while more {
+        let popped: Option<PipeStage> = try {
+            Option.Some(stages.pop()?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        match popped {
+            .Some(stage) => pipe_stage_cleanup(move stage),
+            .None => more = false,
+        }
+    }
+    ()
+}
+
+/// Cleans up any held sort state and operator stages, then releases `ps`.
+pub fn pipe_sink_cleanup_and_release(
+    move ps: PipeSink
+) -> () needs { std.sys.Fs, ExecGuard } {
+    let PipeSink {
+        kind: _,
+        limit: _,
+        offset: _,
+        skipped_rows: _,
+        emitted_rows: _,
+        total_rows: _,
+        reached_limit: _,
+        collected: _,
+        schema_sample: _,
+        stream_sink,
+        insert_target: _,
+        insert_buf: _,
+        insert_flushes: _,
+        sort_state,
+        stages,
+    } = ps
+    pipe_sink_stages_cleanup(mut stages)
+    match move sort_state {
+        .Some(st) => {
+            let SortSinkState {
+                sorter,
+                spec: _,
+                initialized: _,
+                num_out_cols: _,
+                lb_by_idxs: _,
+                lb_by_dtypes: _,
+            } = st
+            sorter.cleanup()
+        }
+        .None => ()
+    }
+    pipe_sink_release_stream_opt(move stream_sink)
+}
+
+/// Takes the accumulated sort state from a `Sort` sink, cleaning up the sink.
+pub fn pipe_sink_take_sort_state(
+    move ps: PipeSink
+) -> Option<SortSinkState> needs { std.sys.Fs, ExecGuard } {
+    let PipeSink {
+        kind: _,
+        limit: _,
+        offset: _,
+        skipped_rows: _,
+        emitted_rows: _,
+        total_rows: _,
+        reached_limit: _,
+        collected: _,
+        schema_sample: _,
+        stream_sink,
+        insert_target: _,
+        insert_buf: _,
+        insert_flushes: _,
+        sort_state,
+        stages,
+    } = ps
+    pipe_sink_stages_cleanup(mut stages)
+    pipe_sink_release_stream_opt(move stream_sink)
+    sort_state
+}
+
+/// Pushes one operator stage onto the sink's stage stack.
+pub fn pipe_sink_push_stage(mut ps: PipeSink, move stage: PipeStage) -> () {
+    ps.stages.push(move stage)
+}
+
+/// Pops the most recently pushed operator stage from the sink's stage stack.
+pub fn pipe_sink_pop_stage(mut ps: PipeSink) -> Option<PipeStage> {
+    let popped: Option<PipeStage> = try {
+        Option.Some(ps.stages.pop()?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    popped
+}
+
+/// Runs one stage on `block`, returning the updated stage, optional output block,
+/// and whether processing must stop (limit reached).
+priv fn pipe_stage_process(
+    move stage: PipeStage,
+    block: bh_types.Block
+) -> (PipeStage, Option<bh_types.Block>, bool)
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let dummy_stats = bh_storage.ScanStats.zero()
+    let dummy_trace = bh_trace.TraceMetrics.zero()
+    match move stage {
+        .Stateless(ops) => {
+            let out = apply_stateless_ops(
+                block, ops.clone(), mut dummy_stats, mut dummy_trace
+            )?
+            (PipeStage.Stateless(ops), .Some(out), false)
+        }
+        .Distinct {
+            op,
+            spec_opt,
+            project_schema,
+            keep_extra_cols,
+            initialized,
+            num_out_cols,
+            sort_key_idxs,
+            descs,
+            nulls_firsts,
+            lb_by_idxs,
+            lb_by_dtypes,
+        } => {
+            if block.rows == 0u64 && block.columns.len() == 0u64 {
+                let st = PipeStage.Distinct {
+                    op: move op
+                    spec_opt: move spec_opt
+                    project_schema: move project_schema
+                    keep_extra_cols: keep_extra_cols
+                    initialized: initialized
+                    num_out_cols: num_out_cols
+                    sort_key_idxs: move sort_key_idxs
+                    descs: move descs
+                    nulls_firsts: move nulls_firsts
+                    lb_by_idxs: move lb_by_idxs
+                    lb_by_dtypes: move lb_by_dtypes
+                }
+                return (st, Option.None, false)
+            }
+            let layout_opt: Option<bh_types.Block> = Option.None
+            match spec_opt.clone() {
+                .Some(spec) => {
+                    let layout_res: std.Result<SortChunkLayout, Error> = try {
+                        .Ok(eval_chunk_for_sort_and_limit_by(
+                            block, spec, mut dummy_stats, mut dummy_trace
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                    let layout = match layout_res {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            match std.mem.replace(mut op, Option<DistinctOperator>.None) {
+                                .Some(d) => d.cleanup(),
+                                .None => ()
+                            }
+                            fail e
+                        }
+                    }
+                    layout_opt = Option.Some(layout.block.clone_block())
+                    if !initialized {
+                        initialized = true
+                        num_out_cols = layout.num_out_cols
+                        sort_key_idxs = layout.sort_key_idxs.clone()
+                        descs = layout.descs.clone()
+                        nulls_firsts = layout.nulls_firsts.clone()
+                        lb_by_idxs = layout.lb_by_idxs.clone()
+                        lb_by_dtypes = layout.lb_by_dtypes.clone()
+                        if project_schema is .None && layout.num_out_cols > 0u64 {
+                            let sc: Vec<bh_plan.OutputColumn> = []
+                            let si = 0u64
+                            while si < layout.num_out_cols && si < layout.block.columns.len() {
+                                sc.push(bh_plan.OutputColumn {
+                                    name: layout.block.columns[si].name.clone()
+                                    dtype: layout.block.columns[si].dtype.clone()
+                                })
+                                si += 1u64
+                            }
+                            project_schema = Option.Some(sc)
+                        }
+                    }
+                }
+                .None => ()
+            }
+            match op {
+                .None => {
+                    if !initialized {
+                        initialized = true
+                        let sc_opt = project_schema.clone()
+                        num_out_cols = match sc_opt.clone() {
+                            .Some(sc) => if sc.len() > 0u64 { sc.len() } else { block.columns.len() },
+                            .None => block.columns.len(),
+                        }
+                    }
+                    let kidxs: Vec<u64> = Vec.with_capacity(num_out_cols)
+                    let kdtypes: Vec<bh_types.DataType> = Vec.with_capacity(num_out_cols)
+                    let ki = 0u64
+                    while ki < num_out_cols {
+                        kidxs.push(ki)
+                        let dt: bh_types.DataType = match layout_opt.clone() {
+                            .Some(lb) => if ki < lb.columns.len() {
+                                lb.columns[ki].dtype.clone()
+                            } else {
+                                match project_schema.clone() {
+                                    .Some(sc) => if ki < sc.len() {
+                                        sc[ki].dtype.clone()
+                                    } else {
+                                        bh_types.DataType.UInt64
+                                    },
+                                    .None => bh_types.DataType.UInt64,
+                                }
+                            },
+                            .None => if ki < block.columns.len() {
+                                block.columns[ki].dtype.clone()
+                            } else {
+                                match project_schema.clone() {
+                                    .Some(sc) => if ki < sc.len() {
+                                        sc[ki].dtype.clone()
+                                    } else {
+                                        bh_types.DataType.UInt64
+                                    },
+                                    .None => bh_types.DataType.UInt64,
+                                }
+                            },
+                        }
+                        kdtypes.push(dt)
+                        ki += 1u64
+                    }
+                    let op_out = if keep_extra_cols { 0u64 } else { num_out_cols }
+                    op = Option.Some(DistinctOperator.new(
+                        kidxs, kdtypes, op_out, spill_budget_for_distinct()
+                    ))
+                }
+                .Some(_) => ()
+            }
+            let d = match std.mem.replace(mut op, Option<DistinctOperator>.None) {
+                .Some(v) => v,
+                .None => fail Error { code: 43u32, msg: "distinct stage op missing" },
+            }
+            let feed_res: std.Result<Option<bh_types.Block>, Error> = try {
+                match move layout_opt {
+                    .Some(lb) => .Ok(d.feed_block_inline(lb)?),
+                    .None => .Ok(d.feed_block_inline(block)?),
+                }
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match feed_res {
+                .Ok(out_opt) => {
+                    op = Option.Some(d)
+                    let st = PipeStage.Distinct {
+                        op: move op
+                        spec_opt: move spec_opt
+                        project_schema: move project_schema
+                        keep_extra_cols: keep_extra_cols
+                        initialized: initialized
+                        num_out_cols: num_out_cols
+                        sort_key_idxs: move sort_key_idxs
+                        descs: move descs
+                        nulls_firsts: move nulls_firsts
+                        lb_by_idxs: move lb_by_idxs
+                        lb_by_dtypes: move lb_by_dtypes
+                    }
+                    match out_opt {
+                        .Some(out) => (st, Option.Some(out), false)
+                        .None => (st, Option.None, false)
+                    }
+                }
+                .Err(e) => {
+                    d.cleanup()
+                    fail e
+                }
+            }
+        }
+        .LimitBy { op, spec, clause, initialized } => {
+            if block.rows == 0u64 && block.columns.len() == 0u64 {
+                return (PipeStage.LimitBy {
+                    op: move op
+                    spec: move spec
+                    clause: move clause
+                    initialized: initialized
+                }, Option.None, false)
+            }
+            let layout_res: std.Result<SortChunkLayout, Error> = try {
+                .Ok(eval_chunk_for_sort_and_limit_by(
+                    block, spec.clone(), mut dummy_stats, mut dummy_trace
+                )?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            let layout = match layout_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    match std.mem.replace(mut op, Option<LimitByOperator>.None) {
+                        .Some(lb) => lb.cleanup(),
+                        .None => ()
+                    }
+                    fail e
+                }
+            }
+            match op {
+                .None => {
+                    op = Option.Some(LimitByOperator.new(
+                        layout.lb_by_idxs.clone(),
+                        layout.lb_by_dtypes.clone(),
+                        layout.num_out_cols,
+                        clause.limit,
+                        clause.offset,
+                        spill_budget_for_limit_by()
+                    ))
+                    initialized = true
+                }
+                .Some(_) => ()
+            }
+            let lb = match std.mem.replace(mut op, Option<LimitByOperator>.None) {
+                .Some(v) => v,
+                .None => fail Error { code: 43u32, msg: "limit_by stage op missing" },
+            }
+            let feed_res: std.Result<(Option<bh_types.Block>, bool), Error> = try {
+                .Ok(lb.feed_block_inline(layout.block)?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match feed_res {
+                .Ok(pair) => {
+                    op = Option.Some(lb)
+                    let (out_opt, zero_stop) = pair
+                    let st = PipeStage.LimitBy {
+                        op: move op
+                        spec: move spec
+                        clause: move clause
+                        initialized: initialized
+                    }
+                    if zero_stop {
+                        (st, Option.None, true)
+                    } else {
+                        match out_opt {
+                            .Some(out) => (st, Option.Some(out), false)
+                            .None => (st, Option.None, false)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    lb.cleanup()
+                    fail e
+                }
+            }
+        }
+    }
+}
+
 /// Pushes one chunk into `ps`, applying `OFFSET`/`LIMIT` slicing and delivering it
 /// to the sink's backing mode. Returns `true` once the limit has been reached.
 pub fn pipe_sink_push(
@@ -198,16 +647,127 @@ pub fn pipe_sink_push(
     move block: bh_types.Block
 ) -> bool needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
     ExecGuard.check_cancelled_or_timeout()?
-    if ps.schema_sample.is_none() && block.columns.len() > 0u64 {
-        ps.schema_sample = .Some(empty_block_from_block(block))
+    if ps.reached_limit {
+        if ps.schema_sample.is_none() && block.columns.len() > 0u64 {
+            ps.schema_sample = .Some(empty_block_from_block(block))
+        }
+        return true
+    }
+    let stopped = false
+    if ps.stages.len() > 0u64 && block.rows == 0u64 && block.columns.len() == 0u64 {
+        return ps.reached_limit
+    }
+    let cur_blk = block
+    let have_blk = true
+    if ps.stages.len() > 0u64 {
+        let idx = ps.stages.len()
+        while idx > 0u64 && have_blk && !stopped {
+            idx -= 1u64
+            let stage = std.mem.replace(mut ps.stages[idx], PipeStage.Stateless([]))
+            let proc_res: std.Result<(PipeStage, Option<bh_types.Block>, bool), Error> = try {
+                .Ok(pipe_stage_process(move stage, cur_blk)?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match proc_res {
+                .Ok(res) => {
+                    let (upd_stage, out_opt, stop_now) = res
+                    let _ = std.mem.replace(mut ps.stages[idx], move upd_stage)
+                    if stop_now {
+                        stopped = true
+                    } else {
+                        match out_opt {
+                            .Some(out) => {
+                                cur_blk = out
+                            }
+                            .None => {
+                                have_blk = false
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    fail e
+                }
+            }
+        }
+        if stopped {
+            ps.reached_limit = true
+            return true
+        }
+        if !have_blk {
+            return ps.reached_limit
+        }
+        if cur_blk.rows == 0u64 && cur_blk.columns.len() == 0u64 {
+            return ps.reached_limit
+        }
+    }
+    if ps.kind is .Sort {
+        if cur_blk.rows == 0u64 && cur_blk.columns.len() == 0u64 {
+            return false
+        }
+        let st = match std.mem.replace(mut ps.sort_state, Option<SortSinkState>.None) {
+            .Some(v) => v,
+            .None => fail Error { code: 394u32, msg: "sort sink state missing" },
+        }
+        let dummy_stats = bh_storage.ScanStats.zero()
+        let dummy_trace = bh_trace.TraceMetrics.zero()
+        let layout_res: std.Result<SortChunkLayout, Error> = try {
+            .Ok(eval_chunk_for_sort_and_limit_by(
+                cur_blk, st.spec.clone(), mut dummy_stats, mut dummy_trace
+            )?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match layout_res {
+            .Err(e) => {
+                ps.sort_state = Option.Some(st)
+                fail e
+            }
+            .Ok(layout) => {
+                if !st.initialized {
+                    st.initialized = true
+                    st.num_out_cols = layout.num_out_cols
+                    st.sorter.key_col_idxs = layout.sort_key_idxs.clone()
+                    st.sorter.descs = layout.descs.clone()
+                    st.sorter.nulls_firsts = layout.nulls_firsts.clone()
+                    st.sorter.num_out_cols = if st.spec.limit_by.is_none() {
+                        layout.num_out_cols
+                    } else {
+                        0u64
+                    }
+                    st.lb_by_idxs = layout.lb_by_idxs.clone()
+                    st.lb_by_dtypes = layout.lb_by_dtypes.clone()
+                }
+                let feed_res: std.Result<(), Error> = try {
+                    st.sorter.feed_block(layout.block)?
+                    .Ok(())
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+                match feed_res {
+                    .Ok(()) => {
+                        ps.sort_state = Option.Some(st)
+                        return ps.reached_limit
+                    }
+                    .Err(e) => {
+                        ps.sort_state = Option.Some(st)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    if ps.schema_sample.is_none() && cur_blk.columns.len() > 0u64 {
+        ps.schema_sample = .Some(empty_block_from_block(cur_blk))
     }
     if ps.reached_limit {
         return true
     }
-    if block.rows == 0u64 {
+    if cur_blk.rows == 0u64 {
         return ps.reached_limit
     }
-    let rows = block.rows
+    let rows = cur_blk.rows
     let slice_start = 0u64
     if ps.skipped_rows < ps.offset {
         let need = ps.offset - ps.skipped_rows
@@ -236,9 +796,9 @@ pub fn pipe_sink_push(
         return ps.reached_limit
     }
     let chunk = if slice_start > 0u64 || slice_len < rows {
-        bh_types.Block.slice_rows(block, slice_start, slice_len)
+        bh_types.Block.slice_rows(cur_blk, slice_start, slice_len)
     } else {
-        block
+        cur_blk
     }
     ps.emitted_rows += chunk.rows
     ps.total_rows += chunk.rows
@@ -274,6 +834,9 @@ pub fn pipe_sink_push(
                 ps.insert_buf = .Some(merged)
             }
         }
+        .Sort => {
+            fail Error { code: 394u32, msg: "unexpected sort sink terminal" }
+        }
     }
     ps.reached_limit
 }
@@ -298,8 +861,25 @@ pub fn pipe_sink_finish(
         insert_target,
         insert_buf,
         insert_flushes,
+        sort_state,
+        stages,
     } = ps
     defer pipe_sink_release_stream_opt(move stream_sink)
+    pipe_sink_stages_cleanup(mut stages)
+    match move sort_state {
+        .Some(st) => {
+            let SortSinkState {
+                sorter,
+                spec: _,
+                initialized: _,
+                num_out_cols: _,
+                lb_by_idxs: _,
+                lb_by_dtypes: _,
+            } = st
+            sorter.cleanup()
+        }
+        .None => ()
+    }
     match kind {
         .Collect => {
             let fallback: bh_types.Block = match move schema_sample {
@@ -331,6 +911,9 @@ pub fn pipe_sink_finish(
                 .None => (),
             }
             let _ = flushes
+            PipeSinkResult { block: bh_types.Block.empty(), total_rows: total_rows }
+        }
+        .Sort => {
             PipeSinkResult { block: bh_types.Block.empty(), total_rows: total_rows }
         }
     }
