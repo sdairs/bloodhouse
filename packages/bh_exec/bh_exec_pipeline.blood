@@ -1,0 +1,1745 @@
+/// Unified parallel-lane (morsel-driven), chunk-streaming `PhysicalPlan`
+/// execution engine for Phase 13.
+///
+/// Composes the `BoundExpr`-native modules (`bh_exec_expr`, `bh_exec_sink`,
+/// `bh_exec_sources`, `bh_exec_scan_node`, `bh_exec_agg_node`,
+/// `bh_exec_lanes`, `bh_exec_window`, `bh_exec_join`) into one pipeline with
+/// linear-safe sink delivery and early-stop `LIMIT` propagation.
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Post-frame and stateless-chain peeling
+// ---------------------------------------------------------------------------
+
+priv struct PostFrame {
+    limit: Option<u64>
+    offset: Option<u64>
+    limit_by: Option<bh_plan.BoundLimitBy>
+    sort: Option<bh_plan.SortSpec>
+    distinct: bool
+    project_items: Option<Vec<bh_plan.BoundProjectionItem>>
+    project_schema: Option<Vec<bh_plan.OutputColumn>>
+    windows: Option<Vec<bh_plan.BoundExpr>>
+    having_filters: Vec<bh_plan.BoundExpr>
+    agg: Option<bh_plan.AggSpec>
+    base_input: bh_plan.PhysicalPlan
+}
+
+priv fn pipeline_frame_new(phys: bh_plan.PhysicalPlan) -> PostFrame {
+    PostFrame {
+        limit: Option.None
+        offset: Option.None
+        limit_by: Option.None
+        sort: Option.None
+        distinct: false
+        project_items: Option.None
+        project_schema: Option.None
+        windows: Option.None
+        having_filters: []
+        agg: Option.None
+        base_input: phys.clone()
+    }
+}
+
+priv fn pipeline_peel_frame(phys: bh_plan.PhysicalPlan) -> PostFrame {
+    let frame = pipeline_frame_new(phys)
+    let cur = phys.clone()
+
+    // 1. Outer LIMIT / OFFSET (only the outermost Limit is peeled).
+    match cur.clone() {
+        .Limit { input, limit, offset } => {
+            frame.limit = limit
+            frame.offset = offset
+            cur = input.get().clone()
+        }
+        _ => ()
+    }
+
+    // 2. LIMIT BY.
+    match cur.clone() {
+        .LimitBy { input, clause } => {
+            frame.limit_by = Option.Some(clause)
+            cur = input.get().clone()
+        }
+        _ => ()
+    }
+
+    // 3. ORDER BY.
+    match cur.clone() {
+        .Sort { input, spec } => {
+            frame.sort = Option.Some(spec)
+            cur = input.get().clone()
+        }
+        _ => ()
+    }
+
+    // 4. DISTINCT.
+    match cur.clone() {
+        .Distinct { input } => {
+            frame.distinct = true
+            cur = input.get().clone()
+        }
+        _ => ()
+    }
+
+    // 5. Projection.
+    match cur.clone() {
+        .Project { input, items, output_schema } => {
+            frame.project_items = Option.Some(items)
+            frame.project_schema = Option.Some(output_schema)
+            cur = input.get().clone()
+        }
+        _ => ()
+    }
+
+    // 6. WINDOW.
+    match cur.clone() {
+        .Window { input, windows, .. } => {
+            frame.windows = Option.Some(windows)
+            cur = input.get().clone()
+        }
+        _ => ()
+    }
+
+    // 7. HAVING filters directly above Aggregate.
+    let before_having = cur.clone()
+    let having_cands: Vec<bh_plan.BoundExpr> = []
+    let scan = cur.clone()
+    let scanning = true
+    while scanning {
+        match scan.clone() {
+            .Filter { input, predicate } => {
+                having_cands.push(predicate)
+                scan = input.get().clone()
+            }
+            _ => scanning = false
+        }
+    }
+    match scan.clone() {
+        .Aggregate { input, spec } => {
+            frame.having_filters = having_cands
+            frame.agg = Option.Some(spec)
+            frame.base_input = input.get().clone()
+        }
+        _ => {
+            frame.base_input = before_having
+        }
+    }
+    frame
+}
+
+priv fn pipeline_peel_stateless(
+    phys: bh_plan.PhysicalPlan
+) -> (Vec<StatelessOp>, bh_plan.PhysicalPlan) {
+    let rev: Vec<StatelessOp> = []
+    let cur = phys.clone()
+    let cont = true
+    while cont {
+        match cur.clone() {
+            .Filter { input, predicate } => {
+                rev.push(StatelessOp.Filter(predicate))
+                cur = input.get().clone()
+            }
+            .ArrayJoin { input, clause } => {
+                rev.push(StatelessOp.ArrayJoin(clause))
+                cur = input.get().clone()
+            }
+            .Project { input, items, output_schema } => {
+                rev.push(StatelessOp.Project { items: items, output_schema: output_schema })
+                cur = input.get().clone()
+            }
+            _ => cont = false,
+        }
+    }
+    let ops: Vec<StatelessOp> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        ops.push(rev[i].clone())
+    }
+    (ops, cur)
+}
+
+// ---------------------------------------------------------------------------
+// Small expression / block helpers
+// ---------------------------------------------------------------------------
+
+priv fn pipeline_rewrite_expr_pairs(
+    e: bh_plan.BoundExpr,
+    pairs: Vec<(str, str)>
+) -> bh_plan.BoundExpr {
+    let out = e.clone()
+    for pair in pairs.clone() {
+        out = rewrite_bound_expr_size_subcol(out, pair.0, pair.1)
+    }
+    out
+}
+
+priv fn pipeline_rewrite_array_join_size(
+    clause: bh_plan.BoundArrayJoin,
+    pairs: Vec<(str, str)>
+) -> bh_plan.BoundArrayJoin {
+    let items: Vec<bh_plan.BoundArrayJoinItem> = []
+    for it in clause.items.clone() {
+        items.push(bh_plan.BoundArrayJoinItem {
+            expr: pipeline_rewrite_expr_pairs(it.expr, pairs)
+            alias: it.alias.clone()
+            elem_type: it.elem_type.clone()
+        })
+    }
+    bh_plan.BoundArrayJoin { is_left: clause.is_left, items: items }
+}
+
+priv fn pipeline_rewrite_proj_size(
+    items: Vec<bh_plan.BoundProjectionItem>,
+    pairs: Vec<(str, str)>
+) -> Vec<bh_plan.BoundProjectionItem> {
+    let out: Vec<bh_plan.BoundProjectionItem> = []
+    for it in items.clone() {
+        out.push(bh_plan.BoundProjectionItem {
+            expr: pipeline_rewrite_expr_pairs(it.expr, pairs)
+            output_name: it.output_name.clone()
+        })
+    }
+    out
+}
+
+priv fn pipeline_rewrite_ops_size(
+    ops: Vec<StatelessOp>,
+    pairs: Vec<(str, str)>
+) -> Vec<StatelessOp> {
+    let out: Vec<StatelessOp> = []
+    let seen_project = false
+    for op in ops.clone() {
+        match op.clone() {
+            .Filter(pred) => {
+                if !seen_project {
+                    out.push(StatelessOp.Filter(pipeline_rewrite_expr_pairs(pred, pairs)))
+                } else {
+                    out.push(StatelessOp.Filter(pred))
+                }
+            }
+            .ArrayJoin(clause) => {
+                if !seen_project {
+                    out.push(StatelessOp.ArrayJoin(
+                        pipeline_rewrite_array_join_size(clause, pairs)
+                    ))
+                } else {
+                    out.push(StatelessOp.ArrayJoin(clause))
+                }
+            }
+            .Project { items, output_schema } => {
+                if !seen_project {
+                    out.push(StatelessOp.Project {
+                        items: pipeline_rewrite_proj_size(items, pairs)
+                        output_schema: output_schema
+                    })
+                } else {
+                    out.push(StatelessOp.Project {
+                        items: items
+                        output_schema: output_schema
+                    })
+                }
+                seen_project = true
+            }
+            .Coerce(schema) => {
+                out.push(StatelessOp.Coerce(schema))
+            }
+        }
+    }
+    out
+}
+
+priv fn pipeline_ops_has_project(ops: Vec<StatelessOp>) -> bool {
+    for op in ops.clone() {
+        match op {
+            .Project { .. } => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn pipeline_split_leading_filters(
+    ops: Vec<StatelessOp>
+) -> (Vec<bh_plan.BoundExpr>, Vec<StatelessOp>) {
+    let filters: Vec<bh_plan.BoundExpr> = []
+    let idx = 0u64
+    while idx < ops.len() {
+        match ops[idx].clone() {
+            .Filter(pred) => {
+                filters.push(pred)
+                idx += 1u64
+            }
+            _ => break,
+        }
+    }
+    let rem: Vec<StatelessOp> = []
+    let i = idx
+    while i < ops.len() {
+        rem.push(ops[i].clone())
+        i += 1u64
+    }
+    (filters, rem)
+}
+
+priv fn pipeline_collect_ops_cols(ops: Vec<StatelessOp>) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in ops.clone() {
+        match op {
+            .Filter(pred) => collect_bound_col_names(pred, mut out),
+            .ArrayJoin(clause) => {
+                for it in clause.items.clone() {
+                    collect_bound_col_names(it.expr, mut out)
+                }
+            }
+            .Project { items, .. } => {
+                for it in items.clone() {
+                    collect_bound_col_names(it.expr, mut out)
+                }
+            }
+            .Coerce(_) => (),
+        }
+    }
+    out
+}
+
+priv fn pipeline_collect_proj_cols(
+    items: Vec<bh_plan.BoundProjectionItem>,
+    mut out: Vec<str>
+) {
+    for it in items.clone() {
+        collect_bound_col_names(it.expr, mut out)
+    }
+}
+
+priv fn pipeline_collect_order_cols(
+    items: Vec<bh_plan.BoundOrderItem>,
+    mut out: Vec<str>
+) {
+    for it in items.clone() {
+        collect_bound_col_names(it.expr, mut out)
+    }
+}
+
+priv fn pipeline_add_unique_cols(mut out: Vec<str>, cols: Vec<str>) {
+    for c in cols.clone() {
+        if !out.contains(c.clone()) {
+            out.push(c.clone())
+        }
+    }
+}
+
+priv fn pipeline_combine_having(
+    filters: Vec<bh_plan.BoundExpr>
+) -> Option<bh_plan.BoundExpr> {
+    if filters.len() == 0u64 {
+        return Option.None
+    }
+    let acc = filters[0u64].clone()
+    let i = 1u64
+    while i < filters.len() {
+        acc = bh_plan.BoundExpr.Binary {
+            op: bh_ast.BinaryOp.And
+            left: std.Box.new(acc.clone())
+            right: std.Box.new(filters[i].clone())
+            dtype: bh_types.DataType.Bool
+        }
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+priv fn pipeline_empty_block(schema: Vec<bh_plan.OutputColumn>) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(schema.len())
+    for oc in schema.clone() {
+        cols.push(empty_column(oc.name, oc.dtype))
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn pipeline_block_has_col(block: bh_types.Block, name: str) -> bool {
+    for c in block.columns.clone() {
+        if c.name == name {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Sink-into pipeline entry points
+// ---------------------------------------------------------------------------
+
+/// Streams the entire physical plan into `mut sink`. Errors propagate to the
+/// linear sink owner, which releases the sink on failure.
+priv fn exec_physical_into_sink(
+    phys: bh_plan.PhysicalPlan,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    exec_physical_inner(
+        phys, src_opt, db, qs, [], mut sink, mut stats, mut trace
+    )?
+}
+
+/// Streams `phys` followed by `post_ops` (applied in bottom-up order to the
+/// plan's final output before sink offset/limit slicing).
+priv fn exec_physical_inner(
+    phys: bh_plan.PhysicalPlan,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    post_ops: Vec<StatelessOp>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    // ---- Special top-level UNION (direct or Limit -> Union) -----------------
+    let top_union: Option<(bh_plan.PhysicalPlan, bh_plan.PhysicalPlan, bh_ast.UnionMode, Vec<bh_plan.OutputColumn>, Option<u64>, Option<u64>)> =
+        match phys.clone() {
+            .Union { left, right, mode, output_schema } => Option.Some((
+                left.get().clone(), right.get().clone(), mode, output_schema,
+                Option.None, Option.None
+            )),
+            .Limit { input, limit, offset } => match input.get().clone() {
+                .Union { left, right, mode, output_schema } => Option.Some((
+                    left.get().clone(), right.get().clone(), mode, output_schema,
+                    limit, offset
+                )),
+                _ => Option.None,
+            },
+            _ => Option.None,
+        }
+    match top_union {
+        .Some(u) => {
+            let (left, right, mode, output_schema, u_limit, u_offset) = u
+            let resolved = resolve_union_mode(mode, qs)?
+            match resolved {
+                bh_ast.UnionMode.All => {
+                    if u_limit.is_none() && u_offset.is_none() && post_ops.len() == 0u64 {
+                        exec_union_all_into_sink(
+                            left, right, output_schema, [], src_opt, db, qs,
+                            mut sink, mut stats, mut trace
+                        )?
+                        return ()
+                    }
+                    if u_limit.is_none() && u_offset.is_none() {
+                        exec_union_all_into_sink(
+                            left, right, output_schema, post_ops, src_opt, db, qs,
+                            mut sink, mut stats, mut trace
+                        )?
+                        return ()
+                    }
+                    if post_ops.len() == 0u64 && sink.limit.is_none() && sink.offset == 0u64 {
+                        sink.limit = u_limit
+                        sink.offset = u_offset ?? 0u64
+                        sink.reached_limit = match sink.limit {
+                            .Some(lim) => lim == 0u64,
+                            .None => false,
+                        }
+                        if sink.reached_limit {
+                            let empty = pipeline_empty_block(output_schema)
+                            let _ = pipe_sink_push(mut sink, move empty)?
+                            return ()
+                        }
+                        exec_union_all_into_sink(
+                            left, right, output_schema, [], src_opt, db, qs,
+                            mut sink, mut stats, mut trace
+                        )?
+                        return ()
+                    }
+                    // Apply the union's own limit/offset before outer post_ops
+                    // using a bounded local Collect sink.
+                    let local = pipe_sink_collect(u_limit, u_offset)
+                    let run_res: std.Result<(), Error> = try {
+                        exec_union_all_into_sink(
+                            left, right, output_schema, [], src_opt, db, qs,
+                            mut local, mut stats, mut trace
+                        )?
+                        .Ok(())
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                    match run_res {
+                        .Ok(()) => {
+                            let fin = pipe_sink_finish(move local, Option.None)?
+                            if post_ops.len() > 0u64 {
+                                let out = apply_stateless_ops(
+                                    fin.block, post_ops, mut stats, mut trace
+                                )?
+                                let _ = pipe_sink_push(mut sink, move out)?
+                            } else {
+                                let _ = pipe_sink_push(mut sink, move fin.block)?
+                            }
+                        }
+                        .Err(e) => {
+                            pipe_sink_release(move local)
+                            fail e
+                        }
+                    }
+                    return ()
+                }
+                bh_ast.UnionMode.Distinct => {
+                    let lb = exec_physical_to_block(
+                        left, src_opt, db, qs, mut stats, mut trace
+                    )?
+                    let rb = exec_physical_to_block(
+                        right, src_opt, db, qs, mut stats, mut trace
+                    )?
+                    let combined = combine_union_blocks(lb, rb, bh_ast.UnionMode.Distinct)?
+                    let limited = post_process_block(
+                        combined, [], [], [], false, Option.None, u_limit, u_offset
+                    )
+                    if post_ops.len() > 0u64 {
+                        let out = apply_stateless_ops(
+                            limited, post_ops, mut stats, mut trace
+                        )?
+                        let _ = pipe_sink_push(mut sink, move out)?
+                    } else {
+                        let _ = pipe_sink_push(mut sink, move limited)?
+                    }
+                    return ()
+                }
+                bh_ast.UnionMode.Default => {
+                    fail Error { code: 48u32, msg: "UNION mode unresolved" }
+                }
+            }
+        }
+        .None => ()
+    }
+
+    let frame = pipeline_peel_frame(phys)
+
+    // Non-streaming plans with post-ops are executed as a materialized block
+    // and then passed through the post-op chain. Pure streaming plans (Case 3)
+    // fold post-ops into their lane stateless chain to preserve early-stop.
+    let is_pure_stream = frame.agg.is_none()
+        && frame.windows.is_none()
+        && !frame.distinct
+        && frame.limit_by.is_none()
+        && frame.sort.is_none()
+    if post_ops.len() > 0u64
+        && !(is_pure_stream && frame.limit.is_none() && frame.offset.is_none())
+    {
+        let blk = exec_physical_to_block(
+            phys, src_opt, db, qs, mut stats, mut trace
+        )?
+        let out = apply_stateless_ops(blk, post_ops, mut stats, mut trace)?
+        let _ = pipe_sink_push(mut sink, move out)?
+        return ()
+    }
+
+    // ---- Case 1: Aggregate pipeline breaker --------------------------------
+    if frame.agg.is_some() {
+        let agg_spec = match frame.agg.clone() {
+            .Some(s) => s,
+            .None => fail Error { code: 43u32, msg: "missing aggregate spec" },
+        }
+
+        // ScalarFastCount fast path.
+        let fast_cnt: Option<u64> = Option.None
+        if agg_spec.scalar_fast_count
+            && agg_spec.keys.len() == 0u64
+            && agg_spec.aggs.len() == 1u64
+        {
+            match frame.base_input.clone() {
+                .Scan(scan_spec) => {
+                    if scan_spec.prewhere_expr.is_none()
+                        && scan_spec.residual_filter.is_none()
+                        && scan_spec.scan_req.key_bounds.len() == 0u64
+                        && scan_spec.scan_req.in_sets.len() == 0u64
+                        && scan_spec.scan_req.key_or_branches.len() == 0u64
+                        && scan_spec.scan_req.partition_ids.is_none()
+                    {
+                        let scan_db = if scan_spec.database.len() > 0u64 {
+                            scan_spec.database.clone()
+                        } else {
+                            db.clone()
+                        }
+                        let cnt = ts_count_rows(scan_db, scan_spec.table)?
+                        let tspec = require_table_spec(
+                            scan_db, scan_spec.table
+                        )?
+                        trace.cols_total += tspec.columns.len()
+                        fast_cnt = Option.Some(cnt)
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        let agg_plan = build_bound_agg_plan(
+            agg_spec, mut stats, mut trace
+        )?
+
+        // Optional BoundPostAggFusion (HAVING + TopK pushdown).
+        let fusion: Option<BoundPostAggFusion> = Option.None
+        if frame.windows.is_none() && !frame.distinct && frame.limit_by.is_none() {
+            match limit_cap(frame.limit, frame.offset) {
+                .Some(cap) => {
+                    if cap > 0u64 && cap <= 100_000u64 {
+                        let having_opt = pipeline_combine_having(
+                            frame.having_filters
+                        )
+                        let order_by: Vec<bh_plan.BoundOrderItem> = match frame.sort.clone() {
+                            .Some(s) => s.order_by.clone(),
+                            .None => [],
+                        }
+                        let sort_unordered = order_by.len() == 0u64
+                        fusion = Option.Some(BoundPostAggFusion {
+                            having: having_opt
+                            order_by: order_by
+                            cap: cap
+                            sort_by_keys_when_unordered: sort_unordered
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+
+        let agg_res: BoundAggFinalizeResult = match fast_cnt {
+            .Some(cnt) => {
+                let data = bh_types.ColumnData.new_empty(bh_types.DataType.UInt64)
+                data.push_field(bh_types.Field.UInt64(cnt))
+                let cols: Vec<bh_types.Column> = [
+                    bh_types.Column {
+                        name: "__ag0"
+                        dtype: bh_types.DataType.UInt64
+                        data: data
+                    },
+                ]
+                BoundAggFinalizeResult {
+                    block: bh_types.Block { columns: cols, rows: 1u64 }
+                    having_applied: false
+                }
+            }
+            .None => {
+                let (ops, leaf) = pipeline_peel_stateless(frame.base_input)
+                let needed_cols: Vec<str> = []
+                pipeline_add_unique_cols(
+                    mut needed_cols, pipeline_collect_ops_cols(ops)
+                )
+                for e in agg_plan.eval_exprs.clone() {
+                    collect_bound_col_names(e, mut needed_cols)
+                }
+                let lane_res: Option<BoundAggFinalizeResult> = Option.None
+                match leaf.clone() {
+                    .Scan(scan_spec) => {
+                        let (extra_filters, rem_ops) =
+                            pipeline_split_leading_filters(ops)
+                        let size_pairs = scan_spec.size_subcols.clone()
+                        let rem_rewritten = pipeline_rewrite_ops_size(
+                            rem_ops, size_pairs
+                        )
+                        let plan_for_lane = agg_plan.clone()
+                        if !pipeline_ops_has_project(rem_rewritten) {
+                            let rw_eval: Vec<bh_plan.BoundExpr> = []
+                            for e in plan_for_lane.eval_exprs.clone() {
+                                rw_eval.push(pipeline_rewrite_expr_pairs(
+                                    e, size_pairs
+                                ))
+                            }
+                            plan_for_lane.eval_exprs = rw_eval
+                        }
+                        let prepared = prepare_bound_scan_plan(
+                            scan_spec, extra_filters,
+                            needed_cols, db, mut trace
+                        )?
+                        defer ts_release_scan_quiet(
+                            prepared.db, prepared.table,
+                            prepared.scan_plan.snapshot_id
+                        )
+                        lane_res = Option.Some(exec_parallel_scan_to_agg(
+                            prepared, rem_rewritten, plan_for_lane,
+                            fusion, mut stats, mut trace
+                        )?)
+                    }
+                    .TableFuncScan { name, args, .. } => {
+                        let num_opted = prepare_number_table_func_bound(
+                            name, args, mut stats, mut trace
+                        )?
+                        match num_opted {
+                            .Some(num_plan) => {
+                                if num_plan.count.is_some() {
+                                    lane_res = Option.Some(exec_parallel_numbers_to_agg(
+                                        num_plan, ops, agg_plan,
+                                        fusion, mut stats, mut trace
+                                    )?)
+                                }
+                            }
+                            .None => {
+                                if std.text.eq_ignore_ascii_case(name, "file") {
+                                    let pq_opted = prepare_parquet_source_bound(
+                                        args, needed_cols,
+                                        mut stats, mut trace
+                                    )?
+                                    match pq_opted {
+                                        .Some(pq_plan) => {
+                                            lane_res = Option.Some(exec_parallel_parquet_to_agg(
+                                                pq_plan, ops, agg_plan,
+                                                fusion, mut stats, mut trace
+                                            )?)
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .SystemScan { table, .. } => {
+                        match prepare_system_number_source(table) {
+                            .Some(num_plan) => {
+                                if num_plan.count.is_some() {
+                                    lane_res = Option.Some(exec_parallel_numbers_to_agg(
+                                        num_plan, ops, agg_plan,
+                                        fusion, mut stats, mut trace
+                                    )?)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    _ => ()
+                }
+                match lane_res.clone() {
+                    .Some(r) => r,
+                    .None => {
+                        // Generic materialized input feeding one aggregator.
+                        let in_blk = exec_physical_to_block(
+                            frame.base_input, src_opt, db, qs,
+                            mut stats, mut trace
+                        )?
+                        let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
+                            ExecRuntime.max_bytes_before_external_group_by()
+                        )
+                        let shared_tracker = new_agg_memory_tracker(total_budget)
+                        defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
+                        let (high_water, _, min_spill) =
+                            agg_spill_policy(total_budget, 1u64)
+                        let agg_cfg = agg_config_for_worker(
+                            total_budget, ExecRuntime.spill_dir(),
+                            "agg", 0u64, 1u64
+                        )
+                        let agg = new_bound_agg_instance(
+                            agg_plan, agg_cfg
+                        )?
+                        let feed_err: Option<Error> = try {
+                            if in_blk.rows > 0u64 {
+                                bound_agg_feed_tracked(
+                                    mut agg, agg_plan, in_blk,
+                                    shared_tracker, high_water, min_spill,
+                                    mut stats, mut trace
+                                )?
+                            }
+                            Option.None
+                        } catch {
+                            Error { code, msg } => Option.Some(Error { code: code, msg: msg }),
+                        }
+                        match feed_err {
+                            .Some(e) => {
+                                std.sync.Shared.with<bh_storage.MemoryTracker, ()>(
+                                    shared_tracker,
+                                    |mt: bh_storage.MemoryTracker| {
+                                        agg.release_tracked_memory(mt)
+                                    }
+                                )
+                                agg.cleanup_spill_files()
+                                fail e
+                            }
+                            .None => ()
+                        }
+                        let aggs: Vec<bh_agg.Aggregator> = [agg]
+                        finalize_bound_aggs(
+                            agg_plan, mut aggs, shared_tracker,
+                            fusion, mut stats, mut trace
+                        )?
+                    }
+                }
+            }
+        }
+
+        exec_agg_tail(
+            agg_plan, frame, agg_res.block, agg_res.having_applied,
+            mut sink, mut stats, mut trace
+        )?
+        return ()
+    }
+
+    // ---- Case 2: Non-aggregate scan ORDER BY LIMIT fast path ---------------
+    if frame.windows.is_none()
+        && !frame.distinct
+        && frame.limit_by.is_none()
+        && frame.sort.is_some()
+        && frame.limit.is_some()
+    {
+        let sort_spec = match frame.sort.clone() {
+            .Some(s) => s,
+            .None => fail Error { code: 43u32, msg: "missing sort spec" },
+        }
+        let (ops, leaf) = pipeline_peel_stateless(frame.base_input)
+        match leaf.clone() {
+            .Scan(scan_spec) => {
+                let all_filters = true
+                let extra_filters: Vec<bh_plan.BoundExpr> = []
+                for op in ops.clone() {
+                    match op {
+                        .Filter(pred) => extra_filters.push(pred.clone()),
+                        _ => all_filters = false,
+                    }
+                }
+                match frame.project_items.clone() {
+                    .Some(proj_items) => {
+                        if all_filters {
+                            let needed_cols: Vec<str> = []
+                            pipeline_collect_proj_cols(
+                                proj_items, mut needed_cols
+                            )
+                            pipeline_collect_order_cols(
+                                sort_spec.order_by, mut needed_cols
+                            )
+                            for f in extra_filters.clone() {
+                                collect_bound_col_names(f, mut needed_cols)
+                            }
+                            let prepared = prepare_bound_scan_plan(
+                                scan_spec, extra_filters,
+                                needed_cols, db, mut trace
+                            )?
+                            defer ts_release_scan_quiet(
+                                prepared.db, prepared.table,
+                                prepared.scan_plan.snapshot_id
+                            )
+                            let cap_val = match limit_cap(frame.limit, frame.offset) {
+                                .Some(c) => c,
+                                .None => 0u64,
+                            }
+                            if cap_val == 0u64 {
+                                let empty = bsn_empty_projection_block(
+                                    proj_items, prepared,
+                                    mut stats, mut trace
+                                )?
+                                let _ = pipe_sink_push(mut sink, move empty)?
+                                return ()
+                            }
+                            match try_exec_read_in_order_bound(
+                                prepared, sort_spec.order_by,
+                                proj_items, frame.limit, frame.offset,
+                                mut stats, mut trace
+                            )? {
+                                .Some(blk) => {
+                                    let _ = pipe_sink_push(mut sink, move blk)?
+                                    return ()
+                                }
+                                .None => ()
+                            }
+                            match try_exec_late_mat_topk_bound(
+                                prepared, sort_spec.order_by,
+                                proj_items, frame.limit, frame.offset,
+                                mut stats, mut trace
+                            )? {
+                                .Some(blk) => {
+                                    let _ = pipe_sink_push(mut sink, move blk)?
+                                    return ()
+                                }
+                                .None => ()
+                            }
+                            let out = exec_parallel_topk_scan_bound(
+                                prepared, sort_spec.order_by.clone(), proj_items,
+                                cap_val, frame.offset ?? 0u64, mut stats, mut trace
+                            )?
+                            let _ = pipe_sink_push(mut sink, move out)?
+                            return ()
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // ---- Case 3: Pure stateless streaming pipeline -------------------------
+    if is_pure_stream {
+        let frame_has_limit = frame.limit.is_some() || frame.offset.is_some()
+        if frame_has_limit {
+            if sink.limit.is_some() || sink.offset > 0u64 {
+                // Outer sink already carries a limit/offset: apply this frame's
+                // limit/offset first via a local Collect sink.
+                let local = pipe_sink_collect(frame.limit, frame.offset)
+                let (base_ops, leaf) = pipeline_peel_stateless(frame.base_input)
+                let ops: Vec<StatelessOp> = base_ops
+                if frame.project_items.is_some() {
+                    match frame.project_items.clone() {
+                        .Some(items) => {
+                            let schema = match frame.project_schema.clone() {
+                                .Some(sc) => sc,
+                                .None => [],
+                            }
+                            ops.push(StatelessOp.Project {
+                                items: items
+                                output_schema: schema
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                let run_res: std.Result<(), Error> = try {
+                    exec_stateless_dispatch(
+                        leaf, ops, src_opt, db, qs,
+                        mut local, mut stats, mut trace
+                    )?
+                    .Ok(())
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+                match run_res {
+                    .Ok(()) => {
+                        let fin = pipe_sink_finish(move local, Option.None)?
+                        let _ = pipe_sink_push(mut sink, move fin.block)?
+                    }
+                    .Err(e) => {
+                        pipe_sink_release(move local)
+                        fail e
+                    }
+                }
+                return ()
+            }
+            sink.limit = frame.limit
+            sink.offset = frame.offset ?? 0u64
+            sink.reached_limit = match sink.limit {
+                .Some(lim) => lim == 0u64,
+                .None => false,
+            }
+        }
+        if sink.reached_limit {
+            let empty = match frame.project_schema.clone() {
+                .Some(sc) => pipeline_empty_block(sc),
+                .None => bh_types.Block.empty(),
+            }
+            let _ = pipe_sink_push(mut sink, move empty)?
+            return ()
+        }
+        let (base_ops, leaf) = pipeline_peel_stateless(frame.base_input)
+        let ops: Vec<StatelessOp> = base_ops
+        match frame.project_items.clone() {
+            .Some(items) => {
+                let schema = match frame.project_schema.clone() {
+                    .Some(sc) => sc,
+                    .None => [],
+                }
+                ops.push(StatelessOp.Project { items: items, output_schema: schema })
+            }
+            .None => ()
+        }
+        for op in post_ops.clone() {
+            ops.push(op.clone())
+        }
+        exec_stateless_dispatch(
+            leaf, ops, src_opt, db, qs, mut sink, mut stats, mut trace
+        )?
+        return ()
+    }
+
+    // ---- Case 4: General blocking non-aggregate tail -----------------------
+    let extra_tail_cols: Vec<str> = []
+    match frame.project_items.clone() {
+        .Some(items) => {
+            for it in items.clone() {
+                collect_bound_col_names(it.expr, mut extra_tail_cols)
+            }
+        }
+        .None => ()
+    }
+    match frame.windows.clone() {
+        .Some(ws) => {
+            for w in ws.clone() {
+                collect_bound_col_names(w, mut extra_tail_cols)
+            }
+        }
+        .None => ()
+    }
+    match frame.sort.clone() {
+        .Some(s) => {
+            for it in s.order_by.clone() {
+                collect_bound_col_names(it.expr, mut extra_tail_cols)
+            }
+        }
+        .None => ()
+    }
+    match frame.limit_by.clone() {
+        .Some(c) => {
+            for b in c.by.clone() {
+                collect_bound_col_names(b, mut extra_tail_cols)
+            }
+        }
+        .None => ()
+    }
+    let (base_ops, base_leaf) = pipeline_peel_stateless(frame.base_input)
+    let work: bh_types.Block = match base_leaf.clone() {
+        .Scan(scan_spec) => {
+            let scan_aug = scan_spec.clone()
+            for c in extra_tail_cols.clone() {
+                if !scan_aug.projected_columns.contains(c.clone()) {
+                    scan_aug.projected_columns.push(c.clone())
+                }
+            }
+            let local = pipe_sink_collect(Option.None, Option.None)
+            let run_res: std.Result<(), Error> = try {
+                exec_stateless_dispatch(
+                    bh_plan.PhysicalPlan.Scan(scan_aug), base_ops,
+                    src_opt, db, qs,
+                    mut local, mut stats, mut trace
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match run_res {
+                .Ok(()) => {
+                    let fin = pipe_sink_finish(move local, Option.None)?
+                    fin.block
+                }
+                .Err(e) => {
+                    pipe_sink_release(move local)
+                    fail e
+                }
+            }
+        }
+        _ => exec_physical_to_block(
+            frame.base_input, src_opt, db, qs, mut stats, mut trace
+        )?,
+    }
+    exec_post_tail(
+        work,
+        frame.windows,
+        frame.project_items,
+        frame.distinct,
+        frame.sort,
+        frame.limit_by,
+        frame.limit,
+        frame.offset,
+        mut sink, mut stats, mut trace
+    )?
+}
+
+/// Streams a UNION ALL as left branch then right branch through the same
+/// stateless post-op chain (`Coerce(output_schema)` followed by `extra_ops`),
+/// stopping before touching the right branch once `sink.reached_limit`.
+priv fn exec_union_all_into_sink(
+    left: bh_plan.PhysicalPlan,
+    right: bh_plan.PhysicalPlan,
+    output_schema: Vec<bh_plan.OutputColumn>,
+    extra_ops: Vec<StatelessOp>,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if sink.reached_limit {
+        return ()
+    }
+    let branch_ops: Vec<StatelessOp> = [StatelessOp.Coerce(output_schema.clone())]
+    for op in extra_ops.clone() {
+        branch_ops.push(op.clone())
+    }
+    exec_physical_inner(
+        left, src_opt, db, qs, branch_ops,
+        mut sink, mut stats, mut trace
+    )?
+    if !sink.reached_limit {
+        exec_physical_inner(
+            right, src_opt, db, qs, branch_ops,
+            mut sink, mut stats, mut trace
+        )?
+    }
+}
+
+/// Dispatches a peeled stateless chain over its leaf source/breaker.
+priv fn exec_stateless_dispatch(
+    leaf: bh_plan.PhysicalPlan,
+    ops: Vec<StatelessOp>,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match leaf.clone() {
+        .Scan(scan_spec) => {
+            let (extra_filters, rem_ops) = pipeline_split_leading_filters(ops)
+            let rem_rewritten = pipeline_rewrite_ops_size(
+                rem_ops, scan_spec.size_subcols
+            )
+            let needed_cols: Vec<str> = []
+            pipeline_add_unique_cols(
+                mut needed_cols, pipeline_collect_ops_cols(rem_ops)
+            )
+            for c in scan_spec.projected_columns.clone() {
+                if !needed_cols.contains(c.clone()) {
+                    needed_cols.push(c.clone())
+                }
+            }
+            let prepared = prepare_bound_scan_plan(
+                scan_spec, extra_filters, needed_cols, db, mut trace
+            )?
+            defer ts_release_scan_quiet(
+                prepared.db, prepared.table,
+                prepared.scan_plan.snapshot_id
+            )
+            exec_parallel_scan_to_sink(
+                prepared, rem_rewritten, mut sink, mut stats, mut trace
+            )?
+            return ()
+        }
+        .SystemScan { table, projected_columns, .. } => {
+            match prepare_system_number_source(table) {
+                .Some(num_plan) => {
+                    exec_parallel_numbers_to_sink(
+                        num_plan, ops, mut sink, mut stats, mut trace
+                    )?
+                    return ()
+                }
+                .None => ()
+            }
+            let blk = eval_system_scan_block_bound(
+                table, projected_columns, mut stats, mut trace
+            )?
+            let out = apply_stateless_ops(blk, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+            return ()
+        }
+        .TableFuncScan { name, args, .. } => {
+            let num_opted = prepare_number_table_func_bound(
+                name, args, mut stats, mut trace
+            )?
+            match num_opted {
+                .Some(num_plan) => {
+                    exec_parallel_numbers_to_sink(
+                        num_plan, ops, mut sink, mut stats, mut trace
+                    )?
+                    return ()
+                }
+                .None => ()
+            }
+            if std.text.eq_ignore_ascii_case(name, "file") {
+                let needed_cols = pipeline_collect_ops_cols(ops)
+                let pq_opted = prepare_parquet_source_bound(
+                    args, needed_cols, mut stats, mut trace
+                )?
+                match pq_opted {
+                    .Some(pq_plan) => {
+                        exec_parallel_parquet_to_sink(
+                            pq_plan, ops, mut sink, mut stats, mut trace
+                        )?
+                        return ()
+                    }
+                    .None => ()
+                }
+            }
+            let blk = eval_table_function_block_bound(
+                name, args, mut stats, mut trace
+            )?
+            let out = apply_stateless_ops(blk, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+            return ()
+        }
+        .Union { left, right, mode, output_schema } => {
+            let resolved = resolve_union_mode(mode, qs)?
+            match resolved {
+                bh_ast.UnionMode.All => {
+                    exec_union_all_into_sink(
+                        left.get().clone(), right.get().clone(), output_schema,
+                        ops, src_opt, db, qs, mut sink, mut stats, mut trace
+                    )?
+                }
+                bh_ast.UnionMode.Distinct => {
+                    let lb = exec_physical_to_block(
+                        left.get().clone(), src_opt, db, qs,
+                        mut stats, mut trace
+                    )?
+                    let rb = exec_physical_to_block(
+                        right.get().clone(), src_opt, db, qs,
+                        mut stats, mut trace
+                    )?
+                    let combined = combine_union_blocks(
+                        lb, rb, bh_ast.UnionMode.Distinct
+                    )?
+                    let out = apply_stateless_ops(
+                        combined, ops, mut stats, mut trace
+                    )?
+                    let _ = pipe_sink_push(mut sink, move out)?
+                }
+                bh_ast.UnionMode.Default => {
+                    fail Error { code: 48u32, msg: "UNION mode unresolved" }
+                }
+            }
+            return ()
+        }
+        .One => {
+            let blk = apply_stateless_ops(
+                dummy_select_source(), ops, mut stats, mut trace
+            )?
+            let _ = pipe_sink_push(mut sink, move blk)?
+            return ()
+        }
+        .Join { left, right, spec } => {
+            let joined = exec_join_node_pipeline(
+                left.get().clone(), right.get().clone(), spec,
+                src_opt, db, qs, mut stats, mut trace
+            )?
+            let out = apply_stateless_ops(joined, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+            return ()
+        }
+        _ => {
+            // Nested pipeline breaker (Aggregate / Window / Distinct / Sort /
+            // Limit / LimitBy): materialize through the unified pipeline.
+            let blk = exec_physical_to_block(
+                leaf, src_opt, db, qs, mut stats, mut trace
+            )?
+            let out = apply_stateless_ops(blk, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+            return ()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Join node pipeline execution (preserving column qualification)
+// ---------------------------------------------------------------------------
+
+priv fn exec_join_node_pipeline(
+    left: bh_plan.PhysicalPlan,
+    right: bh_plan.PhysicalPlan,
+    spec: bh_plan.JoinSpec,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let left_src_opt: Option<bh_plan.BoundSource> = Option.None
+    let right_src_opt: Option<bh_plan.BoundSource> = Option.None
+    let bound_aliases: Option<(str, str)> = Option.None
+    match src_opt.clone() {
+        .Some(s) => match s {
+            bh_plan.BoundSource.Join { left: sl, right: sr, .. } => {
+                let ls = sl.get().clone()
+                let rs = sr.get().clone()
+                left_src_opt = Option.Some(ls.clone())
+                right_src_opt = Option.Some(rs.clone())
+                bound_aliases = Option.Some((
+                    bound_source_alias(ls), bound_source_alias(rs)
+                ))
+            }
+            _ => ()
+        },
+        .None => ()
+    }
+    let left_raw = exec_physical_to_block(
+        left, left_src_opt, db, qs, mut stats, mut trace
+    )?
+    let right_raw = exec_physical_to_block(
+        right, right_src_opt, db, qs, mut stats, mut trace
+    )?
+
+    let left_alias = match bound_aliases.clone() {
+        .Some((la, _)) => la,
+        .None => {
+            let left_q_opt = pdrv_spec_left_qualifier(spec)
+            let right_q_opt = pdrv_spec_right_qualifier(spec)
+            let pairs: Vec<(str, str)> = []
+            match spec.residual_expr.clone() {
+                .Some(res) => pdrv_expr_qual_base_pairs(res, mut pairs),
+                .None => ()
+            }
+            let left_q = left_q_opt
+            let right_q = right_q_opt
+            if left_q.is_none() {
+                let pi = 0u64
+                while pi < pairs.len() {
+                    let base = pairs[pi].1.clone()
+                    let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                        || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                    let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                        || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                    if in_l && !in_r {
+                        left_q = Option.Some(pairs[pi].0.clone())
+                        break
+                    }
+                    pi += 1u64
+                }
+            }
+            if right_q.is_none() {
+                let pi = 0u64
+                while pi < pairs.len() {
+                    let base = pairs[pi].1.clone()
+                    let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                        || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                    let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                        || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                    if in_r && !in_l {
+                        right_q = Option.Some(pairs[pi].0.clone())
+                        break
+                    }
+                    pi += 1u64
+                }
+            }
+            match left_q {
+                .Some(q) => q,
+                .None => pdrv_phys_source_alias(left),
+            }
+        }
+    }
+    let right_alias = match bound_aliases.clone() {
+        .Some((_, ra)) => ra,
+        .None => {
+            let right_q_opt = pdrv_spec_right_qualifier(spec)
+            let pairs: Vec<(str, str)> = []
+            match spec.residual_expr.clone() {
+                .Some(res) => pdrv_expr_qual_base_pairs(res, mut pairs),
+                .None => ()
+            }
+            let right_q = right_q_opt
+            if right_q.is_none() {
+                let pi = 0u64
+                while pi < pairs.len() {
+                    let base = pairs[pi].1.clone()
+                    let in_l = block_column_index(left_raw.clone_block(), base).is_some()
+                        || block_column_index_stripped(left_raw.clone_block(), base).is_some()
+                    let in_r = block_column_index(right_raw.clone_block(), base).is_some()
+                        || block_column_index_stripped(right_raw.clone_block(), base).is_some()
+                    if in_r && !in_l {
+                        right_q = Option.Some(pairs[pi].0.clone())
+                        break
+                    }
+                    pi += 1u64
+                }
+            }
+            match right_q {
+                .Some(q) => q,
+                .None => pdrv_phys_source_alias(right),
+            }
+        }
+    }
+
+    let left_is_join = match left.clone() {
+        .Join { .. } => true,
+        _ => false,
+    }
+    let right_is_join = match right.clone() {
+        .Join { .. } => true,
+        _ => false,
+    }
+    let left_blk = if !left_is_join && left_alias.len() > 0u64 {
+        prefix_block_columns(left_raw, left_alias)
+    } else {
+        left_raw
+    }
+    let right_blk = if !right_is_join && right_alias.len() > 0u64 {
+        prefix_block_columns(right_raw, right_alias)
+    } else {
+        right_raw
+    }
+    exec_join_step_planned(
+        left_blk, right_blk, spec, qs.join_use_nulls,
+        mut stats, mut trace
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Post-aggregate and generic post-tail execution
+// ---------------------------------------------------------------------------
+
+priv fn pipeline_rewrite_sort_for_agg(
+    sort_spec: bh_plan.SortSpec,
+    plan: BoundAggPlan
+) -> bh_plan.SortSpec {
+    let items: Vec<bh_plan.BoundOrderItem> = []
+    for item in sort_spec.order_by.clone() {
+        items.push(bh_plan.BoundOrderItem {
+            expr: rewrite_bound_expr_for_agg(item.expr, plan)
+            desc: item.desc
+            nulls_first: item.nulls_first
+        })
+    }
+    bh_plan.SortSpec { order_by: items, mode: sort_spec.mode }
+}
+
+priv fn pipeline_rewrite_proj_for_agg(
+    items: Vec<bh_plan.BoundProjectionItem>,
+    plan: BoundAggPlan
+) -> Vec<bh_plan.BoundProjectionItem> {
+    let out: Vec<bh_plan.BoundProjectionItem> = []
+    for item in items.clone() {
+        out.push(bh_plan.BoundProjectionItem {
+            expr: rewrite_bound_expr_for_agg(item.expr, plan)
+            output_name: item.output_name.clone()
+        })
+    }
+    out
+}
+
+priv fn pipeline_rewrite_limit_by_for_agg(
+    clause: bh_plan.BoundLimitBy,
+    plan: BoundAggPlan
+) -> bh_plan.BoundLimitBy {
+    let by: Vec<bh_plan.BoundExpr> = []
+    for b in clause.by.clone() {
+        by.push(rewrite_bound_expr_for_agg(b, plan))
+    }
+    bh_plan.BoundLimitBy { limit: clause.limit, offset: clause.offset, by: by }
+}
+
+priv fn exec_agg_tail(
+    agg_plan: BoundAggPlan,
+    frame: PostFrame,
+    move agg_block: bh_types.Block,
+    having_applied: bool,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let work = agg_block
+    if !having_applied {
+        for h in frame.having_filters.clone() {
+            if work.rows > 0u64 {
+                let rw = rewrite_bound_expr_for_agg(h, agg_plan)
+                let cond = eval_bound_expr_chunk(
+                    rw, work.clone_block(), mut stats, mut trace
+                )?
+                work = filter_block(work, cond)
+            }
+        }
+    }
+    if frame.sort.is_none() && frame.windows.is_none() {
+        work = sort_group_block_by_key(work, agg_plan.key_types.len())
+    }
+    let rw_windows: Option<Vec<bh_plan.BoundExpr>> = match frame.windows.clone() {
+        .Some(ws) => {
+            let out: Vec<bh_plan.BoundExpr> = []
+            for w in ws {
+                out.push(rewrite_bound_expr_for_agg(w, agg_plan))
+            }
+            Option.Some(out)
+        }
+        .None => Option.None,
+    }
+    let rw_proj: Option<Vec<bh_plan.BoundProjectionItem>> = match frame.project_items.clone() {
+        .Some(items) => Option.Some(pipeline_rewrite_proj_for_agg(items, agg_plan)),
+        .None => Option.None,
+    }
+    let rw_sort: Option<bh_plan.SortSpec> = match frame.sort.clone() {
+        .Some(s) => Option.Some(pipeline_rewrite_sort_for_agg(s, agg_plan)),
+        .None => Option.None,
+    }
+    let rw_lb: Option<bh_plan.BoundLimitBy> = match frame.limit_by.clone() {
+        .Some(c) => Option.Some(pipeline_rewrite_limit_by_for_agg(c, agg_plan)),
+        .None => Option.None,
+    }
+    exec_post_tail(
+        work, rw_windows, rw_proj, frame.distinct, rw_sort, rw_lb,
+        frame.limit, frame.offset, mut sink, mut stats, mut trace
+    )?
+}
+
+priv fn exec_post_tail(
+    work_in: bh_types.Block,
+    windows: Option<Vec<bh_plan.BoundExpr>>,
+    project_items: Option<Vec<bh_plan.BoundProjectionItem>>,
+    distinct: bool,
+    sort_spec: Option<bh_plan.SortSpec>,
+    limit_by: Option<bh_plan.BoundLimitBy>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let work = work_in.clone_block()
+    let proj = project_items.clone()
+    let srt = sort_spec.clone()
+    let lb = limit_by.clone()
+    match windows.clone() {
+        .Some(win_calls) => {
+            work = exec_window_bound(
+                work, win_calls, mut stats, mut trace
+            )?
+            proj = match proj {
+                .Some(items) => {
+                    let out: Vec<bh_plan.BoundProjectionItem> = []
+                    for item in items.clone() {
+                        out.push(bh_plan.BoundProjectionItem {
+                            expr: pdrv_rewrite_for_input(
+                                item.expr, Option.None, win_calls
+                            )
+                            output_name: item.output_name.clone()
+                        })
+                    }
+                    Option.Some(out)
+                }
+                .None => Option.None,
+            }
+            srt = match srt {
+                .Some(s) => {
+                    let items: Vec<bh_plan.BoundOrderItem> = []
+                    for item in s.order_by.clone() {
+                        items.push(bh_plan.BoundOrderItem {
+                            expr: pdrv_rewrite_for_input(
+                                item.expr, Option.None, win_calls
+                            )
+                            desc: item.desc
+                            nulls_first: item.nulls_first
+                        })
+                    }
+                    Option.Some(bh_plan.SortSpec { order_by: items, mode: s.mode })
+                }
+                .None => Option.None,
+            }
+            lb = match lb {
+                .Some(c) => {
+                    let by: Vec<bh_plan.BoundExpr> = []
+                    for b in c.by.clone() {
+                        by.push(pdrv_rewrite_for_input(
+                            b, Option.None, win_calls
+                        ))
+                    }
+                    Option.Some(bh_plan.BoundLimitBy {
+                        limit: c.limit, offset: c.offset, by: by
+                    })
+                }
+                .None => Option.None,
+            }
+        }
+        .None => ()
+    }
+
+    let result: bh_types.Block = match proj.clone() {
+        .Some(items) => project_bound_items(
+            work.clone_block(), items, mut stats, mut trace
+        )?,
+        .None => work.clone_block(),
+    }
+
+    // Build eval_block: projected output columns first (aliases win), then any
+    // pre-project columns needed by ORDER BY / LIMIT BY.
+    let eval_cols: Vec<bh_types.Column> = []
+    let result_names: Vec<str> = []
+    for c in result.columns.clone() {
+        result_names.push(c.name.clone())
+        eval_cols.push(c.clone())
+    }
+    for c in work.columns.clone() {
+        if !result_names.contains(c.name.clone()) {
+            eval_cols.push(c.clone())
+        }
+    }
+    let eval_block = bh_types.Block { columns: eval_cols, rows: result.rows }
+
+    let row_keys: Vec<Vec<bh_types.Field>> = []
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    match srt.clone() {
+        .Some(s) => {
+            let key_cols: Vec<bh_types.Column> = []
+            for item in s.order_by.clone() {
+                key_cols.push(eval_bound_expr_chunk(
+                    item.expr, eval_block.clone_block(),
+                    mut stats, mut trace
+                )?)
+                descs.push(item.desc)
+                match item.nulls_first {
+                    .Some(v) => nulls_firsts.push(v),
+                    .None => nulls_firsts.push(false),
+                }
+            }
+            let r = 0u64
+            while r < result.rows {
+                let rowk: Vec<bh_types.Field> = []
+                for c in key_cols.clone() {
+                    rowk.push(c.data.get_field(r))
+                }
+                row_keys.push(rowk)
+                r += 1u64
+            }
+        }
+        .None => ()
+    }
+
+    let lb_plan: Option<LimitByPlan> = match lb.clone() {
+        .None => Option.None,
+        .Some(clause) => {
+            let by_cols: Vec<bh_types.Column> = []
+            for b in clause.by.clone() {
+                by_cols.push(eval_bound_expr_chunk(
+                    b, eval_block.clone_block(), mut stats, mut trace
+                )?)
+            }
+            let keys: Vec<str> = []
+            let r = 0u64
+            while r < result.rows {
+                keys.push(row_key_from_columns(by_cols, r))
+                r += 1u64
+            }
+            Option.Some(LimitByPlan {
+                limit: clause.limit
+                offset: clause.offset
+                keys: keys
+            })
+        }
+    }
+
+    let post = post_process_block(
+        result, row_keys, descs, nulls_firsts, distinct,
+        lb_plan, limit, offset
+    )
+    let _ = pipe_sink_push(mut sink, move post)?
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Executes a `bh_plan.PhysicalPlan` into a `PipeSink` (Collect, HTTP Stream, or batched INSERT).
+pub fn exec_physical_to_sink(
+    phys: bh_plan.PhysicalPlan,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    move sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> PipeSinkResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let run_res: std.Result<(), Error> = try {
+        exec_physical_into_sink(
+            phys, src_opt, db, qs, mut sink, mut stats, mut trace
+        )?
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match run_res {
+        .Ok(()) => pipe_sink_finish(move sink, Option.None)?,
+        .Err(e) => {
+            pipe_sink_release(move sink)
+            fail e
+        }
+    }
+}
+
+/// Executes a `bh_plan.PhysicalPlan` and collects its output into one `Block`.
+pub fn exec_physical_to_block(
+    phys: bh_plan.PhysicalPlan,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let sink = pipe_sink_collect(Option.None, Option.None)
+    let out = exec_physical_to_sink(
+        phys, src_opt, db, qs, move sink, mut stats, mut trace
+    )?
+    out.block
+}
+
+/// Top-level planned `SELECT` entrypoint: applies `bound.settings` overrides on `ExecGuard`,
+/// runs `exec_physical_to_sink`, restores overrides, and guarantees linear sink cleanup on error.
+pub fn exec_planned_select_pipeline(
+    bound: bh_plan.BoundSelect,
+    phys: bh_plan.PhysicalPlan,
+    db: str,
+    move sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> PipeSinkResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let qs = if bound.settings.len() > 0u64 {
+        let parsed: std.Result<QuerySettings, Error> = try {
+            .Ok(parse_query_settings(bound.settings)?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match parsed {
+            .Ok(q) => q,
+            .Err(e) => {
+                pipe_sink_release(move sink)
+                fail e
+            }
+        }
+    } else {
+        default_query_settings()
+    }
+
+    if bound.settings.len() > 0u64 {
+        let cur = ExecGuard.current_overrides()
+        let next = cur
+        if qs.max_threads > 0u64 {
+            next.threads_override = Option.Some(qs.max_threads)
+        }
+        match qs.max_bytes_before_external_group_by {
+            .Some(v) => next.max_bytes_override = Option.Some(v),
+            .None => ()
+        }
+        if qs.max_block_size > 0u64 {
+            next.max_block_size = qs.max_block_size
+        }
+        if qs.max_memory_usage > 0u64 {
+            next.max_memory_usage = qs.max_memory_usage
+        }
+        if qs.max_execution_time_ms > 0u64 {
+            let now = ExecRuntime.monotonic_ns()
+            let add = qs.max_execution_time_ms * 1_000_000u64
+            next.deadline_mono_ns = if add > std.u64.MAX - now {
+                std.u64.MAX
+            } else {
+                now + add
+            }
+        }
+        let prev = ExecGuard.swap_overrides(next)
+        let run_res: std.Result<PipeSinkResult, Error> = try {
+            .Ok(exec_physical_to_sink(
+                phys, Option.Some(bound.source.clone()), db, qs,
+                move sink, mut stats, mut trace
+            )?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        let _ = ExecGuard.swap_overrides(prev)
+        match run_res {
+            .Ok(out) => return out,
+            .Err(e) => fail e,
+        }
+    }
+    exec_physical_to_sink(
+        phys, Option.Some(bound.source.clone()), db, qs,
+        move sink, mut stats, mut trace
+    )?
+}
