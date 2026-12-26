@@ -1,0 +1,1084 @@
+// Streaming, strictly global-order-preserving, hash-partitioned spillable `LIMIT BY`.
+//
+// The in-memory fast path keeps only per-key occurrence counts and streams every
+// surviving row straight into the sink, preserving arrival (`ORDER BY`) order with
+// zero payload buffering. Under memory pressure the `(key, count)` state is
+// hash-partitioned into 32 spill seeds and subsequent rows are scattered into 32
+// partition files with a synthetic strictly increasing `__bh_lb_seq` column.
+// Finalization filters each partition independently (recursively hash-partitioning
+// again if a single partition still exceeds budget) and restores exact global order
+// with a k-way merge over the typed `UInt64` sequence column.
+namespace bh_exec
+
+/// Number of hash partitions used by every spill level of `LIMIT BY`.
+pub const LIMIT_BY_NUM_PARTS: u64 = 32u64
+/// Maximum recursive re-partitioning depth inside a single partition.
+priv const LB_MAX_SPLIT_LEVEL: u64 = 4u64
+/// Row batch threshold for the final sequence k-way merge.
+priv const LB_MERGE_BATCH_ROWS: u64 = 32_768u64
+/// Synthetic trailing sequence column name in spilled payload blocks.
+priv const LB_SEQ_COL_NAME: str = "__bh_lb_seq"
+
+/// Operator state for streaming, order-preserving, spillable `LIMIT BY`.
+pub struct LimitByOperator {
+    pub kind: RHKeyKind
+    pub by_col_idxs: Vec<u64>
+    pub num_out_cols: u64
+    pub limit: u64
+    pub offset: u64
+    pub budget: SpillBudget
+    pub arena: SpillArena
+    pub table: RobinHoodKeyTable
+    pub counts: Vec<u64>
+    pub mem: OpMemAccount
+    pub next_row_seq: u64
+    pub spilled: bool
+    pub seed_paths: Vec<str>
+    pub router: Option<SpillPartitionRouter>
+    pub schema_sample: Option<bh_types.Block>
+    pub spill_disk_bytes: u64
+    pub spill_ns: u64
+    pub spill_count: u64
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn lb_sat_limit(offset: u64, limit: u64) -> u64 {
+    if offset > std.u64.MAX - limit {
+        std.u64.MAX - offset
+    } else {
+        limit
+    }
+}
+
+priv fn lb_release_tracker_opt(move opt: Option<std.sync.Shared<bh_storage.MemoryTracker>>) {
+    match move opt {
+        .Some(t) => bh_storage.MemoryTracker.release_shared(move t),
+        .None => (),
+    }
+}
+
+priv fn lb_should_spill(budget: SpillBudget, held_bytes: u64) -> bool needs { ExecGuard } {
+    let tracker_opt = ExecGuard.memory_tracker()
+    defer lb_release_tracker_opt(move tracker_opt)
+    budget.should_spill(held_bytes, tracker_opt)
+}
+
+priv fn lb_schema_only(block: bh_types.Block) -> bh_types.Block {
+    bh_types.Block.slice_rows(block, 0u64, 0u64)
+}
+
+priv fn lb_take_block_cols(
+    block: bh_types.Block,
+    idxs: Vec<u64>,
+    num_cols: u64
+) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(num_cols)
+    let i = 0u64
+    while i < num_cols && i < block.columns.len() {
+        let c = block.columns[i]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(idxs.view_of())
+        })
+        i += 1u64
+    }
+    bh_types.Block { columns: cols, rows: idxs.len() }
+}
+
+/// Projects selected payload columns (first `num_out_cols`) plus the synthetic
+/// trailing `__bh_lb_seq` column, taken from `seq_src_col_idx` of `block`.
+priv fn lb_take_out_with_seq(
+    block: bh_types.Block,
+    idxs: Vec<u64>,
+    num_out_cols: u64,
+    seq_src_col_idx: u64
+) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(num_out_cols + 1u64)
+    let i = 0u64
+    while i < num_out_cols && i < block.columns.len() {
+        let c = block.columns[i]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(idxs.view_of())
+        })
+        i += 1u64
+    }
+    if seq_src_col_idx < block.columns.len() {
+        let sc = block.columns[seq_src_col_idx]
+        cols.push(bh_types.Column {
+            name: sc.name.clone()
+            dtype: sc.dtype.clone()
+            data: sc.data.take_indices(idxs.view_of())
+        })
+    }
+    bh_types.Block { columns: cols, rows: idxs.len() }
+}
+
+priv fn lb_extract_by_datas(
+    block: bh_types.Block,
+    by_col_idxs: [u64]
+) -> Vec<bh_types.ColumnData> {
+    let out: Vec<bh_types.ColumnData> = Vec.with_capacity(by_col_idxs.len())
+    let i = 0u64
+    while i < by_col_idxs.len() {
+        let ci = by_col_idxs[i]
+        out.push(block.columns[ci].data.clone_data())
+        i += 1u64
+    }
+    out
+}
+
+priv fn lb_append_seq_col(block: bh_types.Block, start_seq: u64) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(block.columns.len() + 1u64)
+    let i = 0u64
+    while i < block.columns.len() {
+        cols.push(block.columns[i].clone())
+        i += 1u64
+    }
+    let seqs: Vec<u64> = Vec.with_capacity(block.rows)
+    let r = 0u64
+    while r < block.rows {
+        seqs.push(start_seq + r)
+        r += 1u64
+    }
+    cols.push(bh_types.Column {
+        name: LB_SEQ_COL_NAME.clone()
+        dtype: bh_types.DataType.UInt64
+        data: bh_types.ColumnData.UInt64(seqs)
+    })
+    bh_types.Block { columns: cols, rows: block.rows }
+}
+
+priv fn lb_record_schema(mut lb: LimitByOperator, block: bh_types.Block) {
+    if lb.schema_sample is .None && block.columns.len() > 0u64 {
+        lb.schema_sample = .Some(lb_schema_only(block))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction / cleanup
+// ---------------------------------------------------------------------------
+
+pub fn LimitByOperator.new(
+    by_col_idxs: Vec<u64>,
+    by_dtypes: Vec<bh_types.DataType>,
+    num_out_cols: u64,
+    limit: u64,
+    offset: u64,
+    budget: SpillBudget
+) -> LimitByOperator needs { ExecRuntime, std.sys.Fs } {
+    let kind = rh_select_key_kind(by_dtypes.view_of())
+    LimitByOperator {
+        kind
+        by_col_idxs: by_col_idxs.clone()
+        num_out_cols
+        limit
+        offset
+        budget
+        arena: SpillArena.new("limit_by")
+        table: RobinHoodKeyTable.new(kind)
+        counts: []
+        mem: OpMemAccount.new()
+        next_row_seq: 0u64
+        spilled: false
+        seed_paths: []
+        router: .None
+        schema_sample: .None
+        spill_disk_bytes: 0u64
+        spill_ns: 0u64
+        spill_count: 0u64
+    }
+}
+
+pub fn LimitByOperator.new_in(
+    base_dir: str,
+    by_col_idxs: Vec<u64>,
+    by_dtypes: Vec<bh_types.DataType>,
+    num_out_cols: u64,
+    limit: u64,
+    offset: u64,
+    budget: SpillBudget
+) -> LimitByOperator needs { std.sys.Fs } {
+    let kind = rh_select_key_kind(by_dtypes.view_of())
+    LimitByOperator {
+        kind
+        by_col_idxs: by_col_idxs.clone()
+        num_out_cols
+        limit
+        offset
+        budget
+        arena: SpillArena.new_in(base_dir, "limit_by")
+        table: RobinHoodKeyTable.new(kind)
+        counts: []
+        mem: OpMemAccount.new()
+        next_row_seq: 0u64
+        spilled: false
+        seed_paths: []
+        router: .None
+        schema_sample: .None
+        spill_disk_bytes: 0u64
+        spill_ns: 0u64
+        spill_count: 0u64
+    }
+}
+
+pub fn LimitByOperator.cleanup(mut lb: LimitByOperator) -> () needs { std.sys.Fs, ExecGuard } {
+    lb.mem.release_all()
+    lb.arena.cleanup()
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Direct single-block helper (replaces legacy `OrderedMap` LIMIT BY)
+// ---------------------------------------------------------------------------
+
+pub fn limit_by_block_columnar(
+    block: bh_types.Block,
+    by_cols: Vec<bh_types.Column>,
+    limit: u64,
+    offset: u64
+) -> bh_types.Block {
+    if limit == 0u64 || block.rows == 0u64 {
+        let empty: Vec<u64> = []
+        return lb_take_block_cols(block, empty, block.columns.len())
+    }
+    let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(by_cols.len())
+    let by_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(by_cols.len())
+    let i = 0u64
+    while i < by_cols.len() {
+        dtypes.push(by_cols[i].dtype.clone())
+        by_datas.push(by_cols[i].data.clone_data())
+        i += 1u64
+    }
+    let kind = rh_select_key_kind(dtypes.view_of())
+    let mut_table = RobinHoodKeyTable.new(kind)
+    let counts: Vec<u64> = []
+    let keep: Vec<u64> = []
+    let effective_limit = lb_sat_limit(offset, limit)
+    mut_table.process_block_limit_by(
+        mut counts, by_datas.view_of(), block.rows,
+        offset, effective_limit, mut keep
+    )
+    lb_take_block_cols(block, keep, block.columns.len())
+}
+
+// ---------------------------------------------------------------------------
+// In-memory -> spill transition
+// ---------------------------------------------------------------------------
+
+priv fn lb_transition_to_spill(
+    mut lb: LimitByOperator
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let t0 = bh_trace.now_ns()
+    let bufs = lb.table.encode_partition_key_counts(
+        lb.counts.view_of(), LIMIT_BY_NUM_PARTS, 0u64
+    )
+    let seeds: Vec<str> = Vec.with_capacity(LIMIT_BY_NUM_PARTS)
+    let p = 0u64
+    while p < LIMIT_BY_NUM_PARTS {
+        if bufs[p].len() > 0u64 {
+            let path = lb.arena.alloc_path("lb_seed_p${p}")?
+            let w = SpillBlockWriter.new(path)
+            w.write_raw(bufs[p].view_of())?
+            lb.spill_disk_bytes += w.disk_bytes
+            seeds.push(path)
+        } else {
+            seeds.push("")
+        }
+        p += 1u64
+    }
+    lb.seed_paths = seeds
+
+    lb.table.clear()
+    lb.counts.clear()
+    lb.mem.sync_to(0u64, true)?
+    let router = SpillPartitionRouter.new(
+        mut lb.arena, "lb_in_l0", LIMIT_BY_NUM_PARTS, 8_192u64, 2_097_152u64
+    )?
+    lb.router = .Some(router)
+    lb.spilled = true
+    lb.spill_count += 1u64
+    lb.spill_ns += bh_trace.elapsed_since(t0)
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Feed
+// ---------------------------------------------------------------------------
+
+priv fn lb_feed_block_impl(
+    mut lb: LimitByOperator,
+    block: bh_types.Block,
+    mut sink: PipeSink
+) -> bool
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    lb_record_schema(mut lb, block)
+    if lb.limit == 0u64 {
+        return true
+    }
+
+    if !lb.spilled {
+        let by_datas = lb_extract_by_datas(block, lb.by_col_idxs.view_of())
+        let keep_idxs: Vec<u64> = []
+        let effective_limit = lb_sat_limit(lb.offset, lb.limit)
+        lb.table.process_block_limit_by(
+            mut lb.counts, by_datas.view_of(), block.rows,
+            lb.offset, effective_limit, mut keep_idxs
+        )
+        lb.next_row_seq += block.rows
+        let held = lb.table.estimated_bytes() + lb.counts.len() * 8u64
+        lb.mem.sync_to(held, lb.budget.enabled)?
+        if keep_idxs.len() > 0u64 {
+            let out = lb_take_block_cols(block, keep_idxs, lb.num_out_cols)
+            if pipe_sink_push(mut sink, move out)? {
+                return true
+            }
+        }
+        if lb_should_spill(lb.budget, lb.mem.held_bytes) {
+            lb_transition_to_spill(mut lb)?
+        }
+        return false
+    }
+
+    let t0 = bh_trace.now_ns()
+    let seq_block = lb_append_seq_col(block, lb.next_row_seq)
+    lb.next_row_seq += block.rows
+    let by_datas = lb_extract_by_datas(block, lb.by_col_idxs.view_of())
+    let part_ids = rh_compute_block_partitions(
+        lb.kind, by_datas.view_of(), block.rows, LIMIT_BY_NUM_PARTS, 0u64
+    )
+    let router_opt = std.mem.replace(mut lb.router, Option<SpillPartitionRouter>.None)
+    let r = match move router_opt {
+        .Some(v) => v
+        .None => fail Error { code: 43u32, msg: "limit by spill router missing" },
+    }
+    r.scatter_block(seq_block, part_ids.view_of(), mut lb.mem)?
+    lb.router = .Some(r)
+    lb.spill_ns += bh_trace.elapsed_since(t0)
+    false
+}
+
+pub fn LimitByOperator.feed_block(
+    mut lb: LimitByOperator,
+    block: bh_types.Block,
+    mut sink: PipeSink
+) -> bool
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let res: std.Result<bool, Error> = try {
+        .Ok(lb_feed_block_impl(mut lb, block, mut sink)?)
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match res {
+        .Ok(done) => done
+        .Err(e) => {
+            lb.mem.release_all()
+            lb.arena.cleanup()
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-partition filtering
+// ---------------------------------------------------------------------------
+
+priv fn lb_seed_load(
+    mut table: RobinHoodKeyTable,
+    mut counts: Vec<u64>,
+    seed_path: str
+) -> () needs { std.sys.Fs } fails { Error } {
+    if seed_path.len() == 0u64 {
+        return ()
+    }
+    let reader = SpillBlockReader.open(seed_path)?
+    let more = true
+    while more {
+        match reader.next_raw()? {
+            .Some(raw) => table.decode_and_insert_key_counts(mut counts, raw.view_of())?,
+            .None => more = false,
+        }
+    }
+    ()
+}
+
+priv fn lb_filter_write_out(
+    mut out_writer: SpillBlockWriter,
+    blk: bh_types.Block,
+    keep_idxs: Vec<u64>,
+    num_out_cols: u64,
+    seq_col_idx: u64
+) -> () needs { std.sys.Fs } fails { Error } {
+    if keep_idxs.len() == 0u64 {
+        return ()
+    }
+    let surviving = lb_take_out_with_seq(
+        blk, keep_idxs, num_out_cols, seq_col_idx
+    )
+    out_writer.write_block(surviving)?
+    ()
+}
+
+priv fn lb_scatter_remaining(
+    mut in_reader: SpillBlockReader,
+    kind: RHKeyKind,
+    by_col_idxs: Vec<u64>,
+    next_level: u64,
+    mut router: SpillPartitionRouter,
+    mut mem: OpMemAccount,
+    mut spill_disk_bytes: u64
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let more = true
+    while more {
+        ExecGuard.check_cancelled_or_timeout()?
+        match in_reader.next_block()? {
+            .Some(blk) => {
+                let by_datas = lb_extract_by_datas(blk, by_col_idxs.view_of())
+                let part_ids = rh_compute_block_partitions(
+                    kind, by_datas.view_of(), blk.rows,
+                    LIMIT_BY_NUM_PARTS, next_level
+                )
+                router.scatter_block(blk, part_ids.view_of(), mut mem)?
+            }
+            .None => more = false,
+        }
+    }
+    router.flush_all(mut mem)?
+    spill_disk_bytes += router.total_disk_bytes
+    ()
+}
+
+priv fn lb_split_partition(
+    kind: RHKeyKind,
+    by_col_idxs: Vec<u64>,
+    num_out_cols: u64,
+    seq_col_idx: u64,
+    limit: u64,
+    offset: u64,
+    budget: SpillBudget,
+    level: u64,
+    mut table: RobinHoodKeyTable,
+    mut counts: Vec<u64>,
+    mut in_reader: SpillBlockReader,
+    mut out_writer: SpillBlockWriter,
+    mut mem: OpMemAccount,
+    mut arena: SpillArena,
+    mut spill_disk_bytes: u64,
+    mut spill_count: u64
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let next_level = level + 1u64
+    let sub_seed_bufs = table.encode_partition_key_counts(
+        counts.view_of(), LIMIT_BY_NUM_PARTS, next_level
+    )
+    let sub_seeds: Vec<str> = Vec.with_capacity(LIMIT_BY_NUM_PARTS)
+    let p = 0u64
+    while p < LIMIT_BY_NUM_PARTS {
+        if sub_seed_bufs[p].len() > 0u64 {
+            let path = arena.alloc_path("lb_seed_l${next_level}_p${p}")?
+            let w = SpillBlockWriter.new(path)
+            w.write_raw(sub_seed_bufs[p].view_of())?
+            spill_disk_bytes += w.disk_bytes
+            sub_seeds.push(path)
+        } else {
+            sub_seeds.push("")
+        }
+        p += 1u64
+    }
+
+    table.clear()
+    counts.clear()
+    mem.sync_to(0u64, true)?
+
+    let router = SpillPartitionRouter.new(
+        mut arena, "lb_in_l${next_level}", LIMIT_BY_NUM_PARTS,
+        8_192u64, 2_097_152u64
+    )?
+    lb_scatter_remaining(
+        mut in_reader, kind, by_col_idxs, next_level,
+        mut router, mut mem, mut spill_disk_bytes
+    )?
+    spill_count += 1u64
+
+    let sub_outs: Vec<str> = []
+    let q = 0u64
+    while q < LIMIT_BY_NUM_PARTS {
+        let sub_seed = sub_seeds[q].clone()
+        let sub_in = router.paths[q].clone()
+        if router.writers[q].frames == 0u64 {
+            if sub_seed.len() > 0u64 {
+                arena.remove_file(sub_seed)
+            }
+            arena.remove_file(sub_in)
+            q += 1u64
+            continue
+        }
+        let sub_out = arena.alloc_path("lb_out_l${next_level}_p${q}")?
+        lb_limit_by_filter_partition(
+            kind, by_col_idxs, num_out_cols, seq_col_idx,
+            limit, offset, sub_seed, sub_in, sub_out,
+            next_level, budget, mut arena,
+            mut spill_disk_bytes, mut spill_count
+        )?
+        if lb_filter_has_file(sub_out) {
+            sub_outs.push(sub_out)
+        } else {
+            arena.remove_file(sub_out)
+        }
+        q += 1u64
+    }
+
+    if sub_outs.len() > 0u64 {
+        lb_seq_kway_merge_to_writer(
+            sub_outs, num_out_cols, mut out_writer, mut arena
+        )?
+    }
+    ()
+}
+
+priv fn lb_limit_by_filter_partition(
+    kind: RHKeyKind,
+    by_col_idxs: Vec<u64>,
+    num_out_cols: u64,
+    seq_col_idx: u64,
+    limit: u64,
+    offset: u64,
+    seed_path: str,
+    in_path: str,
+    out_path: str,
+    level: u64,
+    budget: SpillBudget,
+    mut arena: SpillArena,
+    mut spill_disk_bytes: u64,
+    mut spill_count: u64
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let mut_table = RobinHoodKeyTable.new(kind)
+    let mut_counts: Vec<u64> = []
+    let mem = OpMemAccount.new()
+    defer mem.release_all()
+
+    lb_seed_load(mut mut_table, mut mut_counts, seed_path)?
+    let held0 = mut_table.estimated_bytes() + mut_counts.len() * 8u64
+    mem.sync_to(held0, budget.enabled)?
+
+    let out_writer = SpillBlockWriter.new(out_path)
+    let in_reader = SpillBlockReader.open(in_path)?
+    let effective_limit = lb_sat_limit(offset, limit)
+    let split_done = false
+    let more = true
+    while more && !split_done {
+        ExecGuard.check_cancelled_or_timeout()?
+        match in_reader.next_block()? {
+            .Some(blk) => {
+                let by_datas = lb_extract_by_datas(blk, by_col_idxs.view_of())
+                let keep_idxs: Vec<u64> = []
+                mut_table.process_block_limit_by(
+                    mut mut_counts, by_datas.view_of(), blk.rows,
+                    offset, effective_limit, mut keep_idxs
+                )
+                lb_filter_write_out(
+                    mut out_writer, blk, keep_idxs, num_out_cols, seq_col_idx
+                )?
+                let held = mut_table.estimated_bytes() + mut_counts.len() * 8u64
+                mem.sync_to(held, budget.enabled)?
+                if level < LB_MAX_SPLIT_LEVEL
+                    && lb_should_spill(budget, mem.held_bytes) {
+                    lb_split_partition(
+                        kind, by_col_idxs, num_out_cols, seq_col_idx,
+                        limit, offset, budget, level,
+                        mut mut_table, mut mut_counts, mut in_reader,
+                        mut out_writer, mut mem, mut arena,
+                        mut spill_disk_bytes, mut spill_count
+                    )?
+                    split_done = true
+                }
+            }
+            .None => more = false,
+        }
+    }
+    if seed_path.len() > 0u64 {
+        arena.remove_file(seed_path)
+    }
+    arena.remove_file(in_path)
+    spill_disk_bytes += out_writer.disk_bytes
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Typed UInt64 sequence k-way merge
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn lb_seq_at(
+    blocks: [bh_types.Block],
+    run: u32,
+    row: u64,
+    seq_col: u64
+) -> u64 {
+    match blocks[run.to_u64()].columns[seq_col].data {
+        .UInt64(v) => v[row],
+        _ => std.u64.MAX,
+    }
+}
+
+priv fn lb_heap_sift_up(
+    mut heap: Vec<u32>,
+    start_idx: u64,
+    blocks: [bh_types.Block],
+    positions: [u64],
+    seq_col: u64
+) {
+    let idx = start_idx
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        let a = heap[idx]
+        let b = heap[parent]
+        let sa = lb_seq_at(blocks, a, positions[a.to_u64()], seq_col)
+        let sb = lb_seq_at(blocks, b, positions[b.to_u64()], seq_col)
+        if sa < sb {
+            std.Vec.swap(mut heap, idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lb_heap_sift_down(
+    mut heap: Vec<u32>,
+    start_idx: u64,
+    blocks: [bh_types.Block],
+    positions: [u64],
+    seq_col: u64
+) {
+    let n = heap.len()
+    let idx = start_idx
+    while idx < n {
+        let l = idx * 2u64 + 1u64
+        if l >= n {
+            break
+        }
+        let r = l + 1u64
+        let smallest = l
+        if r < n {
+            let sr = lb_seq_at(blocks, heap[r], positions[heap[r].to_u64()], seq_col)
+            let sl = lb_seq_at(blocks, heap[l], positions[heap[l].to_u64()], seq_col)
+            if sr < sl {
+                smallest = r
+            }
+        }
+        let ss = lb_seq_at(blocks, heap[smallest], positions[heap[smallest].to_u64()], seq_col)
+        let si = lb_seq_at(blocks, heap[idx], positions[heap[idx].to_u64()], seq_col)
+        if ss < si {
+            std.Vec.swap(mut heap, idx, smallest)
+            idx = smallest
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lb_heap_remove_root(
+    mut heap: Vec<u32>,
+    blocks: [bh_types.Block],
+    positions: [u64],
+    seq_col: u64
+) {
+    let last = heap.len() - 1u64
+    if last == 0u64 {
+        heap.truncate(0u64)
+        return ()
+    }
+    heap[0u64] = heap[last]
+    heap.truncate(last)
+    lb_heap_sift_down(mut heap, 0u64, blocks, positions, seq_col)
+    ()
+}
+
+priv fn lb_gather_stripped(
+    blocks: [bh_types.Block],
+    batch_runs: Vec<u32>,
+    batch_rows: Vec<u32>,
+    num_out_cols: u64
+) -> bh_types.Block {
+    let gathered = bh_types.Block.gather_rows(
+        blocks, batch_runs.view_of(), batch_rows.view_of()
+    )
+    gathered.columns.truncate(num_out_cols)
+    gathered
+}
+
+priv fn lb_emit_batch_to_sink(
+    blocks: [bh_types.Block],
+    batch_runs: Vec<u32>,
+    batch_rows: Vec<u32>,
+    num_out_cols: u64,
+    mut sink: PipeSink
+) -> bool
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if batch_runs.len() == 0u64 {
+        return false
+    }
+    let out = lb_gather_stripped(blocks, batch_runs, batch_rows, num_out_cols)
+    pipe_sink_push(mut sink, move out)?
+}
+
+priv fn lb_emit_batch_to_writer(
+    blocks: [bh_types.Block],
+    batch_runs: Vec<u32>,
+    batch_rows: Vec<u32>,
+    num_out_cols: u64,
+    mut writer: SpillBlockWriter
+) -> () needs { std.sys.Fs } fails { Error } {
+    if batch_runs.len() == 0u64 {
+        return ()
+    }
+    let out = lb_gather_stripped(blocks, batch_runs, batch_rows, num_out_cols)
+    writer.write_block(out)?
+    ()
+}
+
+priv fn lb_merge_load_runs(
+    paths: Vec<str>,
+    seq_col: u64,
+    mut arena: SpillArena,
+    mut readers: Vec<SpillBlockReader>,
+    mut cur_blocks: Vec<bh_types.Block>,
+    mut cur_pos: Vec<u64>,
+    mut heap: Vec<u32>
+) -> () needs { std.sys.Fs } fails { Error } {
+    let n = paths.len()
+    let r = 0u64
+    while r < n {
+        let path = paths[r].clone()
+        let rd = SpillBlockReader.open(path)?
+        match rd.next_block()? {
+            .Some(blk) => {
+                readers.push(rd)
+                let block_rows = blk.rows
+                cur_blocks.push(blk)
+                cur_pos.push(0u64)
+                if block_rows > 0u64 {
+                    heap.push(r.to_u32())
+                } else {
+                    arena.remove_file(path)
+                }
+            }
+            .None => {
+                readers.push(rd)
+                cur_blocks.push(bh_types.Block.empty())
+                cur_pos.push(0u64)
+                arena.remove_file(path)
+            }
+        }
+        r += 1u64
+    }
+    let h = 0u64
+    while h < heap.len() {
+        lb_heap_sift_up(mut heap, h, cur_blocks.view_of(), cur_pos.view_of(), seq_col)
+        h += 1u64
+    }
+    ()
+}
+
+priv fn lb_seq_kway_merge_to_sink(
+    out_paths: Vec<str>,
+    num_out_cols: u64,
+    mut arena: SpillArena,
+    mut sink: PipeSink
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let n = out_paths.len()
+    if n == 0u64 {
+        return ()
+    }
+    ExecGuard.check_cancelled_or_timeout()?
+    let readers: Vec<SpillBlockReader> = []
+    let cur_blocks: Vec<bh_types.Block> = []
+    let cur_pos: Vec<u64> = []
+    let heap: Vec<u32> = []
+    lb_merge_load_runs(
+        out_paths, num_out_cols, mut arena,
+        mut readers, mut cur_blocks, mut cur_pos, mut heap
+    )?
+
+    let batch_runs: Vec<u32> = Vec.with_capacity(LB_MERGE_BATCH_ROWS)
+    let batch_rows: Vec<u32> = Vec.with_capacity(LB_MERGE_BATCH_ROWS)
+    let stop = false
+    while heap.len() > 0u64 && !stop {
+        ExecGuard.check_cancelled_or_timeout()?
+        let rid = heap[0u64].to_u64()
+        let pos = cur_pos[rid]
+        batch_runs.push(rid.to_u32())
+        batch_rows.push(pos.to_u32())
+        cur_pos[rid] = pos + 1u64
+        if cur_pos[rid] >= cur_blocks[rid].rows {
+            if batch_runs.len() > 0u64 {
+                let done = lb_emit_batch_to_sink(
+                    cur_blocks.view_of(), batch_runs, batch_rows,
+                    num_out_cols, mut sink
+                )?
+                batch_runs.clear()
+                batch_rows.clear()
+                if done {
+                    stop = true
+                    break
+                }
+            }
+            match readers[rid].next_block()? {
+                .Some(nb) => {
+                    let nb_rows = nb.rows
+                    cur_blocks[rid] = nb
+                    cur_pos[rid] = 0u64
+                    if nb_rows == 0u64 {
+                        arena.remove_file(out_paths[rid].clone())
+                        lb_heap_remove_root(
+                            mut heap, cur_blocks.view_of(),
+                            cur_pos.view_of(), num_out_cols
+                        )
+                    } else {
+                        lb_heap_sift_down(
+                            mut heap, 0u64, cur_blocks.view_of(),
+                            cur_pos.view_of(), num_out_cols
+                        )
+                    }
+                }
+                .None => {
+                    arena.remove_file(out_paths[rid].clone())
+                    lb_heap_remove_root(
+                        mut heap, cur_blocks.view_of(),
+                        cur_pos.view_of(), num_out_cols
+                    )
+                }
+            }
+        } else {
+            lb_heap_sift_down(
+                mut heap, 0u64, cur_blocks.view_of(),
+                cur_pos.view_of(), num_out_cols
+            )
+            if batch_runs.len() >= LB_MERGE_BATCH_ROWS {
+                let done = lb_emit_batch_to_sink(
+                    cur_blocks.view_of(), batch_runs, batch_rows,
+                    num_out_cols, mut sink
+                )?
+                batch_runs.clear()
+                batch_rows.clear()
+                if done {
+                    stop = true
+                    break
+                }
+            }
+        }
+    }
+    if !stop && batch_runs.len() > 0u64 {
+        let _ = lb_emit_batch_to_sink(
+            cur_blocks.view_of(), batch_runs, batch_rows,
+            num_out_cols, mut sink
+        )?
+    }
+    let ci = 0u64
+    while ci < n {
+        arena.remove_file(out_paths[ci].clone())
+        ci += 1u64
+    }
+    ()
+}
+
+priv fn lb_seq_kway_merge_to_writer(
+    out_paths: Vec<str>,
+    num_out_cols: u64,
+    mut writer: SpillBlockWriter,
+    mut arena: SpillArena
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let n = out_paths.len()
+    if n == 0u64 {
+        return ()
+    }
+    ExecGuard.check_cancelled_or_timeout()?
+    let readers: Vec<SpillBlockReader> = []
+    let cur_blocks: Vec<bh_types.Block> = []
+    let cur_pos: Vec<u64> = []
+    let heap: Vec<u32> = []
+    lb_merge_load_runs(
+        out_paths, num_out_cols, mut arena,
+        mut readers, mut cur_blocks, mut cur_pos, mut heap
+    )?
+
+    let batch_runs: Vec<u32> = Vec.with_capacity(LB_MERGE_BATCH_ROWS)
+    let batch_rows: Vec<u32> = Vec.with_capacity(LB_MERGE_BATCH_ROWS)
+    while heap.len() > 0u64 {
+        ExecGuard.check_cancelled_or_timeout()?
+        let rid = heap[0u64].to_u64()
+        let pos = cur_pos[rid]
+        batch_runs.push(rid.to_u32())
+        batch_rows.push(pos.to_u32())
+        cur_pos[rid] = pos + 1u64
+        if cur_pos[rid] >= cur_blocks[rid].rows {
+            if batch_runs.len() > 0u64 {
+                lb_emit_batch_to_writer(
+                    cur_blocks.view_of(), batch_runs, batch_rows,
+                    num_out_cols, mut writer
+                )?
+                batch_runs.clear()
+                batch_rows.clear()
+            }
+            match readers[rid].next_block()? {
+                .Some(nb) => {
+                    let nb_rows = nb.rows
+                    cur_blocks[rid] = nb
+                    cur_pos[rid] = 0u64
+                    if nb_rows == 0u64 {
+                        arena.remove_file(out_paths[rid].clone())
+                        lb_heap_remove_root(
+                            mut heap, cur_blocks.view_of(),
+                            cur_pos.view_of(), num_out_cols
+                        )
+                    } else {
+                        lb_heap_sift_down(
+                            mut heap, 0u64, cur_blocks.view_of(),
+                            cur_pos.view_of(), num_out_cols
+                        )
+                    }
+                }
+                .None => {
+                    arena.remove_file(out_paths[rid].clone())
+                    lb_heap_remove_root(
+                        mut heap, cur_blocks.view_of(),
+                        cur_pos.view_of(), num_out_cols
+                    )
+                }
+            }
+        } else {
+            lb_heap_sift_down(
+                mut heap, 0u64, cur_blocks.view_of(),
+                cur_pos.view_of(), num_out_cols
+            )
+            if batch_runs.len() >= LB_MERGE_BATCH_ROWS {
+                lb_emit_batch_to_writer(
+                    cur_blocks.view_of(), batch_runs, batch_rows,
+                    num_out_cols, mut writer
+                )?
+                batch_runs.clear()
+                batch_rows.clear()
+            }
+        }
+    }
+    if batch_runs.len() > 0u64 {
+        lb_emit_batch_to_writer(
+            cur_blocks.view_of(), batch_runs, batch_rows,
+            num_out_cols, mut writer
+        )?
+    }
+    let ci = 0u64
+    while ci < n {
+        arena.remove_file(out_paths[ci].clone())
+        ci += 1u64
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Finish
+// ---------------------------------------------------------------------------
+
+priv fn lb_finish_impl(
+    mut lb: LimitByOperator,
+    mut sink: PipeSink,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if !lb.spilled {
+        return ()
+    }
+    ExecGuard.check_cancelled_or_timeout()?
+    let t0 = bh_trace.now_ns()
+    let router_opt = std.mem.replace(mut lb.router, Option<SpillPartitionRouter>.None)
+    let router = match move router_opt {
+        .Some(r) => r
+        .None => fail Error { code: 43u32, msg: "limit by spill router missing" },
+    }
+    router.flush_all(mut lb.mem)?
+    lb.spill_disk_bytes += router.total_disk_bytes
+    lb.mem.sync_to(0u64, true)?
+
+    let seq_col_idx = match lb.schema_sample {
+        .Some(s) => s.columns.len()
+        .None => lb.num_out_cols,
+    }
+    let out_paths: Vec<str> = []
+    let p = 0u64
+    while p < LIMIT_BY_NUM_PARTS {
+        let seed_path = lb.seed_paths[p].clone()
+        let in_path = router.paths[p].clone()
+        if router.writers[p].frames == 0u64 {
+            if seed_path.len() > 0u64 {
+                lb.arena.remove_file(seed_path)
+            }
+            lb.arena.remove_file(in_path)
+            p += 1u64
+            continue
+        }
+        let out_path = lb.arena.alloc_path("lb_out_p${p}")?
+        lb_limit_by_filter_partition(
+            lb.kind, lb.by_col_idxs, lb.num_out_cols, seq_col_idx,
+            lb.limit, lb.offset, seed_path, in_path, out_path,
+            0u64, lb.budget, mut lb.arena,
+            mut lb.spill_disk_bytes, mut lb.spill_count
+        )?
+        if lb_filter_has_file(out_path) {
+            out_paths.push(out_path)
+        } else {
+            lb.arena.remove_file(out_path)
+        }
+        p += 1u64
+    }
+
+    if out_paths.len() > 0u64 {
+        lb_seq_kway_merge_to_sink(
+            out_paths, lb.num_out_cols, mut lb.arena, mut sink
+        )?
+    }
+    lb.spill_ns += bh_trace.elapsed_since(t0)
+    trace.spill_bytes += lb.spill_disk_bytes
+    trace.spill_ns += lb.spill_ns
+    ()
+}
+
+priv fn lb_filter_has_file(path: str) -> bool needs { std.sys.Fs } {
+    let present: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    present
+}
+
+pub fn LimitByOperator.finish(
+    mut lb: LimitByOperator,
+    mut sink: PipeSink,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let res: std.Result<(), Error> = try {
+        lb_finish_impl(mut lb, mut sink, mut trace)?
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    lb.mem.release_all()
+    lb.arena.cleanup()
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e,
+    }
+    ()
+}
