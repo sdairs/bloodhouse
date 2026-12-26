@@ -1,0 +1,364 @@
+/// Linear-safe, bounded-memory, early-stop-aware chunk sink powering Collect,
+/// HTTP `StreamEvent` streaming, and batched `INSERT INTO ... SELECT`.
+namespace bh_exec
+
+/// Default row threshold for flushing an `Insert` [[PipeSink]] buffer.
+pub fn pipe_sink_default_insert_batch_rows() -> u64 {
+    262_144u64
+}
+
+/// Target table descriptor for streaming bounded-batch `INSERT INTO ... SELECT`.
+pub struct InsertSinkTarget {
+    pub db: str
+    pub table: str
+    pub spec: bh_storage.TableSpec
+    pub target_idxs: Vec<u64>
+    pub identity_cols: bool
+    pub batch_target_rows: u64 = 262_144u64
+}
+
+/// Mode of a [[PipeSink]].
+@derive(Copy, Eq, Show)
+pub enum PipeSinkKind {
+    Collect
+    Stream
+    Insert
+}
+
+/// Result returned when a [[PipeSink]] finishes.
+pub struct PipeSinkResult {
+    pub block: bh_types.Block
+    pub total_rows: u64
+}
+
+/// Unified chunk sink supporting Collect, HTTP StreamEvent streaming, and batched INSERT.
+pub linear struct PipeSink {
+    pub kind: PipeSinkKind
+    pub limit: Option<u64>
+    pub offset: u64
+    pub skipped_rows: u64
+    pub emitted_rows: u64
+    pub total_rows: u64
+    pub reached_limit: bool
+    pub collected: Vec<bh_types.Block>
+    pub schema_sample: Option<bh_types.Block>
+    pub stream_sink: Option<std.sync.Sink<StreamEvent>>
+    pub insert_target: Option<InsertSinkTarget>
+    pub insert_buf: Option<bh_types.Block>
+    pub insert_flushes: u64
+}
+
+/// Releases an optional stream sink on every exit path.
+priv fn pipe_sink_release_stream_opt(move opt: Option<std.sync.Sink<StreamEvent>>) {
+    match move opt {
+        .Some(sink) => std.sync.Sink.release<StreamEvent>(move sink),
+        .None => (),
+    }
+}
+
+/// Creates a buffered `Collect` sink.
+pub fn pipe_sink_collect(limit: Option<u64>, offset: Option<u64>) -> PipeSink {
+    let off = offset ?? 0u64
+    let reached = match limit {
+        .Some(lim) => lim == 0u64,
+        .None => false,
+    }
+    PipeSink {
+        kind: .Collect
+        limit: limit
+        offset: off
+        skipped_rows: 0u64
+        emitted_rows: 0u64
+        total_rows: 0u64
+        reached_limit: reached
+        collected: []
+        schema_sample: .None
+        stream_sink: .None
+        insert_target: .None
+        insert_buf: .None
+        insert_flushes: 0u64
+    }
+}
+
+/// Creates a streaming sink emitting incremental `StreamEvent.Block` chunks.
+pub fn pipe_sink_stream(
+    move sink: std.sync.Sink<StreamEvent>,
+    limit: Option<u64>,
+    offset: Option<u64>
+) -> PipeSink {
+    let off = offset ?? 0u64
+    let reached = match limit {
+        .Some(lim) => lim == 0u64,
+        .None => false,
+    }
+    PipeSink {
+        kind: .Stream
+        limit: limit
+        offset: off
+        skipped_rows: 0u64
+        emitted_rows: 0u64
+        total_rows: 0u64
+        reached_limit: reached
+        collected: []
+        schema_sample: .None
+        stream_sink: .Some(move sink)
+        insert_target: .None
+        insert_buf: .None
+        insert_flushes: 0u64
+    }
+}
+
+/// Creates a bounded-memory batched `INSERT INTO ... SELECT` sink.
+pub fn pipe_sink_insert(
+    target: InsertSinkTarget,
+    limit: Option<u64>,
+    offset: Option<u64>
+) -> PipeSink {
+    let off = offset ?? 0u64
+    let reached = match limit {
+        .Some(lim) => lim == 0u64,
+        .None => false,
+    }
+    PipeSink {
+        kind: .Insert
+        limit: limit
+        offset: off
+        skipped_rows: 0u64
+        emitted_rows: 0u64
+        total_rows: 0u64
+        reached_limit: reached
+        collected: []
+        schema_sample: .None
+        stream_sink: .None
+        insert_target: .Some(target.clone())
+        insert_buf: .None
+        insert_flushes: 0u64
+    }
+}
+
+/// Consumes `ps`, releasing any owned stream sink and dropping buffered blocks.
+pub fn pipe_sink_release(move ps: PipeSink) {
+    let PipeSink {
+        kind: _,
+        limit: _,
+        offset: _,
+        skipped_rows: _,
+        emitted_rows: _,
+        total_rows: _,
+        reached_limit: _,
+        collected: _,
+        schema_sample: _,
+        stream_sink,
+        insert_target: _,
+        insert_buf: _,
+        insert_flushes: _,
+    } = ps
+    pipe_sink_release_stream_opt(move stream_sink)
+}
+
+/// Aligns one chunk to the insert target schema, using an O(ncols) rename fast path
+/// when the source columns are already in target order with identical dtypes.
+priv fn align_insert_chunk(
+    move chunk: bh_types.Block,
+    target: InsertSinkTarget
+) -> bh_types.Block needs { bh_funcs.Functions } fails { Error } {
+    let rows = chunk.rows
+    if target.identity_cols && chunk.columns.len() == target.spec.columns.len() {
+        let same_dtypes = true
+        let ci = 0u64
+        while ci < chunk.columns.len() {
+            if chunk.columns[ci].dtype != target.spec.columns[ci].dtype {
+                same_dtypes = false
+                break
+            }
+            ci += 1u64
+        }
+        if same_dtypes {
+            let cols: Vec<bh_types.Column> = Vec.with_capacity(chunk.columns.len())
+            let idx = 0u64
+            for col in move chunk.columns {
+                let bh_types.Column { name: _, dtype, data } = col
+                cols.push(bh_types.Column {
+                    name: target.spec.columns[idx].name.clone()
+                    dtype: dtype
+                    data: data
+                })
+                idx += 1u64
+            }
+            return bh_types.Block { columns: cols, rows: rows }
+        }
+    }
+    align_block_to_spec(chunk, target.spec, target.target_idxs)?
+}
+
+/// Pushes one chunk into `ps`, applying `OFFSET`/`LIMIT` slicing and delivering it
+/// to the sink's backing mode. Returns `true` once the limit has been reached.
+pub fn pipe_sink_push(
+    mut ps: PipeSink,
+    move block: bh_types.Block
+) -> bool needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if ps.schema_sample.is_none() && block.columns.len() > 0u64 {
+        ps.schema_sample = .Some(empty_block_from_block(block))
+    }
+    if ps.reached_limit {
+        return true
+    }
+    if block.rows == 0u64 {
+        return ps.reached_limit
+    }
+    let rows = block.rows
+    let slice_start = 0u64
+    if ps.skipped_rows < ps.offset {
+        let need = ps.offset - ps.skipped_rows
+        let skip = if rows < need { rows } else { need }
+        ps.skipped_rows += skip
+        if skip >= rows {
+            return false
+        }
+        slice_start = skip
+    }
+    let slice_len = rows - slice_start
+    if ps.limit is .Some(lim) {
+        if ps.emitted_rows >= lim {
+            ps.reached_limit = true
+            return true
+        }
+        let remain = lim - ps.emitted_rows
+        if remain < slice_len {
+            slice_len = remain
+        }
+        if ps.emitted_rows + slice_len >= lim {
+            ps.reached_limit = true
+        }
+    }
+    if slice_len == 0u64 {
+        return ps.reached_limit
+    }
+    let chunk = if slice_start > 0u64 || slice_len < rows {
+        bh_types.Block.slice_rows(block, slice_start, slice_len)
+    } else {
+        block
+    }
+    ps.emitted_rows += chunk.rows
+    ps.total_rows += chunk.rows
+    match ps.kind {
+        .Collect => {
+            ps.collected.push(move chunk)
+        }
+        .Stream => {
+            if ps.stream_sink is .Some(sink) {
+                send_stream_block_chunks(chunk, sink)?
+            } else {
+                fail Error { code: 394u32, msg: "stream sink missing" }
+            }
+        }
+        .Insert => {
+            let target: InsertSinkTarget = if ps.insert_target is .Some(t) {
+                t.clone()
+            } else {
+                fail Error { code: 43u32, msg: "insert sink missing target" }
+            }
+            let aligned = align_insert_chunk(move chunk, target)?
+            let merged: bh_types.Block = match std.mem.replace(mut ps.insert_buf, Option<bh_types.Block>.None) {
+                .Some(buf) => {
+                    append_block_rows_in_place(mut buf, aligned)
+                    buf
+                }
+                .None => aligned,
+            }
+            if merged.rows >= target.batch_target_rows {
+                insert_block_for_spec(target.db, target.table, target.spec, merged)?
+                ps.insert_flushes += 1u64
+            } else {
+                ps.insert_buf = .Some(merged)
+            }
+        }
+    }
+    ps.reached_limit
+}
+
+/// Finishes `ps`: flushes any remaining insert buffer, concatenates collected
+/// blocks with schema preservation, and always releases any stream sink.
+pub fn pipe_sink_finish(
+    move ps: PipeSink,
+    empty_schema_opt: Option<bh_types.Block>
+) -> PipeSinkResult needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    let PipeSink {
+        kind,
+        limit: _,
+        offset: _,
+        skipped_rows: _,
+        emitted_rows: _,
+        total_rows,
+        reached_limit: _,
+        collected,
+        schema_sample,
+        stream_sink,
+        insert_target,
+        insert_buf,
+        insert_flushes,
+    } = ps
+    defer pipe_sink_release_stream_opt(move stream_sink)
+    match kind {
+        .Collect => {
+            let fallback: bh_types.Block = match move schema_sample {
+                .Some(sample) => sample,
+                .None => match empty_schema_opt {
+                    .Some(schema) => schema.clone_block(),
+                    .None => bh_types.Block.empty(),
+                },
+            }
+            let block = concat_scan_blocks(collected, fallback)
+            PipeSinkResult { block: block, total_rows: total_rows }
+        }
+        .Stream => {
+            PipeSinkResult { block: bh_types.Block.empty(), total_rows: total_rows }
+        }
+        .Insert => {
+            let target = match move insert_target {
+                .Some(t) => t,
+                .None => fail Error { code: 43u32, msg: "insert sink missing target" },
+            }
+            let flushes = insert_flushes
+            match move insert_buf {
+                .Some(buf) => {
+                    if buf.rows > 0u64 {
+                        insert_block_for_spec(target.db, target.table, target.spec, buf)?
+                        flushes += 1u64
+                    }
+                }
+                .None => (),
+            }
+            let _ = flushes
+            PipeSinkResult { block: bh_types.Block.empty(), total_rows: total_rows }
+        }
+    }
+}
+
+/// Parallel-safe shared sink helper: pushes one chunk into a mutex-protected
+/// [[PipeSink]] and updates the shared early-stop flag.
+pub fn pipe_sink_push_shared(
+    shared_ps: std.sync.Shared<std.sync.Mutex<PipeSink>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    move block: bh_types.Block
+) -> bool needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    let result: std.Result<bool, Error> = std.sync.Shared.with_mutex<PipeSink, std.Result<bool, Error>>(
+        shared_ps,
+        { mut ps: PipeSink => try {
+            .Ok(pipe_sink_push(mut ps, move block)?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        } },
+    )
+    let done = match result {
+        .Ok(value) => value
+        .Err(err) => fail err
+    }
+    if done {
+        stop_flag.with(|flag: std.sync.Atomic<bool>| -> () {
+            flag.store(true, std.sync.Ordering.Release)
+        })
+    }
+    done
+}
