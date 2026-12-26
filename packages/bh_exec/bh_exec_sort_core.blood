@@ -1,0 +1,683 @@
+// Zero-boxing columnar sort comparators and fast introsort primitives.
+//
+// Ordering matches ClickHouse 27.1 and `compare_sort_keys` in `bh_exec_impl`:
+//   * `NULL` and float `NaN` form the clickhouse "null group"; `nulls_first`
+//     controls placement, `desc` never flips it.
+//   * `finite < NaN < NULL` for NULLS LAST; `NULL < NaN < finite` for
+//     NULLS FIRST.
+//   * `-0.0 == +0.0`; equal keys break ties deterministically by row index.
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Small ordering helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn sort_core_rev(o: Ordering) -> Ordering {
+    if o == .Less {
+        .Greater
+    } else if o == .Greater {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+@inline
+priv fn sort_core_apply_desc(o: Ordering, desc: bool) -> Ordering {
+    if desc { sort_core_rev(o) } else { o }
+}
+
+@inline
+@overflow(wrap)
+priv fn sort_core_key_u64(v: u64, desc: bool) -> u64 {
+    if desc { v ^ std.u64.MAX } else { v }
+}
+
+@inline
+@overflow(wrap)
+priv fn sort_core_key_i64(v: i64, desc: bool) -> u64 {
+    let ord = v.to_u64() ^ 0x8000_0000_0000_0000u64
+    if desc { ord ^ std.u64.MAX } else { ord }
+}
+
+@inline
+@overflow(wrap)
+priv fn sort_core_key_bool(v: u8, desc: bool) -> u64 {
+    let b: u64 = if v != 0u8 { 1u64 } else { 0u64 }
+    sort_core_key_u64(b, desc)
+}
+
+@inline
+@overflow(wrap)
+priv fn sort_core_key_f64(x: f64, desc: bool, nulls_first: bool) -> u64 {
+    if std.f64.is_nan(x) {
+        return if nulls_first { 0u64 } else { std.u64.MAX }
+    }
+    let bits = if x == 0.0f64 { 0u64 } else { std.f64.to_bits(x) }
+    let ord = if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        bits ^ std.u64.MAX
+    } else {
+        bits ^ 0x8000_0000_0000_0000u64
+    }
+    if desc { ord ^ std.u64.MAX } else { ord }
+}
+
+@inline
+@overflow(wrap)
+priv fn sort_core_key_f32(x: f32, desc: bool, nulls_first: bool) -> u64 {
+    if std.f32.is_nan(x) {
+        return if nulls_first { 0u64 } else { std.u64.MAX }
+    }
+    let bits = if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+    let ord = if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits ^ 0x8000_0000u32
+    }
+    let k = ord.to_u64()
+    if desc { k ^ 0x0000_0000_ffff_ffffu64 } else { k }
+}
+
+// ---------------------------------------------------------------------------
+// Null / NaN classification and column comparators
+// ---------------------------------------------------------------------------
+
+// Returns 0 = ordinary value, 1 = explicit NULL, 2 = float NaN. Mirrors
+// `field_is_null_sort_value` + the NULL-vs-NaN distinction in
+// `compare_sort_keys`.
+priv fn sort_core_null_kind(col: bh_types.ColumnData, row: u64) -> u8 {
+    match col {
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                1u8
+            } else {
+                sort_core_null_kind(std.Box.view(inner), row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 {
+                1u8
+            } else {
+                sort_core_null_kind(std.Box.view(lc.dict), di.to_u64())
+            }
+        }
+        .Float32(v) => if std.f32.is_nan(v[row]) { 2u8 } else { 0u8 },
+        .Float64(v) => if std.f64.is_nan(v[row]) { 2u8 } else { 0u8 },
+        .Nothing(_) => 1u8,
+        _ => 0u8
+    }
+}
+
+priv fn sort_cmp_fallback_fields(
+    col_a: bh_types.ColumnData,
+    ra: u64,
+    col_b: bh_types.ColumnData,
+    rb: u64,
+    desc: bool
+) -> Ordering {
+    let fa = col_a.get_field(ra)
+    let fb = col_b.get_field(rb)
+    let o = compare_fields_safe(fa, fb)
+    sort_core_apply_desc(o, desc)
+}
+
+priv fn sort_cmp_float_vals(a: f64, b: f64, desc: bool) -> Ordering {
+    let o: Ordering = if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+    sort_core_apply_desc(o, desc)
+}
+
+priv fn sort_cmp_base_col_rows(
+    col_a: bh_types.ColumnData,
+    ra: u64,
+    col_b: bh_types.ColumnData,
+    rb: u64,
+    desc: bool
+) -> Ordering {
+    match (col_a, col_b) {
+        (.UInt8(xs), .UInt8(ys)) => sort_core_apply_desc(xs[ra].to_u64().cmp(ys[rb].to_u64()), desc),
+        (.UInt16(xs), .UInt16(ys)) => sort_core_apply_desc(xs[ra].to_u64().cmp(ys[rb].to_u64()), desc),
+        (.UInt32(xs), .UInt32(ys)) => sort_core_apply_desc(xs[ra].to_u64().cmp(ys[rb].to_u64()), desc),
+        (.UInt64(xs), .UInt64(ys)) => sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc),
+        (.Int8(xs), .Int8(ys)) => sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc),
+        (.Int16(xs), .Int16(ys)) => sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc),
+        (.Int32(xs), .Int32(ys)) => sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc),
+        (.Int64(xs), .Int64(ys)) => sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc),
+        (.Float32(xs), .Float32(ys)) => sort_cmp_float_vals(xs[ra].to_f64(), ys[rb].to_f64(), desc),
+        (.Float64(xs), .Float64(ys)) => sort_cmp_float_vals(xs[ra], ys[rb], desc),
+        (.String(xs), .String(ys)) => sort_core_apply_desc(std.bytes.cmp(xs.get_view(ra), ys.get_view(rb)), desc),
+        (.Date(xs), .Date(ys)) => sort_core_apply_desc(xs[ra].to_u64().cmp(ys[rb].to_u64()), desc),
+        (.DateTime(xs), .DateTime(ys)) => sort_core_apply_desc(xs[ra].to_u64().cmp(ys[rb].to_u64()), desc),
+        (.Bool(xs), .Bool(ys)) => {
+            let a: u64 = if xs[ra] != 0u8 { 1u64 } else { 0u64 }
+            let b: u64 = if ys[rb] != 0u8 { 1u64 } else { 0u64 }
+            sort_core_apply_desc(a.cmp(b), desc)
+        }
+        (.Date32(xs), .Date32(ys)) => sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc),
+        (.DateTime64 { values: xs, scale: sa, .. }, .DateTime64 { values: ys, scale: sb, .. }) => {
+            if sa != sb {
+                sort_cmp_fallback_fields(col_a, ra, col_b, rb, desc)
+            } else {
+                sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc)
+            }
+        }
+        (.Decimal32 { values: xs, scale: sa, .. }, .Decimal32 { values: ys, scale: sb, .. }) => {
+            if sa != sb {
+                sort_cmp_fallback_fields(col_a, ra, col_b, rb, desc)
+            } else {
+                sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc)
+            }
+        }
+        (.Decimal64 { values: xs, scale: sa, .. }, .Decimal64 { values: ys, scale: sb, .. }) => {
+            if sa != sb {
+                sort_cmp_fallback_fields(col_a, ra, col_b, rb, desc)
+            } else {
+                sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc)
+            }
+        }
+        (.Decimal128 { values: xs, scale: sa, .. }, .Decimal128 { values: ys, scale: sb, .. }) => {
+            if sa != sb {
+                sort_cmp_fallback_fields(col_a, ra, col_b, rb, desc)
+            } else {
+                sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc)
+            }
+        }
+        (.Int128(xs), .Int128(ys)) => sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc),
+        (.UInt128(xs), .UInt128(ys)) => sort_core_apply_desc(uint.U128.cmp(xs[ra], ys[rb]), desc),
+        (.UUID(xs), .UUID(ys)) => sort_core_apply_desc(uint.U128.cmp(xs[ra], ys[rb]), desc),
+        (.IPv4(xs), .IPv4(ys)) => sort_core_apply_desc(xs[ra].to_u64().cmp(ys[rb].to_u64()), desc),
+        (.IPv6(xs), .IPv6(ys)) => sort_core_apply_desc(uint.U128.cmp(xs[ra], ys[rb]), desc),
+        (.Enum8 { values: xs, .. }, .Enum8 { values: ys, .. }) => {
+            sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc)
+        }
+        (.Enum16 { values: xs, .. }, .Enum16 { values: ys, .. }) => {
+            sort_core_apply_desc(xs[ra].to_i64().cmp(ys[rb].to_i64()), desc)
+        }
+        (.FixedString(xs), .FixedString(ys)) => {
+            sort_core_apply_desc(std.bytes.cmp(xs.get_view(ra), ys.get_view(rb)), desc)
+        }
+        (.Interval { values: xs, .. }, .Interval { values: ys, .. }) => {
+            sort_core_apply_desc(xs[ra].cmp(ys[rb]), desc)
+        }
+        _ => sort_cmp_fallback_fields(col_a, ra, col_b, rb, desc)
+    }
+}
+
+/// Compares row `ra` of `col_a` against row `rb` of `col_b` with ClickHouse
+/// `desc` and `nulls_first` semantics, zero `Field` boxing for all scalar/string/nullable types.
+pub fn sort_cmp_col_rows(
+    col_a: bh_types.ColumnData,
+    ra: u64,
+    col_b: bh_types.ColumnData,
+    rb: u64,
+    desc: bool,
+    nulls_first: bool
+) -> Ordering {
+    let ka = sort_core_null_kind(col_a, ra)
+    let kb = sort_core_null_kind(col_b, rb)
+    if ka != 0u8 || kb != 0u8 {
+        if ka != 0u8 && kb != 0u8 {
+            if ka != kb {
+                // Explicit NULL (1) vs NaN (2); actual NULL placement follows nulls_first.
+                let a_is_null = ka == 1u8
+                if nulls_first {
+                    return if a_is_null { .Less } else { .Greater }
+                }
+                return if a_is_null { .Greater } else { .Less }
+            }
+            return .Equal
+        }
+        if ka != 0u8 {
+            return if nulls_first { .Less } else { .Greater }
+        }
+        return if nulls_first { .Greater } else { .Less }
+    }
+    // Unwrap Nullable / LowCardinality layers; non-null guaranteed by the check above.
+    match col_a {
+        .Nullable { inner, .. } => {
+            return sort_cmp_col_rows(std.Box.view(inner), ra, col_b, rb, desc, nulls_first)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[ra].to_u64()
+            return sort_cmp_col_rows(std.Box.view(lc.dict), di, col_b, rb, desc, nulls_first)
+        }
+        _ => {}
+    }
+    match col_b {
+        .Nullable { inner, .. } => {
+            return sort_cmp_col_rows(col_a, ra, std.Box.view(inner), rb, desc, nulls_first)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[rb].to_u64()
+            return sort_cmp_col_rows(col_a, ra, std.Box.view(lc.dict), di, desc, nulls_first)
+        }
+        _ => {}
+    }
+    sort_cmp_base_col_rows(col_a, ra, col_b, rb, desc)
+}
+
+/// Multi-key comparator across two blocks (for K-way merge) or same block.
+pub fn sort_cmp_multi_cols(
+    cols_a: [bh_types.ColumnData],
+    ra: u64,
+    cols_b: [bh_types.ColumnData],
+    rb: u64,
+    descs: [bool],
+    nulls_firsts: [bool]
+) -> Ordering {
+    let n = if cols_a.len() < cols_b.len() { cols_a.len() } else { cols_b.len() }
+    let i = 0u64
+    while i < n {
+        let desc = i < descs.len() && descs[i]
+        let nf = i < nulls_firsts.len() && nulls_firsts[i]
+        let o = sort_cmp_col_rows(cols_a[i], ra, cols_b[i], rb, desc, nf)
+        if o != .Equal {
+            return o
+        }
+        i += 1u64
+    }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------
+// Introsort engine
+// ---------------------------------------------------------------------------
+
+priv fn sort_core_sift_down(
+    mut idxs: Vec<u64>,
+    base: u64,
+    root: u64,
+    size: u64,
+    cmp: (u64, u64) -> Ordering
+) {
+    let i = root
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= size {
+            break
+        }
+        let r = l + 1u64
+        let largest = i
+        if cmp(idxs[base + l], idxs[base + largest]) == .Greater {
+            largest = l
+        }
+        if r < size && cmp(idxs[base + r], idxs[base + largest]) == .Greater {
+            largest = r
+        }
+        if largest == i {
+            break
+        }
+        std.Vec.swap(mut idxs, base + i, base + largest)
+        i = largest
+    }
+}
+
+priv fn sort_core_heapsort_range(
+    mut idxs: Vec<u64>,
+    start: u64,
+    end: u64,
+    cmp: (u64, u64) -> Ordering
+) {
+    let n = end - start
+    if n <= 1u64 {
+        return
+    }
+    let s = n / 2u64
+    while s > 0u64 {
+        s -= 1u64
+        sort_core_sift_down(mut idxs, start, s, n, cmp)
+    }
+    let e = n
+    while e > 1u64 {
+        e -= 1u64
+        std.Vec.swap(mut idxs, start, start + e)
+        sort_core_sift_down(mut idxs, start, 0u64, e, cmp)
+    }
+}
+
+priv fn sort_core_insertion_range(
+    mut idxs: Vec<u64>,
+    start: u64,
+    end: u64,
+    cmp: (u64, u64) -> Ordering
+) {
+    let i = start + 1u64
+    while i < end {
+        let v = idxs[i]
+        let j = i
+        while j > start && cmp(v, idxs[j - 1u64]) == .Less {
+            idxs[j] = idxs[j - 1u64]
+            j -= 1u64
+        }
+        idxs[j] = v
+        i += 1u64
+    }
+}
+
+priv fn sort_core_intro_depth(n: u64) -> u64 {
+    let d = 0u64
+    let x = n
+    while x > 1u64 {
+        d += 1u64
+        x >>= 1u64
+    }
+    d * 2u64 + 2u64
+}
+
+priv fn sort_core_introsort(
+    mut idxs: Vec<u64>,
+    cmp: (u64, u64) -> Ordering
+) {
+    let n = idxs.len()
+    if n <= 1u64 {
+        return
+    }
+    let work: Vec<(u64, u64, u64)> = []
+    work.push((0u64, n, sort_core_intro_depth(n)))
+    while work.len() > 0u64 {
+        let last = work.len() - 1u64
+        let task = work[last]
+        let _ = work.pop() ?? task
+        let start = task.0
+        let end = task.1
+        let depth = task.2
+        let len = end - start
+        if len <= 1u64 {
+            continue
+        }
+        if len <= 24u64 {
+            sort_core_insertion_range(mut idxs, start, end, cmp)
+            continue
+        }
+        if depth == 0u64 {
+            sort_core_heapsort_range(mut idxs, start, end, cmp)
+            continue
+        }
+        // Median-of-three pivot selection.
+        let mid = start + len / 2u64
+        if cmp(idxs[mid], idxs[start]) == .Less {
+            std.Vec.swap(mut idxs, start, mid)
+        }
+        if cmp(idxs[end - 1u64], idxs[mid]) == .Less {
+            std.Vec.swap(mut idxs, mid, end - 1u64)
+        }
+        if cmp(idxs[mid], idxs[start]) == .Less {
+            std.Vec.swap(mut idxs, start, mid)
+        }
+        std.Vec.swap(mut idxs, mid, end - 1u64)
+        let pivot = idxs[end - 1u64]
+        let i = start
+        let j = start
+        while j < end - 1u64 {
+            if cmp(idxs[j], pivot) == .Less {
+                std.Vec.swap(mut idxs, i, j)
+                i += 1u64
+            }
+            j += 1u64
+        }
+        std.Vec.swap(mut idxs, i, end - 1u64)
+        let rstart = i + 1u64
+        let llen = i - start
+        let rlen = end - rstart
+        let d = depth - 1u64
+        // Push the larger side first so the smaller side is processed next;
+        // keeps the explicit stack O(log n).
+        if llen < rlen {
+            if rlen > 1u64 {
+                work.push((rstart, end, d))
+            }
+            if llen > 1u64 {
+                work.push((start, i, d))
+            }
+        } else {
+            if llen > 1u64 {
+                work.push((start, i, d))
+            }
+            if rlen > 1u64 {
+                work.push((rstart, end, d))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast path key packing
+// ---------------------------------------------------------------------------
+
+priv fn sort_core_is_fast_numeric_col(col: bh_types.ColumnData) -> bool {
+    match col {
+        .UInt8(_) | .UInt16(_) | .UInt32(_) | .UInt64(_) => true,
+        .Int8(_) | .Int16(_) | .Int32(_) | .Int64(_) => true,
+        .Float32(_) | .Float64(_) => true,
+        .Date(_) | .DateTime(_) | .Date32(_) | .DateTime64 { .. } => true,
+        .Decimal32 { .. } | .Decimal64 { .. } => true,
+        .Bool(_) | .IPv4(_) | .Enum8 { .. } | .Enum16 { .. } | .Interval { .. } => true,
+        _ => false
+    }
+}
+
+priv fn sort_core_build_numeric_keys(
+    col: bh_types.ColumnData,
+    desc: bool,
+    nulls_first: bool
+) -> Vec<u64> {
+    let rows = bh_types.ColumnData.len(col)
+    let keys: Vec<u64> = Vec.with_capacity(rows)
+    match col {
+        .UInt8(v) => {
+            for x in v { keys.push(sort_core_key_u64(x.to_u64(), desc)) }
+        }
+        .UInt16(v) => {
+            for x in v { keys.push(sort_core_key_u64(x.to_u64(), desc)) }
+        }
+        .UInt32(v) => {
+            for x in v { keys.push(sort_core_key_u64(x.to_u64(), desc)) }
+        }
+        .UInt64(v) => {
+            for x in v { keys.push(sort_core_key_u64(x, desc)) }
+        }
+        .Int8(v) => {
+            for x in v { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .Int16(v) => {
+            for x in v { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .Int32(v) => {
+            for x in v { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .Int64(v) => {
+            for x in v { keys.push(sort_core_key_i64(x, desc)) }
+        }
+        .Float32(v) => {
+            for x in v { keys.push(sort_core_key_f32(x, desc, nulls_first)) }
+        }
+        .Float64(v) => {
+            for x in v { keys.push(sort_core_key_f64(x, desc, nulls_first)) }
+        }
+        .Date(v) => {
+            for x in v { keys.push(sort_core_key_u64(x.to_u64(), desc)) }
+        }
+        .DateTime(v) => {
+            for x in v { keys.push(sort_core_key_u64(x.to_u64(), desc)) }
+        }
+        .Date32(v) => {
+            for x in v { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .DateTime64 { values, .. } => {
+            for x in values { keys.push(sort_core_key_i64(x, desc)) }
+        }
+        .Decimal32 { values, .. } => {
+            for x in values { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .Decimal64 { values, .. } => {
+            for x in values { keys.push(sort_core_key_i64(x, desc)) }
+        }
+        .Bool(v) => {
+            for x in v { keys.push(sort_core_key_bool(x, desc)) }
+        }
+        .IPv4(v) => {
+            for x in v { keys.push(sort_core_key_u64(x.to_u64(), desc)) }
+        }
+        .Enum8 { values, .. } => {
+            for x in values { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .Enum16 { values, .. } => {
+            for x in values { keys.push(sort_core_key_i64(x.to_i64(), desc)) }
+        }
+        .Interval { values, .. } => {
+            for x in values { keys.push(sort_core_key_i64(x, desc)) }
+        }
+        _ => {}
+    }
+    keys
+}
+
+priv fn sort_core_build_string_prefixes(sc: bh_types.StringColumn) -> Vec<u64> {
+    let rows = sc.len()
+    let prefixes: Vec<u64> = Vec.with_capacity(rows)
+    let r = 0u64
+    while r < rows {
+        prefixes.push(str_prefix_be8(sc.get_view(r)))
+        r += 1u64
+    }
+    prefixes
+}
+
+// ---------------------------------------------------------------------------
+// Comparators over package pair-arrays
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn sort_core_cmp_keyed(keys: [u64], a: u64, b: u64) -> Ordering {
+    let ka = keys[a]
+    let kb = keys[b]
+    if ka < kb {
+        .Less
+    } else if ka > kb {
+        .Greater
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@inline
+priv fn sort_core_cmp_prefixed_string(
+    prefixes: [u64],
+    sc: bh_types.StringColumn,
+    desc: bool,
+    a: u64,
+    b: u64
+) -> Ordering {
+    let pa = prefixes[a]
+    let pb = prefixes[b]
+    if pa != pb {
+        let o: Ordering = if pa < pb { .Less } else { .Greater }
+        return if desc { sort_core_rev(o) } else { o }
+    }
+    let o = std.bytes.cmp(sc.get_view(a), sc.get_view(b))
+    let od = if desc { sort_core_rev(o) } else { o }
+    if od != .Equal {
+        return od
+    }
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@inline
+priv fn sort_core_cmp_multi_idx(
+    cols: [bh_types.ColumnData],
+    descs: [bool],
+    nulls_firsts: [bool],
+    a: u64,
+    b: u64
+) -> Ordering {
+    let o = sort_cmp_multi_cols(cols, a, cols, b, descs, nulls_firsts)
+    if o != .Equal {
+        return o
+    }
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Sorts `idxs` in place by `key_cols` using zero-boxing columnar introsort.
+pub fn sort_indices_columnar(
+    mut idxs: Vec<u64>,
+    key_cols: [bh_types.ColumnData],
+    descs: [bool],
+    nulls_firsts: [bool]
+) {
+    if idxs.len() <= 1u64 {
+        return
+    }
+    if key_cols.len() == 1u64 {
+        let kc = key_cols[0u64]
+        let desc = descs.len() > 0u64 && descs[0u64]
+        let nf = nulls_firsts.len() > 0u64 && nulls_firsts[0u64]
+        if sort_core_is_fast_numeric_col(kc) {
+            let keys = sort_core_build_numeric_keys(kc, desc, nf)
+            sort_core_introsort(mut idxs, { a, b => sort_core_cmp_keyed(keys.view_of(), a, b) })
+            return
+        }
+        match kc {
+            .String(sc) => {
+                let prefixes = sort_core_build_string_prefixes(sc)
+                sort_core_introsort(mut idxs, { a, b => sort_core_cmp_prefixed_string(prefixes.view_of(), sc, desc, a, b) })
+                return
+            }
+            _ => {}
+        }
+    }
+    sort_core_introsort(mut idxs, { a, b => sort_core_cmp_multi_idx(key_cols, descs, nulls_firsts, a, b) })
+}
+
+/// Returns sorted row indices `0..rows` for `key_cols` with `descs` and `nulls_firsts`.
+pub fn sort_key_columns_to_indices(
+    key_cols: [bh_types.ColumnData],
+    rows: u64,
+    descs: [bool],
+    nulls_firsts: [bool]
+) -> Vec<u64> {
+    let idxs: Vec<u64> = Vec.with_capacity(rows)
+    let i = 0u64
+    while i < rows {
+        idxs.push(i)
+        i += 1u64
+    }
+    sort_indices_columnar(mut idxs, key_cols, descs, nulls_firsts)
+    idxs
+}
+
+/// Sorts `block` by `key_cols` using zero-boxing columnar introsort + `take_block`.
+pub fn sort_block_by_key_cols(
+    block: bh_types.Block,
+    key_cols: [bh_types.ColumnData],
+    descs: [bool],
+    nulls_firsts: [bool]
+) -> bh_types.Block {
+    if block.rows <= 1u64 {
+        return block.clone_block()
+    }
+    let idxs = sort_key_columns_to_indices(key_cols, block.rows, descs, nulls_firsts)
+    take_block(block, idxs)
+}
