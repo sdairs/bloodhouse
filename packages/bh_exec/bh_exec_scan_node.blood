@@ -1,0 +1,3085 @@
+// BoundExpr-native MergeTree scan morsel engine.
+//
+// This module ports the ClickBench-oriented scan fast paths directly onto
+// `bh_plan.ScanSpec` and `bh_plan.BoundExpr` with no `bh_ast.Expr` translation:
+//   * multi-stage ordered PREWHERE with mark skipping and SelVec compaction
+//   * String `__size__:<col>` subcolumn rewriting
+//   * ReadInOrder K-way part cursor with early LIMIT termination
+//   * two-stage parallel Late Materialization + TopKHeap
+//   * parallel morsel-stealing TopKHeap scan
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// BoundExpr size-subcolumn rewriting
+// ---------------------------------------------------------------------------
+
+priv fn bsn_bound_col_name_matches(cref: bh_plan.ColumnRef, col: str) -> bool {
+    ident_matches_col(cref.name.clone(), col)
+}
+
+priv fn bsn_bound_is_direct_col(e: bh_plan.BoundExpr, col: str) -> bool {
+    match e {
+        .Column { cref, .. } => bsn_bound_col_name_matches(cref, col),
+        .Alias { expr, .. } => bsn_bound_is_direct_col(expr.get().clone(), col),
+        _ => false,
+    }
+}
+
+priv fn bsn_bound_is_empty_string_lit(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Constant { value, .. } => match value {
+            bh_types.Field.String(s) => s.len() == 0u64,
+            _ => false,
+        },
+        .Alias { expr, .. } => bsn_bound_is_empty_string_lit(expr.get().clone()),
+        _ => false,
+    }
+}
+
+priv fn bsn_bound_is_numeric_lit(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Constant { dtype, .. } => match dtype_inner(dtype) {
+            .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Int8 | .Int16 | .Int32
+            | .Int64 | .Float32 | .Float64 => true,
+            _ => false,
+        },
+        .Alias { expr, .. } => bsn_bound_is_numeric_lit(expr.get().clone()),
+        _ => false,
+    }
+}
+
+priv fn bsn_bound_size_col_expr(size_col: str) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Column {
+        cref: bh_plan.ColumnRef {
+            source_id: 0u64
+            col_idx: 0u64
+            name: size_col.clone()
+            qualifier: Option.None
+        }
+        dtype: bh_types.DataType.UInt64
+    }
+}
+
+priv fn bsn_bound_cmp_zero(size_col: str, op: bh_ast.BinaryOp) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Binary {
+        op: op
+        left: std.Box.new(bsn_bound_size_col_expr(size_col))
+        right: std.Box.new(bh_plan.BoundExpr.Constant {
+            value: bh_types.Field.UInt64(0u64)
+            dtype: bh_types.DataType.UInt64
+        })
+        dtype: bh_types.DataType.Bool
+    }
+}
+
+priv fn bsn_bound_size_pattern_kind(e: bh_plan.BoundExpr, col: str) -> u64 {
+    match e {
+        .FuncCall { name, args, .. } => {
+            if args.len() == 1u64 && bsn_bound_is_direct_col(args[0u64].clone(), col) {
+                if is_length_func_name(name.clone()) {
+                    return 1u64
+                }
+                if is_empty_func_name(name.clone()) {
+                    return 2u64
+                }
+                if is_not_empty_func_name(name.clone()) {
+                    return 3u64
+                }
+            }
+            if args.len() == 2u64 {
+                let a0_col = bsn_bound_is_direct_col(args[0u64].clone(), col)
+                let a1_col = bsn_bound_is_direct_col(args[1u64].clone(), col)
+                let a0_empty = bsn_bound_is_empty_string_lit(args[0u64].clone())
+                let a1_empty = bsn_bound_is_empty_string_lit(args[1u64].clone())
+                if std.text.eq_ignore_ascii_case(name, "equals") {
+                    if (a0_col && a1_empty) || (a1_col && a0_empty) {
+                        return 2u64
+                    }
+                }
+                if std.text.eq_ignore_ascii_case(name, "notEquals") {
+                    if (a0_col && a1_empty) || (a1_col && a0_empty) {
+                        return 3u64
+                    }
+                }
+            }
+            0u64
+        }
+        .Binary { op, left, right, .. } => {
+            if op == bh_ast.BinaryOp.Eq {
+                if (bsn_bound_is_direct_col(left.get().clone(), col)
+                        && bsn_bound_is_empty_string_lit(right.get().clone()))
+                    || (bsn_bound_is_direct_col(right.get().clone(), col)
+                        && bsn_bound_is_empty_string_lit(left.get().clone()))
+                {
+                    return 2u64
+                }
+            }
+            if op == bh_ast.BinaryOp.Ne {
+                if (bsn_bound_is_direct_col(left.get().clone(), col)
+                        && bsn_bound_is_empty_string_lit(right.get().clone()))
+                    || (bsn_bound_is_direct_col(right.get().clone(), col)
+                        && bsn_bound_is_empty_string_lit(left.get().clone()))
+                {
+                    return 3u64
+                }
+            }
+            0u64
+        }
+        _ => 0u64,
+    }
+}
+
+/// Rewrites `length(col)` / `empty(col)` / `notEmpty(col)` / `col == ''` /
+/// `col != ''` (and the `equals` / `notEquals` forms) to operate directly on
+/// `Column(size_col: UInt64)`.
+pub fn rewrite_bound_expr_size_subcol(
+    e: bh_plan.BoundExpr,
+    col: str,
+    size_col: str
+) -> bh_plan.BoundExpr {
+    let kind = bsn_bound_size_pattern_kind(e.clone(), col)
+    if kind == 1u64 {
+        return bsn_bound_size_col_expr(size_col)
+    }
+    if kind == 2u64 {
+        return bsn_bound_cmp_zero(size_col, bh_ast.BinaryOp.Eq)
+    }
+    if kind == 3u64 {
+        return bsn_bound_cmp_zero(size_col, bh_ast.BinaryOp.Ne)
+    }
+    match e.clone() {
+        .Constant { .. } | .Column { .. } | .ScalarSubquery { .. } => e.clone(),
+        .Unary { op, expr, dtype } => bh_plan.BoundExpr.Unary {
+            op: op
+            expr: std.Box.new(rewrite_bound_expr_size_subcol(expr.get().clone(), col, size_col))
+            dtype: dtype.clone()
+        },
+        .Binary { op, left, right, dtype } => bh_plan.BoundExpr.Binary {
+            op: op
+            left: std.Box.new(rewrite_bound_expr_size_subcol(left.get().clone(), col, size_col))
+            right: std.Box.new(rewrite_bound_expr_size_subcol(right.get().clone(), col, size_col))
+            dtype: dtype.clone()
+        },
+        .IsDistinctFrom { left, right, negated } => bh_plan.BoundExpr.IsDistinctFrom {
+            left: std.Box.new(rewrite_bound_expr_size_subcol(left.get().clone(), col, size_col))
+            right: std.Box.new(rewrite_bound_expr_size_subcol(right.get().clone(), col, size_col))
+            negated: negated
+        },
+        .FuncCall { name, args, dtype, is_deterministic } => {
+            let new_args: Vec<bh_plan.BoundExpr> = []
+            for a in args {
+                new_args.push(rewrite_bound_expr_size_subcol(a, col, size_col))
+            }
+            bh_plan.BoundExpr.FuncCall {
+                name: name.clone()
+                args: new_args
+                dtype: dtype.clone()
+                is_deterministic: is_deterministic
+            }
+        }
+        .AggCall { .. } => e.clone(),
+        .WindowCall { .. } => e.clone(),
+        .Cast { expr, target_type, target_type_name } => bh_plan.BoundExpr.Cast {
+            expr: std.Box.new(rewrite_bound_expr_size_subcol(expr.get().clone(), col, size_col))
+            target_type: target_type.clone()
+            target_type_name: target_type_name.clone()
+        },
+        .Tuple { items, dtype } => {
+            let new_items: Vec<bh_plan.BoundExpr> = []
+            for it in items {
+                new_items.push(rewrite_bound_expr_size_subcol(it, col, size_col))
+            }
+            bh_plan.BoundExpr.Tuple {
+                items: new_items
+                dtype: dtype.clone()
+            }
+        }
+        .Between { expr, low, high, negated, dtype } => bh_plan.BoundExpr.Between {
+            expr: std.Box.new(rewrite_bound_expr_size_subcol(expr.get().clone(), col, size_col))
+            low: std.Box.new(rewrite_bound_expr_size_subcol(low.get().clone(), col, size_col))
+            high: std.Box.new(rewrite_bound_expr_size_subcol(high.get().clone(), col, size_col))
+            negated: negated
+            dtype: dtype.clone()
+        },
+        .InList { expr, list, negated, dtype } => {
+            let new_list: Vec<bh_plan.BoundExpr> = []
+            for it in list {
+                new_list.push(rewrite_bound_expr_size_subcol(it, col, size_col))
+            }
+            bh_plan.BoundExpr.InList {
+                expr: std.Box.new(rewrite_bound_expr_size_subcol(expr.get().clone(), col, size_col))
+                list: new_list
+                negated: negated
+                dtype: dtype.clone()
+            }
+        }
+        .InSubquery { expr, subquery, negated, dtype } => bh_plan.BoundExpr.InSubquery {
+            expr: std.Box.new(rewrite_bound_expr_size_subcol(expr.get().clone(), col, size_col))
+            subquery: subquery.clone()
+            negated: negated
+            dtype: dtype.clone()
+        },
+        .Alias { expr, name } => bh_plan.BoundExpr.Alias {
+            expr: std.Box.new(rewrite_bound_expr_size_subcol(expr.get().clone(), col, size_col))
+            name: name.clone()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BoundExpr pattern / eligibility predicates
+// ---------------------------------------------------------------------------
+
+priv fn bsn_bound_expr_is_string_col(e: bh_plan.BoundExpr, spec: bh_storage.TableSpec) -> bool {
+    match e {
+        .Column { cref, .. } => {
+            match spec_dtype_for_name(spec, cref.name.clone()) {
+                .Some(dt) => match dt {
+                    .String => true,
+                    .Nullable(inner) => inner.get() is .String,
+                    _ => false,
+                },
+                .None => false,
+            }
+        }
+        .Alias { expr, .. } => bsn_bound_expr_is_string_col(expr.get().clone(), spec),
+        _ => false,
+    }
+}
+
+priv fn bsn_bound_is_length_of_string_col(e: bh_plan.BoundExpr, spec: bh_storage.TableSpec) -> bool {
+    match e {
+        .FuncCall { name, args, .. } => {
+            args.len() == 1u64 && is_length_func_name(name)
+                && bsn_bound_expr_is_string_col(args[0u64].clone(), spec)
+        }
+        .Alias { expr, .. } => bsn_bound_is_length_of_string_col(expr.get().clone(), spec),
+        _ => false,
+    }
+}
+
+priv fn bsn_bound_expr_is_string_size_predicate(
+    e: bh_plan.BoundExpr,
+    spec: bh_storage.TableSpec
+) -> bool {
+    match e {
+        .Unary { op: .Not, expr, .. } => {
+            bsn_bound_expr_is_string_size_predicate(expr.get().clone(), spec)
+        }
+        .Unary { expr, .. } => bsn_bound_expr_is_string_size_predicate(expr.get().clone(), spec),
+        .Binary { op: .And, left, right, .. }
+        | .Binary { op: .Or, left, right, .. } => {
+            bsn_bound_expr_is_string_size_predicate(left.get().clone(), spec)
+                && bsn_bound_expr_is_string_size_predicate(right.get().clone(), spec)
+        }
+        .Binary { op: .Eq, left, right, .. }
+        | .Binary { op: .Ne, left, right, .. } => {
+            (bsn_bound_is_empty_string_lit(left.get().clone())
+                && bsn_bound_expr_is_string_col(right.get().clone(), spec))
+                || (bsn_bound_is_empty_string_lit(right.get().clone())
+                    && bsn_bound_expr_is_string_col(left.get().clone(), spec))
+                || (bsn_bound_is_length_of_string_col(left.get().clone(), spec)
+                    && bsn_bound_is_numeric_lit(right.get().clone()))
+                || (bsn_bound_is_length_of_string_col(right.get().clone(), spec)
+                    && bsn_bound_is_numeric_lit(left.get().clone()))
+        }
+        .Binary { op: .Lt, left, right, .. }
+        | .Binary { op: .Le, left, right, .. }
+        | .Binary { op: .Gt, left, right, .. }
+        | .Binary { op: .Ge, left, right, .. } => {
+            (bsn_bound_is_length_of_string_col(left.get().clone(), spec)
+                && bsn_bound_is_numeric_lit(right.get().clone()))
+                || (bsn_bound_is_length_of_string_col(right.get().clone(), spec)
+                    && bsn_bound_is_numeric_lit(left.get().clone()))
+        }
+        .FuncCall { name, args, .. } => {
+            if args.len() == 1u64 {
+                if is_empty_func_name(name) || is_not_empty_func_name(name) || is_length_func_name(name) {
+                    return bsn_bound_expr_is_string_col(args[0u64].clone(), spec)
+                }
+            }
+            false
+        }
+        .Alias { expr, .. } => bsn_bound_expr_is_string_size_predicate(expr.get().clone(), spec),
+        _ => false,
+    }
+}
+
+priv fn bsn_bound_has_pattern_pred(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Constant { .. } | .Column { .. } | .ScalarSubquery { .. } => false,
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. }
+        | .InSubquery { expr, .. } => bsn_bound_has_pattern_pred(expr.get().clone()),
+        .Binary { op, left, right, .. } => {
+            if op == bh_ast.BinaryOp.Like || op == bh_ast.BinaryOp.NotLike {
+                return true
+            }
+            bsn_bound_has_pattern_pred(left.get().clone())
+                || bsn_bound_has_pattern_pred(right.get().clone())
+        }
+        .IsDistinctFrom { left, right, .. } => {
+            bsn_bound_has_pattern_pred(left.get().clone())
+                || bsn_bound_has_pattern_pred(right.get().clone())
+        }
+        .FuncCall { name, args, .. } | .AggCall { name, args, .. } => {
+            if name_is_pattern_func(name) {
+                return true
+            }
+            for a in args {
+                if bsn_bound_has_pattern_pred(a) {
+                    return true
+                }
+            }
+            false
+        }
+        .WindowCall { args, partition_by, order_by, .. } => {
+            for a in args {
+                if bsn_bound_has_pattern_pred(a) {
+                    return true
+                }
+            }
+            for p in partition_by {
+                if bsn_bound_has_pattern_pred(p) {
+                    return true
+                }
+            }
+            for o in order_by {
+                if bsn_bound_has_pattern_pred(o.expr) {
+                    return true
+                }
+            }
+            false
+        }
+        .Tuple { items, .. } => {
+            for it in items {
+                if bsn_bound_has_pattern_pred(it) {
+                    return true
+                }
+            }
+            false
+        }
+        .Between { expr, low, high, .. } => {
+            bsn_bound_has_pattern_pred(expr.get().clone())
+                || bsn_bound_has_pattern_pred(low.get().clone())
+                || bsn_bound_has_pattern_pred(high.get().clone())
+        }
+        .InList { expr, list, .. } => {
+            if bsn_bound_has_pattern_pred(expr.get().clone()) {
+                return true
+            }
+            for it in list {
+                if bsn_bound_has_pattern_pred(it) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn bsn_bound_has_negated_pattern(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Constant { .. } | .Column { .. } | .ScalarSubquery { .. } => false,
+        .Unary { op: .Not, expr, .. } => {
+            bsn_bound_has_pattern_pred(expr.get().clone())
+                || bsn_bound_has_negated_pattern(expr.get().clone())
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. }
+        | .InSubquery { expr, .. } => bsn_bound_has_negated_pattern(expr.get().clone()),
+        .Binary { op: .NotLike, .. } => true,
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            bsn_bound_has_negated_pattern(left.get().clone())
+                || bsn_bound_has_negated_pattern(right.get().clone())
+        }
+        .FuncCall { name, args, .. } | .AggCall { name, args, .. } => {
+            if std.text.eq_ignore_ascii_case(name, "notLike") {
+                return true
+            }
+            for a in args {
+                if bsn_bound_has_negated_pattern(a) {
+                    return true
+                }
+            }
+            false
+        }
+        .WindowCall { args, partition_by, order_by, .. } => {
+            for a in args {
+                if bsn_bound_has_negated_pattern(a) {
+                    return true
+                }
+            }
+            for p in partition_by {
+                if bsn_bound_has_negated_pattern(p) {
+                    return true
+                }
+            }
+            for o in order_by {
+                if bsn_bound_has_negated_pattern(o.expr) {
+                    return true
+                }
+            }
+            false
+        }
+        .Tuple { items, .. } => {
+            for it in items {
+                if bsn_bound_has_negated_pattern(it) {
+                    return true
+                }
+            }
+            false
+        }
+        .Between { expr, low, high, .. } => {
+            bsn_bound_has_negated_pattern(expr.get().clone())
+                || bsn_bound_has_negated_pattern(low.get().clone())
+                || bsn_bound_has_negated_pattern(high.get().clone())
+        }
+        .InList { expr, list, .. } => {
+            if bsn_bound_has_negated_pattern(expr.get().clone()) {
+                return true
+            }
+            for it in list {
+                if bsn_bound_has_negated_pattern(it) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn bsn_bound_has_string_lit(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Constant { value, .. } => match value {
+            bh_types.Field.String(_) => true,
+            _ => false,
+        },
+        .Column { .. } | .ScalarSubquery { .. } => false,
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. }
+        | .InSubquery { expr, .. } => bsn_bound_has_string_lit(expr.get().clone()),
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            bsn_bound_has_string_lit(left.get().clone())
+                || bsn_bound_has_string_lit(right.get().clone())
+        }
+        .FuncCall { args, .. } | .AggCall { args, .. } => {
+            for a in args {
+                if bsn_bound_has_string_lit(a) {
+                    return true
+                }
+            }
+            false
+        }
+        .WindowCall { args, partition_by, order_by, .. } => {
+            for a in args {
+                if bsn_bound_has_string_lit(a) {
+                    return true
+                }
+            }
+            for p in partition_by {
+                if bsn_bound_has_string_lit(p) {
+                    return true
+                }
+            }
+            for o in order_by {
+                if bsn_bound_has_string_lit(o.expr) {
+                    return true
+                }
+            }
+            false
+        }
+        .Tuple { items, .. } => {
+            for it in items {
+                if bsn_bound_has_string_lit(it) {
+                    return true
+                }
+            }
+            false
+        }
+        .Between { expr, low, high, .. } => {
+            bsn_bound_has_string_lit(expr.get().clone())
+                || bsn_bound_has_string_lit(low.get().clone())
+                || bsn_bound_has_string_lit(high.get().clone())
+        }
+        .InList { expr, list, .. } => {
+            if bsn_bound_has_string_lit(expr.get().clone()) {
+                return true
+            }
+            for it in list {
+                if bsn_bound_has_string_lit(it) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn bsn_bound_expr_is_prewhere_eligible(
+    e: bh_plan.BoundExpr
+) -> bool needs { bh_funcs.Functions } {
+    match e {
+        .Constant { .. } | .Column { .. } => true,
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. } => {
+            bsn_bound_expr_is_prewhere_eligible(expr.get().clone())
+        }
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            bsn_bound_expr_is_prewhere_eligible(left.get().clone())
+                && bsn_bound_expr_is_prewhere_eligible(right.get().clone())
+        }
+        .FuncCall { name, args, is_deterministic, .. } => {
+            if !is_deterministic || call_is_nondeterministic(name.clone())
+                || !bh_funcs.is_deterministic_function(name.clone())
+            {
+                return false
+            }
+            for a in args {
+                if !bsn_bound_expr_is_prewhere_eligible(a) {
+                    return false
+                }
+            }
+            true
+        }
+        .AggCall { .. } | .WindowCall { .. } | .ScalarSubquery { .. }
+        | .InSubquery { .. } => false,
+        .Tuple { items, .. } => {
+            for it in items {
+                if !bsn_bound_expr_is_prewhere_eligible(it) {
+                    return false
+                }
+            }
+            true
+        }
+        .Between { expr, low, high, .. } => {
+            bsn_bound_expr_is_prewhere_eligible(expr.get().clone())
+                && bsn_bound_expr_is_prewhere_eligible(low.get().clone())
+                && bsn_bound_expr_is_prewhere_eligible(high.get().clone())
+        }
+        .InList { expr, list, .. } => {
+            if !bsn_bound_expr_is_prewhere_eligible(expr.get().clone()) {
+                return false
+            }
+            for it in list {
+                if !bsn_bound_expr_is_prewhere_eligible(it) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn bsn_flatten_and_conjuncts(
+    e: bh_plan.BoundExpr,
+    mut out: Vec<bh_plan.BoundExpr>
+) {
+    match e {
+        .Binary { op: bh_ast.BinaryOp.And, left, right, .. } => {
+            bsn_flatten_and_conjuncts(left.get().clone(), mut out)
+            bsn_flatten_and_conjuncts(right.get().clone(), mut out)
+        }
+        .Alias { expr, .. } => bsn_flatten_and_conjuncts(expr.get().clone(), mut out),
+        _ => out.push(e.clone()),
+    }
+}
+
+priv fn bsn_bound_spec_columns_for_expr(
+    e: bh_plan.BoundExpr,
+    spec: bh_storage.TableSpec
+) -> Vec<str> {
+    let names: Vec<str> = []
+    collect_bound_col_names(e, mut names)
+    spec_columns_for_idents(names, spec)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-stage ordered PREWHERE planner
+// ---------------------------------------------------------------------------
+
+pub struct BoundPrewhereStage {
+    pub read_cols: Vec<str>
+    pub conjuncts: Vec<bh_plan.BoundExpr>
+}
+
+priv struct BoundPrewhereConj {
+    tier: u64
+    width: u64
+    subrank: u64
+    idx: u64
+    expr: bh_plan.BoundExpr
+}
+
+priv fn bsn_classify_prewhere_conj(
+    e: bh_plan.BoundExpr,
+    cols: Vec<str>,
+    spec: bh_storage.TableSpec,
+    idx: u64
+) -> BoundPrewhereConj {
+    let all_fixed = true
+    let max_width = 0u64
+    for cn in cols.clone() {
+        if cn.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
+            if max_width < 8u64 {
+                max_width = 8u64
+            }
+        } else {
+            match spec_dtype_for_name(spec, cn) {
+                .Some(dt) => {
+                    let w = bh_types.type_fixed_byte_width(dt)
+                    if w == 0u64 {
+                        all_fixed = false
+                    } else if w > max_width {
+                        max_width = w
+                    }
+                }
+                .None => all_fixed = false,
+            }
+        }
+    }
+    if all_fixed {
+        return BoundPrewhereConj {
+            tier: 0u64
+            width: max_width
+            subrank: 0u64
+            idx: idx
+            expr: e.clone()
+        }
+    }
+    if bsn_bound_expr_is_string_size_predicate(e.clone(), spec) {
+        return BoundPrewhereConj {
+            tier: 1u64
+            width: 0u64
+            subrank: 0u64
+            idx: idx
+            expr: e.clone()
+        }
+    }
+    if bsn_bound_has_pattern_pred(e.clone()) {
+        let rank = if bsn_bound_has_negated_pattern(e.clone()) { 1u64 } else { 0u64 }
+        return BoundPrewhereConj {
+            tier: 3u64
+            width: 0u64
+            subrank: rank
+            idx: idx
+            expr: e.clone()
+        }
+    }
+    BoundPrewhereConj {
+        tier: 2u64
+        width: 0u64
+        subrank: 0u64
+        idx: idx
+        expr: e.clone()
+    }
+}
+
+priv fn bsn_compare_prewhere_conj(a: BoundPrewhereConj, b: BoundPrewhereConj) -> Ordering {
+    if a.tier != b.tier {
+        return if a.tier < b.tier { .Less } else { .Greater }
+    }
+    if a.width != b.width {
+        return if a.width < b.width { .Less } else { .Greater }
+    }
+    if a.subrank != b.subrank {
+        return if a.subrank < b.subrank { .Less } else { .Greater }
+    }
+    if a.idx != b.idx {
+        return if a.idx < b.idx { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+priv fn bsn_build_where_prewhere_stages(
+    w: bh_plan.BoundExpr,
+    spec: bh_storage.TableSpec,
+    where_cols: Vec<str>
+) -> Vec<BoundPrewhereStage> needs { bh_funcs.Functions } {
+    let fallback = !(spec.engine is .MergeTree)
+        || !bsn_bound_expr_is_prewhere_eligible(w.clone())
+    let conjs: Vec<bh_plan.BoundExpr> = []
+    if !fallback {
+        bsn_flatten_and_conjuncts(w.clone(), mut conjs)
+        let ci = 0u64
+        while ci < conjs.len() && !fallback {
+            let c = conjs[ci].clone()
+            if !bsn_bound_expr_is_prewhere_eligible(c.clone()) {
+                fallback = true
+            } else {
+                let rcols = bsn_bound_spec_columns_for_expr(c, spec)
+                if rcols.len() == 0u64 {
+                    fallback = true
+                }
+            }
+            ci += 1u64
+        }
+    }
+    if fallback || conjs.len() == 0u64 {
+        return [BoundPrewhereStage {
+            read_cols: where_cols.clone()
+            conjuncts: [w.clone()]
+        }]
+    }
+    let ordered: Vec<BoundPrewhereConj> = []
+    let idx = 0u64
+    for c in conjs.clone() {
+        let ordered_cols = bsn_bound_spec_columns_for_expr(c.clone(), spec)
+        ordered.push(bsn_classify_prewhere_conj(c, ordered_cols, spec, idx))
+        idx += 1u64
+    }
+    ordered.sort_by { a, b => bsn_compare_prewhere_conj(a, b) }
+    let stages: Vec<BoundPrewhereStage> = []
+    let read_so_far: Vec<str> = []
+    for item in ordered {
+        let wanted = bsn_bound_spec_columns_for_expr(item.expr, spec)
+        let earliest: Option<u64> = Option.None
+        let cum: Vec<str> = []
+        let si = 0u64
+        while si < stages.len() {
+            for rc in stages[si].read_cols.clone() {
+                if !cum.contains(rc.clone()) {
+                    cum.push(rc.clone())
+                }
+            }
+            if earliest is .None {
+                let covered = true
+                let wi = 0u64
+                while wi < wanted.len() {
+                    if !cum.contains(wanted[wi].clone()) {
+                        covered = false
+                    }
+                    wi += 1u64
+                }
+                if covered {
+                    earliest = .Some(si)
+                }
+            }
+            si += 1u64
+        }
+        match earliest {
+            .Some(j) => {
+                stages[j].conjuncts.push(item.expr.clone())
+            }
+            .None => {
+                let new_cols: Vec<str> = []
+                for wn in wanted.clone() {
+                    if !read_so_far.contains(wn.clone()) {
+                        new_cols.push(wn.clone())
+                    }
+                }
+                if stages.len() >= 6u64 && stages.len() > 0u64 {
+                    let last = stages.len() - 1u64
+                    for nc in new_cols {
+                        if !stages[last].read_cols.contains(nc.clone()) {
+                            stages[last].read_cols.push(nc.clone())
+                        }
+                        if !read_so_far.contains(nc.clone()) {
+                            read_so_far.push(nc.clone())
+                        }
+                    }
+                    stages[last].conjuncts.push(item.expr.clone())
+                } else {
+                    stages.push(BoundPrewhereStage {
+                        read_cols: new_cols.clone()
+                        conjuncts: [item.expr.clone()]
+                    })
+                    for nc in new_cols {
+                        read_so_far.push(nc.clone())
+                    }
+                }
+            }
+        }
+    }
+    stages
+}
+
+/// Flattens `AND` conjuncts of the WHERE expression, orders them by cost tier
+/// (fixed-width, string-size, generic, LIKE/pattern, negated pattern), and
+/// groups them into at most six ordered stages.
+pub fn build_bound_prewhere_stages(
+    prewhere_opt: Option<bh_plan.BoundExpr>,
+    where_opt: Option<bh_plan.BoundExpr>,
+    spec: bh_storage.TableSpec,
+    where_cols: Vec<str>
+) -> Vec<BoundPrewhereStage> needs { bh_funcs.Functions } {
+    let where_stages: Vec<BoundPrewhereStage> = match where_opt.clone() {
+        .None => [],
+        .Some(w) => bsn_build_where_prewhere_stages(w, spec.clone(), where_cols.clone()),
+    }
+    match prewhere_opt.clone() {
+        .None => where_stages,
+        .Some(pw) => {
+            let ordered = bsn_bound_spec_columns_for_expr(pw.clone(), spec.clone())
+            if ordered.len() > 0u64 {
+                let out: Vec<BoundPrewhereStage> = []
+                out.push(BoundPrewhereStage {
+                    read_cols: ordered
+                    conjuncts: [pw.clone()]
+                })
+                for st in where_stages {
+                    out.push(st.clone())
+                }
+                out
+            } else if where_stages.len() > 0u64 {
+                let first = where_stages[0u64].clone()
+                let first_conjs: Vec<bh_plan.BoundExpr> = [pw.clone()]
+                for c in first.conjuncts.clone() {
+                    first_conjs.push(c.clone())
+                }
+                let out: Vec<BoundPrewhereStage> = []
+                out.push(BoundPrewhereStage {
+                    read_cols: first.read_cols.clone()
+                    conjuncts: first_conjs
+                })
+                let i = 1u64
+                while i < where_stages.len() {
+                    out.push(where_stages[i].clone())
+                    i += 1u64
+                }
+                out
+            } else {
+                [BoundPrewhereStage {
+                    read_cols: where_cols.clone()
+                    conjuncts: [pw.clone()]
+                }]
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prepared scan plan
+// ---------------------------------------------------------------------------
+
+pub struct PreparedScanPlan {
+    pub db: str
+    pub table: str
+    pub table_spec: bh_storage.TableSpec
+    pub projected: Vec<str>
+    pub where_cols: Vec<str>
+    pub extra_cols: Vec<str>
+    pub var_width_cols: Vec<str>
+    pub prewhere_stages: Vec<BoundPrewhereStage>
+    pub combined_filter: Option<bh_plan.BoundExpr>
+    pub scan_plan: bh_storage.ScanPlan
+}
+
+priv fn bsn_combine_and_bound(
+    exprs: Vec<bh_plan.BoundExpr>
+) -> Option<bh_plan.BoundExpr> {
+    if exprs.len() == 0u64 {
+        return Option.None
+    }
+    let acc = exprs[0u64].clone()
+    let i = 1u64
+    while i < exprs.len() {
+        acc = bh_plan.BoundExpr.Binary {
+            op: bh_ast.BinaryOp.And
+            left: std.Box.new(acc.clone())
+            right: std.Box.new(exprs[i].clone())
+            dtype: bh_types.DataType.Bool
+        }
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+priv fn bsn_map_size_name(name: str, size_pairs: Vec<(str, str)>) -> str {
+    let bare = strip_qualifier(name.clone())
+    for pair in size_pairs.clone() {
+        if pair.0 == name || pair.0 == bare {
+            return pair.1.clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn bsn_rewrite_with_pairs(
+    e: bh_plan.BoundExpr,
+    size_pairs: Vec<(str, str)>
+) -> bh_plan.BoundExpr {
+    let out = e.clone()
+    for pair in size_pairs {
+        out = rewrite_bound_expr_size_subcol(out, pair.0.clone(), pair.1.clone())
+    }
+    out
+}
+
+priv fn bsn_size_pairs_from_spec(spec: bh_storage.TableSpec) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let prefix_len = bh_storage.SIZE_SUBCOL_PREFIX.len()
+    for c in spec.columns.clone() {
+        if c.name.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) && c.name.len() > prefix_len {
+            out.push((c.name[prefix_len..c.name.len()].clone(), c.name.clone()))
+        }
+    }
+    out
+}
+
+priv fn bsn_rewrite_order_items(
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    size_pairs: Vec<(str, str)>
+) -> Vec<bh_plan.BoundOrderItem> {
+    if size_pairs.len() == 0u64 {
+        return order_by.clone()
+    }
+    let out: Vec<bh_plan.BoundOrderItem> = []
+    for item in order_by.clone() {
+        out.push(bh_plan.BoundOrderItem {
+            expr: bsn_rewrite_with_pairs(item.expr, size_pairs)
+            desc: item.desc
+            nulls_first: item.nulls_first
+        })
+    }
+    out
+}
+
+priv fn bsn_rewrite_proj_items(
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    size_pairs: Vec<(str, str)>
+) -> Vec<bh_plan.BoundProjectionItem> {
+    if size_pairs.len() == 0u64 {
+        return proj_items.clone()
+    }
+    let out: Vec<bh_plan.BoundProjectionItem> = []
+    for item in proj_items.clone() {
+        out.push(bh_plan.BoundProjectionItem {
+            expr: bsn_rewrite_with_pairs(item.expr, size_pairs)
+            output_name: item.output_name.clone()
+        })
+    }
+    out
+}
+
+/// Builds a `PreparedScanPlan` from a planner `ScanSpec`: augments the table
+/// spec with any string size subcolumns, rewrites size predicates, plans
+/// multi-stage PREWHERE, constructs the storage `ScanRequest` (preserving DNF
+/// branches and key pruning), and calls `TableStore.plan_scan`.
+pub fn prepare_bound_scan_plan(
+    scan_spec: bh_plan.ScanSpec,
+    extra_filters: Vec<bh_plan.BoundExpr>,
+    needed_cols: Vec<str>,
+    current_db: str,
+    mut trace: bh_trace.TraceMetrics
+) -> PreparedScanPlan
+    needs { bh_storage.TableStore, bh_funcs.Functions, ExecGuard }
+    fails { Error } {
+    let db = if scan_spec.database.len() > 0u64 {
+        scan_spec.database.clone()
+    } else {
+        current_db.clone()
+    }
+    let table = scan_spec.table.clone()
+    let spec_raw = require_table_spec(db.clone(), table.clone())?
+    let spec = spec_raw.clone()
+    let size_pairs = scan_spec.size_subcols.clone()
+    for pair in size_pairs.clone() {
+        let already = spec_column_dtype(spec.clone(), pair.1.clone())
+        match already {
+            .Some(_) => (),
+            .None => {
+                spec.columns.push(bh_storage.ColumnDef {
+                    name: pair.1.clone()
+                    dtype: bh_types.DataType.UInt64
+                    codec: ""
+                })
+            }
+        }
+    }
+
+    let prewhere_opt: Option<bh_plan.BoundExpr> = match scan_spec.prewhere_expr.clone() {
+        .Some(e) => Option.Some(bsn_rewrite_with_pairs(e, size_pairs.clone())),
+        .None => Option.None,
+    }
+    let residual_opt: Option<bh_plan.BoundExpr> = match scan_spec.residual_filter.clone() {
+        .Some(e) => Option.Some(bsn_rewrite_with_pairs(e, size_pairs.clone())),
+        .None => Option.None,
+    }
+    let extra_rewritten: Vec<bh_plan.BoundExpr> = []
+    for f in extra_filters.clone() {
+        extra_rewritten.push(bsn_rewrite_with_pairs(f, size_pairs))
+    }
+    let where_parts: Vec<bh_plan.BoundExpr> = []
+    match residual_opt.clone() {
+        .Some(e) => where_parts.push(e),
+        .None => (),
+    }
+    for f in extra_rewritten.clone() {
+        where_parts.push(f.clone())
+    }
+    let where_opt: Option<bh_plan.BoundExpr> = bsn_combine_and_bound(where_parts)
+
+    let filter_parts: Vec<bh_plan.BoundExpr> = []
+    match prewhere_opt.clone() {
+        .Some(e) => filter_parts.push(e),
+        .None => (),
+    }
+    match where_opt.clone() {
+        .Some(e) => filter_parts.push(e),
+        .None => (),
+    }
+    let combined_filter: Option<bh_plan.BoundExpr> = bsn_combine_and_bound(filter_parts)
+
+    let where_cols: Vec<str> = match combined_filter {
+        .Some(e) => bsn_bound_spec_columns_for_expr(e, spec.clone()),
+        .None => [],
+    }
+    let prewhere_stages = build_bound_prewhere_stages(
+        prewhere_opt.clone(), where_opt.clone(), spec.clone(), where_cols.clone()
+    )
+
+    let all_names: Vec<str> = []
+    for n in needed_cols.clone() {
+        all_names.push(bsn_map_size_name(n, size_pairs))
+    }
+    for n in scan_spec.projected_columns.clone() {
+        all_names.push(bsn_map_size_name(n, size_pairs))
+    }
+    for n in scan_spec.scan_req.projected_columns.clone() {
+        all_names.push(bsn_map_size_name(n, size_pairs))
+    }
+    for n in where_cols.clone() {
+        all_names.push(n.clone())
+    }
+    let projected = spec_columns_for_idents(all_names, spec.clone())
+    let extra_cols = exclude_columns(projected.clone(), where_cols.clone())
+    let var_width_cols = table_var_width_cols(spec.clone())
+
+    let has_planner_key_pruning = scan_spec.scan_req.key_bounds.len() > 0u64
+        || scan_spec.scan_req.in_sets.len() > 0u64
+        || scan_spec.scan_req.key_or_branches.len() > 1u64
+    let req = if has_planner_key_pruning {
+        bh_storage.ScanRequest {
+            projected_columns: projected.clone()
+            key_bounds: scan_spec.scan_req.key_bounds.clone()
+            in_sets: scan_spec.scan_req.in_sets.clone()
+            key_or_branches: scan_spec.scan_req.key_or_branches.clone()
+            limit: Option.None
+            partition_ids: scan_spec.scan_req.partition_ids.clone()
+        }
+    } else {
+        let raw_bounds: Vec<bh_storage.KeyBound> = []
+        let raw_in_sets: Vec<bh_storage.KeyInSet> = []
+        match scan_spec.prewhere_expr.clone() {
+            .Some(e) => collect_bound_predicate(e, mut raw_bounds, mut raw_in_sets),
+            .None => (),
+        }
+        match scan_spec.residual_filter.clone() {
+            .Some(e) => collect_bound_predicate(e, mut raw_bounds, mut raw_in_sets),
+            .None => (),
+        }
+        for e in extra_filters.clone() {
+            collect_bound_predicate(e, mut raw_bounds, mut raw_in_sets)
+        }
+        let bounds = normalize_bounds_for_spec(raw_bounds, spec.clone())
+        let in_sets = normalize_in_sets_for_spec(raw_in_sets, spec.clone())
+        bh_storage.ScanRequest {
+            projected_columns: projected.clone()
+            key_bounds: bounds
+            in_sets: in_sets
+            key_or_branches: []
+            limit: Option.None
+            partition_ids: scan_spec.scan_req.partition_ids.clone()
+        }
+    }
+    let plan = ts_plan_scan(db.clone(), table.clone(), req)?
+    trace.granules_total += plan.marks_total
+    trace.granules_selected += plan.marks_selected
+    trace.cols_total += spec.columns.len()
+    PreparedScanPlan {
+        db: db
+        table: table
+        table_spec: spec
+        projected: projected
+        where_cols: where_cols
+        extra_cols: extra_cols
+        var_width_cols: var_width_cols
+        prewhere_stages: prewhere_stages
+        combined_filter: combined_filter
+        scan_plan: plan
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-chunk filtered morsel reader
+// ---------------------------------------------------------------------------
+
+pub struct ScanChunkFilteredResult {
+    pub blocks: Vec<bh_types.Block>
+    pub row_idxs: Vec<Vec<u64>>
+    pub base_rows: Vec<u64>
+    pub rows: u64
+    pub extra_read: bool
+    pub read_cols: Vec<str>
+}
+
+priv fn bsn_prewhere_stage_reads_col(stage: BoundPrewhereStage, col: str) -> bool {
+    for rc in stage.read_cols.clone() {
+        if ident_matches_col(rc, col) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bsn_prewhere_stages_have_expensive(stages: Vec<BoundPrewhereStage>) -> bool {
+    for st in stages.clone() {
+        for conj in st.conjuncts.clone() {
+            if bsn_bound_has_pattern_pred(conj.clone()) || bsn_bound_has_string_lit(conj.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bsn_prewhere_remaining_stages_expensive(
+    stages: Vec<BoundPrewhereStage>,
+    start_idx: u64
+) -> bool {
+    let i = start_idx
+    while i < stages.len() {
+        for conj in stages[i].conjuncts.clone() {
+            if bsn_bound_has_pattern_pred(conj.clone()) || bsn_bound_has_string_lit(conj.clone()) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bsn_bound_truthy_mask(c: bh_types.Column, rows: u64) -> Vec<u8> {
+    col_truthy_mask(c, rows)
+}
+
+/// Reads one planned morsel, applies ordered PREWHERE stages and deferred
+/// column reads, and returns surviving output blocks (or empty when eliminated).
+pub fn scan_chunk_filtered_bound(
+    prepared: PreparedScanPlan,
+    chunk: bh_storage.ScanChunkRef,
+    projected_override: Option<Vec<str>>,
+    extra_override: Option<Vec<str>>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ScanChunkFilteredResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let output_cols = match projected_override {
+        .Some(cols) => cols,
+        .None => prepared.projected.clone(),
+    }
+    let deferred_cols = match extra_override {
+        .Some(cols) => cols,
+        .None => prepared.extra_cols.clone(),
+    }
+    bsn_scan_chunk_filtered_bound_impl(
+        prepared, chunk, output_cols, deferred_cols,
+        mut stats, mut trace,
+        TopKBoundSnapshot.inactive(TOPK_BOUND_NONE, false),
+        "", false, false
+    )?
+}
+
+priv fn bsn_scan_chunk_filtered_bound_impl(
+    prepared: PreparedScanPlan,
+    chunk: bh_storage.ScanChunkRef,
+    output_cols: Vec<str>,
+    deferred_cols: Vec<str>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    topk_snap: TopKBoundSnapshot,
+    topk_order_col: str,
+    topk_desc: bool,
+    topk_prefilter_capable: bool
+) -> ScanChunkFilteredResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let db = prepared.db.clone()
+    let table = prepared.table.clone()
+    let filter_cols = prepared.where_cols.clone()
+    let stages = prepared.prewhere_stages.clone()
+    let index_granularity = prepared.table_spec.index_granularity
+    let var_width_cols = prepared.var_width_cols.clone()
+    let combined_filter = prepared.combined_filter.clone()
+    let topk_filter_col = topk_order_col.clone()
+    let has_where = combined_filter.is_some()
+    let use_stages = has_where && filter_cols.len() > 0u64
+        && stages.len() > 0u64
+        && (stages.len() > 1u64 || deferred_cols.len() > 0u64)
+    if use_stages {
+        let prewhere_start = bh_trace.now_ns()
+        let read_cols_seen: Vec<str> = []
+        let mut_block = bh_types.Block.empty()
+        let have_block = false
+        let any_read = false
+        let active_mask: Vec<u8> = []
+        let active_count = 0u64
+        let orig_sel: Vec<u32> = []
+        let prefilter_happened = false
+        let effective_deferred: Vec<str> = []
+        if topk_snap.active && topk_prefilter_capable && stages.len() > 0u64 {
+            if !bsn_prewhere_stage_reads_col(stages[0u64].clone(), topk_filter_col.clone())
+                && bsn_prewhere_stages_have_expensive(stages.clone())
+            {
+                prefilter_happened = true
+                for dc in deferred_cols.clone() {
+                    if !ident_matches_col(dc, topk_filter_col) {
+                        effective_deferred.push(dc.clone())
+                    }
+                }
+                let ck_pre = bh_storage.ScanChunkRef {
+                    part_name: chunk.part_name.clone()
+                    mark_start: chunk.mark_start
+                    mark_end: chunk.mark_end
+                }
+                let pre_cols: Vec<str> = [topk_filter_col.clone()]
+                let io_pre = bh_trace.now_ns()
+                let pre_res = ts_read_chunk(db.clone(), table.clone(), ck_pre, pre_cols)?
+                trace.io_read_ns += bh_trace.elapsed_since(io_pre)
+                scan_handle_chunk_stats(pre_res.stats, mut stats, mut trace)
+                any_read = true
+                add_unique_cols(mut read_cols_seen, pre_cols)
+                let pre_blocks = pre_res.blocks
+                if pre_blocks.len() == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ScanChunkFilteredResult {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                let pre_block = std.mem.replace(mut pre_blocks[0u64], bh_types.Block.empty())
+                let pre_rows = pre_block.rows
+                if pre_rows == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ScanChunkFilteredResult {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                let col_idx = 0u64
+                let col_found = false
+                while col_idx < pre_block.columns.len() && !col_found {
+                    if ident_matches_col(pre_block.columns[col_idx].name, topk_filter_col) {
+                        col_found = true
+                    } else {
+                        col_idx += 1u64
+                    }
+                }
+                if !col_found {
+                    fail Error { code: 43u32, msg: "topk filter column '$topk_filter_col' missing from scan chunk" }
+                }
+                let pre_mask: Vec<u8> = Vec.with_capacity(pre_rows)
+                let kept = topk_filter_column_mask(
+                    pre_block.columns[col_idx].data, topk_snap, topk_desc, false, mut pre_mask
+                )
+                if kept == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ScanChunkFilteredResult {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                if kept < pre_rows {
+                    let keep_idxs: Vec<u64> = Vec.with_capacity(kept)
+                    let new_orig: Vec<u32> = Vec.with_capacity(kept)
+                    let rr = 0u64
+                    while rr < pre_rows {
+                        if rr < pre_mask.len() && pre_mask[rr] != 0u8 {
+                            keep_idxs.push(rr)
+                            new_orig.push(rr.to_u32())
+                        }
+                        rr += 1u64
+                    }
+                    mut_block = take_block(pre_block, keep_idxs)
+                    orig_sel = new_orig
+                    active_mask.clear()
+                    active_count = kept
+                    have_block = true
+                } else {
+                    mut_block = pre_block
+                    active_mask.clear()
+                    orig_sel.clear()
+                    active_count = pre_rows
+                    have_block = true
+                }
+            }
+        }
+        let si = 0u64
+        while si < stages.len() {
+            let stage = stages[si].clone()
+            let has_more_stages = si + 1u64 < stages.len()
+            let remaining_expensive = has_more_stages
+                && bsn_prewhere_remaining_stages_expensive(stages, si + 1u64)
+            let read_cols_now: Vec<str> = []
+            for rc in stage.read_cols.clone() {
+                if !(prefilter_happened && ident_matches_col(rc, topk_filter_col)) {
+                    read_cols_now.push(rc.clone())
+                }
+            }
+            if read_cols_now.len() > 0u64 {
+                let aligned_by_helper = have_block
+                    && orig_sel.len() > 0u64
+                    && index_granularity > 0u64
+                let raw: bh_types.Block = if aligned_by_helper {
+                    read_chunk_selected_marks_gathered(
+                        db, table, chunk, read_cols_now,
+                        orig_sel.clone(), index_granularity, var_width_cols,
+                        mut stats, mut trace, mut any_read
+                    )?
+                } else {
+                    let ck = bh_storage.ScanChunkRef {
+                        part_name: chunk.part_name.clone()
+                        mark_start: chunk.mark_start
+                        mark_end: chunk.mark_end
+                    }
+                    let io_start = bh_trace.now_ns()
+                    let res = ts_read_chunk(db, table, ck, read_cols_now)?
+                    trace.io_read_ns += bh_trace.elapsed_since(io_start)
+                    if !any_read {
+                        scan_handle_chunk_stats(res.stats, mut stats, mut trace)
+                        any_read = true
+                    } else {
+                        scan_handle_chunk_stats_addon(res.stats, mut stats, mut trace)
+                    }
+                    let rblocks = res.blocks
+                    if rblocks.len() == 0u64 {
+                        trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                        return ScanChunkFilteredResult {
+                            blocks: []
+                            row_idxs: []
+                            base_rows: []
+                            rows: 0u64
+                            extra_read: false
+                            read_cols: read_cols_seen
+                        }
+                    }
+                    std.mem.replace(mut rblocks[0u64], bh_types.Block.empty())
+                }
+                add_unique_cols(mut read_cols_seen, read_cols_now)
+                if raw.rows == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ScanChunkFilteredResult {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                if !have_block {
+                    mut_block = raw
+                    have_block = true
+                    active_count = mut_block.rows
+                    active_mask.clear()
+                    orig_sel.clear()
+                } else {
+                    let new_cols: bh_types.Block = if orig_sel.len() > 0u64 && !aligned_by_helper {
+                        let idxs: Vec<u64> = []
+                        for x in orig_sel.clone() {
+                            idxs.push(x.to_u64())
+                        }
+                        take_block(raw, idxs)
+                    } else {
+                        raw
+                    }
+                    let added = new_cols.columns
+                    for c in added.clone() {
+                        mut_block.columns.push(c.clone())
+                    }
+                }
+            }
+            if !have_block || mut_block.rows == 0u64 {
+                trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                return ScanChunkFilteredResult {
+                    blocks: []
+                    row_idxs: []
+                    base_rows: []
+                    rows: 0u64
+                    extra_read: false
+                    read_cols: read_cols_seen
+                }
+            }
+            let conj_mask: Vec<u8> = []
+            let has_conj_mask = false
+            let conj_survive = 0u64
+            for conj in stage.conjuncts.clone() {
+                if has_conj_mask && conj_survive == 0u64 {
+                    break
+                }
+                let cond = eval_bound_expr_chunk(conj, mut_block, mut stats, mut trace)?
+                let cmask = bsn_bound_truthy_mask(cond, mut_block.rows)
+                if !has_conj_mask {
+                    conj_mask = cmask
+                    has_conj_mask = true
+                } else {
+                    let _ = mask_and_into(mut conj_mask, cmask)
+                }
+                let rows_now = mut_block.rows
+                let survive = 0u64
+                let r = 0u64
+                while r < rows_now {
+                    let cm = if r < conj_mask.len() { conj_mask[r] } else { 0u8 }
+                    let am = if active_mask.len() == 0u64 {
+                        1u8
+                    } else if r < active_mask.len() {
+                        active_mask[r]
+                    } else {
+                        0u8
+                    }
+                    if cm != 0u8 && am != 0u8 {
+                        survive += 1u64
+                    }
+                    r += 1u64
+                }
+                conj_survive = survive
+                if survive == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ScanChunkFilteredResult {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                let conj_compact = if has_more_stages && remaining_expensive {
+                    survive < rows_now && survive * 4u64 < rows_now * 3u64
+                } else if has_more_stages {
+                    survive < rows_now && survive * 2u64 < rows_now
+                } else {
+                    survive < rows_now && survive * 10u64 < rows_now
+                }
+                if conj_compact {
+                    let cr = selvec_compact(mut_block, active_mask, conj_mask, orig_sel)
+                    mut_block = cr.block
+                    orig_sel = cr.orig_sel
+                    active_mask = cr.active_mask
+                    active_count = cr.active_count
+                    conj_mask.clear()
+                    has_conj_mask = false
+                    conj_survive = active_count
+                }
+            }
+            if has_conj_mask {
+                if active_mask.len() == 0u64 {
+                    active_mask = conj_mask
+                    active_count = conj_survive
+                } else {
+                    let cnt = mask_and_into(mut active_mask, conj_mask)
+                    active_count = cnt
+                }
+            }
+            if active_count == 0u64 {
+                trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                return ScanChunkFilteredResult {
+                    blocks: []
+                    row_idxs: []
+                    base_rows: []
+                    rows: 0u64
+                    extra_read: false
+                    read_cols: read_cols_seen
+                }
+            }
+            let rows_now_end = mut_block.rows
+            let stage_compact = if has_more_stages && remaining_expensive {
+                active_count < rows_now_end && active_count * 4u64 < rows_now_end * 3u64
+            } else if has_more_stages {
+                active_count < rows_now_end && active_count * 2u64 < rows_now_end
+            } else {
+                active_count < rows_now_end && active_count * 10u64 < rows_now_end
+            }
+            if stage_compact {
+                let cr = selvec_compact(mut_block, active_mask, [], orig_sel)
+                mut_block = cr.block
+                orig_sel = cr.orig_sel
+                active_mask = cr.active_mask
+                active_count = cr.active_count
+            }
+            si += 1u64
+        }
+        if !have_block || active_count == 0u64 {
+            trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+            return ScanChunkFilteredResult {
+                blocks: []
+                row_idxs: []
+                base_rows: []
+                rows: 0u64
+                extra_read: false
+                read_cols: read_cols_seen
+            }
+        }
+        let rows_survive = active_count
+        let deferred_block = bh_types.Block.empty()
+        let deferred_aligned = false
+        let deferred_has = if prefilter_happened {
+            effective_deferred.len() > 0u64
+        } else {
+            deferred_cols.len() > 0u64
+        }
+        if deferred_has {
+            let deferred_read_cols: Vec<str> = if prefilter_happened {
+                effective_deferred.clone()
+            } else {
+                deferred_cols.clone()
+            }
+            if prefilter_happened {
+                add_unique_cols(mut read_cols_seen, effective_deferred.clone())
+            } else {
+                add_unique_cols(mut read_cols_seen, deferred_cols.clone())
+            }
+            if orig_sel.len() > 0u64 && index_granularity > 0u64 {
+                deferred_block = read_chunk_selected_marks_gathered(
+                    db.clone(), table.clone(), chunk.clone(), deferred_read_cols,
+                    orig_sel.clone(), index_granularity, var_width_cols.clone(),
+                    mut stats, mut trace, mut any_read
+                )?
+                deferred_aligned = true
+            } else {
+                let ck2 = bh_storage.ScanChunkRef {
+                    part_name: chunk.part_name.clone()
+                    mark_start: chunk.mark_start
+                    mark_end: chunk.mark_end
+                }
+                let io_start2 = bh_trace.now_ns()
+                let res2 = ts_read_chunk(db.clone(), table.clone(), ck2, deferred_read_cols)?
+                trace.io_read_ns += bh_trace.elapsed_since(io_start2)
+                if !any_read {
+                    scan_handle_chunk_stats(res2.stats, mut stats, mut trace)
+                    any_read = true
+                } else {
+                    scan_handle_chunk_stats_addon(res2.stats, mut stats, mut trace)
+                }
+                let rblocks2 = res2.blocks
+                if rblocks2.len() == 0u64 {
+                    trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                    return ScanChunkFilteredResult {
+                        blocks: []
+                        row_idxs: []
+                        base_rows: []
+                        rows: 0u64
+                        extra_read: false
+                        read_cols: read_cols_seen
+                    }
+                }
+                deferred_block = std.mem.replace(mut rblocks2[0u64], bh_types.Block.empty())
+            }
+            if deferred_block.rows == 0u64 {
+                trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+                return ScanChunkFilteredResult {
+                    blocks: []
+                    row_idxs: []
+                    base_rows: []
+                    rows: 0u64
+                    extra_read: false
+                    read_cols: read_cols_seen
+                }
+            }
+        }
+        let local_idxs: Vec<u64> = []
+        let orig_idxs: Vec<u64> = []
+        let r2 = 0u64
+        while r2 < mut_block.rows {
+            let act = if active_mask.len() == 0u64 {
+                true
+            } else if r2 < active_mask.len() {
+                active_mask[r2] != 0u8
+            } else {
+                false
+            }
+            if act {
+                local_idxs.push(r2)
+                if orig_sel.len() > 0u64 {
+                    if r2 < orig_sel.len() {
+                        orig_idxs.push(orig_sel[r2].to_u64())
+                    }
+                } else {
+                    orig_idxs.push(r2)
+                }
+            }
+            r2 += 1u64
+        }
+        let full_local = local_idxs.len() == mut_block.rows
+        let out_cols: Vec<bh_types.Column> = []
+        let oi = 0u64
+        while oi < output_cols.len() {
+            let name = output_cols[oi].clone()
+            let found = false
+            let ci = 0u64
+            while ci < mut_block.columns.len() && !found {
+                if mut_block.columns[ci].name == name {
+                    if full_local && !output_name_has_later_duplicate(output_cols, oi, name) {
+                        let moved = std.mem.replace(
+                            mut mut_block.columns[ci],
+                            bh_types.Column {
+                                name: ""
+                                dtype: bh_types.DataType.UInt8
+                                data: bh_types.ColumnData.UInt8([])
+                            }
+                        )
+                        let moved_dtype = moved.dtype.clone()
+                        out_cols.push(bh_types.Column {
+                            name: name.clone()
+                            dtype: moved_dtype
+                            data: moved.data
+                        })
+                    } else {
+                        let c = mut_block.columns[ci].clone()
+                        let data: bh_types.ColumnData = if full_local {
+                            c.data.clone_data()
+                        } else {
+                            c.data.take_indices(local_idxs.view_of())
+                        }
+                        out_cols.push(bh_types.Column {
+                            name: name.clone()
+                            dtype: c.dtype.clone()
+                            data: data
+                        })
+                    }
+                    found = true
+                }
+                ci += 1u64
+            }
+            if !found {
+                let ci2 = 0u64
+                while ci2 < deferred_block.columns.len() && !found {
+                    if deferred_block.columns[ci2].name == name {
+                        let c = deferred_block.columns[ci2].clone()
+                        let data: bh_types.ColumnData = if deferred_aligned {
+                            c.data.take_indices(local_idxs.view_of())
+                        } else {
+                            c.data.take_indices(orig_idxs.view_of())
+                        }
+                        out_cols.push(bh_types.Column {
+                            name: name.clone()
+                            dtype: c.dtype.clone()
+                            data: data
+                        })
+                        found = true
+                    }
+                    ci2 += 1u64
+                }
+            }
+            if !found {
+                fail Error { code: 43u32, msg: "projected column '$name' missing from scan chunk" }
+            }
+            oi += 1u64
+        }
+        let out_blocks: Vec<bh_types.Block> = []
+        out_blocks.push(bh_types.Block { columns: out_cols, rows: rows_survive })
+        let out_idxs: Vec<Vec<u64>> = []
+        out_idxs.push(orig_idxs)
+        let out_bases: Vec<u64> = []
+        out_bases.push(0u64)
+        trace.prewhere_ns += bh_trace.elapsed_since(prewhere_start)
+        return ScanChunkFilteredResult {
+            blocks: out_blocks
+            row_idxs: out_idxs
+            base_rows: out_bases
+            rows: rows_survive
+            extra_read: if prefilter_happened { effective_deferred.len() > 0u64 } else { deferred_cols.len() > 0u64 }
+            read_cols: read_cols_seen
+        }
+    }
+    let io_start = bh_trace.now_ns()
+    let cout = bh_storage.ScanChunkRef {
+        part_name: chunk.part_name.clone()
+        mark_start: chunk.mark_start
+        mark_end: chunk.mark_end
+    }
+    let res = ts_read_chunk(db.clone(), table.clone(), cout, output_cols.clone())?
+    trace.io_read_ns += bh_trace.elapsed_since(io_start)
+    scan_handle_chunk_stats(res.stats, mut stats, mut trace)
+    let out_blocks: Vec<bh_types.Block> = []
+    let out_idxs: Vec<Vec<u64>> = []
+    let out_bases: Vec<u64> = []
+    let total_rows = 0u64
+    let base_row = 0u64
+    let res_blocks = res.blocks
+    let rbi = 0u64
+    while rbi < res_blocks.len() {
+        let sb = std.mem.replace(mut res_blocks[rbi], bh_types.Block.empty())
+        let rows_before = sb.rows
+        if sb.rows > 0u64 {
+            match combined_filter {
+                .Some(w) => {
+                    let where_start = bh_trace.now_ns()
+                    let cond = eval_bound_expr_chunk(w, sb, mut stats, mut trace)?
+                    let idxs = match_indices(cond, sb.rows)
+                    trace.prewhere_ns += bh_trace.elapsed_since(where_start)
+                    if idxs.len() > 0u64 {
+                        let matched_rows = idxs.len()
+                        let fblk = take_block(sb, idxs.clone())
+                        out_blocks.push(fblk)
+                        out_idxs.push(idxs)
+                        out_bases.push(base_row)
+                        total_rows += matched_rows
+                    }
+                }
+                .None => {
+                    let row_count = sb.rows
+                    let idxs: Vec<u64> = []
+                    let r = 0u64
+                    while r < row_count {
+                        idxs.push(r)
+                        r += 1u64
+                    }
+                    out_blocks.push(sb)
+                    out_idxs.push(idxs)
+                    out_bases.push(base_row)
+                    total_rows += row_count
+                }
+            }
+        }
+        rbi += 1u64
+        base_row += rows_before
+    }
+    ScanChunkFilteredResult {
+        blocks: out_blocks
+        row_idxs: out_idxs
+        base_rows: out_bases
+        rows: total_rows
+        extra_read: false
+        read_cols: output_cols.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BoundExpr projection / order-key helpers
+// ---------------------------------------------------------------------------
+
+priv fn bsn_eval_bound_projection_columns(
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Vec<bh_types.Column>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let out_rows = block.rows
+    let result_cols: Vec<bh_types.Column> = []
+    let project_start = bh_trace.now_ns()
+    for item in proj_items.clone() {
+        let out_name = item.output_name.clone()
+        match bound_expr_untuple_arg(item.expr.clone()) {
+            .Some(arg_expr) => {
+                let col = eval_bound_expr_chunk(arg_expr.clone(), block, mut stats, mut trace)?
+                let expanded = untuple_bound_columns(col, arg_expr, out_rows)?
+                for c in move expanded {
+                    result_cols.push(move c)
+                }
+            }
+            .None => {
+                let col = eval_bound_expr(item.expr.clone(), block, out_rows, mut stats, mut trace)?
+                let name = if out_name.len() > 0u64 { out_name } else { col.name.clone() }
+                result_cols.push(bh_types.Column {
+                    name: name
+                    dtype: col.dtype.clone()
+                    data: col.data
+                })
+            }
+        }
+    }
+    trace.project_ns += bh_trace.elapsed_since(project_start)
+    result_cols
+}
+
+priv fn bsn_empty_projection_block(
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    prepared: PreparedScanPlan,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let empty_in = empty_block_from_spec(prepared.table_spec.clone())
+    let cols = bsn_eval_bound_projection_columns(proj_items, empty_in, mut stats, mut trace)?
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn bsn_bound_direct_col_col_idx(
+    e: bh_plan.BoundExpr,
+    block: bh_types.Block
+) -> Option<u64> {
+    match e {
+        .Column { cref, .. } => {
+            match resolve_bound_col_idx(block, cref.clone()) {
+                .Some(pair) => .Some(pair.0),
+                .None => Option.None,
+            }
+        }
+        .Alias { expr, .. } => bsn_bound_direct_col_col_idx(expr.get().clone(), block),
+        _ => Option.None,
+    }
+}
+
+priv fn bsn_bound_key_col_field(col: bh_types.Column, r: u64) -> bh_types.Field {
+    if r < col.data.len() {
+        col.data.get_field(r)
+    } else {
+        default_field(col.dtype.clone())
+    }
+}
+
+priv fn bsn_eval_bound_order_key_columns(
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    result: bh_types.Block,
+    source: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Vec<bh_types.Column>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let key_cols: Vec<bh_types.Column> = []
+    for item in order_by.clone() {
+        let in_source = bsn_bound_direct_col_col_idx(item.expr.clone(), source).is_some()
+        let in_result = bsn_bound_direct_col_col_idx(item.expr.clone(), result).is_some()
+        let use_result = in_result && !in_source
+        let col = if use_result {
+            eval_bound_expr(item.expr.clone(), result, result.rows, mut stats, mut trace)?
+        } else if in_source {
+            let ci = match bsn_bound_direct_col_col_idx(item.expr.clone(), source) {
+                .Some(i) => i,
+                .None => 0u64,
+            }
+            column_aligned_to_rows(source.columns[ci].clone(), source.rows, source.rows)
+        } else {
+            eval_bound_expr(item.expr.clone(), source, source.rows, mut stats, mut trace)?
+        }
+        key_cols.push(col)
+    }
+    key_cols
+}
+
+priv fn bsn_eval_bound_order_keys_rows(
+    key_cols: Vec<bh_types.Column>,
+    rows: u64
+) -> Vec<Vec<bh_types.Field>> {
+    let out: Vec<Vec<bh_types.Field>> = Vec.with_capacity(rows)
+    let r = 0u64
+    while r < rows {
+        let row: Vec<bh_types.Field> = Vec.with_capacity(key_cols.len())
+        let ki = 0u64
+        while ki < key_cols.len() {
+            row.push(bsn_bound_key_col_field(key_cols[ki].clone(), r))
+            ki += 1u64
+        }
+        out.push(row)
+        r += 1u64
+    }
+    out
+}
+
+priv fn bsn_bound_topk_pushdown_for_order(
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    spec: bh_storage.TableSpec
+) -> TopKPushdown {
+    if order_by.len() == 0u64 {
+        return topk_none()
+    }
+    let item = order_by[0u64].clone()
+    let desc = item.desc
+    let colname: str = match item.expr.clone() {
+        .Column { cref, .. } => strip_qualifier(cref.name.clone()),
+        .Alias { expr, .. } => match expr.get().clone() {
+            .Column { cref, .. } => strip_qualifier(cref.name.clone()),
+            _ => return topk_none(),
+        },
+        _ => return topk_none(),
+    }
+    let dt = match spec_column_dtype(spec.clone(), colname.clone()) {
+        .Some(d) => d,
+        .None => return topk_none(),
+    }
+    let is_nullable = match dt.clone() {
+        .Nullable(_) => true,
+        _ => false,
+    }
+    if is_nullable {
+        return topk_none()
+    }
+    let kind = topk_bound_kind(dt.clone())
+    if kind == TOPK_BOUND_NONE {
+        return topk_none()
+    }
+    TopKPushdown {
+        bound: SharedTopKBound.new(dt.clone(), desc)
+        order_col: colname
+        desc: desc
+        prefilter_capable: kind != TOPK_BOUND_STRING
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReadInOrder over BoundExpr
+// ---------------------------------------------------------------------------
+
+priv fn bsn_rio_eq_constraint_for_col(
+    where_opt: Option<bh_plan.BoundExpr>,
+    col: str
+) -> Option<bh_types.Field> {
+    match where_opt {
+        .None => Option.None,
+        .Some(w) => {
+            let conjs: Vec<bh_plan.BoundExpr> = []
+            bsn_flatten_and_conjuncts(w, mut conjs)
+            let found = false
+            let conflict = false
+            let value: bh_types.Field = .Null
+            for c in conjs {
+                match c.clone() {
+                    .Binary { op: bh_ast.BinaryOp.Eq, left, right, .. } => {
+                        let lcol = bound_col_name(left.get().clone())
+                        let rcol = bound_col_name(right.get().clone())
+                        let lval = bound_const_field(left.get().clone())
+                        let rval = bound_const_field(right.get().clone())
+                        let candidate: Option<bh_types.Field> = match lcol {
+                            .Some(lc) => if lc == col { rval } else { Option.None },
+                            .None => Option.None,
+                        }
+                        let candidate2: Option<bh_types.Field> = match candidate {
+                            .Some(v) => Option.Some(v),
+                            .None => match rcol {
+                                .Some(rc) => if rc == col { lval } else { Option.None },
+                                .None => Option.None,
+                            },
+                        }
+                        match candidate2 {
+                            .Some(v) => {
+                                if !found {
+                                    found = true
+                                    value = v
+                                } else if value != v {
+                                    conflict = true
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            if found && !conflict {
+                Option.Some(value)
+            } else {
+                Option.None
+            }
+        }
+    }
+}
+
+priv fn bsn_rio_dtype_order_safe(dt: bh_types.DataType, desc: bool, nulls_first: bool) -> bool {
+    match dt {
+        .Nullable(inner) => {
+            match inner.get() {
+                .Float32 | .Float64 => false,
+                _ => nulls_first == !desc,
+            }
+        }
+        .Float32 | .Float64 => nulls_first == desc,
+        _ => true,
+    }
+}
+
+priv fn bsn_rio_is_monotonic_transform(
+    e: bh_plan.BoundExpr,
+    col: str,
+    dt: bh_types.DataType
+) -> bool {
+    let date_like = match dt {
+        .Date | .DateTime => true,
+        _ => false,
+    }
+    if !date_like {
+        return false
+    }
+    match e {
+        .FuncCall { name, args, .. } => {
+            let low = std.text.ascii_lower_str(name.clone())
+            if low == "datetrunc" || low == "date_trunc" {
+                if args.len() != 2u64 {
+                    return false
+                }
+                let unit_ok = match args[0u64].clone() {
+                    .Constant { value: .String(_), .. } => true,
+                    _ => false,
+                }
+                if !unit_ok {
+                    return false
+                }
+                return match bound_col_name(args[1u64].clone()) {
+                    .Some(n) => n == col,
+                    .None => false,
+                }
+            }
+            if args.len() != 1u64 {
+                return false
+            }
+            let arg_ok = match bound_col_name(args[0u64].clone()) {
+                .Some(n) => n == col,
+                .None => false,
+            }
+            if !arg_ok {
+                return false
+            }
+            low == "toyear"
+                || low == "tomonth"
+                || low == "todate"
+                || low == "todatetime"
+                || low == "tostartofsecond"
+                || low == "tostartofminute"
+                || low == "tostartoffiveminute"
+                || low == "tostartoffiveminutes"
+                || low == "tostartoftenminutes"
+                || low == "tostartoffifteenminutes"
+                || low == "tostartofhour"
+                || low == "tostartofday"
+                || low == "tostartofweek"
+                || low == "tostartofmonth"
+                || low == "tostartofquarter"
+                || low == "tostartofyear"
+        }
+        .Alias { expr, .. } => bsn_rio_is_monotonic_transform(expr.get().clone(), col, dt),
+        _ => false,
+    }
+}
+
+/// Whether ORDER BY matches a MergeTree primary-key prefix (possibly after
+/// equality-constrained prefix keys) so ReadInOrder can stop early.
+pub fn read_in_order_match_bound(
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    combined_filter: Option<bh_plan.BoundExpr>,
+    spec: bh_storage.TableSpec,
+    limit: Option<u64>,
+    offset: Option<u64>
+) -> Option<bool> {
+    if order_by.len() == 0u64 {
+        return Option.None
+    }
+    if !(spec.engine is .MergeTree) || spec.order_by.len() == 0u64 {
+        return Option.None
+    }
+    if limit is .None {
+        return Option.None
+    }
+    let cap = match limit_cap(limit, offset) {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    if cap == 0u64 || cap > 100_000u64 {
+        return Option.None
+    }
+    let mut_eq_len = 0u64
+    let eq_stop = false
+    while mut_eq_len < spec.order_by.len() && !eq_stop {
+        match bsn_rio_eq_constraint_for_col(
+            combined_filter, spec.order_by[mut_eq_len]
+        ) {
+            .Some(_) => mut_eq_len += 1u64,
+            .None => eq_stop = true,
+        }
+    }
+    let m = order_by.len()
+    if mut_eq_len + m > spec.order_by.len() {
+        return Option.None
+    }
+    let desc = order_by[0u64].desc
+    let j = 0u64
+    while j < m {
+        let item = order_by[j].clone()
+        if item.desc != desc {
+            return Option.None
+        }
+        let col = spec.order_by[mut_eq_len + j].clone()
+        let dt = match spec_column_dtype(spec, col) {
+            .Some(d) => d,
+            .None => return Option.None,
+        }
+        let nf = match item.nulls_first {
+            .Some(v) => v,
+            .None => false,
+        }
+        match item.expr.clone() {
+            .Column { cref, .. } => {
+                if strip_qualifier(cref.name.clone()) != col {
+                    return Option.None
+                }
+                if !bsn_rio_dtype_order_safe(dt, desc, nf) {
+                    return Option.None
+                }
+            }
+            .Alias { expr, .. } => {
+                if !bsn_bound_is_direct_col(expr.get().clone(), col) {
+                    return Option.None
+                }
+                if !bsn_rio_dtype_order_safe(dt, desc, nf) {
+                    return Option.None
+                }
+            }
+            _ => {
+                if j != m - 1u64 {
+                    return Option.None
+                }
+                if !bsn_rio_is_monotonic_transform(item.expr.clone(), col, dt) {
+                    return Option.None
+                }
+            }
+        }
+        j += 1u64
+    }
+    Option.Some(desc)
+}
+
+priv struct BoundRioPart {
+    pub part_name: str
+    pub chunks: Vec<bh_storage.ScanChunkRef>
+    pub chunk_idx: u64
+    pub mark_cur: u64
+    pub done: bool
+    pub block: bh_types.Block
+    pub keys: Vec<Vec<bh_types.Field>>
+    pub row: u64
+}
+
+priv fn bsn_rio_load_next_bound(
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    desc: bool,
+    mut parts: Vec<BoundRioPart>,
+    pi: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    mut cols_seen: Vec<str>
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    loop {
+        if parts[pi].done {
+            return ()
+        }
+        let mark_opt: Option<u64> = .None
+        if !desc {
+            let searching = true
+            while searching && !parts[pi].done {
+                let chunk_idx = parts[pi].chunk_idx
+                if chunk_idx >= parts[pi].chunks.len() {
+                    parts[pi].done = true
+                } else {
+                    let ch = parts[pi].chunks[chunk_idx].clone()
+                    if parts[pi].mark_cur >= ch.mark_start && parts[pi].mark_cur < ch.mark_end {
+                        mark_opt = .Some(parts[pi].mark_cur)
+                        parts[pi].mark_cur += 1u64
+                        searching = false
+                    } else {
+                        parts[pi].chunk_idx += 1u64
+                        if parts[pi].chunk_idx < parts[pi].chunks.len() {
+                            parts[pi].mark_cur = parts[pi].chunks[parts[pi].chunk_idx].mark_start
+                        }
+                    }
+                }
+            }
+        } else {
+            let searching = true
+            while searching && !parts[pi].done {
+                let chunk_idx = parts[pi].chunk_idx
+                if chunk_idx >= parts[pi].chunks.len() {
+                    parts[pi].done = true
+                } else {
+                    let ch = parts[pi].chunks[chunk_idx].clone()
+                    if parts[pi].mark_cur > ch.mark_start && parts[pi].mark_cur <= ch.mark_end {
+                        parts[pi].mark_cur -= 1u64
+                        mark_opt = .Some(parts[pi].mark_cur)
+                        searching = false
+                    } else if parts[pi].chunk_idx == 0u64 {
+                        parts[pi].done = true
+                    } else {
+                        parts[pi].chunk_idx -= 1u64
+                        parts[pi].mark_cur = parts[pi].chunks[parts[pi].chunk_idx].mark_end
+                    }
+                }
+            }
+        }
+        match mark_opt {
+            .None => return (),
+            .Some(m) => {
+                let ck = bh_storage.ScanChunkRef {
+                    part_name: parts[pi].part_name.clone()
+                    mark_start: m
+                    mark_end: m + 1u64
+                }
+                let sc = scan_chunk_filtered_bound(
+                    prepared, ck, Option.None, Option.None, mut stats, mut trace
+                )?
+                add_unique_cols(mut cols_seen, sc.read_cols.clone())
+                trace.rows_filtered += sc.rows
+                if sc.rows == 0u64 {
+                    continue
+                }
+                let raw = concat_scan_blocks(sc.blocks, empty_block_from_spec(prepared.table_spec.clone()))
+                let ordered_raw = if desc { rio_reverse_block(raw) } else { raw }
+                let cols = bsn_eval_bound_projection_columns(
+                    proj_items.clone(), ordered_raw.clone_block(), mut stats, mut trace
+                )?
+                let result = bh_types.Block { columns: cols, rows: ordered_raw.rows }
+                let key_cols = bsn_eval_bound_order_key_columns(
+                    order_by.clone(), result.clone_block(), ordered_raw.clone_block(),
+                    mut stats, mut trace
+                )?
+                parts[pi].block = result
+                parts[pi].keys = bsn_eval_bound_order_keys_rows(key_cols, ordered_raw.rows)
+                parts[pi].row = 0u64
+                return ()
+            }
+        }
+    }
+}
+
+/// Executes a BoundExpr-native ReadInOrder scan when ORDER BY matches the
+/// primary-key prefix and a bounded LIMIT is present; returns `None` if the
+/// fast path does not apply.
+pub fn try_exec_read_in_order_bound(
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    limit: Option<u64>,
+    offset: Option<u64>
+) -> Option<bh_types.Block>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let size_pairs = bsn_size_pairs_from_spec(prepared.table_spec.clone())
+    let order_by = bsn_rewrite_order_items(order_by, size_pairs.clone())
+    let proj_items = bsn_rewrite_proj_items(proj_items, size_pairs)
+    let desc = match read_in_order_match_bound(
+        order_by, prepared.combined_filter.clone(), prepared.table_spec.clone(),
+        limit, offset
+    ) {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let cols_seen: Vec<str> = []
+    let part_names: Vec<str> = []
+    let part_chunks: Vec<Vec<bh_storage.ScanChunkRef>> = []
+    let ci = 0u64
+    let raw_chunks = prepared.scan_plan.chunks.clone()
+    while ci < raw_chunks.len() {
+        let ch = raw_chunks[ci].clone()
+        match find_name_index(part_names.clone(), ch.part_name.clone()) {
+            .Some(pidx) => {
+                part_chunks[pidx].push(ch.clone())
+            }
+            .None => {
+                part_names.push(ch.part_name.clone())
+                let list: Vec<bh_storage.ScanChunkRef> = []
+                list.push(ch.clone())
+                part_chunks.push(list)
+            }
+        }
+        ci += 1u64
+    }
+    if part_names.len() == 0u64 || part_names.len() > 64u64 {
+        return Option.None
+    }
+    let parts: Vec<BoundRioPart> = []
+    let pi = 0u64
+    while pi < part_names.len() {
+        part_chunks[pi].sort_by { a, b => if a.mark_start < b.mark_start { .Less } else if a.mark_start > b.mark_start { .Greater } else { .Equal } }
+        let chunks = part_chunks[pi].clone()
+        let chunk_idx = 0u64
+        let mark_cur = 0u64
+        let done = chunks.len() == 0u64
+        if chunks.len() > 0u64 {
+            if desc {
+                chunk_idx = chunks.len() - 1u64
+                mark_cur = chunks[chunk_idx].mark_end
+            } else {
+                chunk_idx = 0u64
+                mark_cur = chunks[0u64].mark_start
+            }
+        }
+        parts.push(BoundRioPart {
+            part_name: part_names[pi].clone()
+            chunks: chunks
+            chunk_idx: chunk_idx
+            mark_cur: mark_cur
+            done: done
+            block: bh_types.Block.empty()
+            keys: []
+            row: 0u64
+        })
+        pi += 1u64
+    }
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    for item in order_by.clone() {
+        descs.push(item.desc)
+        match item.nulls_first {
+            .Some(v) => nulls_firsts.push(v),
+            .None => nulls_firsts.push(false),
+        }
+    }
+    let cap = match limit_cap(limit, offset) {
+        .Some(c) => c,
+        .None => 0u64,
+    }
+    let off = match offset {
+        .Some(o) => o,
+        .None => 0u64,
+    }
+    let schema_block = bsn_empty_projection_block(
+        proj_items.clone(), prepared, mut stats, mut trace
+    )?
+    let out_data: Vec<bh_types.ColumnData> = []
+    for sc in schema_block.columns.clone() {
+        out_data.push(bh_types.ColumnData.new_empty(sc.dtype.clone()))
+    }
+    let emitted = 0u64
+    let out_rows_val = 0u64
+    while emitted < cap {
+        let p = 0u64
+        while p < parts.len() {
+            if parts[p].row >= parts[p].block.rows && !parts[p].done {
+                bsn_rio_load_next_bound(
+                    prepared, order_by, proj_items, desc,
+                    mut parts, p, mut stats, mut trace, mut cols_seen
+                )?
+            }
+            p += 1u64
+        }
+        let best: Option<u64> = .None
+        let p2 = 0u64
+        while p2 < parts.len() {
+            if parts[p2].row < parts[p2].block.rows {
+                match best {
+                    .None => best = .Some(p2),
+                    .Some(bi) => {
+                        let k_new = parts[p2].keys[parts[p2].row].clone()
+                        let k_best = parts[bi].keys[parts[bi].row].clone()
+                        if compare_sort_keys(k_new, k_best, descs, nulls_firsts) == .Less {
+                            best = .Some(p2)
+                        }
+                    }
+                }
+            }
+            p2 += 1u64
+        }
+        match best {
+            .None => break,
+            .Some(bi) => {
+                let row = parts[bi].row
+                if emitted >= off {
+                    let oi = 0u64
+                    while oi < out_data.len() {
+                        let f = parts[bi].block.columns[oi].data.get_field(row)
+                        out_data[oi].push_field(f)
+                        oi += 1u64
+                    }
+                    out_rows_val += 1u64
+                }
+                parts[bi].row += 1u64
+                emitted += 1u64
+            }
+        }
+    }
+    let out_cols: Vec<bh_types.Column> = []
+    let coi = 0u64
+    while coi < schema_block.columns.len() {
+        let dt = schema_block.columns[coi].dtype.clone()
+        let cd = std.mem.replace(mut out_data[coi], bh_types.ColumnData.new_empty(dt.clone()))
+        out_cols.push(bh_types.Column {
+            name: schema_block.columns[coi].name.clone()
+            dtype: dt
+            data: cd
+        })
+        coi += 1u64
+    }
+    Option.Some(bh_types.Block { columns: out_cols, rows: out_rows_val })
+}
+
+// ---------------------------------------------------------------------------
+// Two-stage parallel Late Materialization + TopKHeap over BoundExpr
+// ---------------------------------------------------------------------------
+
+priv struct BoundLateMatPlan {
+    pub stage1_cols: Vec<str>
+    pub late_cols: Vec<str>
+    pub where_cols: Vec<str>
+    pub stage1_extra_cols: Vec<str>
+}
+
+priv fn bsn_bound_spec_columns_for_names(
+    names: Vec<str>,
+    spec: bh_storage.TableSpec
+) -> Vec<str> {
+    spec_columns_for_idents(names, spec)
+}
+
+priv fn bsn_order_by_columns(
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    spec: bh_storage.TableSpec
+) -> Vec<str> {
+    let needed: Vec<str> = []
+    for item in order_by {
+        for c in bsn_bound_spec_columns_for_expr(item.expr, spec) {
+            if !needed.contains(c.clone()) {
+                needed.push(c.clone())
+            }
+        }
+    }
+    ordered_columns_from_names(needed, spec)
+}
+
+priv fn bsn_late_mat_plan_bound(
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    limit: Option<u64>,
+    offset: Option<u64>
+) -> Option<BoundLateMatPlan> {
+    if order_by.len() == 0u64 || limit is .None {
+        return Option.None
+    }
+    let cap = match limit_cap(limit, offset) {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    if cap == 0u64 || cap > 4096u64 {
+        return Option.None
+    }
+    let spec = prepared.table_spec.clone()
+    let where_cols = prepared.where_cols.clone()
+    let order_cols = bsn_order_by_columns(order_by, spec.clone())
+    let stage1_names: Vec<str> = []
+    for c in where_cols.clone() {
+        stage1_names.push(c.clone())
+    }
+    for c in order_cols.clone() {
+        stage1_names.push(c.clone())
+    }
+    let stage1_cols = ordered_union3_cols(where_cols.clone(), order_cols, [], spec.clone())
+    let late_cols = exclude_columns(prepared.projected.clone(), stage1_cols.clone())
+    if late_cols.len() < 4u64 {
+        return Option.None
+    }
+    let stage1_extra_cols = exclude_columns(stage1_cols.clone(), where_cols.clone())
+    Option.Some(BoundLateMatPlan {
+        stage1_cols: stage1_cols
+        late_cols: late_cols
+        where_cols: where_cols
+        stage1_extra_cols: stage1_extra_cols
+    })
+}
+
+priv fn bsn_late_mat_process_chunk_bound(
+    prepared: PreparedScanPlan,
+    chunk_idx: u64,
+    chunk: bh_storage.ScanChunkRef,
+    lm: BoundLateMatPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    mut heap: TopKHeap,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    mut cols_seen: Vec<str>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let sc = bsn_scan_chunk_filtered_bound_impl(
+        prepared.clone(), chunk, lm.stage1_cols.clone(), lm.stage1_extra_cols.clone(),
+        mut stats, mut trace, topk_snapshot(topk), topk.order_col.clone(),
+        topk.desc, topk.prefilter_capable
+    )?
+    add_unique_cols(mut cols_seen, sc.read_cols.clone())
+    trace.rows_filtered += sc.rows
+    let row_ord = 0u64
+    let bi = 0u64
+    while bi < sc.blocks.len() {
+        let mut_work = sc.blocks[bi].clone_block()
+        let raw_idxs: Vec<u64> = if bi < sc.row_idxs.len() { sc.row_idxs[bi].clone() } else { [] }
+        let base_row = if bi < sc.base_rows.len() { sc.base_rows[bi] } else { 0u64 }
+        let work_orig: Vec<u64> = []
+        let oi = 0u64
+        while oi < mut_work.rows {
+            if oi < raw_idxs.len() {
+                work_orig.push(raw_idxs[oi])
+            } else {
+                work_orig.push(oi)
+            }
+            oi += 1u64
+        }
+        if mut_work.rows > 0u64 {
+            let empty_result = bh_types.Block.empty()
+            let key_cols = bsn_eval_bound_order_key_columns(
+                order_by, empty_result, mut_work.clone_block(),
+                mut stats, mut trace
+            )?
+            let fast_primary = key_cols.len() > 0u64 && heap.descs.len() > 0u64
+            let primary_desc = if fast_primary { heap.descs[0u64] } else { false }
+            let reject_ties = key_cols.len() == 1u64 && allow_tie_reject
+            let bound = if fast_primary { topk_primary_bound(heap) } else { PrimaryTopKBound.None }
+            let r = 0u64
+            while r < mut_work.rows {
+                if fast_primary && primary_bound_active(bound)
+                    && !primary_row_can_enter(
+                        key_cols[0u64].data, r, bound, primary_desc, reject_ties
+                    )
+                {
+                    row_ord += 1u64
+                    r += 1u64
+                    continue
+                }
+                let key: Vec<bh_types.Field> = Vec.with_capacity(key_cols.len())
+                let ki = 0u64
+                while ki < key_cols.len() {
+                    key.push(bsn_bound_key_col_field(key_cols[ki].clone(), r))
+                    ki += 1u64
+                }
+                let tied_key = append_topk_tie_fields(key, chunk_idx, row_ord)
+                if heap.accepts(tied_key.clone()) {
+                    let single = bh_types.Block.slice(mut_work.clone_block(), r, r + 1u64)
+                    let row_cols: Vec<bh_types.Column> = []
+                    for c in single.columns {
+                        row_cols.push(bh_types.Column {
+                            name: c.name.clone()
+                            dtype: c.dtype.clone()
+                            data: c.data.clone_data()
+                        })
+                    }
+                    let orig_in_block = if r < work_orig.len() { work_orig[r] } else { r }
+                    row_cols.push(bh_types.Column {
+                        name: "__lm_chunk"
+                        dtype: bh_types.DataType.UInt64
+                        data: bh_types.ColumnData.UInt64([chunk_idx])
+                    })
+                    row_cols.push(bh_types.Column {
+                        name: "__lm_row"
+                        dtype: bh_types.DataType.UInt64
+                        data: bh_types.ColumnData.UInt64([base_row + orig_in_block])
+                    })
+                    let row_block = bh_types.Block { columns: row_cols, rows: 1u64 }
+                    heap.push_block(tied_key, row_block, row_ord)
+                    topk_publish_shared_root(topk, heap)
+                }
+                row_ord += 1u64
+                r += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    topk_publish_shared_root(topk, heap)
+}
+
+priv fn bsn_parallel_late_worker_bound(
+    next_chunk: std.sync.Atomic<u64>,
+    n_chunks: u64,
+    chunks: Vec<bh_storage.ScanChunkRef>,
+    chunk_ids: Vec<u64>,
+    cap: u64,
+    ext_descs: Vec<bool>,
+    ext_nulls: Vec<bool>,
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    lm: BoundLateMatPlan,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
+) -> ParallelTopKWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let read_cols: Vec<str> = []
+    loop {
+        let idx = next_chunk.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if idx >= n_chunks {
+            break
+        }
+        let chunk = chunks[idx].clone()
+        let cidx = if idx < chunk_ids.len() { chunk_ids[idx] } else { idx }
+        bsn_late_mat_process_chunk_bound(
+            prepared, cidx, chunk, lm, order_by,
+            mut heap, mut stats, mut trace, mut read_cols, topk, allow_tie_reject
+        )?
+    }
+    ParallelTopKWorkerResult {
+        candidates: topk_heap_into_candidates(heap)
+        stats: stats
+        trace: trace
+        read_cols: read_cols
+    }
+}
+
+/// Runs two-stage Late Materialization with a parallel morsel-stealing Stage 1
+/// TopKHeap and parallel Stage 2 late-column reads. Returns `None` when the
+/// plan does not meet the late-materialization eligibility rules.
+pub fn try_exec_late_mat_topk_bound(
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    limit: Option<u64>,
+    offset: Option<u64>
+) -> Option<bh_types.Block>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let size_pairs = bsn_size_pairs_from_spec(prepared.table_spec.clone())
+    let order_by = bsn_rewrite_order_items(order_by, size_pairs.clone())
+    let proj_items = bsn_rewrite_proj_items(proj_items, size_pairs)
+    let lm = match bsn_late_mat_plan_bound(
+        prepared.clone(), order_by.clone(), limit, offset
+    ) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let cap = match limit_cap(limit, offset) {
+        .Some(c) => c,
+        .None => 0u64,
+    }
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let cols_seen: Vec<str> = []
+    let schema_block = bsn_empty_projection_block(
+        proj_items.clone(), prepared.clone(), mut stats, mut trace
+    )?
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    for item in order_by.clone() {
+        descs.push(item.desc)
+        match item.nulls_first {
+            .Some(v) => nulls_firsts.push(v),
+            .None => nulls_firsts.push(false),
+        }
+    }
+    let lm_chunks: Vec<bh_storage.ScanChunkRef> = prepared.scan_plan.chunks.clone()
+    let n_lm = lm_chunks.len()
+    let primary_desc = if descs.len() > 0u64 { descs[0u64] } else { false }
+    let topk_pushdown = bsn_bound_topk_pushdown_for_order(order_by.clone(), prepared.table_spec.clone())
+    let scan_chunks: Vec<bh_storage.ScanChunkRef> = if topk_pushdown.bound.kind != TOPK_BOUND_NONE {
+        order_chunks_for_topk(lm_chunks.clone(), primary_desc)
+    } else {
+        lm_chunks.clone()
+    }
+    let scan_ids = topk_ordered_chunk_ids(lm_chunks.clone(), scan_chunks.clone())
+    let allow_tie_reject = topk_ids_increasing(scan_ids.clone())
+    let threads = effective_threads()
+    let (ext_descs, ext_nulls) = extend_topk_tie_dirs(descs.clone(), nulls_firsts.clone())
+    let heap = TopKHeap.new(cap, ext_descs.clone(), ext_nulls.clone())
+    let seq = 0u64
+    if n_lm >= 2u64 && threads >= 2u64 {
+        let workers = min_u64(threads, n_lm)
+        let next_chunk = std.sync.Atomic.new<u64>(0u64)
+        let chunks = scan_chunks.clone()
+        let chunks_ids = scan_ids.clone()
+        let raw_results: Vec<std.Result<ParallelTopKWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<ParallelTopKWorkerResult, Error>>(
+                workers,
+                workers,
+                |_wi: u64| -> std.Result<ParallelTopKWorkerResult, Error> {
+                    try {
+                        .Ok(bsn_parallel_late_worker_bound(
+                            next_chunk, n_lm, chunks, chunks_ids, cap,
+                            ext_descs, ext_nulls,
+                            prepared, order_by, lm,
+                            topk_pushdown, allow_tie_reject
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        let worker_results: Vec<ParallelTopKWorkerResult> = []
+        for raw in move raw_results {
+            match raw {
+                .Ok(r) => worker_results.push(r),
+                .Err(e) => fail e,
+            }
+        }
+        for wr in move worker_results {
+            let ParallelTopKWorkerResult { candidates, stats: ws, trace: wt, read_cols: wc } = move wr
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+            add_unique_cols(mut cols_seen, wc)
+            seq = push_topk_candidates(mut heap, move candidates, mut seq)
+        }
+    } else {
+        let pos = 0u64
+        while pos < n_lm {
+            let cidx = if pos < scan_ids.len() { scan_ids[pos] } else { pos }
+            bsn_late_mat_process_chunk_bound(
+                prepared, cidx, scan_chunks[pos], lm, order_by,
+                mut heap, mut stats, mut trace, mut cols_seen,
+                topk_pushdown, allow_tie_reject
+            )?
+            pos += 1u64
+        }
+    }
+    let sorted_blocks = heap.into_sorted_row_blocks()
+    let total = sorted_blocks.len()
+    let off = match offset {
+        .Some(o) => o,
+        .None => 0u64,
+    }
+    let start = if off > total { total } else { off }
+    let end = match limit {
+        .Some(l) => {
+            let remain = total - start
+            if l >= remain { total } else { start + l }
+        }
+        .None => total,
+    }
+    if start >= end {
+        return Option.Some(schema_block)
+    }
+    let winner_count = end - start
+    let win_chunk: Vec<u64> = []
+    let win_row: Vec<u64> = []
+    let win_stage_fields: Vec<Vec<bh_types.Field>> = []
+    let wi0 = start
+    while wi0 < end {
+        let wb = sorted_blocks[wi0].clone_block()
+        let stage_fields: Vec<bh_types.Field> = []
+        let si = 0u64
+        while si < lm.stage1_cols.len() {
+            if si < wb.columns.len() {
+                stage_fields.push(wb.columns[si].data.get_field(0u64))
+            } else {
+                stage_fields.push(bh_types.Field.Null)
+            }
+            si += 1u64
+        }
+        let meta_idx = lm.stage1_cols.len()
+        let cidx = match wb.columns[meta_idx].data.get_field(0u64) {
+            .UInt64(v) => v,
+            _ => 0u64,
+        }
+        let rrow = match wb.columns[meta_idx + 1u64].data.get_field(0u64) {
+            .UInt64(v) => v,
+            _ => 0u64,
+        }
+        win_chunk.push(cidx)
+        win_row.push(rrow)
+        win_stage_fields.push(stage_fields)
+        wi0 += 1u64
+    }
+    let unique_chunks: Vec<u64> = []
+    for ci in win_chunk.clone() {
+        if !unique_chunks.contains(ci) {
+            unique_chunks.push(ci)
+        }
+    }
+    let win_late_fields: Vec<Vec<bh_types.Field>> = []
+    let init_i = 0u64
+    while init_i < winner_count {
+        win_late_fields.push([])
+        init_i += 1u64
+    }
+    let late_cols = lm.late_cols.clone()
+    if unique_chunks.len() >= 2u64 && threads >= 2u64 {
+        let workers = min_u64(threads, unique_chunks.len())
+        let raw_reads = run_parallel_late_reads(
+            workers,
+            unique_chunks,
+            lm_chunks,
+            prepared.db.clone(),
+            prepared.table.clone(),
+            late_cols.clone(),
+            win_chunk,
+            win_row,
+        )
+        for raw in move raw_reads {
+            match raw {
+                .Ok(reads) => {
+                    for rd in move reads {
+                        stats_add(mut stats, rd.stats)
+                        trace.accumulate(rd.trace)
+                        for m in move rd.matches {
+                            win_late_fields[m.winner_idx] = m.fields
+                        }
+                    }
+                }
+                .Err(e) => fail e,
+            }
+        }
+        add_unique_cols(mut cols_seen, late_cols.clone())
+    } else {
+        let ui = 0u64
+        while ui < unique_chunks.len() {
+            let cidx = unique_chunks[ui]
+            let matches = read_late_chunk_fields(
+                prepared.db, prepared.table, cidx,
+                lm_chunks[cidx], late_cols,
+                win_chunk, win_row, mut stats, mut trace
+            )?
+            for m in move matches {
+                win_late_fields[m.winner_idx] = m.fields
+            }
+            ui += 1u64
+        }
+        add_unique_cols(mut cols_seen, late_cols.clone())
+    }
+    let out_cols: Vec<bh_types.Column> = []
+    let pi = 0u64
+    while pi < prepared.projected.len() {
+        let cname = prepared.projected[pi].clone()
+        let dt = match spec_column_dtype(prepared.table_spec, cname) {
+            .Some(d) => d,
+            .None => fail Error { code: 43u32, msg: "projected column '$cname' missing from table spec" },
+        }
+        let data = bh_types.ColumnData.new_empty(dt.clone())
+        let st_idx = find_name_index(lm.stage1_cols, cname)
+        let lt_idx = find_name_index(lm.late_cols, cname)
+        let j = 0u64
+        while j < winner_count {
+            match st_idx {
+                .Some(si) => data.push_field(win_stage_fields[j][si].clone_field()),
+                .None => {
+                    match lt_idx {
+                        .Some(li) => data.push_field(win_late_fields[j][li].clone_field()),
+                        .None => data.push_field(default_field(dt)),
+                    }
+                }
+            }
+            j += 1u64
+        }
+        out_cols.push(bh_types.Column { name: cname, dtype: dt, data: data })
+        pi += 1u64
+    }
+    let assembled = bh_types.Block { columns: out_cols, rows: winner_count }
+    let result_cols = bsn_eval_bound_projection_columns(
+        proj_items, assembled, mut stats, mut trace
+    )?
+    Option.Some(bh_types.Block { columns: result_cols, rows: winner_count })
+}
+
+// ---------------------------------------------------------------------------
+// Parallel morsel-stealing TopKHeap scan over BoundExpr
+// ---------------------------------------------------------------------------
+
+priv fn bsn_bound_topk_process_chunk(
+    prepared: PreparedScanPlan,
+    chunk_idx: u64,
+    chunk: bh_storage.ScanChunkRef,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    mut heap: TopKHeap,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    mut cols_seen: Vec<str>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let sc = bsn_scan_chunk_filtered_bound_impl(
+        prepared.clone(), chunk, prepared.projected.clone(), prepared.extra_cols.clone(),
+        mut stats, mut trace, topk_snapshot(topk), topk.order_col.clone(),
+        topk.desc, topk.prefilter_capable
+    )?
+    add_unique_cols(mut cols_seen, sc.read_cols.clone())
+    trace.rows_filtered += sc.rows
+    let row_ord = 0u64
+    for work in sc.blocks.clone() {
+        if work.rows == 0u64 {
+            continue
+        }
+        let result_cols = bsn_eval_bound_projection_columns(
+            proj_items, work.clone_block(), mut stats, mut trace
+        )?
+        let result = bh_types.Block { columns: result_cols, rows: work.rows }
+        let key_cols = bsn_eval_bound_order_key_columns(
+            order_by, result.clone_block(), work.clone_block(),
+            mut stats, mut trace
+        )?
+        let fast_primary = key_cols.len() > 0u64 && heap.descs.len() > 0u64
+        let primary_desc = if fast_primary { heap.descs[0u64] } else { false }
+        let reject_ties = key_cols.len() == 1u64 && allow_tie_reject
+        let bound = if fast_primary { topk_primary_bound(heap) } else { PrimaryTopKBound.None }
+        let r = 0u64
+        while r < result.rows {
+            if fast_primary && primary_bound_active(bound)
+                && !primary_row_can_enter(
+                    key_cols[0u64].data, r, bound, primary_desc, reject_ties
+                )
+            {
+                row_ord += 1u64
+                r += 1u64
+                continue
+            }
+            let key: Vec<bh_types.Field> = Vec.with_capacity(key_cols.len())
+            let ki = 0u64
+            while ki < key_cols.len() {
+                key.push(bsn_bound_key_col_field(key_cols[ki].clone(), r))
+                ki += 1u64
+            }
+            let full_key = append_topk_tie_fields(key, chunk_idx, row_ord)
+            if heap.accepts(full_key.clone()) {
+                let row_block = bh_types.Block.slice(result.clone_block(), r, r + 1u64)
+                heap.push_block(full_key, row_block, row_ord)
+                topk_publish_shared_root(topk, heap)
+            }
+            row_ord += 1u64
+            r += 1u64
+        }
+    }
+    topk_publish_shared_root(topk, heap)
+}
+
+priv fn bsn_parallel_stream_topk_worker_bound(
+    next_chunk: std.sync.Atomic<u64>,
+    n_chunks: u64,
+    chunks: Vec<bh_storage.ScanChunkRef>,
+    chunk_ids: Vec<u64>,
+    cap: u64,
+    ext_descs: Vec<bool>,
+    ext_nulls: Vec<bool>,
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
+) -> ParallelTopKWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let read_cols: Vec<str> = []
+    loop {
+        let idx = next_chunk.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if idx >= n_chunks {
+            break
+        }
+        let chunk = chunks[idx].clone()
+        let cidx = if idx < chunk_ids.len() { chunk_ids[idx] } else { idx }
+        bsn_bound_topk_process_chunk(
+            prepared, cidx, chunk, order_by, proj_items,
+            mut heap, mut stats, mut trace, mut read_cols, topk, allow_tie_reject
+        )?
+    }
+    ParallelTopKWorkerResult {
+        candidates: topk_heap_into_candidates(heap)
+        stats: stats
+        trace: trace
+        read_cols: read_cols
+    }
+}
+
+/// Parallel morsel-stealing TopKHeap scan for `SortMode.TopKHeap(cap)` when
+/// Late Materialization does not apply.
+pub fn exec_parallel_topk_scan_bound(
+    prepared: PreparedScanPlan,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    proj_items: Vec<bh_plan.BoundProjectionItem>,
+    cap: u64,
+    offset: u64
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let cols_seen: Vec<str> = []
+    let size_pairs = bsn_size_pairs_from_spec(prepared.table_spec.clone())
+    let order_by = bsn_rewrite_order_items(order_by, size_pairs.clone())
+    let proj_items = bsn_rewrite_proj_items(proj_items, size_pairs)
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    for item in order_by.clone() {
+        descs.push(item.desc)
+        match item.nulls_first {
+            .Some(v) => nulls_firsts.push(v),
+            .None => nulls_firsts.push(false),
+        }
+    }
+    let primary_desc = if descs.len() > 0u64 { descs[0u64] } else { false }
+    let topk_pushdown = bsn_bound_topk_pushdown_for_order(order_by.clone(), prepared.table_spec.clone())
+    let base_chunks: Vec<bh_storage.ScanChunkRef> = prepared.scan_plan.chunks.clone()
+    let n_chunks = base_chunks.len()
+    let scan_chunks: Vec<bh_storage.ScanChunkRef> = if topk_pushdown.bound.kind != TOPK_BOUND_NONE {
+        order_chunks_for_topk(base_chunks.clone(), primary_desc)
+    } else {
+        base_chunks.clone()
+    }
+    let scan_ids = topk_ordered_chunk_ids(base_chunks.clone(), scan_chunks.clone())
+    let allow_tie_reject = topk_ids_increasing(scan_ids.clone())
+    let (ext_descs, ext_nulls) = extend_topk_tie_dirs(descs, nulls_firsts)
+    let heap = TopKHeap.new(cap, ext_descs.clone(), ext_nulls.clone())
+    let seq = 0u64
+    let threads = effective_threads()
+    if n_chunks >= 2u64 && threads >= 2u64 {
+        let workers = min_u64(threads, n_chunks)
+        let next_chunk = std.sync.Atomic.new<u64>(0u64)
+        let chunks = scan_chunks.clone()
+        let chunks_ids = scan_ids.clone()
+        let raw_results: Vec<std.Result<ParallelTopKWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<ParallelTopKWorkerResult, Error>>(
+                workers,
+                workers,
+                |_wi: u64| -> std.Result<ParallelTopKWorkerResult, Error> {
+                    try {
+                        .Ok(bsn_parallel_stream_topk_worker_bound(
+                            next_chunk, n_chunks, chunks, chunks_ids, cap,
+                            ext_descs, ext_nulls,
+                            prepared, order_by, proj_items,
+                            topk_pushdown, allow_tie_reject
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        let worker_results: Vec<ParallelTopKWorkerResult> = []
+        for raw in move raw_results {
+            match raw {
+                .Ok(r) => worker_results.push(r),
+                .Err(e) => fail e,
+            }
+        }
+        for wr in move worker_results {
+            let ParallelTopKWorkerResult { candidates, stats: ws, trace: wt, read_cols: wc } = move wr
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+            add_unique_cols(mut cols_seen, wc)
+            seq = push_topk_candidates(mut heap, move candidates, mut seq)
+        }
+    } else {
+        let pos = 0u64
+        while pos < n_chunks {
+            let cidx = if pos < scan_ids.len() { scan_ids[pos] } else { pos }
+            bsn_bound_topk_process_chunk(
+                prepared, cidx, scan_chunks[pos],
+                order_by, proj_items,
+                mut heap, mut stats, mut trace, mut cols_seen,
+                topk_pushdown, allow_tie_reject
+            )?
+            pos += 1u64
+        }
+    }
+    let sorted_rows = heap.into_sorted_row_blocks()
+    let total = sorted_rows.len()
+    let start = if offset > total { total } else { offset }
+    if start >= total {
+            return bsn_empty_projection_block(proj_items, prepared, mut stats, mut trace)?
+    }
+    let out = sorted_rows[start].clone_block()
+    let fi = start + 1u64
+    while fi < total {
+        out = bh_types.Block.concat(out, sorted_rows[fi].clone_block())
+        fi += 1u64
+    }
+    out
+}
