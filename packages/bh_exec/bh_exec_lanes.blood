@@ -515,6 +515,54 @@ priv fn lane_run_streaming(
 // Public streaming entry points
 // ---------------------------------------------------------------------------
 
+/// Builds a typed 0-row schema block for a prepared scan when no data chunks
+/// reach the sink (empty table or all chunks filtered out).
+priv fn prepared_scan_empty_block(prepared: PreparedScanPlan) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = []
+    let seen: Vec<str> = []
+    let table_spec = prepared.table_spec.clone()
+    for c in prepared.table_spec.columns.clone() {
+        cols.push(empty_column(c.name, c.dtype))
+        seen.push(c.name.clone())
+    }
+    let extras: Vec<str> = []
+    for n in prepared.projected.clone() {
+        if !seen.contains(n.clone()) && !extras.contains(n.clone()) {
+            extras.push(n.clone())
+        }
+    }
+    for n in prepared.extra_cols.clone() {
+        if !seen.contains(n.clone()) && !extras.contains(n.clone()) {
+            extras.push(n.clone())
+        }
+    }
+    for n in prepared.where_cols.clone() {
+        if !seen.contains(n.clone()) && !extras.contains(n.clone()) {
+            extras.push(n.clone())
+        }
+    }
+    for n in extras {
+        let dt = match spec_dtype_for_name(table_spec, n) {
+            .Some(d) => d,
+            .None => bh_types.DataType.UInt64,
+        }
+        cols.push(empty_column(n, dt))
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+/// Returns true when every op preserves row count and row order (only
+/// projections/coercions or an empty chain).
+priv fn ops_is_one_to_one(ops: Vec<StatelessOp>) -> bool {
+    for op in ops.clone() {
+        match op {
+            .Filter(_) | .ArrayJoin(_) => return false,
+            .Project { .. } | .Coerce(_) => (),
+        }
+    }
+    true
+}
+
 /// Streams a prepared MergeTree scan through stateless transforms into `sink`.
 pub fn exec_parallel_scan_to_sink(
     prepared: PreparedScanPlan,
@@ -526,6 +574,11 @@ pub fn exec_parallel_scan_to_sink(
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
     if sink.reached_limit {
+        if sink.schema_sample.is_none() {
+            let raw = prepared_scan_empty_block(prepared)
+            let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+        }
         return ()
     }
     let chunks = prepared.scan_plan.chunks.clone()
@@ -533,10 +586,13 @@ pub fn exec_parallel_scan_to_sink(
     let threads = effective_threads()
     let bs = effective_block_size()
     let tiny_limit = match sink.limit {
-        .Some(lim) => lim + sink.offset <= bs,
+        .Some(lim) => std.u64.saturating_add(lim, sink.offset) <= bs,
         .None => false,
     }
     if total == 0u64 {
+        let raw = prepared_scan_empty_block(prepared)
+        let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+        let _ = pipe_sink_push(mut sink, move out)?
         return ()
     }
     if total <= 1u64 || threads <= 1u64 || tiny_limit {
@@ -561,6 +617,11 @@ pub fn exec_parallel_scan_to_sink(
             i += 1u64
         }
         trace.cols_read += cols_seen.len()
+        if sink.schema_sample.is_none() {
+            let raw = prepared_scan_empty_block(prepared)
+            let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+        }
         return ()
     }
     lane_run_streaming(
@@ -568,6 +629,11 @@ pub fn exec_parallel_scan_to_sink(
         ParquetSourcePlan { files: [], morsels: [], projected: [], target_schema: Option.None, empty_schema: bh_types.Block.empty() },
         total, bs, ops, mut sink, mut stats, mut trace
     )?
+    if sink.schema_sample.is_none() {
+        let raw = prepared_scan_empty_block(prepared)
+        let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+        let _ = pipe_sink_push(mut sink, move out)?
+    }
 }
 
 /// Streams a `numbers()`/`zeros()` source through stateless transforms into `sink`.
@@ -581,37 +647,74 @@ pub fn exec_parallel_numbers_to_sink(
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
+    let bs = effective_block_size()
+    let row_cap_opt: Option<u64> = if ops_is_one_to_one(ops) {
+        match sink.limit {
+            .Some(lim) => Option.Some(std.u64.saturating_add(sink.offset, lim)),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
     if sink.reached_limit {
+        if sink.schema_sample.is_none() {
+            let raw = build_number_morsel_block(num_plan, 0u64, 0u64)?
+            let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+        }
         return ()
     }
-    let bs = effective_block_size()
     match num_plan.count {
         .None => {
             let off = 0u64
             let running = true
             while running {
+                let morsel_rows = bs
+                if row_cap_opt is .Some(need) {
+                    if off >= need {
+                        break
+                    }
+                    let remain = need - off
+                    if remain < bs {
+                        morsel_rows = remain
+                    }
+                }
                 ExecGuard.check_cancelled_or_timeout()?
-                let raw = build_number_morsel_block(num_plan, off, bs)?
+                let raw = build_number_morsel_block(num_plan, off, morsel_rows)?
                 let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
                 let done = pipe_sink_push(mut sink, move out)?
                 if done {
                     running = false
                 } else {
-                    off += bs
+                    off += morsel_rows
                 }
             }
         }
         .Some(total) => {
-            if total == 0u64 {
+            let effective_total = match row_cap_opt {
+                .Some(need) => if need < total { need } else { total },
+                .None => total,
+            }
+            if effective_total == 0u64 {
+                let raw = build_number_morsel_block(num_plan, 0u64, 0u64)?
+                let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+                let _ = pipe_sink_push(mut sink, move out)?
                 return ()
             }
-            let n_morsels = total / bs + if total % bs == 0u64 { 0u64 } else { 1u64 }
+            let n_morsels = effective_total / bs + if effective_total % bs == 0u64 { 0u64 } else { 1u64 }
             let threads = effective_threads()
             let tiny_limit = match sink.limit {
-                .Some(lim) => lim + sink.offset <= bs,
+                .Some(lim) => std.u64.saturating_add(lim, sink.offset) <= bs,
                 .None => false,
             }
-            if n_morsels >= 2u64 && threads >= 2u64 && !tiny_limit {
+            if num_plan.is_mt && n_morsels >= 2u64 && threads >= 2u64 && !tiny_limit {
+                let stream_plan = NumberSourcePlan {
+                    start: num_plan.start
+                    count: Option.Some(effective_total)
+                    is_zeros: num_plan.is_zeros
+                    col_name: num_plan.col_name.clone()
+                    is_mt: num_plan.is_mt
+                }
                 lane_run_streaming(
                     1u64,
                     PreparedScanPlan {
@@ -626,16 +729,16 @@ pub fn exec_parallel_numbers_to_sink(
                         combined_filter: Option.None
                         scan_plan: bh_storage.ScanPlan { chunks: [], parts_total: 0u64, marks_total: 0u64, marks_selected: 0u64 }
                     },
-                    num_plan,
+                    stream_plan,
                     ParquetSourcePlan { files: [], morsels: [], projected: [], target_schema: Option.None, empty_schema: bh_types.Block.empty() },
                     n_morsels, bs, ops, mut sink, mut stats, mut trace
                 )?
             } else {
                 let off = 0u64
                 let running = true
-                while running && off < total && !sink.reached_limit {
+                while running && off < effective_total && !sink.reached_limit {
                     ExecGuard.check_cancelled_or_timeout()?
-                    let remain = total - off
+                    let remain = effective_total - off
                     let rows = if remain > bs { bs } else { remain }
                     let raw = build_number_morsel_block(num_plan, off, rows)?
                     let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
@@ -675,16 +778,28 @@ pub fn exec_parallel_parquet_to_sink(
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
     if sink.reached_limit {
+        if sink.schema_sample.is_none() && pq_plan.empty_schema.columns.len() > 0u64 {
+            let out = apply_stateless_ops(
+                pq_plan.empty_schema.clone_block(), ops, mut stats, mut trace
+            )?
+            let _ = pipe_sink_push(mut sink, move out)?
+        }
         return ()
     }
     let total = pq_plan.morsels.len()
     if total == 0u64 {
+        if pq_plan.empty_schema.columns.len() > 0u64 {
+            let out = apply_stateless_ops(
+                pq_plan.empty_schema.clone_block(), ops, mut stats, mut trace
+            )?
+            let _ = pipe_sink_push(mut sink, move out)?
+        }
         return ()
     }
     let threads = effective_threads()
     let bs = effective_block_size()
     let tiny_limit = match sink.limit {
-        .Some(lim) => lim + sink.offset <= bs,
+        .Some(lim) => std.u64.saturating_add(lim, sink.offset) <= bs,
         .None => false,
     }
     if total <= 1u64 || threads <= 1u64 || tiny_limit {
@@ -697,6 +812,12 @@ pub fn exec_parallel_parquet_to_sink(
             let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
             let _ = pipe_sink_push(mut sink, move out)?
             i += 1u64
+        }
+        if sink.schema_sample.is_none() && pq_plan.empty_schema.columns.len() > 0u64 {
+            let out = apply_stateless_ops(
+                pq_plan.empty_schema.clone_block(), ops, mut stats, mut trace
+            )?
+            let _ = pipe_sink_push(mut sink, move out)?
         }
         return ()
     }
@@ -717,6 +838,12 @@ pub fn exec_parallel_parquet_to_sink(
         NumberSourcePlan { start: 0u64, count: Option.Some(0u64), is_zeros: false, col_name: "" },
         pq_plan, total, bs, ops, mut sink, mut stats, mut trace
     )?
+    if sink.schema_sample.is_none() && pq_plan.empty_schema.columns.len() > 0u64 {
+        let out = apply_stateless_ops(
+            pq_plan.empty_schema.clone_block(), ops, mut stats, mut trace
+        )?
+        let _ = pipe_sink_push(mut sink, move out)?
+    }
 }
 
 // ---------------------------------------------------------------------------
