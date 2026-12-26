@@ -1,0 +1,1496 @@
+// Unit tests for the BoundExpr-native MergeTree scan node
+// (`bh_exec_scan_node.blood`).
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Test table store
+// ---------------------------------------------------------------------------
+
+priv struct SnRead {
+    pub table: str
+    pub cols: Vec<str>
+    pub mark_start: u64
+    pub mark_end: u64
+}
+
+priv struct SnPart {
+    pub db: str
+    pub table: str
+    pub name: str
+    pub marks: Vec<bh_types.Block>
+}
+
+priv struct SnState {
+    pub specs: Vec<bh_storage.TableSpec>
+    pub parts: Vec<SnPart>
+    pub reads: Vec<SnRead>
+    pub next_part: u64
+    pub released: Vec<u64>
+}
+
+priv fn SnState.new() -> SnState {
+    SnState { specs: [], parts: [], reads: [], next_part: 0u64, released: [] }
+}
+
+priv fn sn_find_spec(state: SnState, db: str, table: str) -> Option<u64> {
+    let i = 0u64
+    while i < state.specs.len() {
+        if state.specs[i].database == db && state.specs[i].name == table {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sn_col_index(block: bh_types.Block, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < block.columns.len() {
+        if block.columns[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sn_cmp_fields(a: bh_types.Field, b: bh_types.Field) -> Ordering {
+    let ord: Ordering = try {
+        bh_types.compare_fields(a, b)?
+    } catch {
+        bh_types.Error { .. } => .Equal,
+    }
+    ord
+}
+
+priv fn sn_take_rows(block: bh_types.Block, start: u64, end: u64) -> bh_types.Block {
+    let idxs: Vec<u64> = []
+    let row_end = if end > block.rows { block.rows } else { end }
+    let i = start
+    while i < row_end {
+        idxs.push(i)
+        i += 1u64
+    }
+    let cols: Vec<bh_types.Column> = []
+    for c in block.columns.clone() {
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(idxs.view_of())
+        })
+    }
+    bh_types.Block { columns: cols, rows: idxs.len() }
+}
+
+priv fn sn_align_to_spec(block: bh_types.Block, spec: bh_storage.TableSpec) -> bh_types.Block fails { bh_storage.Error } {
+    let cols: Vec<bh_types.Column> = []
+    for c in spec.columns.clone() {
+        let ci = match sn_col_index(block, c.name.clone()) {
+            .Some(i) => i,
+            .None => fail bh_storage.Error { code: 43u32, msg: "missing insert column ${c.name}" },
+        }
+        let data = bh_types.ColumnData.new_empty(c.dtype.clone())
+        let r = 0u64
+        while r < block.rows {
+            data.push_field(block.columns[ci].data.get_field(r))
+            r += 1u64
+        }
+        cols.push(bh_types.Column { name: c.name.clone(), dtype: c.dtype.clone(), data: data })
+    }
+    bh_types.Block { columns: cols, rows: block.rows }
+}
+
+priv fn sn_concat_blocks(blocks: Vec<bh_types.Block>) -> bh_types.Block {
+    if blocks.len() == 0u64 {
+        return bh_types.Block.empty()
+    }
+    let out = blocks[0u64].clone_block()
+    let i = 1u64
+    while i < blocks.len() {
+        let b = blocks[i].clone_block()
+        if b.rows > 0u64 || b.columns.len() > 0u64 {
+            out = bh_types.Block.concat(out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sn_project_mark(block: bh_types.Block, projected: Vec<str>) -> bh_types.Block fails { bh_storage.Error } {
+    let cols: Vec<bh_types.Column> = []
+    for name in projected.clone() {
+        if name.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
+            let base = name[bh_storage.SIZE_SUBCOL_PREFIX.len()..name.len()]
+            let ci = match sn_col_index(block, base) {
+                .Some(i) => i,
+                .None => fail bh_storage.Error { code: 43u32, msg: "unknown size column: $base" },
+            }
+            match block.columns[ci].data.clone_data() {
+                .String(sc) => {
+                    let lens: Vec<u64> = []
+                    let r = 0u64
+                    while r < block.rows {
+                        lens.push(sc.offsets[r + 1u64] - sc.offsets[r])
+                        r += 1u64
+                    }
+                    cols.push(bh_types.Column {
+                        name: name.clone()
+                        dtype: bh_types.DataType.UInt64
+                        data: bh_types.ColumnData.UInt64(lens)
+                    })
+                }
+                _ => fail bh_storage.Error { code: 43u32, msg: "size column requires String base: $base" },
+            }
+        } else {
+            let ci = match sn_col_index(block, name.clone()) {
+                .Some(i) => i,
+                .None => fail bh_storage.Error { code: 43u32, msg: "unknown column: $name" },
+            }
+            let c = block.columns[ci].clone()
+            cols.push(bh_types.Column {
+                name: name.clone()
+                dtype: c.dtype.clone()
+                data: c.data.clone_data()
+            })
+        }
+    }
+    bh_types.Block { columns: cols, rows: block.rows }
+}
+
+priv fn sn_bound_possible(
+    op: bh_types.CmpOp,
+    lo: bh_types.Field,
+    hi: bh_types.Field,
+    v: bh_types.Field
+) -> bool {
+    let lo_v = sn_cmp_fields(lo.clone(), v.clone_field())
+    let v_hi = sn_cmp_fields(v.clone_field(), hi.clone_field())
+    let hi_v = sn_cmp_fields(hi.clone(), v.clone_field())
+    match op {
+        .Eq => lo_v != .Greater && v_hi != .Greater,
+        .Ne => !(lo_v == .Equal && hi_v == .Equal),
+        .Lt => lo_v == .Less,
+        .Le => lo_v != .Greater,
+        .Gt => hi_v == .Greater,
+        .Ge => hi_v != .Less,
+    }
+}
+
+priv fn sn_mark_matches_bounds(block: bh_types.Block, bounds: Vec<bh_storage.KeyBound>) -> bool {
+    if block.rows == 0u64 || bounds.len() == 0u64 {
+        return true
+    }
+    for b in bounds.clone() {
+        let ci = match sn_col_index(block, b.column.clone()) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let first = block.columns[ci].data.get_field(0u64)
+        let lo = first.clone_field()
+        let hi = first
+        let r = 1u64
+        while r < block.rows {
+            let f = block.columns[ci].data.get_field(r)
+            if sn_cmp_fields(f.clone_field(), lo.clone_field()) == .Less {
+                lo = f.clone_field()
+            }
+            if sn_cmp_fields(f.clone_field(), hi.clone_field()) == .Greater {
+                hi = f.clone_field()
+            }
+            r += 1u64
+        }
+        if !sn_bound_possible(b.op, lo, hi, b.value.clone_field()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sn_push_chunks(
+    mut chunks: Vec<bh_storage.ScanChunkRef>,
+    part_name: str,
+    start: u64,
+    end: u64
+) {
+    let cur = start
+    while cur < end {
+        let next = if end - cur > 4u64 { cur + 4u64 } else { end }
+        chunks.push(bh_storage.ScanChunkRef {
+            part_name: part_name.clone()
+            mark_start: cur
+            mark_end: next
+        })
+        cur = next
+    }
+}
+
+priv fn SnState.create_table(mut state: SnState, spec: bh_storage.TableSpec) -> bool {
+    match sn_find_spec(state, spec.database, spec.name) {
+        .Some(_) => false,
+        .None => {
+            state.specs.push(spec.clone())
+            true
+        }
+    }
+}
+
+priv fn SnState.drop_table(mut state: SnState, db: str, table: str, if_exists: bool) -> bool {
+    match sn_find_spec(state, db, table) {
+        .Some(idx) => {
+            let ns: Vec<bh_storage.TableSpec> = []
+            let i = 0u64
+            while i < state.specs.len() {
+                if i != idx {
+                    ns.push(state.specs[i].clone())
+                }
+                i += 1u64
+            }
+            state.specs = ns
+            let np: Vec<SnPart> = []
+            for p in state.parts.clone() {
+                if !(p.db == db && p.table == table) {
+                    np.push(p.clone())
+                }
+            }
+            state.parts = np
+            true
+        }
+        .None => if_exists,
+    }
+}
+
+priv fn SnState.get_spec(state: SnState, db: str, table: str) -> Option<bh_storage.TableSpec> {
+    match sn_find_spec(state, db, table) {
+        .Some(i) => Option.Some(state.specs[i].clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn SnState.get_parts(state: SnState, db: str, table: str) -> Vec<SnPart> {
+    let out: Vec<SnPart> = []
+    for p in state.parts.clone() {
+        if p.db == db && p.table == table {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn SnState.insert(mut state: SnState, db: str, table: str, block: bh_types.Block) -> bool {
+    let spec = match state.get_spec(db.clone(), table.clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let aligned_opt: Option<bh_types.Block> = try {
+        Option.Some(sn_align_to_spec(block.clone(), spec.clone())?)
+    } catch {
+        bh_storage.Error { .. } => Option.None,
+    }
+    let aligned = match aligned_opt {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let gran = if spec.index_granularity == 0u64 { 1u64 } else { spec.index_granularity }
+    let marks: Vec<bh_types.Block> = []
+    let start = 0u64
+    while start < aligned.rows {
+        let end = if start + gran > aligned.rows { aligned.rows } else { start + gran }
+        marks.push(sn_take_rows(aligned, start, end))
+        start = end
+    }
+    let seq = state.next_part
+    state.next_part = seq + 1u64
+    let pname = "p$seq"
+    state.parts.push(SnPart {
+        db: db.clone()
+        table: table.clone()
+        name: pname
+        marks: marks
+    })
+    true
+}
+
+priv fn sn_read_project(
+    block: bh_types.Block,
+    projected: Vec<str>
+) -> Option<bh_types.Block> {
+    if projected.len() == 0u64 {
+        return Option.Some(bh_types.Block { columns: [], rows: block.rows })
+    }
+    try {
+        Option.Some(sn_project_mark(block, projected)?)
+    } catch {
+        bh_storage.Error { .. } => Option.None,
+    }
+}
+
+priv fn SnState.plan_scan(
+    state: SnState,
+    db: str,
+    table: str,
+    req: bh_storage.ScanRequest
+) -> Option<bh_storage.ScanPlan> {
+    let spec = match state.get_spec(db.clone(), table.clone()) {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let parts = state.get_parts(db.clone(), table.clone())
+    let key_bounds: Vec<bh_storage.KeyBound> = []
+    for b in req.key_bounds.clone() {
+        if spec.order_by.contains(b.column.clone()) {
+            key_bounds.push(b.clone())
+        }
+    }
+    let chunks: Vec<bh_storage.ScanChunkRef> = []
+    let marks_total = 0u64
+    let marks_selected = 0u64
+    for p in parts.clone() {
+        let nmarks = p.marks.len()
+        marks_total += nmarks
+        let keep: Vec<bool> = []
+        let m = 0u64
+        while m < nmarks {
+            let ok = if key_bounds.len() > 0u64 {
+                sn_mark_matches_bounds(p.marks[m], key_bounds)
+            } else {
+                true
+            }
+            keep.push(ok)
+            if ok {
+                marks_selected += 1u64
+            }
+            m += 1u64
+        }
+        let run_start = 0u64
+        let in_run = false
+        let m2 = 0u64
+        while m2 < nmarks {
+            if keep[m2] {
+                if !in_run {
+                    run_start = m2
+                    in_run = true
+                }
+            } else if in_run {
+                sn_push_chunks(mut chunks, p.name, run_start, m2)
+                in_run = false
+            }
+            m2 += 1u64
+        }
+        if in_run {
+            sn_push_chunks(mut chunks, p.name, run_start, nmarks)
+        }
+    }
+    Option.Some(bh_storage.ScanPlan {
+        chunks: chunks
+        parts_total: parts.len()
+        marks_total: marks_total
+        marks_selected: marks_selected
+    })
+}
+
+priv fn SnState.read_chunk(
+    mut state: SnState,
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    projected: Vec<str>
+) -> Option<bh_storage.ScanResult> {
+    let part_opt = state.get_parts(db.clone(), table.clone())
+    let found = false
+    let marks: Vec<bh_types.Block> = []
+    for p in part_opt {
+        if p.name == chunk.part_name {
+            found = true
+            let m = chunk.mark_start
+            while m < chunk.mark_end && m < p.marks.len() {
+                marks.push(p.marks[m].clone_block())
+                m += 1u64
+            }
+        }
+    }
+    if !found {
+        return Option.None
+    }
+    let joined = sn_concat_blocks(marks)
+    let rows = joined.rows
+    let proj = match sn_read_project(joined, projected.clone()) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let span = if chunk.mark_end > chunk.mark_start {
+        chunk.mark_end - chunk.mark_start
+    } else {
+        0u64
+    }
+    state.reads.push(SnRead {
+        table: table.clone()
+        cols: projected.clone()
+        mark_start: chunk.mark_start
+        mark_end: chunk.mark_end
+    })
+    let blocks: Vec<bh_types.Block> = []
+    if rows > 0u64 {
+        blocks.push(proj)
+    }
+    Option.Some(bh_storage.ScanResult {
+        blocks: blocks
+        stats: bh_storage.ScanStats {
+            parts_read: 1u64
+            marks_total: span
+            marks_read: span
+            rows_read: rows
+            compressed_bytes: rows * 16u64
+            uncompressed_bytes: rows * 32u64
+        }
+    })
+}
+
+priv layer SnStore(state: std.sync.Shared<std.sync.Mutex<SnState>>): bh_storage.TableStore {
+    fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => st.create_table(spec) })
+        if !ok {
+            fail bh_storage.Error { code: 57u32, msg: "table already exists" }
+        }
+        ()
+    }
+
+    fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => st.drop_table(db, table, if_exists) })
+        if !ok {
+            fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" }
+        }
+        ()
+    }
+
+    fn table_exists(db: str, table: str) -> bool fails { bh_storage.Error } {
+        std.sync.Shared.with_mutex(state, { mut st => match sn_find_spec(st, db, table) {
+            .Some(_) => true,
+            .None => false,
+        } })
+    }
+
+    fn table_spec(db: str, table: str) -> bh_storage.TableSpec fails { bh_storage.Error } {
+        let maybe = std.sync.Shared.with_mutex(state, { mut st => st.get_spec(db, table) })
+        match maybe {
+            .Some(sp) => sp,
+            .None => fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" },
+        }
+    }
+
+    fn list_tables(db: str) -> Vec<bh_storage.TableSpec> fails { bh_storage.Error } {
+        let _ = db
+        []
+    }
+
+    fn list_parts(db: str, table: str) -> Vec<bh_storage.PartInfo> fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        []
+    }
+
+    fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => st.insert(db, table, block) })
+        if !ok {
+            fail bh_storage.Error { code: 60u32, msg: "insert failed: $db.$table" }
+        }
+        ()
+    }
+
+    fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        let maybe = std.sync.Shared.with_mutex(state, { mut st => st.get_parts(db, table) })
+        let blocks: Vec<bh_types.Block> = []
+        let rows_read = 0u64
+        for p in maybe {
+            for m in p.marks.clone() {
+                let proj = match sn_read_project(m, req.projected_columns) {
+                    .Some(b) => b,
+                    .None => fail bh_storage.Error { code: 43u32, msg: "projection failed" },
+                }
+                rows_read += proj.rows
+                if proj.rows > 0u64 {
+                    blocks.push(proj)
+                }
+            }
+        }
+        bh_storage.ScanResult {
+            blocks: blocks
+            stats: bh_storage.ScanStats {
+                parts_read: 1u64
+                marks_total: rows_read
+                marks_read: rows_read
+                rows_read: rows_read
+            }
+        }
+    }
+
+    fn plan_scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanPlan fails { bh_storage.Error } {
+        let maybe = std.sync.Shared.with_mutex(state, { mut st => st.plan_scan(db, table, req) })
+        match maybe {
+            .Some(plan) => plan,
+            .None => fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" },
+        }
+    }
+
+    fn read_chunk(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        projected_columns: Vec<str>
+    ) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        let maybe = std.sync.Shared.with_mutex(state, { mut st => st.read_chunk(db, table, chunk, projected_columns) })
+        match maybe {
+            .Some(res) => res,
+            .None => fail bh_storage.Error { code: 60u32, msg: "unknown part: ${chunk.part_name}" },
+        }
+    }
+
+    fn count_rows(db: str, table: str) -> u64 fails { bh_storage.Error } {
+        std.sync.Shared.with_mutex(state, { mut st => {
+            let parts = st.get_parts(db, table)
+            let n = 0u64
+            for p in parts {
+                for m in p.marks.clone() {
+                    n += m.rows
+                }
+            }
+            n
+        } })
+    }
+
+    fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        let _ = is_final
+        ()
+    }
+
+    fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => {
+            match sn_find_spec(st, db, table) {
+                .Some(_) => true,
+                .None => if_exists,
+            }
+        } })
+        if !ok {
+            fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" }
+        }
+        ()
+    }
+
+    fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        let _ = is_final
+        ()
+    }
+
+    fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        true
+    }
+
+    fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        let _ = part_name
+        ()
+    }
+
+    fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        let _ = part_name
+        ()
+    }
+
+    fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
+        let _ = db
+        let _ = table
+        std.sync.Shared.with_mutex(state, { mut st => {
+            st.released.push(snapshot_id)
+            ()
+        } })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State / expression helpers
+// ---------------------------------------------------------------------------
+
+priv fn sn_new_state() -> std.sync.Shared<std.sync.Mutex<SnState>> {
+    std.sync.Shared.new_mutex(SnState.new())
+}
+
+priv fn sn_state_create_table(
+    state: view std.sync.Shared<std.sync.Mutex<SnState>>,
+    spec: bh_storage.TableSpec
+) -> () fails { Error } {
+    let ok = std.sync.Shared.with_mutex(state, { mut st => st.create_table(spec) })
+    if !ok {
+        fail Error { code: 57u32, msg: "table already exists" }
+    }
+    ()
+}
+
+priv fn sn_state_insert(
+    state: view std.sync.Shared<std.sync.Mutex<SnState>>,
+    db: str,
+    table: str,
+    block: bh_types.Block
+) -> () fails { Error } {
+    let ok = std.sync.Shared.with_mutex(state, { mut st => st.insert(db, table, block) })
+    if !ok {
+        fail Error { code: 60u32, msg: "insert failed" }
+    }
+    ()
+}
+
+priv fn sn_reset_reads(state: view std.sync.Shared<std.sync.Mutex<SnState>>) {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        st.reads = []
+        ()
+    } })
+}
+
+priv fn sn_reads(state: view std.sync.Shared<std.sync.Mutex<SnState>>) -> Vec<SnRead> {
+    std.sync.Shared.with_mutex(state, { mut st => st.reads.clone() })
+}
+
+priv fn sn_release_count(state: view std.sync.Shared<std.sync.Mutex<SnState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut st => st.released.len() })
+}
+
+priv fn sn_total_read_marks(reads: Vec<SnRead>) -> u64 {
+    let n = 0u64
+    for r in reads {
+        if r.mark_end > r.mark_start {
+            n += r.mark_end - r.mark_start
+        }
+    }
+    n
+}
+
+priv fn sn_reads_with_col(reads: Vec<SnRead>, col: str) -> Vec<SnRead> {
+    let out: Vec<SnRead> = []
+    for r in reads.clone() {
+        if r.cols.contains(col) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv fn sn_expr_col(name: str, dt: bh_types.DataType) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Column {
+        cref: bh_plan.ColumnRef {
+            source_id: 1u64
+            col_idx: 0u64
+            name: name.clone()
+            qualifier: Option.None
+        }
+        dtype: dt.clone()
+    }
+}
+
+priv fn sn_const_u64(v: u64) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Constant {
+        value: bh_types.Field.UInt64(v)
+        dtype: bh_types.DataType.UInt64
+    }
+}
+
+priv fn sn_const_str(s: str) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Constant {
+        value: bh_types.Field.String(s.clone())
+        dtype: bh_types.DataType.String
+    }
+}
+
+priv fn sn_bin(
+    op: bh_ast.BinaryOp,
+    l: bh_plan.BoundExpr,
+    r: bh_plan.BoundExpr
+) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Binary {
+        op: op
+        left: std.Box.new(l.clone())
+        right: std.Box.new(r.clone())
+        dtype: bh_types.DataType.Bool
+    }
+}
+
+priv fn sn_call(
+    name: str,
+    args: Vec<bh_plan.BoundExpr>,
+    dt: bh_types.DataType
+) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.FuncCall {
+        name: name.clone()
+        args: args.clone()
+        dtype: dt.clone()
+        is_deterministic: true
+    }
+}
+
+priv fn sn_and_list(exprs: Vec<bh_plan.BoundExpr>) -> bh_plan.BoundExpr {
+    let acc = exprs[0u64].clone()
+    let i = 1u64
+    while i < exprs.len() {
+        acc = sn_bin(bh_ast.BinaryOp.And, acc.clone(), exprs[i].clone())
+        i += 1u64
+    }
+    acc
+}
+
+priv fn sn_order(expr: bh_plan.BoundExpr, desc: bool) -> bh_plan.BoundOrderItem {
+    bh_plan.BoundOrderItem { expr: expr.clone(), desc: desc, nulls_first: Option.None }
+}
+
+priv fn sn_proj(expr: bh_plan.BoundExpr, name: str) -> bh_plan.BoundProjectionItem {
+    bh_plan.BoundProjectionItem { expr: expr.clone(), output_name: name.clone() }
+}
+
+priv fn sn_scan_request(projected: Vec<str>) -> bh_storage.ScanRequest {
+    bh_storage.ScanRequest {
+        projected_columns: projected.clone()
+        key_bounds: []
+        in_sets: []
+        key_or_branches: []
+        limit: Option.None
+        partition_ids: Option.None
+    }
+}
+
+priv fn sn_scan_spec(
+    table: str,
+    projected: Vec<str>,
+    prewhere_opt: Option<bh_plan.BoundExpr>,
+    residual_opt: Option<bh_plan.BoundExpr>,
+    size_subcols: Vec<(str, str)>
+) -> bh_plan.ScanSpec {
+    bh_plan.ScanSpec {
+        database: "default"
+        table: table.clone()
+        engine: bh_storage.EngineKind.MergeTree
+        projected_columns: projected.clone()
+        prewhere_expr: prewhere_opt.clone()
+        prewhere_cols: []
+        late_mat_cols: []
+        residual_filter: residual_opt.clone()
+        size_subcols: size_subcols.clone()
+        scan_req: sn_scan_request(projected)
+        pruning_description: ""
+        partition_pruning_description: ""
+    }
+}
+
+priv fn sn_u64_col(name: str, vals: Vec<u64>) -> bh_types.Column {
+    bh_types.Column {
+        name: name.clone()
+        dtype: bh_types.DataType.UInt64
+        data: bh_types.ColumnData.UInt64(vals.clone())
+    }
+}
+
+priv fn sn_string_col(name: str, vals: Vec<str>) -> bh_types.Column {
+    let sc = bh_types.StringColumn.new()
+    for v in vals {
+        sc.push_str(v)
+    }
+    bh_types.Column {
+        name: name.clone()
+        dtype: bh_types.DataType.String
+        data: bh_types.ColumnData.String(sc)
+    }
+}
+
+priv fn sn_col_u64s(block: bh_types.Block, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match sn_col_index(block.clone(), name) {
+        .Some(ci) => {
+            let r = 0u64
+            while r < block.rows {
+                match block.columns[ci].data.get_field(r) {
+                    .UInt64(v) => out.push(v),
+                    _ => out.push(0u64),
+                }
+                r += 1u64
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+priv fn sn_col_strings(block: bh_types.Block, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match sn_col_index(block.clone(), name) {
+        .Some(ci) => {
+            let r = 0u64
+            while r < block.rows {
+                match block.columns[ci].data.get_field(r) {
+                    .String(s) => out.push(s.clone()),
+                    _ => out.push(""),
+                }
+                r += 1u64
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "scan_node: Bound PREWHERE stage planner orders tiers and groups columns" {
+    let cols: Vec<bh_storage.ColumnDef> = [
+        bh_storage.ColumnDef { name: "id", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "tag", dtype: bh_types.DataType.UInt8, codec: "" }
+        bh_storage.ColumnDef { name: "s", dtype: bh_types.DataType.String, codec: "" }
+        bh_storage.ColumnDef { name: "txt", dtype: bh_types.DataType.String, codec: "" }
+        bh_storage.ColumnDef { name: "title", dtype: bh_types.DataType.String, codec: "" }
+        bh_storage.ColumnDef { name: "url", dtype: bh_types.DataType.String, codec: "" }
+    ]
+    let spec = bh_storage.TableSpec {
+        database: "default"
+        name: "pw"
+        columns: cols
+        order_by: ["id"]
+        engine: bh_storage.EngineKind.MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+    let conjs: Vec<bh_plan.BoundExpr> = [
+        sn_bin(bh_ast.BinaryOp.Like, sn_expr_col("title", .String), sn_const_str("%a%"))
+        sn_bin(bh_ast.BinaryOp.NotLike, sn_expr_col("url", .String), sn_const_str("%b%"))
+        sn_bin(
+            bh_ast.BinaryOp.Gt,
+            sn_call("length", [sn_expr_col("s", .String)], .UInt64),
+            sn_const_u64(0u64)
+        )
+        sn_bin(
+            bh_ast.BinaryOp.Eq,
+            sn_call("lower", [sn_expr_col("txt", .String)], .String),
+            sn_const_str("x")
+        )
+        sn_bin(bh_ast.BinaryOp.Eq, sn_expr_col("id", .UInt64), sn_const_u64(5u64))
+        sn_bin(bh_ast.BinaryOp.Eq, sn_expr_col("tag", .UInt8), sn_const_u64(1u64))
+    ]
+    let where_opt: Option<bh_plan.BoundExpr> = Option.Some(sn_and_list(conjs))
+    let stages = provide { bh_funcs.DefaultFunctions } {
+        build_bound_prewhere_stages(Option.None, where_opt, spec.clone(), [])
+    }
+    assert stages.len() == 6u64
+    let expected_cols: Vec<str> = ["tag", "id", "s", "txt", "title", "url"]
+    let i = 0u64
+    while i < expected_cols.len() {
+        assert stages[i].read_cols.len() == 1u64
+        assert stages[i].read_cols[0u64] == expected_cols[i].clone()
+        assert stages[i].conjuncts.len() == 1u64
+        i += 1u64
+    }
+    let tag_ok = match stages[0u64].conjuncts[0u64].clone() {
+        .Binary { op: bh_ast.BinaryOp.Eq, .. } => true,
+        _ => false,
+    }
+    let id_ok = match stages[1u64].conjuncts[0u64].clone() {
+        .Binary { op: bh_ast.BinaryOp.Eq, .. } => true,
+        _ => false,
+    }
+    let size_ok = match stages[2u64].conjuncts[0u64].clone() {
+        .Binary { op: bh_ast.BinaryOp.Gt, .. } => true,
+        _ => false,
+    }
+    let generic_ok = match stages[3u64].conjuncts[0u64].clone() {
+        .Binary { op: bh_ast.BinaryOp.Eq, left, .. } => match left.get().clone() {
+            .FuncCall { name, .. } => name == "lower",
+            _ => false,
+        },
+        _ => false,
+    }
+    let like_ok = match stages[4u64].conjuncts[0u64].clone() {
+        .Binary { op: bh_ast.BinaryOp.Like, .. } => true,
+        _ => false,
+    }
+    let notlike_ok = match stages[5u64].conjuncts[0u64].clone() {
+        .Binary { op: bh_ast.BinaryOp.NotLike, .. } => true,
+        _ => false,
+    }
+    assert tag_ok && id_ok && size_ok && generic_ok && like_ok && notlike_ok
+}
+
+test "scan_node: rewrite_bound_expr_size_subcol rewrites size predicates" {
+    let len_gt = sn_bin(
+        bh_ast.BinaryOp.Gt,
+        sn_call("length", [sn_expr_col("s", .String)], .UInt64),
+        sn_const_u64(0u64)
+    )
+    let rw_len = rewrite_bound_expr_size_subcol(len_gt, "s", "__size__:s")
+    let len_left_ok = match rw_len.clone() {
+        .Binary { op: bh_ast.BinaryOp.Gt, left, right, .. } => {
+            let col_ok = match left.get().clone() {
+                .Column { cref, dtype } => cref.name == "__size__:s" && dtype == bh_types.DataType.UInt64,
+                _ => false,
+            }
+            let rhs_ok = match right.get().clone() {
+                .Constant { value: .UInt64(0u64), .. } => true,
+                _ => false,
+            }
+            col_ok && rhs_ok
+        }
+        _ => false,
+    }
+    assert len_left_ok
+
+    let empty_call = sn_call("empty", [sn_expr_col("s", .String)], .Bool)
+    let rw_empty = rewrite_bound_expr_size_subcol(empty_call, "s", "__size__:s")
+    let empty_ok = match rw_empty.clone() {
+        .Binary { op: bh_ast.BinaryOp.Eq, left, right, .. } => {
+            let c = match left.get().clone() {
+                .Column { cref, .. } => cref.name == "__size__:s",
+                _ => false,
+            }
+            let z = match right.get().clone() {
+                .Constant { value: .UInt64(0u64), .. } => true,
+                _ => false,
+            }
+            c && z
+        }
+        _ => false,
+    }
+    assert empty_ok
+
+    let ne_empty = sn_bin(
+        bh_ast.BinaryOp.Ne,
+        sn_expr_col("s", .String),
+        sn_const_str("")
+    )
+    let rw_ne = rewrite_bound_expr_size_subcol(ne_empty, "s", "__size__:s")
+    let ne_ok = match rw_ne.clone() {
+        .Binary { op: bh_ast.BinaryOp.Ne, left, right, .. } => {
+            let c = match left.get().clone() {
+                .Column { cref, .. } => cref.name == "__size__:s",
+                _ => false,
+            }
+            let z = match right.get().clone() {
+                .Constant { value: .UInt64(0u64), .. } => true,
+                _ => false,
+            }
+            c && z
+        }
+        _ => false,
+    }
+    assert ne_ok
+
+    let direct_len = rewrite_bound_expr_size_subcol(
+        sn_call("length", [sn_expr_col("s", .String)], .UInt64), "s", "__size__:s"
+    )
+    let direct_ok = match direct_len {
+        .Column { cref, .. } => cref.name == "__size__:s",
+        _ => false,
+    }
+    assert direct_ok
+
+    // Evaluate the rewritten predicates on a block carrying only the size column.
+    let state = sn_new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        SnStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let block = bh_types.Block {
+                columns: [sn_u64_col("__size__:s", [0u64, 3u64, 5u64])]
+                rows: 3u64
+            }
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let ew = eval_bound_expr_chunk(rw_empty.clone(), block.clone(), mut stats, mut trace)?
+            assert field_truthy(ew.data.get_field(0u64))
+            assert !field_truthy(ew.data.get_field(1u64))
+            assert !field_truthy(ew.data.get_field(2u64))
+            let nw = eval_bound_expr_chunk(rw_ne.clone(), block.clone(), mut stats, mut trace)?
+            assert !field_truthy(nw.data.get_field(0u64))
+            assert field_truthy(nw.data.get_field(1u64))
+            assert field_truthy(nw.data.get_field(2u64))
+            let lw = eval_bound_expr_chunk(rw_len.clone(), block, mut stats, mut trace)?
+            assert !field_truthy(lw.data.get_field(0u64))
+            assert field_truthy(lw.data.get_field(1u64))
+            assert field_truthy(lw.data.get_field(2u64))
+        }
+    }
+}
+
+priv fn sn_pw_block(base: u64) -> bh_types.Block {
+    let ids: Vec<u64> = []
+    let tags: Vec<u64> = []
+    let exams: Vec<str> = []
+    let payloads: Vec<str> = []
+    let j = 0u64
+    while j < 32u64 {
+        ids.push(base + j)
+        if j >= 8u64 && j < 12u64 {
+            tags.push(1u64)
+        } else {
+            tags.push(0u64)
+        }
+        if j % 4u64 == 0u64 {
+            exams.push("")
+        } else {
+            exams.push("abc")
+        }
+        if j == 9u64 || j == 10u64 {
+            payloads.push("hit-payload")
+        } else {
+            payloads.push("miss")
+        }
+        j += 1u64
+    }
+    bh_types.Block {
+        columns: [
+            sn_u64_col("id", ids)
+            sn_u64_col("tag", tags)
+            sn_string_col("s", exams)
+            sn_string_col("payload", payloads)
+        ]
+        rows: 32u64
+    }
+}
+
+test "scan_node: prepare_bound_scan_plan and scan_chunk_filtered_bound with multi-part PREWHERE and deferred late columns" {
+    let state = sn_new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    let cols: Vec<bh_storage.ColumnDef> = [
+        bh_storage.ColumnDef { name: "id", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "tag", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "s", dtype: bh_types.DataType.String, codec: "" }
+        bh_storage.ColumnDef { name: "payload", dtype: bh_types.DataType.String, codec: "" }
+    ]
+    let table_spec = bh_storage.TableSpec {
+        database: "default"
+        name: "sn_pre"
+        columns: cols
+        order_by: ["id"]
+        engine: bh_storage.EngineKind.MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+    sn_state_create_table(state, table_spec.clone())?
+    sn_state_insert(state, "default", "sn_pre", sn_pw_block(0u64))?
+    sn_state_insert(state, "default", "sn_pre", sn_pw_block(32u64))?
+
+    provide {
+        SnStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let filter = sn_and_list([
+                sn_bin(bh_ast.BinaryOp.Eq, sn_expr_col("tag", .UInt64), sn_const_u64(1u64))
+                sn_bin(
+                    bh_ast.BinaryOp.Gt,
+                    sn_call("length", [sn_expr_col("s", .String)], .UInt64),
+                    sn_const_u64(0u64)
+                )
+                sn_bin(bh_ast.BinaryOp.Like, sn_expr_col("payload", .String), sn_const_str("%hit%"))
+            ])
+            let ss = sn_scan_spec(
+                "sn_pre", ["id", "tag", "payload"], Option.None, Option.Some(filter),
+                [("s", "__size__:s")]
+            )
+            let trace = bh_trace.TraceMetrics.zero()
+            let prepared = prepare_bound_scan_plan(
+                ss, [], ["id", "tag", "payload"], "default", mut trace
+            )?
+            defer ts_release_scan_quiet(prepared.db.clone(), prepared.table.clone(), prepared.scan_plan.snapshot_id)
+            assert spec_column_dtype(prepared.table_spec.clone(), "__size__:s").is_some()
+            assert prepared.where_cols.contains("tag")
+            assert prepared.where_cols.contains("__size__:s")
+            assert prepared.where_cols.contains("payload")
+            assert prepared.extra_cols.len() == 1u64
+            assert prepared.extra_cols[0u64] == "id"
+            assert prepared.prewhere_stages.len() == 3u64
+            assert trace.granules_total == 16u64
+            assert trace.granules_selected == 16u64
+            assert trace.cols_total == 5u64
+            assert prepared.scan_plan.marks_total == 16u64
+
+            sn_reset_reads(state)
+            let stats = bh_storage.ScanStats.zero()
+            let strace = bh_trace.TraceMetrics.zero()
+            let out_blocks: Vec<bh_types.Block> = []
+            for chunk in prepared.scan_plan.chunks.clone() {
+                let res = scan_chunk_filtered_bound(
+                    prepared, chunk, Option.None, Option.None, mut stats, mut strace
+                )?
+                for b in move res.blocks {
+                    if b.rows > 0u64 {
+                        out_blocks.push(move b)
+                    }
+                }
+            }
+            let out = sn_concat_blocks(out_blocks)
+            assert out.rows == 4u64
+            assert sn_col_u64s(out.clone(), "id") == [9u64, 10u64, 41u64, 42u64]
+            assert sn_col_strings(out.clone(), "payload") == [
+                "hit-payload", "hit-payload", "hit-payload", "hit-payload"
+            ]
+            let reads = sn_reads(state)
+            let tag_reads = sn_reads_with_col(reads.clone(), "tag")
+            assert tag_reads.len() == 4u64
+            let size_reads = sn_reads_with_col(reads.clone(), "__size__:s")
+            assert size_reads.len() == 2u64
+            let payload_reads = sn_reads_with_col(reads.clone(), "payload")
+            assert payload_reads.len() == 2u64
+            for r in payload_reads {
+                assert r.mark_end - r.mark_start == 1u64
+                assert r.mark_start == 2u64
+            }
+            let id_reads = sn_reads_with_col(reads, "id")
+            assert id_reads.len() == 2u64
+            assert stats.rows_read == 64u64
+        }
+    }
+}
+
+priv fn sn_rio_block(part: u64) -> bh_types.Block {
+    let k1s: Vec<u64> = []
+    let k2s: Vec<u64> = []
+    let vs: Vec<u64> = []
+    let j = 0u64
+    while j < 30u64 {
+        k1s.push(j)
+        k2s.push(part)
+        vs.push(part * 1000u64 + j)
+        j += 1u64
+    }
+    bh_types.Block {
+        columns: [
+            sn_u64_col("k1", k1s)
+            sn_u64_col("k2", k2s)
+            sn_u64_col("v", vs)
+        ]
+        rows: 30u64
+    }
+}
+
+test "scan_node: try_exec_read_in_order_bound early terminates and handles equality prefix" {
+    let state = sn_new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    let cols: Vec<bh_storage.ColumnDef> = [
+        bh_storage.ColumnDef { name: "k1", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "k2", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "v", dtype: bh_types.DataType.UInt64, codec: "" }
+    ]
+    let table_spec = bh_storage.TableSpec {
+        database: "default"
+        name: "sn_rio"
+        columns: cols
+        order_by: ["k1", "k2"]
+        engine: bh_storage.EngineKind.MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+    sn_state_create_table(state, table_spec.clone())?
+    let p = 0u64
+    while p < 3u64 {
+        sn_state_insert(state, "default", "sn_rio", sn_rio_block(p))?
+        p += 1u64
+    }
+
+    provide {
+        SnStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let proj_items: Vec<bh_plan.BoundProjectionItem> = [
+                sn_proj(sn_expr_col("k1", .UInt64), "k1")
+                sn_proj(sn_expr_col("k2", .UInt64), "k2")
+                sn_proj(sn_expr_col("v", .UInt64), "v")
+            ]
+            let order_by: Vec<bh_plan.BoundOrderItem> = [
+                sn_order(sn_expr_col("k1", .UInt64), false)
+                sn_order(sn_expr_col("k2", .UInt64), false)
+            ]
+            let ss = sn_scan_spec("sn_rio", ["k1", "k2", "v"], Option.None, Option.None, [])
+            let trace = bh_trace.TraceMetrics.zero()
+            let prepared = prepare_bound_scan_plan(
+                ss, [], ["k1", "k2", "v"], "default", mut trace
+            )?
+            defer ts_release_scan_quiet(prepared.db.clone(), prepared.table.clone(), prepared.scan_plan.snapshot_id)
+            let m = read_in_order_match_bound(
+                order_by.clone(), prepared.combined_filter.clone(), prepared.table_spec.clone(),
+                Option.Some(5u64), Option.Some(2u64)
+            )
+            assert m is .Some(false)
+            let non_prefix: Vec<bh_plan.BoundOrderItem> = [
+                sn_order(sn_expr_col("v", .UInt64), false)
+            ]
+            assert read_in_order_match_bound(
+                non_prefix.clone(), Option.None, prepared.table_spec.clone(),
+                Option.Some(5u64), Option.None
+            ) is .None
+            assert try_exec_read_in_order_bound(
+                prepared.clone(), non_prefix, proj_items.clone(), Option.Some(5u64), Option.None
+            )? is .None
+
+            sn_reset_reads(state)
+            let out_opt = try_exec_read_in_order_bound(
+                prepared.clone(), order_by, proj_items.clone(), Option.Some(5u64), Option.Some(2u64)
+            )?
+            let out = match out_opt {
+                .Some(b) => b,
+                .None => fail Error { code: 1u32, msg: "expected ReadInOrder block" },
+            }
+            assert out.rows == 5u64
+            assert sn_col_u64s(out.clone(), "k1") == [0u64, 1u64, 1u64, 1u64, 2u64]
+            assert sn_col_u64s(out.clone(), "k2") == [2u64, 0u64, 1u64, 2u64, 0u64]
+            assert sn_col_u64s(out.clone(), "v") == [2000u64, 1u64, 1001u64, 2001u64, 2u64]
+            let read_marks = sn_total_read_marks(sn_reads(state))
+            assert read_marks > 0u64
+            assert read_marks < 24u64
+
+            // Equality prefix on k1 lets ReadInOrder match ORDER BY k2 and plan pruning drops marks.
+            let eq_filter = sn_bin(
+                bh_ast.BinaryOp.Eq, sn_expr_col("k1", .UInt64), sn_const_u64(10u64)
+            )
+            let ss_eq = sn_scan_spec(
+                "sn_rio", ["k1", "k2", "v"], Option.None, Option.Some(eq_filter), []
+            )
+            let trace_eq = bh_trace.TraceMetrics.zero()
+            let prepared_eq = prepare_bound_scan_plan(
+                ss_eq, [], ["k1", "k2", "v"], "default", mut trace_eq
+            )?
+            defer ts_release_scan_quiet(
+                prepared_eq.db.clone(), prepared_eq.table.clone(), prepared_eq.scan_plan.snapshot_id
+            )
+            assert trace_eq.granules_total == 24u64
+            assert trace_eq.granules_selected == 3u64
+            let k2_order: Vec<bh_plan.BoundOrderItem> = [sn_order(sn_expr_col("k2", .UInt64), false)]
+            let out_eq_opt = try_exec_read_in_order_bound(
+                prepared_eq, k2_order, [
+                    sn_proj(sn_expr_col("k2", .UInt64), "k2")
+                    sn_proj(sn_expr_col("v", .UInt64), "v")
+                ],
+                Option.Some(3u64), Option.None
+            )?
+            let out_eq = match out_eq_opt {
+                .Some(b) => b,
+                .None => fail Error { code: 1u32, msg: "expected equality-prefix ReadInOrder block" },
+            }
+            assert out_eq.rows == 3u64
+            assert sn_col_u64s(out_eq.clone(), "k2") == [0u64, 1u64, 2u64]
+            assert sn_col_u64s(out_eq.clone(), "v") == [10u64, 1010u64, 2010u64]
+        }
+    }
+}
+
+priv fn sn_late_block(base: u64) -> bh_types.Block {
+    let ids: Vec<u64> = []
+    let tags: Vec<u64> = []
+    let p1s: Vec<u64> = []
+    let p2s: Vec<str> = []
+    let p3s: Vec<u64> = []
+    let p4s: Vec<str> = []
+    let j = 0u64
+    while j < 32u64 {
+        let id = base + j
+        ids.push(id)
+        if j % 8u64 == 0u64 {
+            tags.push(1u64)
+        } else {
+            tags.push(0u64)
+        }
+        p1s.push(id * 10u64)
+        p2s.push("p${sn_short_u64(id)}")
+        p3s.push(id + 7u64)
+        p4s.push("q${sn_short_u64(id)}")
+        j += 1u64
+    }
+    bh_types.Block {
+        columns: [
+            sn_u64_col("id", ids)
+            sn_u64_col("tag", tags)
+            sn_u64_col("p1", p1s)
+            sn_string_col("p2", p2s)
+            sn_u64_col("p3", p3s)
+            sn_string_col("p4", p4s)
+        ]
+        rows: 32u64
+    }
+}
+
+priv fn sn_short_u64(v: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+test "scan_node: late materialization and parallel TopKHeap scan produce exact sorted Top-K" {
+    let state = sn_new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    let cols: Vec<bh_storage.ColumnDef> = [
+        bh_storage.ColumnDef { name: "id", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "tag", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "p1", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "p2", dtype: bh_types.DataType.String, codec: "" }
+        bh_storage.ColumnDef { name: "p3", dtype: bh_types.DataType.UInt64, codec: "" }
+        bh_storage.ColumnDef { name: "p4", dtype: bh_types.DataType.String, codec: "" }
+    ]
+    let table_spec = bh_storage.TableSpec {
+        database: "default"
+        name: "sn_lm"
+        columns: cols
+        order_by: ["id"]
+        engine: bh_storage.EngineKind.MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+    sn_state_create_table(state, table_spec.clone())?
+    sn_state_insert(state, "default", "sn_lm", sn_late_block(0u64))?
+    sn_state_insert(state, "default", "sn_lm", sn_late_block(100u64))?
+
+    provide {
+        SnStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 2u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { std.sys.MemFs } {
+            let filter = sn_bin(
+                bh_ast.BinaryOp.Eq, sn_expr_col("tag", .UInt64), sn_const_u64(1u64)
+            )
+            let ss = sn_scan_spec(
+                "sn_lm", ["id", "tag", "p1", "p2", "p3", "p4"],
+                Option.None, Option.Some(filter), []
+            )
+            let trace = bh_trace.TraceMetrics.zero()
+            let prepared = prepare_bound_scan_plan(
+                ss, [], ["id", "p1", "p2", "p3", "p4"], "default", mut trace
+            )?
+            defer ts_release_scan_quiet(prepared.db.clone(), prepared.table.clone(), prepared.scan_plan.snapshot_id)
+            assert prepared.where_cols == ["tag"]
+            assert prepared.extra_cols.len() == 5u64
+
+            let proj_items: Vec<bh_plan.BoundProjectionItem> = [
+                sn_proj(sn_expr_col("id", .UInt64), "id")
+                sn_proj(sn_expr_col("p1", .UInt64), "p1")
+                sn_proj(sn_expr_col("p2", .String), "p2")
+                sn_proj(sn_expr_col("p3", .UInt64), "p3")
+                sn_proj(sn_expr_col("p4", .String), "p4")
+            ]
+            let order_asc: Vec<bh_plan.BoundOrderItem> = [sn_order(sn_expr_col("id", .UInt64), false)]
+            let order_desc: Vec<bh_plan.BoundOrderItem> = [sn_order(sn_expr_col("id", .UInt64), true)]
+
+            sn_reset_reads(state)
+            let lm_opt = try_exec_late_mat_topk_bound(
+                prepared.clone(), order_asc.clone(), proj_items.clone(),
+                Option.Some(5u64), Option.None
+            )?
+            let lm = match lm_opt {
+                .Some(b) => b,
+                .None => fail Error { code: 1u32, msg: "expected LateMat block" },
+            }
+            assert lm.rows == 5u64
+            assert sn_col_u64s(lm.clone(), "id") == [0u64, 8u64, 16u64, 24u64, 100u64]
+            assert sn_col_u64s(lm.clone(), "p1") == [0u64, 80u64, 160u64, 240u64, 1000u64]
+            assert sn_col_strings(lm.clone(), "p2") == ["p0", "p8", "p16", "p24", "p100"]
+            assert sn_col_u64s(lm.clone(), "p3") == [7u64, 15u64, 23u64, 31u64, 107u64]
+            assert sn_col_strings(lm.clone(), "p4") == ["q0", "q8", "q16", "q24", "q100"]
+
+            let reads = sn_reads(state)
+            let late_names: Vec<str> = ["p1", "p2", "p3", "p4"]
+            let late_reads = 0u64
+            for cname in late_names {
+                let rs = sn_reads_with_col(reads, cname)
+                assert rs.len() > 0u64
+                late_reads += rs.len()
+                for r in rs {
+                    assert r.mark_end - r.mark_start == 1u64
+                }
+            }
+            assert late_reads > 0u64
+
+            // Descending order gives the opposite end of the accepted range.
+            let lm_desc_opt = try_exec_late_mat_topk_bound(
+                prepared.clone(), order_desc.clone(), proj_items.clone(),
+                Option.Some(4u64), Option.None
+            )?
+            let lm_desc = match lm_desc_opt {
+                .Some(b) => b,
+                .None => fail Error { code: 1u32, msg: "expected LateMat DESC block" },
+            }
+            assert lm_desc.rows == 4u64
+            assert sn_col_u64s(lm_desc.clone(), "id") == [124u64, 116u64, 108u64, 100u64]
+
+            // Paging with OFFSET on the LateMat heap.
+            let lm_page_opt = try_exec_late_mat_topk_bound(
+                prepared.clone(), order_asc.clone(), proj_items.clone(),
+                Option.Some(3u64), Option.Some(2u64)
+            )?
+            let lm_page = match lm_page_opt {
+                .Some(b) => b,
+                .None => fail Error { code: 1u32, msg: "expected LateMat page block" },
+            }
+            assert sn_col_u64s(lm_page.clone(), "id") == [16u64, 24u64, 100u64]
+
+            // Parallel TopKHeap scan fallback (without late materialization).
+            let topk = exec_parallel_topk_scan_bound(
+                prepared.clone(), order_asc.clone(), proj_items.clone(), 5u64, 0u64
+            )?
+            assert topk.rows == lm.rows
+            assert sn_col_u64s(topk.clone(), "id") == sn_col_u64s(lm.clone(), "id")
+            assert sn_col_u64s(topk.clone(), "p1") == sn_col_u64s(lm.clone(), "p1")
+            assert sn_col_strings(topk.clone(), "p2") == sn_col_strings(lm.clone(), "p2")
+            assert sn_col_u64s(topk.clone(), "p3") == sn_col_u64s(lm.clone(), "p3")
+            assert sn_col_strings(topk.clone(), "p4") == sn_col_strings(lm.clone(), "p4")
+
+            let topk_desc = exec_parallel_topk_scan_bound(
+                prepared.clone(), order_desc.clone(), proj_items.clone(), 4u64, 0u64
+            )?
+            assert topk_desc.rows == 4u64
+            assert sn_col_u64s(topk_desc.clone(), "id") == [124u64, 116u64, 108u64, 100u64]
+
+            let topk_page = exec_parallel_topk_scan_bound(
+                prepared, order_asc, proj_items, 5u64, 2u64
+            )?
+            assert sn_col_u64s(topk_page.clone(), "id") == [16u64, 24u64, 100u64]
+        }
+    }
+}
