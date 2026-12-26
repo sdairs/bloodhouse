@@ -1,0 +1,585 @@
+// Phase 16.5 end-to-end SQL tests:
+//   * zero-clone pipeline (multi-column projection, Filter -> Project -> Agg,
+//     PipeSink.Stream incremental streaming, PipeSink.Insert bounded batches)
+//   * morsel-sizing parity across narrow, wide, multi-string, and key-pruned scans
+//   * GROUP BY ... LIMIT N [OFFSET M] Top-K (unordered high-cardinality, OFFSET,
+//     key-ordered, NULLS FIRST, key-prefix, string keys, soundness exclusions)
+//   * high-cardinality GROUP BY + COUNT(DISTINCT) external spill parity & cleanup
+namespace bh_exec
+
+priv fn p165_run_threads(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    threads: u64
+) -> QueryOutput needs { std.tasks.Tasks } fails { Error } {
+    run_query_opts(state, sql, .TabSeparated, ExecOptions { threads: threads })?
+}
+
+priv fn p165_run_fs(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    opts: ExecOptions
+) -> QueryOutput needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let sh = state.share()
+    defer { std.sync.Shared.release_mutex(move sh) }
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+    } {
+        execute_script_with_options(sql, [], .TabSeparated, opts)?
+    }
+}
+
+priv fn p165_split_lines(body: [u8]) -> Vec<str> {
+    let text = std.text.from_utf8_lossy(body)
+    let raw = std.text.split(text, "\n")
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i].len() > 0u64 {
+            out.push(raw[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn p165_lines_slice(body: [u8], start: u64, count: u64) -> Vec<u8> {
+    let lines = p165_split_lines(body)
+    let out = ""
+    let i = start
+    let end = start + count
+    while i < lines.len() && i < end {
+        std.text.push(mut out, lines[i])
+        out.push("\n")
+        i += 1u64
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn p165_first_field(line: str) -> str {
+    let parts = std.text.split(line, "\t")
+    if parts.len() > 0u64 {
+        parts[0].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn p165_find_line_by_key(lines: [str], key: str) -> Option<str> {
+    let i = 0u64
+    while i < lines.len() {
+        if p165_first_field(lines[i]) == key {
+            return .Some(lines[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn p165_assert_lines_in_full(full_body: [u8], sub_body: [u8], expected_rows: u64) {
+    let full_lines = p165_split_lines(full_body)
+    let sub_lines = p165_split_lines(sub_body)
+    assert sub_lines.len() == expected_rows
+    let i = 0u64
+    while i < sub_lines.len() {
+        let found = false
+        let j = 0u64
+        while j < full_lines.len() {
+            if sub_lines[i] == full_lines[j] {
+                found = true
+            }
+            j += 1u64
+        }
+        assert found
+        i += 1u64
+    }
+}
+
+priv fn p165_assert_subset_of_full(full_body: [u8], sub_body: [u8], expected_rows: u64) {
+    let full_lines = p165_split_lines(full_body)
+    let sub_lines = p165_split_lines(sub_body)
+    assert sub_lines.len() == expected_rows
+    let i = 0u64
+    while i < sub_lines.len() {
+        let key = p165_first_field(sub_lines[i])
+        let matched = p165_find_line_by_key(full_lines.view_of(), key)
+        match matched {
+            .Some(full_row) => assert sub_lines[i] == full_row,
+            .None => assert false,
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Zero-clone pipeline: projections, Filter -> Project -> Agg, Stream, Insert
+// ---------------------------------------------------------------------------
+
+test "phase16.5 zero-clone projection filter-project-agg and streaming sinks" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p165_pipe (a UInt64, b UInt64, s String) ENGINE = MergeTree ORDER BY a")?
+    run_query(
+        state,
+        "INSERT INTO p165_pipe SELECT number, number * 2 + 1, concat('row_', toString(number % 17)) FROM numbers(4000)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Multi-column projection: single-use, repeated, and complex expressions.
+        let proj_sql = "SELECT a, b, a AS a2, a + b AS ab, concat(s, '_x') AS sx FROM p165_pipe ORDER BY a"
+        let p1 = p165_run_threads(state, proj_sql, 1u64)?
+        let p4 = p165_run_threads(state, proj_sql, 4u64)?
+        assert p1.rows == 4000u64
+        assert p4.body == p1.body
+        assert p165_lines_slice(p1.body.view_of(), 0u64, 3u64) == std.bytes.of_str(
+            "0\t1\t0\t1\trow_0_x\n1\t3\t1\t4\trow_1_x\n2\t5\t2\t7\trow_2_x\n"
+        )
+
+        // Filter -> Project -> Agg pipeline.
+        let fpa_sql = "SELECT count(*) AS c, sum(s2) AS ss, min(a) AS mn, max(b) AS mx FROM (SELECT a, b, a + b AS s2 FROM p165_pipe WHERE a % 4 = 0)"
+        let fpa1 = p165_run_threads(state, fpa_sql, 1u64)?
+        let fpa4 = p165_run_threads(state, fpa_sql, 4u64)?
+        assert fpa1.rows == 1u64
+        assert fpa4.body == fpa1.body
+        // a in {0, 4, 8, ..., 3996} => 1000 rows, s2 = 3*a + 1 => sum = 3*(999*1000*2) + 1000 = 5995000
+        assert fpa1.body == std.bytes.of_str("1000\t5995000\t0\t7993\n")
+
+        // SQL INSERT INTO ... SELECT parity.
+        run_query(state, "CREATE TABLE p165_dst (a UInt64, ab UInt64) ENGINE = MergeTree ORDER BY a")?
+        p165_run_threads(state, "INSERT INTO p165_dst SELECT a, a + b FROM p165_pipe WHERE a < 1500", 4u64)?
+        let dst_chk = p165_run_threads(state, "SELECT count(*), sum(ab) FROM p165_dst", 1u64)?
+        // sum_{a=0..1499} (3a + 1) = 3 * 1499 * 1500 / 2 + 1500 = 3374250
+        assert dst_chk.body == std.bytes.of_str("1500\t3374250\n")
+    }
+
+    // PipeSink.Stream incremental streaming check.
+    let sh_stream = state.share()
+    defer std.sync.Shared.release_mutex(move sh_stream)
+    provide {
+        MockStore(sh_stream)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 4u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { std.sys.MemFs } {
+            let ch: std.sync.Channel<StreamEvent> = std.sync.Channel.unbounded<StreamEvent>()
+            defer std.sync.Channel.release<StreamEvent>(move ch)
+            let ev_sink: std.sync.Sink<StreamEvent> = std.sync.Channel.sink<StreamEvent>(ch)
+            let ps = pipe_sink_stream(move ev_sink, .None, .None)
+            let plan = NumberSourcePlan {
+                start: 0u64
+                count: .Some(200_000u64)
+                is_zeros: false
+                col_name: "number"
+            }
+            let ops: Vec<StatelessOp> = []
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let exec_res: std.Result<(), Error> = try {
+                .Ok(exec_parallel_numbers_to_sink(plan, ops, mut ps, mut stats, mut trace)?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match exec_res {
+                .Ok(()) => ()
+                .Err(e) => {
+                    pipe_sink_release(move ps)
+                    fail e
+                }
+            }
+            let fin = pipe_sink_finish(move ps, .None)?
+            assert fin.total_rows == 200_000u64
+            let events: Vec<StreamEvent> = []
+            let _ = std.sync.Channel.drain<StreamEvent>(ch, mut events)
+            let block_count = 0u64
+            let sum_rows = 0u64
+            for ev in move events {
+                match move ev {
+                    .Block(b) => {
+                        block_count += 1u64
+                        sum_rows += b.rows
+                    }
+                    .Format(_) | .Done { .. } => (),
+                }
+            }
+            assert block_count >= 2u64
+            assert sum_rows == 200_000u64
+        }
+    }
+
+    // PipeSink.Insert bounded-batch flush check.
+    let sh_ins = state.share()
+    defer std.sync.Shared.release_mutex(move sh_ins)
+    provide {
+        MockStore(sh_ins)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let col_defs: Vec<bh_storage.ColumnDef> = [
+                bh_storage.ColumnDef { name: "id", dtype: bh_types.DataType.UInt64, codec: "" },
+            ]
+            let spec = bh_storage.TableSpec {
+                database: "default"
+                name: "p165_batch_ins"
+                columns: col_defs
+                order_by: ["id"]
+                engine: bh_storage.EngineKind.Memory
+                index_granularity: 8192u64
+                default_codec: "LZ4"
+                create_sql: ""
+            }
+            try {
+                bh_storage.TableStore.create_table(spec)?
+            } catch {
+                bh_storage.Error { code, msg } => fail Error { code: code, msg: msg },
+            }
+            let target = InsertSinkTarget {
+                db: "default"
+                table: "p165_batch_ins"
+                spec: spec.clone()
+                target_idxs: [0u64]
+                identity_cols: true
+                batch_target_rows: 250u64
+            }
+            let ps = pipe_sink_insert(target, .None, .None)
+            let c = 0u64
+            while c < 10u64 {
+                let col = bh_types.ColumnData.with_capacity(bh_types.DataType.UInt64, 100u64)
+                let r = 0u64
+                while r < 100u64 {
+                    col.push_field(bh_types.Field.UInt64(c * 100u64 + r))
+                    r += 1u64
+                }
+                let blk = bh_types.Block {
+                    columns: [bh_types.Column { name: "id", dtype: bh_types.DataType.UInt64, data: move col }]
+                    rows: 100u64
+                }
+                let push_res: std.Result<bool, Error> = try {
+                    .Ok(pipe_sink_push(mut ps, move blk)?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+                let done = match push_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        pipe_sink_release(move ps)
+                        fail e
+                    },
+                }
+                assert !done
+                c += 1u64
+            }
+            assert ps.total_rows == 1000u64
+            assert ps.insert_flushes >= 3u64
+            let fin = pipe_sink_finish(move ps, .None)?
+            assert fin.total_rows == 1000u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Morsel-sizing parity across narrow, wide, multi-string, key-pruned scans
+// ---------------------------------------------------------------------------
+
+test "phase16.5 morsel sizing parity across narrow wide multi-string and key-pruned scans" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p165_narrow (id UInt64, a Int64, b UInt64) ENGINE = MergeTree ORDER BY id")?
+    run_query(
+        state,
+        "INSERT INTO p165_narrow SELECT number, toInt64((number * 31) % 997) - 500, number % 101 FROM numbers(5000)"
+    )?
+
+    run_query(state, "CREATE TABLE p165_wide (id UInt64, payload String) ENGINE = MergeTree ORDER BY id")?
+    run_query(
+        state,
+        "INSERT INTO p165_wide SELECT number, repeat(concat('w', toString(number % 10)), 24) FROM numbers(2000)"
+    )?
+
+    run_query(
+        state,
+        "CREATE TABLE p165_mstr (id UInt64, s1 String, s2 String, s3 String, s4 String) ENGINE = MergeTree ORDER BY id"
+    )?
+    run_query(
+        state,
+        "INSERT INTO p165_mstr SELECT number, concat('a_', toString(number % 37)), concat('b_', toString(number % 53)), concat('c_', toString(number % 71)), concat('d_', toString(number)) FROM numbers(3000)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Narrow numeric scan.
+        let n_sql = "SELECT id, a, b, a + toInt64(b) FROM p165_narrow ORDER BY id"
+        let n1 = p165_run_threads(state, n_sql, 1u64)?
+        let n4 = p165_run_threads(state, n_sql, 4u64)?
+        assert n1.rows == 5000u64
+        assert n4.body == n1.body
+
+        // Wide string scan.
+        let w_sql = "SELECT id, length(payload), payload FROM p165_wide ORDER BY id"
+        let w1 = p165_run_threads(state, w_sql, 1u64)?
+        let w4 = p165_run_threads(state, w_sql, 4u64)?
+        assert w1.rows == 2000u64
+        assert w4.body == w1.body
+
+        // Multi-string SELECT *.
+        let m_sql = "SELECT * FROM p165_mstr ORDER BY id"
+        let m1 = p165_run_threads(state, m_sql, 1u64)?
+        let m4 = p165_run_threads(state, m_sql, 4u64)?
+        assert m1.rows == 3000u64
+        assert m4.body == m1.body
+
+        // Key-pruned range scan.
+        let r_sql = "SELECT id, s1, s4 FROM p165_mstr WHERE id >= 900 AND id < 2300 ORDER BY id"
+        let r1 = p165_run_threads(state, r_sql, 1u64)?
+        let r4 = p165_run_threads(state, r_sql, 4u64)?
+        assert r1.rows == 1400u64
+        assert r4.body == r1.body
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. GROUP BY ... LIMIT N [OFFSET M] Top-K E2E
+// ---------------------------------------------------------------------------
+
+test "phase16.5 unordered high-cardinality GROUP BY LIMIT TopK exact parity" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p165_gb (k UInt64, v UInt64, u UInt64) ENGINE = MergeTree ORDER BY k")?
+    // 6,000 distinct groups across 18,000 rows (3 rows per group).
+    run_query(
+        state,
+        "INSERT INTO p165_gb SELECT number % 6000, (number * 17) % 1000, number % 4500 FROM numbers(18000)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let full_sql = "SELECT k, COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v), uniqExact(u) FROM p165_gb GROUP BY k"
+        let full = p165_run_threads(state, full_sql, 1u64)?
+        assert full.rows == 6000u64
+
+        let lim1 = p165_run_threads(state, "${full_sql} LIMIT 10", 1u64)?
+        let lim4 = p165_run_threads(state, "${full_sql} LIMIT 10", 4u64)?
+        assert lim1.rows == 10u64
+        assert lim4.rows == 10u64
+        p165_assert_subset_of_full(full.body.view_of(), lim1.body.view_of(), 10u64)
+        p165_assert_subset_of_full(full.body.view_of(), lim4.body.view_of(), 10u64)
+
+        let off1 = p165_run_threads(state, "${full_sql} LIMIT 10 OFFSET 5", 1u64)?
+        let off4 = p165_run_threads(state, "${full_sql} LIMIT 10 OFFSET 5", 4u64)?
+        assert off1.rows == 10u64
+        assert off4.rows == 10u64
+        p165_assert_subset_of_full(full.body.view_of(), off1.body.view_of(), 10u64)
+        p165_assert_subset_of_full(full.body.view_of(), off4.body.view_of(), 10u64)
+    }
+}
+
+test "phase16.5 key-ordered and string-key GROUP BY LIMIT TopK parity" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(
+        state,
+        "CREATE TABLE p165_kord (k1 UInt64, k2 Nullable(Int64), v UInt64) ENGINE = MergeTree ORDER BY k1"
+    )?
+    run_query(
+        state,
+        "INSERT INTO p165_kord SELECT number % 40, if(number % 7 = 0, NULL, toInt64((number % 13) - 6)), number % 100 FROM numbers(8000)"
+    )?
+
+    run_query(
+        state,
+        "CREATE TABLE p165_skey (sk String, v UInt64) ENGINE = MergeTree ORDER BY sk"
+    )?
+    run_query(
+        state,
+        "INSERT INTO p165_skey SELECT if(number % 50 = 0, '', concat('prefix8__', toString(number % 200))), number % 97 FROM numbers(4000)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // ORDER BY k1 DESC, k2 ASC LIMIT 10
+        let full_d = p165_run_threads(
+            state,
+            "SELECT k1, k2, count(*) AS c, sum(v) AS s FROM p165_kord GROUP BY k1, k2 ORDER BY k1 DESC, k2 ASC",
+            1u64
+        )?
+        let top_d = p165_run_threads(
+            state,
+            "SELECT k1, k2, count(*) AS c, sum(v) AS s FROM p165_kord GROUP BY k1, k2 ORDER BY k1 DESC, k2 ASC LIMIT 10",
+            4u64
+        )?
+        assert top_d.body == p165_lines_slice(full_d.body.view_of(), 0u64, 10u64)
+
+        // ORDER BY k2 ASC NULLS FIRST LIMIT 10
+        let full_nf = p165_run_threads(
+            state,
+            "SELECT k1, k2, count(*) AS c FROM p165_kord GROUP BY k1, k2 ORDER BY k2 ASC NULLS FIRST, k1 ASC",
+            1u64
+        )?
+        let top_nf = p165_run_threads(
+            state,
+            "SELECT k1, k2, count(*) AS c FROM p165_kord GROUP BY k1, k2 ORDER BY k2 ASC NULLS FIRST, k1 ASC LIMIT 10",
+            4u64
+        )?
+        assert top_nf.body == p165_lines_slice(full_nf.body.view_of(), 0u64, 10u64)
+
+        // Key-prefix ORDER BY k1 DESC LIMIT 10 (exact full comparison on k1, k2)
+        let full_pref = p165_run_threads(
+            state,
+            "SELECT k1, k2, count(*) AS c FROM p165_kord GROUP BY k1, k2 ORDER BY k1 DESC, k2 ASC",
+            1u64
+        )?
+        let top_pref = p165_run_threads(
+            state,
+            "SELECT k1, k2, count(*) AS c FROM p165_kord GROUP BY k1, k2 ORDER BY k1 DESC LIMIT 10",
+            4u64
+        )?
+        assert top_pref.rows == 10u64
+        p165_assert_lines_in_full(
+            p165_run_threads(
+                state,
+                "SELECT k1, k2, count(*) AS c FROM p165_kord WHERE k1 = 39 GROUP BY k1, k2 ORDER BY k1 DESC, k2 ASC",
+                1u64
+            )?.body.view_of(),
+            top_pref.body.view_of(),
+            10u64
+        )
+        assert full_pref.rows >= 10u64
+
+        // String keys with empty strings, shared 8-byte prefixes, and ties.
+        let s_full = p165_run_threads(
+            state,
+            "SELECT sk, count(*) AS c, sum(v) AS s FROM p165_skey GROUP BY sk ORDER BY sk ASC",
+            1u64
+        )?
+        let s_top1 = p165_run_threads(
+            state,
+            "SELECT sk, count(*) AS c, sum(v) AS s FROM p165_skey GROUP BY sk ORDER BY sk ASC LIMIT 10",
+            1u64
+        )?
+        let s_top4 = p165_run_threads(
+            state,
+            "SELECT sk, count(*) AS c, sum(v) AS s FROM p165_skey GROUP BY sk ORDER BY sk ASC LIMIT 10",
+            4u64
+        )?
+        assert s_top1.body == p165_lines_slice(s_full.body.view_of(), 0u64, 10u64)
+        assert s_top4.body == s_top1.body
+        // Empty string '' sorts first.
+        assert p165_first_field(p165_split_lines(s_top1.body.view_of())[0]) == ""
+    }
+}
+
+test "phase16.5 GROUP BY LIMIT TopK soundness exclusions" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p165_excl (k UInt64, v UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(
+        state,
+        "INSERT INTO p165_excl SELECT number % 100, (number * 13) % 500 FROM numbers(5000)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // HAVING
+        let hav1 = p165_run_threads(state, "SELECT k, count(*) AS c, sum(v) AS s FROM p165_excl GROUP BY k HAVING sum(v) > 12000 ORDER BY k LIMIT 10", 1u64)?
+        let hav4 = p165_run_threads(state, "SELECT k, count(*) AS c, sum(v) AS s FROM p165_excl GROUP BY k HAVING sum(v) > 12000 ORDER BY k LIMIT 10", 4u64)?
+        assert hav4.body == hav1.body
+
+        // ORDER BY COUNT(*) DESC
+        let ord_c_full = p165_run_threads(state, "SELECT k, count(*) AS c FROM p165_excl GROUP BY k ORDER BY count(*) DESC, k ASC", 1u64)?
+        let ord_c_lim = p165_run_threads(state, "SELECT k, count(*) AS c FROM p165_excl GROUP BY k ORDER BY count(*) DESC, k ASC LIMIT 10", 4u64)?
+        assert ord_c_lim.body == p165_lines_slice(ord_c_full.body.view_of(), 0u64, 10u64)
+
+        // WINDOW
+        let win1 = p165_run_threads(state, "SELECT k, sum(v) AS s, row_number() OVER (ORDER BY sum(v) DESC, k ASC) AS rn FROM p165_excl GROUP BY k ORDER BY rn LIMIT 10", 1u64)?
+        let win4 = p165_run_threads(state, "SELECT k, sum(v) AS s, row_number() OVER (ORDER BY sum(v) DESC, k ASC) AS rn FROM p165_excl GROUP BY k ORDER BY rn LIMIT 10", 4u64)?
+        assert win1.rows == 10u64
+        assert win4.body == win1.body
+
+        // QUALIFY
+        let q1 = p165_run_threads(state, "SELECT k, sum(v) AS s FROM p165_excl GROUP BY k QUALIFY row_number() OVER (ORDER BY k ASC) <= 10 ORDER BY k LIMIT 5", 1u64)?
+        let q4 = p165_run_threads(state, "SELECT k, sum(v) AS s FROM p165_excl GROUP BY k QUALIFY row_number() OVER (ORDER BY k ASC) <= 10 ORDER BY k LIMIT 5", 4u64)?
+        assert q1.rows == 5u64
+        assert q4.body == q1.body
+
+        // DISTINCT
+        let d1 = p165_run_threads(state, "SELECT DISTINCT count(*) AS c FROM p165_excl GROUP BY k LIMIT 10", 1u64)?
+        let d4 = p165_run_threads(state, "SELECT DISTINCT count(*) AS c FROM p165_excl GROUP BY k LIMIT 10", 4u64)?
+        assert d1.rows == 1u64
+        assert d4.body == d1.body
+
+        // LIMIT BY
+        let lb1 = p165_run_threads(state, "SELECT k, v FROM p165_excl GROUP BY k, v ORDER BY k, v LIMIT 2 BY k", 1u64)?
+        let lb4 = p165_run_threads(state, "SELECT k, v FROM p165_excl GROUP BY k, v ORDER BY k, v LIMIT 2 BY k", 4u64)?
+        assert lb1.rows == 200u64
+        assert lb4.body == lb1.body
+
+        // LIMIT 0
+        let z1 = p165_run_threads(state, "SELECT k, count(*) AS c FROM p165_excl GROUP BY k LIMIT 0", 1u64)?
+        let z4 = p165_run_threads(state, "SELECT k, count(*) AS c FROM p165_excl GROUP BY k LIMIT 0", 4u64)?
+        assert z1.rows == 0u64
+        assert z4.rows == 0u64
+        assert z1.body.len() == 0u64
+        assert z4.body.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. High-cardinality GROUP BY + COUNT(DISTINCT) + tight-budget external spill
+// ---------------------------------------------------------------------------
+
+test "phase16.5 high-cardinality GROUP BY COUNT DISTINCT external spill parity and cleanup" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p165_spill (k UInt64, v UInt64, u UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(
+        state,
+        "INSERT INTO p165_spill SELECT number % 5500, (number * 19) % 1000, number % 4000 FROM numbers(16500)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    let spill_dir = "/p165_gb_spill"
+    let sql = "SELECT k, COUNT(*), SUM(v), COUNT(DISTINCT u) FROM p165_spill GROUP BY k ORDER BY k"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let mem = p165_run_fs(
+                state,
+                sql,
+                ExecOptions { threads: 4u64 }
+            )?
+            let spilled = p165_run_fs(
+                state,
+                sql,
+                ExecOptions {
+                    threads: 4u64
+                    max_bytes_before_external_group_by: 65_536u64
+                    spill_dir: .Some(spill_dir.clone())
+                }
+            )?
+            assert mem.rows == 5500u64
+            assert spilled.rows == mem.rows
+            assert spilled.body == mem.body
+            assert spilled.trace.spill_bytes > 0u64
+            assert std.sys.Fs.list(spill_dir)?.len() == 0u64
+        }
+    }
+}
