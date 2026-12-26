@@ -11,7 +11,7 @@ Short index of upcoming phase charters, deferred backlog items, and permanent no
 | Phase | System | Charter | Status |
 |---|---|---|---|
 | **13** | **Unified Parallel-Lane Execution Engine, Direct `BoundExpr` Eval & Universal `bh_agg`** | [phase13_parallel_pipeline_plan.md](phase13_parallel_pipeline_plan.md) | **Complete** (`43/43` 100M `zstd_t64` In-Mem `13.46 s` / 3 GiB Spill `24.01 s` / `3.38 GiB` peak RSS, `623/713` `0_stateless` `v4` (`+5`, `0` reg), `16/16` HTTP `:8123`, `0` `Passthrough` `SELECT` bypasses) |
-| **14** | **Shared Robin Hood Hash & Universal Spill (`ORDER BY`, `DISTINCT`, `LIMIT BY`)** | [phase14_hash_spill_operators_plan.md](phase14_hash_spill_operators_plan.md) | Planned |
+| **14** | **Shared Robin Hood Hash & Universal Spill (`ORDER BY`, `DISTINCT`, `LIMIT BY`)** | [phase14_hash_spill_operators_plan.md](phase14_hash_spill_operators_plan.md) | **Complete** (shared typed Robin Hood hash + LZ4/`Native` universal spill engine; parallel columnar external merge-sort `ORDER BY`, spillable `DISTINCT`/`UNION DISTINCT`, order-preserving spillable `LIMIT BY`; `6/6` 2M-row 3 GiB `MemoryTracker` ClickHouse `27.1` parity with `0` OOM & `0` leaked spill files; `43/43` 100M `zstd_t64` In-Mem `12.82 s` / `13/13` 3 GiB Spill `19.13 s`; `623/713` `0_stateless` `v4` (`0` reg), `1000/1000` `fuzz_diff`, `200/200` ClickBench mutants, `1,287/1,287` unit tests) |
 | **15** | **Parallel & Spillable Hash `JOIN` + Subqueries (`IN`/`EXISTS`/`ASOF`)** | [phase15_hash_join_subqueries_plan.md](phase15_hash_join_subqueries_plan.md) | Planned |
 | **16** | **Parallel `O(N)` `WINDOW` Engine & `QUALIFY`** | [phase16_window_qualify_plan.md](phase16_window_qualify_plan.md) | Planned |
 
