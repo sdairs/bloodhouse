@@ -1,0 +1,2473 @@
+/// Unified `BoundExpr`-native `bh_agg` aggregation operator.
+///
+/// Lowers `bh_plan.AggSpec` directly onto typed `BoundExpr`s (supporting chunk
+/// feeding, spillable `bh_agg` execution, multi-worker merging, parallel
+/// `uniqExact` merge, and 256-bucket fused HAVING + TopK finalization).
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Public plan IR
+// ---------------------------------------------------------------------------
+
+/// One grouping key slot in the lowered aggregate plan.
+pub enum BoundGroupKeySlot {
+    Dynamic(u64)
+    Const { name: str, dtype: bh_types.DataType, value: bh_types.Field }
+    Derived { name: str, dtype: bh_types.DataType, expr: bh_plan.BoundExpr }
+}
+
+/// One direct aggregate definition lowered into `bh_agg.AggSpec`.
+pub struct BoundAggDef {
+    pub orig_call: bh_plan.BoundExpr
+    pub spec: bh_agg.AggSpec
+    pub arg_exprs: Vec<bh_plan.BoundExpr>
+    pub arg_eval_idxs: Vec<u64>
+}
+
+/// One linear `sum(arg + offset)` decomposition referencing synthetic sum/count defs.
+pub struct BoundLinearAggDef {
+    pub orig_call: bh_plan.BoundExpr
+    pub sum_idx: u64
+    pub count_idx: u64
+    pub offset: i64
+    pub out_dtype: bh_types.DataType
+}
+
+/// Fully lowered aggregate plan consumed by `bh_agg`.
+pub struct BoundAggPlan {
+    pub key_exprs: Vec<bh_plan.BoundExpr>
+    pub key_types: Vec<bh_types.DataType>
+    pub key_slots: Vec<BoundGroupKeySlot>
+    pub dyn_key_exprs: Vec<bh_plan.BoundExpr>
+    pub dyn_key_types: Vec<bh_types.DataType>
+    pub key_eval_idxs: Vec<u64>
+    pub defs: Vec<BoundAggDef>
+    pub eval_exprs: Vec<bh_plan.BoundExpr>
+    pub linear_defs: Vec<BoundLinearAggDef>
+    pub had_group_by: bool
+    pub has_computed_exprs: bool
+    pub in_order_prefix_len: u64
+    pub scalar_fast_count: bool
+}
+
+/// Optional fused HAVING + TopK(cap) pushdown into 256-bucket two-level finalization.
+/// Used when the physical plan above Aggregate is `[Filter(HAVING)] -> Project -> [Sort(TopKHeap)] -> Limit`
+/// with no Window, Distinct, or LimitBy in between.
+pub struct BoundPostAggFusion {
+    pub having: Option<bh_plan.BoundExpr>
+    pub order_by: Vec<bh_plan.BoundOrderItem>
+    pub cap: u64
+    pub sort_by_keys_when_unordered: bool
+}
+
+/// Result of `finalize_bound_aggs`.
+pub struct BoundAggFinalizeResult {
+    pub block: bh_types.Block
+    pub having_applied: bool
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: aggregate name parsing and spec construction
+// ---------------------------------------------------------------------------
+
+priv struct BanAggName {
+    base: str
+    params: str
+    has_paren: bool
+    is_if: bool
+}
+
+priv struct BanAggSpecBuild {
+    spec: bh_agg.AggSpec
+    arg_exprs: Vec<bh_plan.BoundExpr>
+}
+
+priv fn ban_clone_agg_spec(spec: bh_agg.AggSpec) -> bh_agg.AggSpec {
+    bh_agg.AggSpec {
+        kind: spec.kind.clone()
+        arg_types: spec.arg_types.clone()
+        return_type: spec.return_type.clone()
+        is_if: spec.is_if
+        distinct: spec.distinct
+        arg_idx: spec.arg_idx
+        arg2_idx: spec.arg2_idx
+        cond_idx: spec.cond_idx
+    }
+}
+
+priv fn ban_arg_dtype(e: bh_plan.BoundExpr) -> bh_types.DataType {
+    bh_plan.BoundExpr.dtype(e)
+}
+
+priv fn ban_arg_types(args: Vec<bh_plan.BoundExpr>) -> Vec<bh_types.DataType> {
+    let out: Vec<bh_types.DataType> = Vec.with_capacity(args.len())
+    for a in args {
+        out.push(ban_arg_dtype(a))
+    }
+    out
+}
+
+priv fn ban_parse_base_name(raw: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(raw.clone(), "count") { return .Some("count") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "sum") { return .Some("sum") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "avg") { return .Some("avg") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "min") { return .Some("min") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "max") { return .Some("max") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "any") { return .Some("any") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "anyLast") { return .Some("anyLast") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "uniqExact") { return .Some("uniqExact") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "argMin") { return .Some("argMin") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "argMax") { return .Some("argMax") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "groupArray") { return .Some("groupArray") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "groupUniqArray") { return .Some("groupUniqArray") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantile") { return .Some("quantile") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantiles") { return .Some("quantiles") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantileExact") { return .Some("quantileExact") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantileExactInclusive") { return .Some("quantileExactInclusive") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantileExactExclusive") { return .Some("quantileExactExclusive") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantilesExact") { return .Some("quantilesExact") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantilesExactInclusive") { return .Some("quantilesExactInclusive") }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "quantilesExactExclusive") { return .Some("quantilesExactExclusive") }
+    Option.None
+}
+
+priv fn ban_base_takes_params(base: str) -> bool {
+    base == "groupArray" || base == "groupUniqArray"
+        || base == "quantile" || base == "quantiles"
+        || base == "quantileExact" || base == "quantileExactInclusive"
+        || base == "quantileExactExclusive"
+        || base == "quantilesExact" || base == "quantilesExactInclusive"
+        || base == "quantilesExactExclusive"
+}
+
+/// Parses every supported aggregate name (including the missing `quantilesExact*` family).
+priv fn ban_parse_agg_name(name: str) -> Option<BanAggName> {
+    let (raw_base, params, has_paren) = w65_agg_name_split(name)
+    let n = raw_base.len()
+    let base_raw = raw_base.clone()
+    let is_if = false
+    if n > 2u64 {
+        let bs: [u8] = raw_base
+        if bs[n - 2u64] == 73u8 && bs[n - 1u64] == 102u8 {
+            base_raw = raw_base[0..n - 2u64].clone()
+            is_if = true
+        }
+    }
+    let base = match ban_parse_base_name(base_raw.clone()) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    if has_paren && !ban_base_takes_params(base) {
+        return Option.None
+    }
+    Option.Some(BanAggName {
+        base: base
+        params: params
+        has_paren: has_paren
+        is_if: is_if
+    })
+}
+
+priv fn ban_combine_and(args: Vec<bh_plan.BoundExpr>) -> bh_plan.BoundExpr {
+    let acc = args[0u64].clone()
+    let i = 1u64
+    while i < args.len() {
+        acc = bh_plan.BoundExpr.Binary {
+            op: bh_ast.BinaryOp.And
+            left: std.Box.new(acc)
+            right: std.Box.new(args[i].clone())
+            dtype: bh_types.DataType.Bool
+        }
+        i += 1u64
+    }
+    acc
+}
+
+priv fn ban_quantile_mode(base: str) -> u8 {
+    if base == "quantileExact" || base == "quantilesExact" {
+        return 1u8
+    }
+    if base == "quantileExactInclusive" || base == "quantilesExactInclusive" {
+        return 2u8
+    }
+    if base == "quantileExactExclusive" || base == "quantilesExactExclusive" {
+        return 3u8
+    }
+    0u8
+}
+
+priv fn ban_build_agg_spec(
+    name: str,
+    args: Vec<bh_plan.BoundExpr>,
+    distinct: bool,
+    move call_dtype: bh_types.DataType
+) -> BanAggSpecBuild fails { Error } {
+    let p = match ban_parse_agg_name(name.clone()) {
+        .Some(x) => x,
+        .None => fail Error { code: 46u32, msg: "unknown aggregate function: $name" },
+    }
+    let base = p.base.clone()
+    let is_if = p.is_if
+    let params = p.params.clone()
+    let has_paren = p.has_paren
+    let arg_types = ban_arg_types(args.clone())
+    let nargs = args.len()
+
+    // Fixed-ish canonical rewrites for DISTINCT.
+    if distinct {
+        if base == "count" && !is_if && nargs == 1u64 {
+            let spec = bh_agg.AggSpec {
+                kind: bh_agg.AggKind.UniqExact
+                arg_types: arg_types
+                return_type: call_dtype
+                is_if: false
+                distinct: false
+                arg_idx: Option.None
+                arg2_idx: Option.None
+                cond_idx: Option.None
+            }
+            return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+        }
+        if (base == "groupArray" || base == "groupUniqArray")
+            && nargs == (if is_if { 2u64 } else { 1u64 })
+        {
+            let max_size = w65_agg_parse_max_size(params, has_paren)
+            let kind: bh_agg.AggKind = if is_if {
+                .GroupUniqArrayIf { max_size: max_size }
+            } else {
+                .GroupUniqArray { max_size: max_size }
+            }
+            let spec = bh_agg.AggSpec {
+                kind: kind
+                arg_types: arg_types
+                return_type: call_dtype
+                is_if: is_if
+                distinct: false
+                arg_idx: Option.None
+                arg2_idx: Option.None
+                cond_idx: Option.None
+            }
+            return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+        }
+    }
+
+    if base == "count" {
+        if !is_if {
+            if nargs == 0u64 {
+                let spec = bh_agg.AggSpec {
+                    kind: bh_agg.AggKind.Count
+                    arg_types: []
+                    return_type: call_dtype
+                    is_if: false
+                    distinct: distinct
+                    arg_idx: Option.None
+                    arg2_idx: Option.None
+                    cond_idx: Option.None
+                }
+                return BanAggSpecBuild { spec: spec, arg_exprs: [] }
+            }
+            if nargs == 1u64 {
+                let spec = bh_agg.AggSpec {
+                    kind: bh_agg.AggKind.CountCol
+                    arg_types: arg_types
+                    return_type: call_dtype
+                    is_if: false
+                    distinct: distinct
+                    arg_idx: Option.None
+                    arg2_idx: Option.None
+                    cond_idx: Option.None
+                }
+                return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+            }
+            fail Error { code: 43u32, msg: "count expects 0 or 1 arguments" }
+        }
+        if nargs == 0u64 {
+            fail Error { code: 43u32, msg: "countIf expects a condition argument" }
+        }
+        if nargs == 1u64 {
+            let spec = bh_agg.AggSpec {
+                kind: bh_agg.AggKind.Count
+                arg_types: arg_types
+                return_type: call_dtype
+                is_if: true
+                distinct: distinct
+                arg_idx: Option.None
+                arg2_idx: Option.None
+                cond_idx: Option.None
+            }
+            return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+        }
+        if nargs == 2u64 {
+            let spec = bh_agg.AggSpec {
+                kind: bh_agg.AggKind.CountCol
+                arg_types: arg_types
+                return_type: call_dtype
+                is_if: true
+                distinct: distinct
+                arg_idx: Option.None
+                arg2_idx: Option.None
+                cond_idx: Option.None
+            }
+            return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+        }
+        // >2 args: fold all conditions with BinaryOp.And into a single condition.
+        let combined = ban_combine_and(args)
+        let combined_types: Vec<bh_types.DataType> = [ban_arg_dtype(combined.clone())]
+        let spec = bh_agg.AggSpec {
+            kind: bh_agg.AggKind.Count
+            arg_types: combined_types
+            return_type: call_dtype
+            is_if: true
+            distinct: distinct
+            arg_idx: Option.None
+            arg2_idx: Option.None
+            cond_idx: Option.None
+        }
+        return BanAggSpecBuild { spec: spec, arg_exprs: [combined] }
+    }
+
+    if base == "sum" || base == "avg" || base == "min" || base == "max" {
+        let expected = if is_if { 2u64 } else { 1u64 }
+        if nargs != expected {
+            fail Error { code: 43u32, msg: "$name expects $expected arguments" }
+        }
+        let kind: bh_agg.AggKind = if base == "sum" {
+            .Sum
+        } else if base == "avg" {
+            .Avg
+        } else if base == "min" {
+            .Min
+        } else {
+            .Max
+        }
+        let spec = bh_agg.AggSpec {
+            kind: kind
+            arg_types: arg_types
+            return_type: call_dtype
+            is_if: is_if
+            distinct: distinct
+            arg_idx: Option.None
+            arg2_idx: Option.None
+            cond_idx: Option.None
+        }
+        return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+    }
+
+    if base == "any" || base == "anyLast" || base == "uniqExact" {
+        let expected = if is_if { 2u64 } else { 1u64 }
+        if nargs != expected {
+            fail Error { code: 43u32, msg: "$name expects $expected arguments" }
+        }
+        let kind: bh_agg.AggKind = if base == "any" {
+            if is_if { .AnyIf } else { .Any }
+        } else if base == "anyLast" {
+            if is_if { .AnyLastIf } else { .AnyLast }
+        } else {
+            if is_if { .UniqExactIf } else { .UniqExact }
+        }
+        let spec = bh_agg.AggSpec {
+            kind: kind
+            arg_types: arg_types
+            return_type: call_dtype
+            is_if: is_if
+            distinct: distinct
+            arg_idx: Option.None
+            arg2_idx: Option.None
+            cond_idx: Option.None
+        }
+        return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+    }
+
+    if base == "argMin" || base == "argMax" {
+        let expected = if is_if { 3u64 } else { 2u64 }
+        if nargs != expected {
+            fail Error { code: 43u32, msg: "$name expects $expected arguments" }
+        }
+        let kind: bh_agg.AggKind = if base == "argMin" {
+            if is_if { .ArgMinIf } else { .ArgMin }
+        } else {
+            if is_if { .ArgMaxIf } else { .ArgMax }
+        }
+        let cond_idx: Option<u64> = if is_if { Option.Some(2u64) } else { Option.None }
+        let spec = bh_agg.AggSpec {
+            kind: kind
+            arg_types: arg_types
+            return_type: call_dtype
+            is_if: is_if
+            distinct: distinct
+            arg_idx: Option.Some(0u64)
+            arg2_idx: Option.Some(1u64)
+            cond_idx: cond_idx
+        }
+        return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+    }
+
+    if base == "groupArray" || base == "groupUniqArray" {
+        let expected = if is_if { 2u64 } else { 1u64 }
+        if nargs != expected {
+            fail Error { code: 43u32, msg: "$name expects $expected arguments" }
+        }
+        let max_size = w65_agg_parse_max_size(params, has_paren)
+        let kind: bh_agg.AggKind = if base == "groupArray" {
+            if is_if {
+                .GroupArrayIf { max_size: max_size }
+            } else {
+                .GroupArray { max_size: max_size }
+            }
+        } else {
+            if is_if {
+                .GroupUniqArrayIf { max_size: max_size }
+            } else {
+                .GroupUniqArray { max_size: max_size }
+            }
+        }
+        let spec = bh_agg.AggSpec {
+            kind: kind
+            arg_types: arg_types
+            return_type: call_dtype
+            is_if: is_if
+            distinct: distinct
+            arg_idx: Option.None
+            arg2_idx: Option.None
+            cond_idx: Option.None
+        }
+        return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+    }
+
+    let is_array_quantile = base == "quantiles" || base == "quantilesExact"
+        || base == "quantilesExactInclusive" || base == "quantilesExactExclusive"
+    let is_scalar_quantile = base == "quantile" || base == "quantileExact"
+        || base == "quantileExactInclusive" || base == "quantileExactExclusive"
+    if is_scalar_quantile || is_array_quantile {
+        let expected = if is_if { 2u64 } else { 1u64 }
+        if nargs != expected {
+            fail Error { code: 43u32, msg: "$name expects $expected arguments" }
+        }
+        let mode = ban_quantile_mode(base.clone())
+        let kind: bh_agg.AggKind = if is_array_quantile {
+            let levels = w65_agg_parse_levels(params, has_paren)
+            if is_if {
+                .QuantilesIf { levels: levels, mode: mode }
+            } else {
+                .Quantiles { levels: levels, mode: mode }
+            }
+        } else {
+            let level = w65_agg_parse_level(params, has_paren)
+            if is_if {
+                .QuantileIf { level: level, mode: mode }
+            } else {
+                .Quantile { level: level, mode: mode }
+            }
+        }
+        let spec = bh_agg.AggSpec {
+            kind: kind
+            arg_types: arg_types
+            return_type: call_dtype
+            is_if: is_if
+            distinct: distinct
+            arg_idx: Option.None
+            arg2_idx: Option.None
+            cond_idx: Option.None
+        }
+        return BanAggSpecBuild { spec: spec, arg_exprs: args.clone() }
+    }
+
+    fail Error { code: 46u32, msg: "unknown aggregate function: $name" }
+}
+
+priv fn ban_make_def(
+    call: bh_plan.BoundExpr,
+    name: str,
+    args: Vec<bh_plan.BoundExpr>,
+    distinct: bool,
+    move call_dtype: bh_types.DataType
+) -> BoundAggDef fails { Error } {
+    let built = ban_build_agg_spec(name, args, distinct, move call_dtype)?
+    BoundAggDef {
+        orig_call: call.clone()
+        spec: built.spec
+        arg_exprs: built.arg_exprs
+        arg_eval_idxs: []
+    }
+}
+
+priv fn ban_find_def_index(defs: Vec<BoundAggDef>, call: bh_plan.BoundExpr) -> Option<u64> {
+    let i = 0u64
+    while i < defs.len() {
+        if defs[i].orig_call == call {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Linear sum decomposition for BoundExpr
+// ---------------------------------------------------------------------------
+
+priv fn ban_const_i64_value(e: bh_plan.BoundExpr) -> Option<i64> {
+    match e {
+        .Alias { expr, .. } => ban_const_i64_value(expr.get().clone()),
+        .Constant { value, .. } => match value {
+            bh_types.Field.UInt64(v) => {
+                if v <= 9223372036854775807u64 {
+                    Option.Some(v.to_i64())
+                } else {
+                    Option.None
+                }
+            }
+            bh_types.Field.Int64(v) => Option.Some(v),
+            bh_types.Field.Bool(b) => Option.Some(if b { 1i64 } else { 0i64 }),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn ban_linear_sum_arg_parts(arg: bh_plan.BoundExpr) -> Option<(bh_plan.BoundExpr, i64)> {
+    match arg {
+        .Alias { expr, .. } => ban_linear_sum_arg_parts(expr.get().clone()),
+        .Binary { op, left, right, .. } => match op {
+            bh_ast.BinaryOp.Add => match ban_const_i64_value(right.get().clone()) {
+                .Some(c) => Option.Some((left.get().clone(), c)),
+                .None => match ban_const_i64_value(left.get().clone()) {
+                    .Some(c) => Option.Some((right.get().clone(), c)),
+                    .None => Option.None,
+                },
+            },
+            bh_ast.BinaryOp.Sub => match ban_const_i64_value(right.get().clone()) {
+                .Some(c) => {
+                    if c == std.i64.MIN {
+                        Option.None
+                    } else {
+                        Option.Some((left.get().clone(), -c))
+                    }
+                }
+                .None => Option.None,
+            },
+            _ => Option.None,
+        },
+        .FuncCall { name, args, .. } => {
+            if args.len() != 2u64 {
+                return Option.None
+            }
+            if std.text.eq_ignore_ascii_case(name, "plus") {
+                match ban_const_i64_value(args[1u64].clone()) {
+                    .Some(c) => Option.Some((args[0u64].clone(), c)),
+                    .None => match ban_const_i64_value(args[0u64].clone()) {
+                        .Some(c) => Option.Some((args[1u64].clone(), c)),
+                        .None => Option.None,
+                    },
+                }
+            } else if std.text.eq_ignore_ascii_case(name, "minus") {
+                match ban_const_i64_value(args[1u64].clone()) {
+                    .Some(c) => {
+                        if c == std.i64.MIN {
+                            Option.None
+                        } else {
+                            Option.Some((args[0u64].clone(), -c))
+                        }
+                    }
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn ban_try_decompose_linear_sum(
+    call: bh_plan.BoundExpr,
+    name: str,
+    args: Vec<bh_plan.BoundExpr>,
+    distinct: bool,
+    call_dtype: bh_types.DataType,
+    mut defs: Vec<BoundAggDef>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<(u64, BoundLinearAggDef)>
+    needs { bh_funcs.Functions }
+    fails { Error } {
+    if agg_canonical_supported(name.clone()) != "sum" || distinct || args.len() != 1u64 {
+        return Option.None
+    }
+    let parts = match ban_linear_sum_arg_parts(args[0u64].clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let (base_expr, offset) = parts
+    let a_dt = ban_arg_dtype(base_expr.clone())
+    let expr_dt = ban_arg_dtype(args[0u64].clone())
+    if dtype_is_nullable(a_dt.clone()) != dtype_is_nullable(expr_dt.clone()) {
+        return Option.None
+    }
+    if !linear_rewrite_safe(a_dt.clone(), expr_dt.clone(), offset) {
+        return Option.None
+    }
+    let out_dtype = func_agg_return_type("sum", [expr_dt.clone()])?
+    let nullable = dtype_is_nullable(a_dt.clone())
+    let sum_rt = func_agg_return_type("sum", [a_dt.clone()])?
+    let sum_call = bh_plan.BoundExpr.AggCall {
+        name: "sum"
+        args: [base_expr.clone()]
+        distinct: false
+        dtype: sum_rt
+    }
+    let count_dtype = bh_types.DataType.UInt64
+    let count_args: Vec<bh_plan.BoundExpr> = if nullable {
+        [base_expr.clone()]
+    } else {
+        []
+    }
+    let count_call = bh_plan.BoundExpr.AggCall {
+        name: "count"
+        args: count_args.clone()
+        distinct: false
+        dtype: count_dtype.clone()
+    }
+
+    let existing_sum = ban_find_def_index(defs.clone(), sum_call.clone())
+    let existing_count = ban_find_def_index(defs.clone(), count_call.clone())
+    let made_sum: Option<BoundAggDef> = match existing_sum {
+        .Some(_) => Option.None,
+        .None => Option.Some(ban_make_def(sum_call.clone(), "sum", [base_expr.clone()], false, move sum_call_dtype(sum_call.clone()))?),
+    }
+    let made_count: Option<BoundAggDef> = match existing_count {
+        .Some(_) => Option.None,
+        .None => Option.Some(ban_make_def(count_call.clone(), "count", count_args, false, move count_dtype.clone())?),
+    }
+    let sum_idx = match existing_sum {
+        .Some(i) => i,
+        .None => match made_sum {
+            .Some(d) => {
+                let i = defs.len()
+                defs.push(d)
+                i
+            }
+            .None => return Option.None,
+        },
+    }
+    let count_idx = match existing_count {
+        .Some(i) => i,
+        .None => match made_count {
+            .Some(d) => {
+                let i = defs.len()
+                defs.push(d)
+                i
+            }
+            .None => return Option.None,
+        },
+    }
+    let _ = call_dtype
+    Option.Some((sum_idx, BoundLinearAggDef {
+        orig_call: call.clone()
+        sum_idx: sum_idx
+        count_idx: count_idx
+        offset: offset
+        out_dtype: out_dtype
+    }))
+}
+
+priv fn sum_call_dtype(call: bh_plan.BoundExpr) -> bh_types.DataType {
+    match call {
+        .AggCall { dtype, .. } => dtype.clone(),
+        _ => bh_types.DataType.UInt64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate call collection
+// ---------------------------------------------------------------------------
+
+priv fn ban_collect_agg_calls(e: bh_plan.BoundExpr, mut out: Vec<bh_plan.BoundExpr>) {
+    match e.clone() {
+        .AggCall { name, args, distinct, dtype } => {
+            let call = bh_plan.BoundExpr.AggCall {
+                name: name.clone()
+                args: args.clone()
+                distinct: distinct
+                dtype: dtype.clone()
+            }
+            if !out.contains(call.clone()) {
+                out.push(call)
+            }
+            for a in args {
+                ban_collect_agg_calls(a, mut out)
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. } => {
+            ban_collect_agg_calls(expr.get().clone(), mut out)
+        }
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            ban_collect_agg_calls(left.get().clone(), mut out)
+            ban_collect_agg_calls(right.get().clone(), mut out)
+        }
+        .FuncCall { args, .. } => {
+            for a in args {
+                ban_collect_agg_calls(a, mut out)
+            }
+        }
+        .WindowCall { args, partition_by, order_by, .. } => {
+            for a in args {
+                ban_collect_agg_calls(a, mut out)
+            }
+            for p in partition_by {
+                ban_collect_agg_calls(p, mut out)
+            }
+            for o in order_by {
+                ban_collect_agg_calls(o.expr, mut out)
+            }
+        }
+        .Tuple { items, .. } => {
+            for it in items {
+                ban_collect_agg_calls(it, mut out)
+            }
+        }
+        .Between { expr, low, high, .. } => {
+            ban_collect_agg_calls(expr.get().clone(), mut out)
+            ban_collect_agg_calls(low.get().clone(), mut out)
+            ban_collect_agg_calls(high.get().clone(), mut out)
+        }
+        .InList { expr, list, .. } => {
+            ban_collect_agg_calls(expr.get().clone(), mut out)
+            for it in list {
+                ban_collect_agg_calls(it, mut out)
+            }
+        }
+        .InSubquery { expr, .. } => ban_collect_agg_calls(expr.get().clone(), mut out),
+        .Constant { .. } | .Column { .. } | .ScalarSubquery { .. } => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constant group-key folding
+// ---------------------------------------------------------------------------
+
+priv fn ban_expr_is_static_const(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Constant { .. } => true,
+        .Alias { expr, .. } => ban_expr_is_static_const(expr.get().clone()),
+        .Unary { expr, .. } | .Cast { expr, .. } => ban_expr_is_static_const(expr.get().clone()),
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            ban_expr_is_static_const(left.get().clone())
+                && ban_expr_is_static_const(right.get().clone())
+        }
+        .FuncCall { name, args, is_deterministic, .. } => {
+            if !is_deterministic || call_is_nondeterministic(name) {
+                return false
+            }
+            for a in args {
+                if !ban_expr_is_static_const(a) {
+                    return false
+                }
+            }
+            true
+        }
+        .Tuple { items, .. } => {
+            for it in items {
+                if !ban_expr_is_static_const(it) {
+                    return false
+                }
+            }
+            true
+        }
+        .Between { expr, low, high, .. } => {
+            ban_expr_is_static_const(expr.get().clone())
+                && ban_expr_is_static_const(low.get().clone())
+                && ban_expr_is_static_const(high.get().clone())
+        }
+        .InList { expr, list, .. } => {
+            if !ban_expr_is_static_const(expr.get().clone()) {
+                return false
+            }
+            for it in list {
+                if !ban_expr_is_static_const(it) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn ban_eval_const_group_key(
+    e: bh_plan.BoundExpr,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<bh_types.Field>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } {
+    match e.clone() {
+        .Alias { expr, .. } => match expr.get().clone() {
+            .Constant { value, .. } => return Option.Some(value),
+            _ => (),
+        },
+        .Constant { value, .. } => return Option.Some(value),
+        _ => (),
+    }
+    if !ban_expr_is_static_const(e.clone()) {
+        return Option.None
+    }
+    let one_block = bh_types.Block { columns: [], rows: 1u64 }
+    let res: std.Result<bh_types.Column, Error> = try {
+        .Ok(eval_bound_expr(e, one_block, 1u64, mut stats, mut trace)?)
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match res {
+        .Ok(col) => if col.data.len() == 0u64 { Option.None } else { Option.Some(col.data.get_field(0u64)) },
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn ban_intern_eval_expr(
+    mut exprs: Vec<bh_plan.BoundExpr>,
+    e: bh_plan.BoundExpr
+) -> u64 {
+    let i = 0u64
+    while i < exprs.len() {
+        if exprs[i] == e {
+            return i
+        }
+        i += 1u64
+    }
+    let idx = exprs.len()
+    exprs.push(e.clone())
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Public plan construction
+// ---------------------------------------------------------------------------
+
+/// Lowers every valid `bh_plan.AggSpec` into a `BoundAggPlan`.
+/// Never returns an `Option`; invalid aggregate shapes fail with an `Error`.
+pub fn build_bound_agg_plan(
+    agg_spec: bh_plan.AggSpec,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggPlan
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let defs: Vec<BoundAggDef> = []
+    let linear_defs: Vec<BoundLinearAggDef> = []
+    let calls: Vec<bh_plan.BoundExpr> = []
+    for e in agg_spec.aggs.clone() {
+        ban_collect_agg_calls(e, mut calls)
+    }
+    for call in calls {
+        match call.clone() {
+            bh_plan.BoundExpr.AggCall { name, args, distinct, dtype } => {
+                match ban_try_decompose_linear_sum(
+                    call.clone(), name.clone(), args.clone(), distinct,
+                    dtype.clone(), mut defs, mut stats, mut trace
+                )? {
+                    .Some(pair) => {
+                        let (sum_idx, ldef) = pair
+                        let _ = sum_idx
+                        linear_defs.push(ldef)
+                    }
+                    .None => {
+                        match ban_find_def_index(defs.clone(), call.clone()) {
+                            .Some(_) => ()
+                            .None => {
+                                let d = ban_make_def(call.clone(), name, args, distinct, move dtype)?
+                                defs.push(d)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    let key_exprs: Vec<bh_plan.BoundExpr> = []
+    let key_types: Vec<bh_types.DataType> = []
+    let key_slots: Vec<BoundGroupKeySlot> = []
+    let dyn_key_exprs: Vec<bh_plan.BoundExpr> = []
+    let dyn_key_types: Vec<bh_types.DataType> = []
+    let derived_slots: Vec<Option<bh_plan.BoundExpr>> = Vec.with_capacity(agg_spec.keys.len())
+    let gi0 = 0u64
+    while gi0 < agg_spec.keys.len() {
+        derived_slots.push(Option.None)
+        gi0 += 1u64
+    }
+    for rw in agg_spec.derived_key_rewrites.clone() {
+        let ki = rw.key_index
+        if ki < derived_slots.len() {
+            derived_slots[ki] = Option.Some(rw.rewritten_expr.clone())
+        }
+    }
+    for g in agg_spec.keys.clone() {
+        if bound_expr_has_agg(g.clone()) {
+            fail Error { code: 184u32, msg: "Aggregate function is found in GROUP BY" }
+        }
+        let dt = ban_arg_dtype(g.clone())
+        let orig_idx = key_exprs.len()
+        let key_name = "__gk$orig_idx"
+        let const_value = ban_eval_const_group_key(g, mut stats, mut trace)
+        match const_value {
+            .Some(value) => {
+                key_slots.push(BoundGroupKeySlot.Const {
+                    name: key_name
+                    dtype: dt.clone()
+                    value: value
+                })
+            }
+            .None => {
+                let derived_opt: Option<bh_plan.BoundExpr> = if orig_idx < derived_slots.len() {
+                    std.mem.replace(mut derived_slots[orig_idx], Option<bh_plan.BoundExpr>.None)
+                } else {
+                    Option.None
+                }
+                match derived_opt {
+                    .Some(rw) => {
+                        key_slots.push(BoundGroupKeySlot.Derived {
+                            name: key_name
+                            dtype: dt.clone()
+                            expr: rw
+                        })
+                    }
+                    .None => {
+                        let dyn_idx = dyn_key_exprs.len()
+                        key_slots.push(BoundGroupKeySlot.Dynamic(dyn_idx))
+                        dyn_key_exprs.push(g.clone())
+                        dyn_key_types.push(dt.clone())
+                    }
+                }
+            }
+        }
+        key_exprs.push(g.clone())
+        key_types.push(dt)
+    }
+
+    let eval_exprs: Vec<bh_plan.BoundExpr> = []
+    let key_eval_idxs: Vec<u64> = []
+    for ke in dyn_key_exprs.clone() {
+        key_eval_idxs.push(ban_intern_eval_expr(mut eval_exprs, ke))
+    }
+    let di = 0u64
+    while di < defs.len() {
+        let idxs: Vec<u64> = []
+        for aexpr in defs[di].arg_exprs.clone() {
+            idxs.push(ban_intern_eval_expr(mut eval_exprs, aexpr))
+        }
+        defs[di].arg_eval_idxs = idxs
+        di += 1u64
+    }
+
+    let has_computed_exprs = false
+    for e in eval_exprs.clone() {
+        match e {
+            .Column { .. } => (),
+            .Alias { expr, .. } => match expr.get().clone() {
+                .Column { .. } => (),
+                _ => has_computed_exprs = true,
+            },
+            _ => has_computed_exprs = true,
+        }
+    }
+
+    BoundAggPlan {
+        key_exprs: key_exprs
+        key_types: key_types
+        key_slots: key_slots
+        dyn_key_exprs: dyn_key_exprs
+        dyn_key_types: dyn_key_types
+        key_eval_idxs: key_eval_idxs
+        defs: defs
+        eval_exprs: eval_exprs
+        linear_defs: linear_defs
+        had_group_by: agg_spec.keys.len() > 0u64
+        has_computed_exprs: has_computed_exprs
+        in_order_prefix_len: agg_spec.in_order_prefix_len
+        scalar_fast_count: agg_spec.scalar_fast_count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression rewriting onto canonical output columns
+// ---------------------------------------------------------------------------
+
+priv fn ban_col_ref_expr(name: str, idx: u64, dtype: bh_types.DataType) -> bh_plan.BoundExpr {
+    bh_plan.BoundExpr.Column {
+        cref: bh_plan.ColumnRef {
+            source_id: 0u64
+            col_idx: idx
+            name: name.clone()
+            qualifier: Option.None
+        }
+        dtype: dtype.clone()
+    }
+}
+
+/// Rewrites group/aggregate expressions onto the canonical finalized block columns
+/// (`__gk*`, `__ag*`, `__aglin*`).
+pub fn rewrite_bound_expr_for_agg(e: bh_plan.BoundExpr, plan: BoundAggPlan) -> bh_plan.BoundExpr {
+    // Match complete aggregate calls and key expressions before recursing.
+    let li = 0u64
+    while li < plan.linear_defs.len() {
+        if e == plan.linear_defs[li].orig_call {
+            let col_idx = plan.key_exprs.len() + plan.defs.len() + li
+            return ban_col_ref_expr("__aglin$li", col_idx, plan.linear_defs[li].out_dtype.clone())
+        }
+        li += 1u64
+    }
+    let di = 0u64
+    while di < plan.defs.len() {
+        if e == plan.defs[di].orig_call {
+            let col_idx = plan.key_exprs.len() + di
+            return ban_col_ref_expr("__ag$di", col_idx, plan.defs[di].spec.return_type.clone())
+        }
+        di += 1u64
+    }
+    let ki = 0u64
+    while ki < plan.key_exprs.len() {
+        if e == plan.key_exprs[ki] {
+            return ban_col_ref_expr("__gk$ki", ki, plan.key_types[ki].clone())
+        }
+        ki += 1u64
+    }
+    match e.clone() {
+        .Constant { .. } | .Column { .. } | .ScalarSubquery { .. } => e,
+        .Unary { op, expr, dtype } => bh_plan.BoundExpr.Unary {
+            op: op
+            expr: std.Box.new(rewrite_bound_expr_for_agg(expr.get().clone(), plan))
+            dtype: dtype
+        },
+        .Binary { op, left, right, dtype } => bh_plan.BoundExpr.Binary {
+            op: op
+            left: std.Box.new(rewrite_bound_expr_for_agg(left.get().clone(), plan))
+            right: std.Box.new(rewrite_bound_expr_for_agg(right.get().clone(), plan))
+            dtype: dtype
+        },
+        .IsDistinctFrom { left, right, negated } => bh_plan.BoundExpr.IsDistinctFrom {
+            left: std.Box.new(rewrite_bound_expr_for_agg(left.get().clone(), plan))
+            right: std.Box.new(rewrite_bound_expr_for_agg(right.get().clone(), plan))
+            negated: negated
+        },
+        .FuncCall { name, args, dtype, is_deterministic } => {
+            let new_args: Vec<bh_plan.BoundExpr> = []
+            for a in args {
+                new_args.push(rewrite_bound_expr_for_agg(a, plan))
+            }
+            bh_plan.BoundExpr.FuncCall {
+                name: name
+                args: new_args
+                dtype: dtype
+                is_deterministic: is_deterministic
+            }
+        }
+        .AggCall { name, args, distinct, dtype } => {
+            let new_args: Vec<bh_plan.BoundExpr> = []
+            for a in args {
+                new_args.push(rewrite_bound_expr_for_agg(a, plan))
+            }
+            bh_plan.BoundExpr.AggCall {
+                name: name
+                args: new_args
+                distinct: distinct
+                dtype: dtype
+            }
+        }
+        .WindowCall { name, args, distinct, partition_by, order_by, frame, dtype } => {
+            let new_args: Vec<bh_plan.BoundExpr> = []
+            for a in args {
+                new_args.push(rewrite_bound_expr_for_agg(a, plan))
+            }
+            let new_part: Vec<bh_plan.BoundExpr> = []
+            for p in partition_by {
+                new_part.push(rewrite_bound_expr_for_agg(p, plan))
+            }
+            let new_order: Vec<bh_plan.BoundOrderItem> = []
+            for o in order_by {
+                new_order.push(bh_plan.BoundOrderItem {
+                    expr: rewrite_bound_expr_for_agg(o.expr.clone(), plan)
+                    desc: o.desc
+                    nulls_first: o.nulls_first
+                })
+            }
+            bh_plan.BoundExpr.WindowCall {
+                name: name
+                args: new_args
+                distinct: distinct
+                partition_by: new_part
+                order_by: new_order
+                frame: frame
+                dtype: dtype
+            }
+        }
+        .Cast { expr, target_type, target_type_name } => bh_plan.BoundExpr.Cast {
+            expr: std.Box.new(rewrite_bound_expr_for_agg(expr.get().clone(), plan))
+            target_type: target_type
+            target_type_name: target_type_name
+        },
+        .Tuple { items, dtype } => {
+            let new_items: Vec<bh_plan.BoundExpr> = []
+            for it in items {
+                new_items.push(rewrite_bound_expr_for_agg(it, plan))
+            }
+            bh_plan.BoundExpr.Tuple { items: new_items, dtype: dtype }
+        }
+        .Between { expr, low, high, negated, dtype } => bh_plan.BoundExpr.Between {
+            expr: std.Box.new(rewrite_bound_expr_for_agg(expr.get().clone(), plan))
+            low: std.Box.new(rewrite_bound_expr_for_agg(low.get().clone(), plan))
+            high: std.Box.new(rewrite_bound_expr_for_agg(high.get().clone(), plan))
+            negated: negated
+            dtype: dtype
+        },
+        .InList { expr, list, negated, dtype } => {
+            let new_list: Vec<bh_plan.BoundExpr> = []
+            for it in list {
+                new_list.push(rewrite_bound_expr_for_agg(it, plan))
+            }
+            bh_plan.BoundExpr.InList {
+                expr: std.Box.new(rewrite_bound_expr_for_agg(expr.get().clone(), plan))
+                list: new_list
+                negated: negated
+                dtype: dtype
+            }
+        }
+        .InSubquery { expr, subquery, negated, dtype } => bh_plan.BoundExpr.InSubquery {
+            expr: std.Box.new(rewrite_bound_expr_for_agg(expr.get().clone(), plan))
+            subquery: subquery
+            negated: negated
+            dtype: dtype
+        },
+        .Alias { expr, name } => bh_plan.BoundExpr.Alias {
+            expr: std.Box.new(rewrite_bound_expr_for_agg(expr.get().clone(), plan))
+            name: name
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunk evaluation and feeding
+// ---------------------------------------------------------------------------
+
+priv fn ban_eval_one_expr_col(
+    e: bh_plan.BoundExpr,
+    work: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Column
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match e.clone() {
+        .Column { cref, .. } => {
+            match resolve_bound_col_idx(work, cref) {
+                .Some(pair) => {
+                    let (ci, parts) = pair
+                    if parts.len() == 0u64 {
+                        return bh_types.Column {
+                            name: work.columns[ci].name.clone()
+                            dtype: work.columns[ci].dtype.clone()
+                            data: work.columns[ci].data.clone_data()
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        _ => ()
+    }
+    eval_bound_expr_chunk(e, work, mut stats, mut trace)?
+}
+
+/// Evaluates the plan's dynamic key and aggregate argument expressions for one chunk.
+pub fn bound_agg_eval_chunk(
+    plan: BoundAggPlan,
+    work: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> (Vec<bh_types.ColumnData>, Vec<Vec<bh_types.ColumnData>>)
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let key_cols: Vec<bh_types.ColumnData> = []
+    let arg_cols: Vec<Vec<bh_types.ColumnData>> = []
+    let eval_cols: Vec<bh_types.ColumnData> = []
+    for e in plan.eval_exprs.clone() {
+        let col = ban_eval_one_expr_col(e, work, mut stats, mut trace)?
+        eval_cols.push(col.data)
+    }
+    for idx in plan.key_eval_idxs {
+        key_cols.push(eval_cols[idx].clone_data())
+    }
+    let di = 0u64
+    while di < plan.defs.len() {
+        let acs: Vec<bh_types.ColumnData> = []
+        for idx in plan.defs[di].arg_eval_idxs.clone() {
+            acs.push(eval_cols[idx].clone_data())
+        }
+        arg_cols.push(acs)
+        di += 1u64
+    }
+    (key_cols, arg_cols)
+}
+
+/// Feeds one upstream chunk into `agg` while synchronizing `tracker` memory accounting.
+pub fn bound_agg_feed_tracked(
+    mut agg: bh_agg.Aggregator,
+    plan: BoundAggPlan,
+    work: bh_types.Block,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    soft_ratio_pct: u64,
+    min_worker_spill_bytes: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if work.rows == 0u64 {
+        return
+    }
+    if work.rows > 8192u64 && plan.has_computed_exprs && !block_has_wide_strings(work) {
+        let start = 0u64
+        while start < work.rows {
+            let remain = work.rows - start
+            let len = if remain > 4096u64 { 4096u64 } else { remain }
+            let part = bh_types.Block.slice_rows(work, start, len)
+            let (key_cols, arg_cols) = bound_agg_eval_chunk(plan, part, mut stats, mut trace)?
+            let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
+                tracker,
+                |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
+                    try {
+                        agg.update_block_with_tracker(
+                            key_cols, arg_cols, len, mt, soft_ratio_pct, min_worker_spill_bytes
+                        )?
+                        std.Result<(), Error>.Ok(())
+                    } catch {
+                        bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
+                    }
+                }
+            )
+            match res {
+                .Ok(()) => ()
+                .Err(e) => fail e,
+            }
+            start += len
+        }
+        return
+    }
+    let (key_cols, arg_cols) = bound_agg_eval_chunk(plan, work, mut stats, mut trace)?
+    let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
+        tracker,
+        |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
+            try {
+                agg.update_block_with_tracker(
+                    key_cols, arg_cols, work.rows, mt, soft_ratio_pct, min_worker_spill_bytes
+                )?
+                std.Result<(), Error>.Ok(())
+            } catch {
+                bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
+            }
+        }
+    )
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregator construction and canonical block restore
+// ---------------------------------------------------------------------------
+
+/// Creates a `bh_agg.Aggregator` configured for this plan.
+pub fn new_bound_agg_instance(
+    plan: BoundAggPlan,
+    cfg: bh_agg.AggConfig
+) -> bh_agg.Aggregator fails { Error } {
+    let specs: Vec<bh_agg.AggSpec> = Vec.with_capacity(plan.defs.len())
+    for d in plan.defs {
+        specs.push(ban_clone_agg_spec(d.spec))
+    }
+    try {
+        bh_agg.Aggregator.new_with_config(plan.dyn_key_types, specs, cfg)?
+    } catch {
+        bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+    }
+}
+
+priv fn ban_key_names(plan: BoundAggPlan) -> Vec<str> {
+    let key_names: Vec<str> = []
+    let ki = 0u64
+    while ki < plan.key_slots.len() {
+        match plan.key_slots[ki] {
+            BoundGroupKeySlot.Dynamic(_) => key_names.push("__gk$ki"),
+            BoundGroupKeySlot.Const { .. } => (),
+            BoundGroupKeySlot.Derived { .. } => (),
+        }
+        ki += 1u64
+    }
+    key_names
+}
+
+priv fn ban_agg_names(plan: BoundAggPlan) -> Vec<str> {
+    let agg_names: Vec<str> = []
+    let ai = 0u64
+    while ai < plan.defs.len() {
+        agg_names.push("__ag$ai")
+        ai += 1u64
+    }
+    agg_names
+}
+
+priv fn ban_empty_agg_block(plan: BoundAggPlan) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = []
+    let ki = 0u64
+    while ki < plan.key_types.len() {
+        cols.push(empty_column("__gk$ki", plan.key_types[ki].clone()))
+        ki += 1u64
+    }
+    let ai = 0u64
+    while ai < plan.defs.len() {
+        cols.push(empty_column("__ag$ai", plan.defs[ai].spec.return_type.clone()))
+        ai += 1u64
+    }
+    let li = 0u64
+    while li < plan.linear_defs.len() {
+        cols.push(empty_column("__aglin$li", plan.linear_defs[li].out_dtype.clone()))
+        li += 1u64
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn ban_restore_agg_block(
+    plan: BoundAggPlan,
+    finalized: bh_types.Block
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let rows = finalized.rows
+    let dyn_count = plan.dyn_key_types.len()
+    let cols: Vec<bh_types.Column> = []
+    let dstats = bh_storage.ScanStats.zero()
+    let dtrace = bh_trace.TraceMetrics.zero()
+    let ki = 0u64
+    while ki < plan.key_slots.len() {
+        let key_name = "__gk$ki"
+        match plan.key_slots[ki].clone() {
+            BoundGroupKeySlot.Dynamic(di) => {
+                let src = finalized.columns[di]
+                cols.push(bh_types.Column {
+                    name: key_name
+                    dtype: src.dtype.clone()
+                    data: src.data.clone_data()
+                })
+            }
+            BoundGroupKeySlot.Const { name: cname, dtype, value } => {
+                let dt = dtype.clone()
+                cols.push(bh_types.Column {
+                    name: cname.clone()
+                    dtype: dt.clone()
+                    data: bh_types.ColumnData.fill_from_field(dt, value, rows)
+                })
+            }
+            BoundGroupKeySlot.Derived { name: dname, dtype, expr } => {
+                let dt = dtype.clone()
+                let col = eval_bound_expr(expr, finalized, rows, mut dstats, mut dtrace)?
+                let data: bh_types.ColumnData = if col.dtype == dt {
+                    col.data
+                } else {
+                    let converted = bh_types.ColumnData.new_empty(dt.clone())
+                    let r = 0u64
+                    while r < rows {
+                        let f = col.data.get_field(r)
+                        converted.push_field(coerce_field(f, dt)?)
+                        r += 1u64
+                    }
+                    converted
+                }
+                cols.push(bh_types.Column {
+                    name: dname.clone()
+                    dtype: dt
+                    data: data
+                })
+            }
+        }
+        ki += 1u64
+    }
+    let ai = 0u64
+    while ai < plan.defs.len() {
+        let src = finalized.columns[dyn_count + ai]
+        cols.push(bh_types.Column {
+            name: "__ag$ai"
+            dtype: src.dtype.clone()
+            data: src.data.clone_data()
+        })
+        ai += 1u64
+    }
+    let li = 0u64
+    while li < plan.linear_defs.len() {
+        let ld = plan.linear_defs[li]
+        let sum_col = finalized.columns[dyn_count + ld.sum_idx]
+        let count_col = finalized.columns[dyn_count + ld.count_idx]
+        let lcol = build_linear_adjusted_column(
+            "__aglin$li", ld.out_dtype, sum_col, count_col, ld.offset, rows
+        )
+        cols.push(lcol)
+        li += 1u64
+    }
+    bh_types.Block { columns: cols, rows: rows }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion: HAVING + TopK
+// ---------------------------------------------------------------------------
+
+priv enum BanOrderKeySource {
+    BlockCol(u64)
+    Owned(bh_types.Column)
+}
+
+priv fn ban_eval_order_key_source(
+    e: bh_plan.BoundExpr,
+    block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BanOrderKeySource
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match e.clone() {
+        .Column { cref, .. } => {
+            match resolve_bound_col_idx(block, cref) {
+                .Some(pair) => {
+                    let (ci, parts) = pair
+                    if parts.len() == 0u64 {
+                        return BanOrderKeySource.BlockCol(ci)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .Alias { expr, .. } => match expr.get().clone() {
+            .Column { cref, .. } => {
+                match resolve_bound_col_idx(block, cref) {
+                    .Some(pair) => {
+                        let (ci, parts) = pair
+                        if parts.len() == 0u64 {
+                            return BanOrderKeySource.BlockCol(ci)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            _ => ()
+        },
+        _ => ()
+    }
+    let col = ban_eval_one_expr_col(e, block, mut stats, mut trace)?
+    BanOrderKeySource.Owned(col)
+}
+
+priv fn ban_order_key_field_at(
+    src: BanOrderKeySource,
+    block: bh_types.Block,
+    r: u64
+) -> bh_types.Field {
+    match src {
+        BanOrderKeySource.BlockCol(ci) => {
+            let col = block.columns[ci]
+            if r < col.data.len() {
+                col.data.get_field(r)
+            } else {
+                default_field(col.dtype)
+            }
+        }
+        BanOrderKeySource.Owned(col) => {
+            if r < col.data.len() {
+                col.data.get_field(r)
+            } else {
+                default_field(col.dtype)
+            }
+        }
+    }
+}
+
+priv fn ban_apply_having(
+    plan: BoundAggPlan,
+    having: Option<bh_plan.BoundExpr>,
+    move block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match having.clone() {
+        .Some(h) => {
+            let hrw = rewrite_bound_expr_for_agg(h, plan)
+            let cond = eval_bound_expr_chunk(hrw, block, mut stats, mut trace)?
+            filter_block(block, cond)
+        }
+        .None => block,
+    }
+}
+
+priv fn ban_fusion_sort_dirs(
+    plan: BoundAggPlan,
+    fusion: BoundPostAggFusion
+) -> (Vec<bool>, Vec<bool>) {
+    let descs: Vec<bool> = []
+    let nulls: Vec<bool> = []
+    if fusion.order_by.len() > 0u64 {
+        for item in fusion.order_by {
+            descs.push(item.desc)
+            match item.nulls_first {
+                .Some(v) => nulls.push(v),
+                .None => nulls.push(false),
+            }
+        }
+    } else if fusion.sort_by_keys_when_unordered {
+        let ki = 0u64
+        while ki < plan.key_types.len() {
+            descs.push(false)
+            nulls.push(false)
+            ki += 1u64
+        }
+    }
+    (descs, nulls)
+}
+
+priv fn ban_feed_block_to_topk(
+    plan: BoundAggPlan,
+    fusion: BoundPostAggFusion,
+    bucket_idx: u64,
+    filtered: bh_types.Block,
+    mut heap: TopKHeap,
+    seq_in: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> u64
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let eval_order_keys = fusion.order_by.len() > 0u64
+    let key_cols: Vec<BanOrderKeySource> = []
+    if eval_order_keys {
+        for item in fusion.order_by.clone() {
+            let rw = rewrite_bound_expr_for_agg(item.expr, plan)
+            key_cols.push(ban_eval_order_key_source(rw, filtered, mut stats, mut trace)?)
+        }
+    }
+    let key_count = if eval_order_keys {
+        key_cols.len()
+    } else if fusion.sort_by_keys_when_unordered {
+        min_u64(plan.key_types.len(), filtered.columns.len())
+    } else {
+        0u64
+    }
+    let seq = seq_in
+    let r = 0u64
+    while r < filtered.rows {
+        let key: Vec<bh_types.Field> = []
+        if eval_order_keys {
+            let ki = 0u64
+            while ki < key_count {
+                key.push(ban_order_key_field_at(key_cols[ki], filtered, r))
+                ki += 1u64
+            }
+        } else {
+            let ki = 0u64
+            while ki < key_count {
+                key.push(filtered.columns[ki].data.get_field(r))
+                ki += 1u64
+            }
+        }
+        // Break full-key ties by (bucket_idx, row_ord) ASC.
+        key.push(bh_types.Field.UInt64(bucket_idx))
+        key.push(bh_types.Field.UInt64(r))
+        if heap.accepts(key) {
+            let row_block = bh_types.Block.slice(filtered, r, r + 1u64)
+            heap.push_block(move key, move row_block, seq)
+        }
+        seq += 1u64
+        r += 1u64
+    }
+    seq
+}
+
+priv fn ban_bucket_block_into_topk(
+    plan: BoundAggPlan,
+    fusion: BoundPostAggFusion,
+    bucket_idx: u64,
+    move fin: bh_types.Block,
+    mut heap: TopKHeap,
+    seq_in: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> u64
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let filtered = ban_apply_having(plan, fusion.having, move fin, mut stats, mut trace)?
+    if filtered.rows == 0u64 {
+        return seq_in
+    }
+    ban_feed_block_to_topk(
+        plan, fusion, bucket_idx, filtered, mut heap, seq_in, mut stats, mut trace
+    )?
+}
+
+priv fn ban_topk_heap_winners_block(
+    mut heap: TopKHeap,
+    plan: BoundAggPlan
+) -> bh_types.Block {
+    let sorted_blocks = heap.into_sorted_row_blocks()
+    if sorted_blocks.len() == 0u64 {
+        return ban_empty_agg_block(plan)
+    }
+    let out = sorted_blocks[0u64].clone_block()
+    let i = 1u64
+    while i < sorted_blocks.len() {
+        out = bh_types.Block.concat(out, sorted_blocks[i].clone_block())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ban_apply_fusion_to_block(
+    plan: BoundAggPlan,
+    fusion: Option<BoundPostAggFusion>,
+    move block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match fusion.clone() {
+        .None => BoundAggFinalizeResult { block: block, having_applied: false },
+        .Some(f) => {
+            let filtered = ban_apply_having(plan, f.having, move block, mut stats, mut trace)?
+            let having_applied = f.having.is_some()
+            if f.cap <= 100_000u64 {
+                let (descs, nulls) = ban_fusion_sort_dirs(plan, f)
+                let heap = TopKHeap.new(f.cap, descs, nulls)
+                let _ = ban_feed_block_to_topk(
+                    plan, f, 0u64, filtered, mut heap, 0u64, mut stats, mut trace
+                )?
+                let winners = ban_topk_heap_winners_block(mut heap, plan)
+                BoundAggFinalizeResult { block: winners, having_applied: having_applied }
+            } else {
+                BoundAggFinalizeResult { block: filtered, having_applied: having_applied }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bucket merging and parallel workers
+// ---------------------------------------------------------------------------
+
+priv fn ban_merge_bucket_states(
+    move states: Vec<bh_agg.BucketState>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    plan: BoundAggPlan,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<bh_types.Block>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if states.len() == 0u64 {
+        return Option.None
+    }
+    let any_spilled = false
+    let si = 0u64
+    while si < states.len() {
+        if states[si].has_spilled() {
+            any_spilled = true
+        }
+        si += 1u64
+    }
+    let acc = if any_spilled {
+        let acc_opt: Option<bh_agg.BucketState> = Option.None
+        for st in move states {
+            match std.mem.replace(mut acc_opt, Option<bh_agg.BucketState>.None) {
+                .None => {
+                    let cur = st
+                    let t0 = bh_trace.now_ns()
+                    try {
+                        cur.load_spills()?
+                    } catch {
+                        bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                    }
+                    trace.spill_ns += bh_trace.elapsed_since(t0)
+                    acc_opt = .Some(cur)
+                }
+                .Some(acc_state) => {
+                    let t0 = bh_trace.now_ns()
+                    try {
+                        acc_state.merge_one_streaming(move st)?
+                    } catch {
+                        bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                    }
+                    trace.spill_ns += bh_trace.elapsed_since(t0)
+                    acc_opt = .Some(acc_state)
+                }
+            }
+        }
+        match std.mem.replace(mut acc_opt, Option<bh_agg.BucketState>.None) {
+            .Some(a) => a,
+            .None => return Option.None,
+        }
+    } else {
+        try {
+            bh_agg.BucketState.merge_many(move states)?
+        } catch {
+            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+        }
+    }
+    if acc.groups_count() == 0u64 {
+        Option.None
+    } else {
+        let blk = try {
+            acc.finalize(key_names, agg_names)?
+        } catch {
+            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+        }
+        Option.Some(ban_restore_agg_block(plan, blk)?)
+    }
+}
+
+priv struct BanTopKCandidate {
+    pub key: Vec<bh_types.Field>
+    pub row_block: bh_types.Block
+}
+
+priv fn ban_heap_into_candidates(heap: TopKHeap) -> Vec<BanTopKCandidate> {
+    let out: Vec<BanTopKCandidate> = []
+    let n = heap.keys.len()
+    let i = 0u64
+    while i < n {
+        out.push(BanTopKCandidate {
+            key: heap.keys[i].clone()
+            row_block: heap.raw_rows[i].clone_block()
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn ban_push_topk_candidates(
+    mut heap: TopKHeap,
+    move candidates: Vec<BanTopKCandidate>,
+    mut seq: u64
+) -> u64 {
+    for c in move candidates {
+        let BanTopKCandidate { key, row_block } = move c
+        if heap.accepts(key) {
+            heap.push_block(move key, move row_block, seq)
+        }
+        seq += 1u64
+    }
+    seq
+}
+
+priv struct BanParallelBucketTopKResult {
+    pub candidates: Vec<BanTopKCandidate>
+    pub stats: bh_storage.ScanStats
+    pub trace: bh_trace.TraceMetrics
+    pub groups: u64
+}
+
+priv fn ban_parallel_bucket_topk_worker(
+    next_bucket: std.sync.Atomic<u64>,
+    n_buckets: u64,
+    sh: view std.sync.Shared<std.sync.Mutex<Vec<bh_agg.Aggregator>>>,
+    plan: BoundAggPlan,
+    fusion: BoundPostAggFusion,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    any_spilled: bool
+) -> BanParallelBucketTopKResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let (descs, nulls) = ban_fusion_sort_dirs(plan, fusion)
+    let heap = TopKHeap.new(fusion.cap, descs, nulls)
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let groups = 0u64
+    let seq = 0u64
+    let processed = 0u64
+    loop {
+        let bucket = next_bucket.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if bucket >= n_buckets {
+            break
+        }
+        let states = std.sync.Shared.with_mutex(sh, { mut aggs => {
+            let out: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
+            let i = 0u64
+            while i < aggs.len() {
+                out.push(aggs[i].extract_bucket(bucket))
+                i += 1u64
+            }
+            out
+        } })
+        match ban_merge_bucket_states(
+            move states, key_names, agg_names, plan, mut trace
+        )? {
+            .Some(fin) => {
+                groups += fin.rows
+                seq = ban_bucket_block_into_topk(
+                    plan, fusion, bucket,
+                    move fin, mut heap, seq, mut stats, mut trace
+                )?
+            }
+            .None => ()
+        }
+        processed += 1u64
+        if any_spilled && processed % 8u64 == 0u64 {
+            let _ = std.mem.trim_heap()
+        }
+    }
+    BanParallelBucketTopKResult {
+        candidates: ban_heap_into_candidates(heap)
+        stats: stats
+        trace: trace
+        groups: groups
+    }
+}
+
+priv struct BanParallelBucketFinalResult {
+    pub blocks: Vec<(u64, bh_types.Block)>
+    pub stats: bh_storage.ScanStats
+    pub trace: bh_trace.TraceMetrics
+    pub groups: u64
+}
+
+priv fn ban_parallel_final_bucket_worker(
+    next_bucket: std.sync.Atomic<u64>,
+    n_buckets: u64,
+    sh: view std.sync.Shared<std.sync.Mutex<Vec<bh_agg.Aggregator>>>,
+    plan: BoundAggPlan,
+    having: Option<bh_plan.BoundExpr>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    any_spilled: bool
+) -> BanParallelBucketFinalResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let blocks: Vec<(u64, bh_types.Block)> = []
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let groups = 0u64
+    let processed = 0u64
+    loop {
+        let bucket = next_bucket.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if bucket >= n_buckets {
+            break
+        }
+        let states = std.sync.Shared.with_mutex(sh, { mut aggs => {
+            let out: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
+            let i = 0u64
+            while i < aggs.len() {
+                out.push(aggs[i].extract_bucket(bucket))
+                i += 1u64
+            }
+            out
+        } })
+        match ban_merge_bucket_states(
+            move states, key_names, agg_names, plan, mut trace
+        )? {
+            .Some(fin) => {
+                groups += fin.rows
+                let filtered = ban_apply_having(
+                    plan, having, move fin, mut stats, mut trace
+                )?
+                if filtered.rows > 0u64 {
+                    blocks.push((bucket, filtered))
+                }
+            }
+            .None => ()
+        }
+        processed += 1u64
+        if any_spilled && processed % 8u64 == 0u64 {
+            let _ = std.mem.trim_heap()
+        }
+    }
+    BanParallelBucketFinalResult {
+        blocks: blocks
+        stats: stats
+        trace: trace
+        groups: groups
+    }
+}
+
+priv fn ban_release_agg_tracked(
+    mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>
+) {
+    std.sync.Shared.with<bh_storage.MemoryTracker, ()>(tracker, |mt: bh_storage.MemoryTracker| {
+        let i = 0u64
+        while i < aggs.len() {
+            aggs[i].release_tracked_memory(mt)
+            i += 1u64
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Finalization
+// ---------------------------------------------------------------------------
+
+priv fn ban_finalize_core(
+    plan: BoundAggPlan,
+    mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    fusion: Option<BoundPostAggFusion>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let key_names = ban_key_names(plan.clone())
+    let agg_names = ban_agg_names(plan.clone())
+    let any_two_level = false
+    let any_spilled = false
+    let total_spill_bytes = 0u64
+    let i0 = 0u64
+    while i0 < aggs.len() {
+        if aggs[i0].is_two_level() {
+            any_two_level = true
+        }
+        if aggs[i0].has_spilled() {
+            any_spilled = true
+            total_spill_bytes += aggs[i0].spill_bytes()
+        }
+        i0 += 1u64
+    }
+    if any_spilled {
+        let di = 0u64
+        while di < aggs.len() {
+            aggs[di].defer_spill_cleanup()
+            di += 1u64
+        }
+        let _ = std.mem.trim_heap()
+    }
+
+    if !any_two_level && !any_spilled {
+        ban_release_agg_tracked(mut aggs, tracker)
+        let threads = effective_threads()
+        let owned = std.mem.take(mut aggs)
+        let any_parallel_uniq = false
+        let any_parallel_keyed_uniq = false
+        if threads > 1u64 && owned.len() > 1u64 {
+            let qwi = 0u64
+            while qwi < owned.len() {
+                if owned[qwi].has_parallel_uniq_merge() {
+                    any_parallel_uniq = true
+                }
+                if owned[qwi].has_parallel_keyed_uniq_merge() {
+                    any_parallel_keyed_uniq = true
+                }
+                qwi += 1u64
+            }
+        }
+        let dst = if any_parallel_uniq {
+            let pwi = 0u64
+            while pwi < owned.len() {
+                if owned[pwi].groups_count() > 0u64 {
+                    owned[pwi].prepare_parallel_uniq_merge()
+                }
+                pwi += 1u64
+            }
+            let shard_sets: Vec<Option<BanBucketShardSet>> = Vec.with_capacity(bh_agg.NUM_BUCKETS)
+            let b = 0u64
+            while b < bh_agg.NUM_BUCKETS {
+                let dst_shard = owned[0u64].extract_uniq_bucket(b)
+                let srcs: Vec<bh_agg.UniqBucketShard> = Vec.with_capacity(owned.len() - 1u64)
+                let wi = 1u64
+                while wi < owned.len() {
+                    srcs.push(owned[wi].extract_uniq_bucket(b))
+                    wi += 1u64
+                }
+                shard_sets.push(.Some(BanBucketShardSet { dst: dst_shard, srcs: srcs }))
+                b += 1u64
+            }
+            let shared_sets = std.sync.Shared.new_mutex(shard_sets)
+            let bucket_workers = min_u64(threads, bh_agg.NUM_BUCKETS)
+            let raw_merged: Vec<std.Result<bh_agg.UniqBucketShard, Error>> =
+                std.tasks.for_n_bounded<std.Result<bh_agg.UniqBucketShard, Error>>(
+                    bh_agg.NUM_BUCKETS,
+                    bucket_workers,
+                    |b_idx: u64| -> std.Result<bh_agg.UniqBucketShard, Error> {
+                        ban_merge_uniq_bucket_worker(shared_sets, b_idx)
+                    }
+                )
+            match std.sync.Shared.try_unwrap_mutex(move shared_sets) {
+                .Ok(_recovered) => ()
+                .Err(s2) => {
+                    std.sync.Shared.release_mutex(move s2)
+                }
+            }
+            let merged_shards: Vec<bh_agg.UniqBucketShard> = Vec.with_capacity(bh_agg.NUM_BUCKETS)
+            for raw in move raw_merged {
+                match raw {
+                    .Ok(sh) => merged_shards.push(move sh),
+                    .Err(e) => fail e,
+                }
+            }
+            let maybe_dst: Option<bh_agg.Aggregator> = try {
+                Option.Some(owned.pop()?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            let dst_agg = match maybe_dst {
+                .Some(d) => d,
+                .None => fail Error { code: 43u32, msg: "aggregation produced no worker state" },
+            }
+            while owned.len() > 0u64 {
+                let maybe_src: Option<bh_agg.Aggregator> = try {
+                    Option.Some(owned.pop()?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                match maybe_src {
+                    .Some(src) => {
+                        try {
+                            dst_agg.merge_non_uniq_from(move src)?
+                        } catch {
+                            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            dst_agg.finish_uniq_buckets(move merged_shards)
+            dst_agg
+        } else if any_parallel_keyed_uniq {
+            let km = try {
+                bh_agg.prepare_keyed_uniq_merge(move owned)?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let n_heavy = km.num_heavy_jobs()
+            let heavy_results: Vec<bh_agg.HeavyUniqBucketResult> = Vec.with_capacity(n_heavy)
+            if n_heavy > 0u64 {
+                let heavy_slots: Vec<Option<bh_agg.HeavyUniqBucketJob>> =
+                    Vec.with_capacity(n_heavy)
+                let hti = 0u64
+                while hti < n_heavy {
+                    heavy_slots.push(.Some(km.take_heavy_job(hti)))
+                    hti += 1u64
+                }
+                let shared_heavy = std.sync.Shared.new_mutex(move heavy_slots)
+                let raw_heavy: Vec<std.Result<bh_agg.HeavyUniqBucketResult, Error>> =
+                    std.tasks.for_n_bounded<std.Result<bh_agg.HeavyUniqBucketResult, Error>>(
+                        n_heavy,
+                        min_u64(threads, n_heavy),
+                        |h_idx: u64| -> std.Result<bh_agg.HeavyUniqBucketResult, Error> {
+                            run_keyed_heavy_uniq_worker(shared_heavy, h_idx)
+                        }
+                    )
+                match std.sync.Shared.try_unwrap_mutex(move shared_heavy) {
+                    .Ok(_recovered) => ()
+                    .Err(s2) => {
+                        std.sync.Shared.release_mutex(move s2)
+                    }
+                }
+                for raw in move raw_heavy {
+                    match raw {
+                        .Ok(res) => heavy_results.push(move res),
+                        .Err(e) => fail e,
+                    }
+                }
+            }
+            let n_small = km.num_small_jobs()
+            let small_results: Vec<bh_agg.SmallUniqShardResult> = Vec.with_capacity(n_small)
+            if n_small > 0u64 {
+                let small_slots: Vec<Option<bh_agg.SmallUniqShardJob>> =
+                    Vec.with_capacity(n_small)
+                let sti = 0u64
+                while sti < n_small {
+                    small_slots.push(.Some(km.take_small_job(sti)))
+                    sti += 1u64
+                }
+                let shared_small = std.sync.Shared.new_mutex(move small_slots)
+                let raw_small: Vec<std.Result<bh_agg.SmallUniqShardResult, Error>> =
+                    std.tasks.for_n_bounded<std.Result<bh_agg.SmallUniqShardResult, Error>>(
+                        n_small,
+                        min_u64(threads, n_small),
+                        |s_idx: u64| -> std.Result<bh_agg.SmallUniqShardResult, Error> {
+                            run_keyed_small_uniq_worker(shared_small, s_idx)
+                        }
+                    )
+                match std.sync.Shared.try_unwrap_mutex(move shared_small) {
+                    .Ok(_recovered) => ()
+                    .Err(s2) => {
+                        std.sync.Shared.release_mutex(move s2)
+                    }
+                }
+                for raw in move raw_small {
+                    match raw {
+                        .Ok(res) => small_results.push(move res),
+                        .Err(e) => fail e,
+                    }
+                }
+            }
+            km.finish(move heavy_results, move small_results)
+        } else {
+            while owned.len() > 1u64 {
+                let maybe_src: Option<bh_agg.Aggregator> = try {
+                    Option.Some(owned.pop()?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                match maybe_src {
+                    .Some(src) => {
+                        try {
+                            owned[0u64].merge_from(src)?
+                        } catch {
+                            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            let maybe_dst: Option<bh_agg.Aggregator> = try {
+                Option.Some(owned.pop()?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match maybe_dst {
+                .Some(d) => d,
+                .None => fail Error { code: 43u32, msg: "aggregation produced no worker state" },
+            }
+        }
+        trace.groups_created += dst.groups_count()
+        if plan.had_group_by && plan.dyn_key_types.len() == 0u64 && dst.groups_count() == 0u64 {
+            let empty = ban_empty_agg_block(plan)
+            return ban_apply_fusion_to_block(plan, fusion, move empty, mut stats, mut trace)?
+        }
+        let raw = try {
+            dst.finalize(key_names, agg_names)?
+        } catch {
+            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+        }
+        let finalized = ban_restore_agg_block(plan, raw)?
+        return ban_apply_fusion_to_block(plan, fusion, move finalized, mut stats, mut trace)?
+    }
+
+    let ci = 0u64
+    while ci < aggs.len() {
+        if !aggs[ci].is_two_level() {
+            try {
+                aggs[ci].convert_to_two_level()?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+        }
+        ci += 1u64
+    }
+
+    let threads = effective_threads()
+    let max_bucket_workers = min_u64(threads, 256u64)
+    let bucket_workers = if any_spilled {
+        let (headroom_bytes, budget_bytes): (u64, u64) = std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64)>(
+            tracker,
+            |mt: bh_storage.MemoryTracker| -> (u64, u64) { (mt.remaining(), mt.limit) }
+        )
+        compute_spilled_bucket_workers(threads, total_spill_bytes, headroom_bytes, budget_bytes)
+    } else {
+        max_bucket_workers
+    }
+
+    let fuse_active = match fusion.clone() {
+        .Some(f) => f.cap <= 100_000u64,
+        .None => false,
+    }
+    if fuse_active {
+        let f: BoundPostAggFusion = match fusion.clone() {
+            .Some(x) => x,
+            .None => fail Error { code: 43u32, msg: "missing fused aggregate post-plan" },
+        }
+        let (descs, nulls) = ban_fusion_sort_dirs(plan, f)
+        if bucket_workers >= 2u64 {
+            let owned_aggs = std.mem.take(mut aggs)
+            let sh = std.sync.Shared.new_mutex(move owned_aggs)
+            let next_bucket = std.sync.Atomic.new<u64>(0u64)
+            let fusion_clone = f.clone()
+            let raw_results: Vec<std.Result<BanParallelBucketTopKResult, Error>> =
+                std.tasks.for_n_bounded<std.Result<BanParallelBucketTopKResult, Error>>(
+                    bucket_workers,
+                    bucket_workers,
+                    |_wi: u64| -> std.Result<BanParallelBucketTopKResult, Error> {
+                        try {
+                            .Ok(ban_parallel_bucket_topk_worker(
+                                next_bucket, 256u64, sh,
+                                plan.clone(), fusion_clone.clone(),
+                                key_names.clone(), agg_names.clone(), any_spilled
+                            )?)
+                        } catch {
+                            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                        }
+                    }
+                )
+            match std.sync.Shared.try_unwrap_mutex(move sh) {
+                .Ok(recovered) => {
+                    let _ = std.mem.replace(mut aggs, recovered)
+                }
+                .Err(s2) => {
+                    std.sync.Shared.release_mutex(move s2)
+                }
+            }
+            let heap = TopKHeap.new(f.cap, descs, nulls)
+            let seq = 0u64
+            let err_opt: Option<Error> = Option.None
+            for raw in move raw_results {
+                match raw {
+                    .Ok(br) => {
+                        stats_add(mut stats, br.stats)
+                        trace.accumulate(br.trace)
+                        trace.groups_created += br.groups
+                        seq = ban_push_topk_candidates(mut heap, move br.candidates, mut seq)
+                    }
+                    .Err(e) => {
+                        if err_opt is .None {
+                            err_opt = .Some(e)
+                        }
+                    }
+                }
+            }
+            match err_opt {
+                .Some(e) => fail e,
+                .None => ()
+            }
+            if any_spilled {
+                let _ = std.mem.trim_heap()
+            }
+            let winners = ban_topk_heap_winners_block(mut heap, plan)
+            return BoundAggFinalizeResult {
+                block: winners
+                having_applied: f.having.is_some()
+            }
+        }
+        let heap = TopKHeap.new(f.cap, descs, nulls)
+        let seq = 0u64
+        let b = 0u64
+        while b < 256u64 {
+            ExecGuard.check_cancelled_or_timeout()?
+            let states: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
+            let wi = 0u64
+            while wi < aggs.len() {
+                states.push(aggs[wi].extract_bucket(b))
+                wi += 1u64
+            }
+            match ban_merge_bucket_states(
+                move states, key_names, agg_names, plan, mut trace
+            )? {
+                .Some(fin) => {
+                    trace.groups_created += fin.rows
+                    seq = ban_bucket_block_into_topk(
+                        plan, f, b,
+                        move fin, mut heap, seq, mut stats, mut trace
+                    )?
+                }
+                .None => ()
+            }
+            b += 1u64
+            if any_spilled && b % 8u64 == 0u64 {
+                let _ = std.mem.trim_heap()
+            }
+        }
+        let winners = ban_topk_heap_winners_block(mut heap, plan)
+        return BoundAggFinalizeResult {
+            block: winners
+            having_applied: f.having.is_some()
+        }
+    }
+
+    let having_opt: Option<bh_plan.BoundExpr> = match fusion.clone() {
+        .Some(f) => f.having.clone(),
+        .None => Option.None,
+    }
+    let having_applied = match fusion.clone() {
+        .Some(f) => f.having.is_some(),
+        .None => false,
+    }
+    let acc_opt: Option<bh_types.Block> = Option.None
+    let total_groups = 0u64
+    if bucket_workers >= 2u64 {
+        let owned_aggs = std.mem.take(mut aggs)
+        let sh = std.sync.Shared.new_mutex(move owned_aggs)
+        let next_bucket = std.sync.Atomic.new<u64>(0u64)
+        let having_clone = having_opt.clone()
+        let raw_results: Vec<std.Result<BanParallelBucketFinalResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<BanParallelBucketFinalResult, Error>>(
+                bucket_workers,
+                bucket_workers,
+                |_wi: u64| -> std.Result<BanParallelBucketFinalResult, Error> {
+                    try {
+                        .Ok(ban_parallel_final_bucket_worker(
+                            next_bucket, 256u64, sh,
+                            plan.clone(), having_clone.clone(),
+                            key_names.clone(), agg_names.clone(), any_spilled
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        match std.sync.Shared.try_unwrap_mutex(move sh) {
+            .Ok(recovered) => {
+                let _ = std.mem.replace(mut aggs, recovered)
+            }
+            .Err(s2) => {
+                std.sync.Shared.release_mutex(move s2)
+            }
+        }
+        let per_bucket: Vec<Option<bh_types.Block>> = Vec.with_capacity(256u64)
+        let pi = 0u64
+        while pi < 256u64 {
+            per_bucket.push(Option<bh_types.Block>.None)
+            pi += 1u64
+        }
+        let err_opt: Option<Error> = Option.None
+        for raw in move raw_results {
+            match raw {
+                .Ok(br) => {
+                    stats_add(mut stats, br.stats)
+                    trace.accumulate(br.trace)
+                    total_groups += br.groups
+                    for item in move br.blocks {
+                        let (bi, blk) = item
+                        if bi < 256u64 {
+                            per_bucket[bi] = Option.Some(blk)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if err_opt is .None {
+                        err_opt = .Some(e)
+                    }
+                }
+            }
+        }
+        match err_opt {
+            .Some(e) => fail e,
+            .None => ()
+        }
+        if any_spilled {
+            let _ = std.mem.trim_heap()
+        }
+        let bi2 = 0u64
+        while bi2 < 256u64 {
+            match std.mem.replace(mut per_bucket[bi2], Option<bh_types.Block>.None) {
+                .Some(filtered) => {
+                    match std.mem.replace(mut acc_opt, Option<bh_types.Block>.None) {
+                        .None => {
+                            acc_opt = .Some(filtered)
+                        }
+                        .Some(prev) => {
+                            acc_opt = .Some(bh_types.Block.concat(prev, filtered))
+                        }
+                    }
+                }
+                .None => ()
+            }
+            bi2 += 1u64
+        }
+    } else {
+        let b = 0u64
+        while b < 256u64 {
+            ExecGuard.check_cancelled_or_timeout()?
+            let states: Vec<bh_agg.BucketState> = Vec.with_capacity(aggs.len())
+            let wi = 0u64
+            while wi < aggs.len() {
+                states.push(aggs[wi].extract_bucket(b))
+                wi += 1u64
+            }
+            match ban_merge_bucket_states(
+                move states, key_names, agg_names, plan, mut trace
+            )? {
+                .Some(fin) => {
+                    total_groups += fin.rows
+                    let filtered = ban_apply_having(
+                        plan, having_opt, move fin, mut stats, mut trace
+                    )?
+                    if filtered.rows > 0u64 {
+                        match std.mem.replace(mut acc_opt, Option<bh_types.Block>.None) {
+                            .None => {
+                                acc_opt = .Some(filtered)
+                            }
+                            .Some(prev) => {
+                                acc_opt = .Some(bh_types.Block.concat(prev, filtered))
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            b += 1u64
+            if any_spilled && b % 8u64 == 0u64 {
+                let _ = std.mem.trim_heap()
+            }
+        }
+    }
+    trace.groups_created += total_groups
+    let final_block = match std.mem.replace(mut acc_opt, Option<bh_types.Block>.None) {
+        .Some(blk) => blk,
+        .None => ban_empty_agg_block(plan),
+    }
+    BoundAggFinalizeResult {
+        block: final_block
+        having_applied: having_applied
+    }
+}
+
+priv struct BanBucketShardSet {
+    pub dst: bh_agg.UniqBucketShard
+    pub srcs: Vec<bh_agg.UniqBucketShard>
+}
+
+priv fn ban_merge_bucket_shard_set(move set: BanBucketShardSet) -> bh_agg.UniqBucketShard {
+    let BanBucketShardSet { dst, srcs } = move set
+    let acc = dst
+    for s in move srcs {
+        acc.merge_from(s)
+    }
+    acc
+}
+
+priv fn ban_merge_uniq_bucket_worker(
+    sh: view std.sync.Shared<std.sync.Mutex<Vec<Option<BanBucketShardSet>>>>,
+    b_idx: u64
+) -> std.Result<bh_agg.UniqBucketShard, Error> {
+    let maybe = std.sync.Shared.with_mutex(sh, { mut slots => {
+        std.mem.replace(mut slots[b_idx], Option<BanBucketShardSet>.None)
+    } })
+    match maybe {
+        .Some(set) => .Ok(ban_merge_bucket_shard_set(move set)),
+        .None => .Err(Error { code: 43u32, msg: "missing parallel uniq bucket shards" }),
+    }
+}
+
+/// Finalizes one or more worker aggregators into the canonical
+/// `(__gk*, __ag*, __aglin*)` schema, optionally applying fused HAVING + TopK.
+pub fn finalize_bound_aggs(
+    plan: BoundAggPlan,
+    mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    fusion: Option<BoundPostAggFusion>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let outcome: std.Result<BoundAggFinalizeResult, Error> = try {
+        .Ok(ban_finalize_core(
+            plan, mut aggs, tracker, fusion, mut stats, mut trace
+        )?)
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    cleanup_agg_list_tracked(mut aggs, tracker)
+    match outcome {
+        .Ok(res) => res,
+        .Err(e) => fail e,
+    }
+}
