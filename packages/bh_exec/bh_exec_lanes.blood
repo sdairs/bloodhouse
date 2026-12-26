@@ -965,12 +965,88 @@ priv struct LaneAggWorkerResult {
     read_cols: Vec<str>
 }
 
+priv fn lane_topk_order_or_dummy(agg_plan: BoundAggPlan) -> bh_agg.TopKKeyOrder {
+    match agg_plan.topk_order.clone() {
+        .Some(order) => order,
+        .None => bh_agg.TopKKeyOrder {
+            limit: 0u64
+            key_order_idxs: []
+            key_dirs: []
+        },
+    }
+}
+
+priv fn lane_is_topk_prefilter_dtype(dtype: bh_types.DataType) -> bool {
+    match dtype {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Int8 | .Int16 | .Int32 | .Int64
+        | .Date | .DateTime
+        | .Float32 | .Float64
+        | .String => true,
+        _ => false,
+    }
+}
+
+priv fn lane_topk_primary_direct_col(plan: BoundAggPlan) -> Option<str> {
+    match plan.topk_order.clone() {
+        .Some(order) => {
+            if order.key_order_idxs.len() == 0u64 {
+                return Option.None
+            }
+            let pk_dyn = order.key_order_idxs[0u64]
+            if pk_dyn >= plan.key_eval_idxs.len() {
+                return Option.None
+            }
+            let eval_idx = plan.key_eval_idxs[pk_dyn]
+            if eval_idx >= plan.eval_exprs.len() {
+                return Option.None
+            }
+            match plan.eval_exprs[eval_idx].clone() {
+                bh_plan.BoundExpr.Column { cref, dtype } => {
+                    if lane_is_topk_prefilter_dtype(dtype) {
+                        Option.Some(cref.name.clone())
+                    } else {
+                        Option.None
+                    }
+                }
+                _ => Option.None,
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn lane_find_col_idx(block: bh_types.Block, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < block.columns.len() {
+        if ident_matches_col(block.columns[i].name.clone(), name.clone()) {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn lane_combine_blocks_cols(
+    move left: bh_types.Block,
+    move right: bh_types.Block
+) -> bh_types.Block {
+    let rows = left.rows
+    let cols = left.columns
+    for c in move right.columns {
+        cols.push(move c)
+    }
+    bh_types.Block { columns: cols, rows: rows }
+}
+
 priv fn lane_agg_feed_block(
     mut agg: bh_agg.Aggregator,
     agg_plan: BoundAggPlan,
-    work: bh_types.Block,
+    move work: bh_types.Block,
     tracker: std.sync.Shared<bh_storage.MemoryTracker>,
     spilled_once: std.sync.Shared<std.sync.Atomic<bool>>,
+    gate: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
     high_water_pct: u64,
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
@@ -991,9 +1067,10 @@ priv fn lane_agg_feed_block(
     } else {
         min_worker_spill_bytes
     }
-    bound_agg_feed_tracked(
-        mut agg, agg_plan, work, tracker,
-        effective_pct, effective_min_worker, mut stats, mut trace
+    bound_agg_feed_tracked_gate_owned(
+        mut agg, agg_plan, move work, tracker,
+        effective_pct, effective_min_worker,
+        gate, mut local_snap, mut stats, mut trace
     )?
     if !already_spilled && agg.has_spilled() {
         spilled_once.with(|a: std.sync.Atomic<bool>| -> () {
@@ -1050,16 +1127,36 @@ priv fn lane_scan_agg_worker(
     high_water_pct: u64,
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
+    empty_output: bool,
     move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
-    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>,
+    move gate_child: std.sync.Shared<bh_agg.TopKKeyGate>
 ) -> LaneAggWorkerResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
+    defer bh_agg.TopKKeyGate.release_shared(move gate_child)
     let prefix = "agg_w$worker_idx"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
     let agg = new_bound_agg_instance(agg_plan, cfg)?
+    let local_snap = bh_agg.TopKThresholdSnap.empty()
+    let output_cols_opt: Option<Vec<str>> = if empty_output {
+        Option.Some([])
+    } else {
+        Option.None
+    }
+    // Dynamic primary-key prefilter must NEVER be enabled on FINAL reads (Arc 3).
+    let pk_prefilter_col: Option<str> = if agg_plan.topk_order.is_some()
+        && ops.len() == 0u64
+        && !empty_output
+        && prepared.combined_filter.is_none()
+        && prepared.projected.len() >= 2u64
+    {
+        lane_topk_primary_direct_col(agg_plan)
+    } else {
+        Option.None
+    }
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
@@ -1069,22 +1166,127 @@ priv fn lane_scan_agg_worker(
             if idx >= total {
                 break
             }
-            let sc = scan_chunk_filtered_bound(
-                prepared, chunks[idx].clone(), Option.None, Option.None, mut stats, mut trace
-            )?
-            add_unique_cols(mut read_cols, sc.read_cols)
-            trace.rows_filtered += sc.rows
-            let raw = lane_merge_blocks(sc.blocks)
-            let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
-                apply_stateless_ops_owned(move raw, ops, mut stats, mut trace)?
-            } else {
-                raw
+            let out: bh_types.Block = bh_types.Block.empty()
+            let used_prefilter = false
+            match pk_prefilter_col.clone() {
+                .Some(pk_col) => {
+                    bh_agg.TopKKeyGate.refresh_snap(gate_child, mut local_snap)
+                    if local_snap.active && local_snap.primary_kind != .None {
+                        used_prefilter = true
+                        let pk_cols: Vec<str> = [pk_col.clone()]
+                        let ck_pk = bh_storage.ScanChunkRef {
+                            part_name: chunks[idx].part_name.clone()
+                            mark_start: chunks[idx].mark_start
+                            mark_end: chunks[idx].mark_end
+                        }
+                        let io_pk = bh_trace.now_ns()
+                        let res_pk = ts_read_chunk(
+                            prepared.db, prepared.table, ck_pk, pk_cols.clone()
+                        )?
+                        trace.io_read_ns += bh_trace.elapsed_since(io_pk)
+                        scan_handle_chunk_stats(res_pk.stats, mut stats, mut trace)
+                        add_unique_cols(mut read_cols, pk_cols)
+                        let pk_blk = lane_merge_blocks(res_pk.blocks)
+                        if pk_blk.rows == 0u64 {
+                            continue
+                        }
+                        match lane_find_col_idx(pk_blk, pk_col.clone()) {
+                            .Some(pk_ci) => {
+                                let keep_idxs: Vec<u64> = []
+                                let filtered = bh_agg.topk_filter_primary_col(
+                                    pk_blk.columns[pk_ci].data,
+                                    pk_blk.rows,
+                                    local_snap,
+                                    mut keep_idxs
+                                )
+                                if filtered && keep_idxs.len() == 0u64 {
+                                    continue
+                                }
+                                let other_cols = exclude_columns(
+                                    prepared.projected.clone(), [pk_col.clone()]
+                                )
+                                if filtered {
+                                    let orig_sel: Vec<u32> = Vec.with_capacity(keep_idxs.len())
+                                    for r in keep_idxs.clone() {
+                                        orig_sel.push(r.to_u32())
+                                    }
+                                    let any_read = true
+                                    let other_blk = if other_cols.len() > 0u64 {
+                                        read_chunk_selected_marks_gathered(
+                                            prepared.db,
+                                            prepared.table,
+                                            chunks[idx].clone(),
+                                            other_cols.clone(),
+                                            orig_sel,
+                                            prepared.table_spec.index_granularity,
+                                            prepared.var_width_cols,
+                                            mut stats,
+                                            mut trace,
+                                            mut any_read
+                                        )?
+                                    } else {
+                                        bh_types.Block.empty()
+                                    }
+                                    add_unique_cols(mut read_cols, other_cols)
+                                    let pk_keep = take_block(pk_blk, keep_idxs)
+                                    out = if other_blk.columns.len() > 0u64 {
+                                        lane_combine_blocks_cols(move pk_keep, move other_blk)
+                                    } else {
+                                        pk_keep
+                                    }
+                                    trace.rows_filtered += out.rows
+                                } else {
+                                    let ck_rest = bh_storage.ScanChunkRef {
+                                        part_name: chunks[idx].part_name.clone()
+                                        mark_start: chunks[idx].mark_start
+                                        mark_end: chunks[idx].mark_end
+                                    }
+                                    let io_rest = bh_trace.now_ns()
+                                    let res_rest = ts_read_chunk(
+                                        prepared.db, prepared.table, ck_rest, other_cols.clone()
+                                    )?
+                                    trace.io_read_ns += bh_trace.elapsed_since(io_rest)
+                                    scan_handle_chunk_stats_addon(
+                                        res_rest.stats, mut stats, mut trace
+                                    )
+                                    add_unique_cols(mut read_cols, other_cols)
+                                    let other_blk = lane_merge_blocks(res_rest.blocks)
+                                    out = if other_blk.columns.len() > 0u64 {
+                                        lane_combine_blocks_cols(move pk_blk, move other_blk)
+                                    } else {
+                                        pk_blk
+                                    }
+                                    trace.rows_filtered += out.rows
+                                }
+                            }
+                            .None => {
+                                used_prefilter = false
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            if !used_prefilter {
+                let sc = scan_chunk_filtered_bound(
+                    prepared, chunks[idx].clone(), output_cols_opt.clone(), Option.None,
+                    mut stats, mut trace
+                )?
+                add_unique_cols(mut read_cols, sc.read_cols)
+                trace.rows_filtered += sc.rows
+                let raw = lane_merge_blocks(sc.blocks)
+                out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                    apply_stateless_ops_owned(move raw, ops, mut stats, mut trace)?
+                } else {
+                    raw
+                }
             }
             let chunk_bytes = estimate_block_mem_bytes(out)
             lane_agg_reserve_bytes(tracker_child, chunk_bytes)
             defer lane_agg_release_bytes(tracker_child, chunk_bytes)
             lane_agg_feed_block(
-                mut agg, agg_plan, out, tracker_child, spilled_once_child,
+                mut agg, agg_plan, move out, tracker_child, spilled_once_child,
+                gate_child, mut local_snap,
                 high_water_pct, low_water_pct, min_worker_spill_bytes,
                 mut stats, mut trace
             )?
@@ -1122,15 +1324,18 @@ priv fn lane_numbers_agg_worker(
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
     move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
-    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>,
+    move gate_child: std.sync.Shared<bh_agg.TopKKeyGate>
 ) -> LaneAggWorkerResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
+    defer bh_agg.TopKKeyGate.release_shared(move gate_child)
     let prefix = "agg_w$worker_idx"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
     let agg = new_bound_agg_instance(agg_plan, cfg)?
+    let local_snap = bh_agg.TopKThresholdSnap.empty()
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
@@ -1152,7 +1357,8 @@ priv fn lane_numbers_agg_worker(
             lane_agg_reserve_bytes(tracker_child, chunk_bytes)
             defer lane_agg_release_bytes(tracker_child, chunk_bytes)
             lane_agg_feed_block(
-                mut agg, agg_plan, out, tracker_child, spilled_once_child,
+                mut agg, agg_plan, move out, tracker_child, spilled_once_child,
+                gate_child, mut local_snap,
                 high_water_pct, low_water_pct, min_worker_spill_bytes,
                 mut stats, mut trace
             )?
@@ -1189,15 +1395,18 @@ priv fn lane_parquet_agg_worker(
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
     move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
-    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>,
+    move gate_child: std.sync.Shared<bh_agg.TopKKeyGate>
 ) -> LaneAggWorkerResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
+    defer bh_agg.TopKKeyGate.release_shared(move gate_child)
     let prefix = "agg_w$worker_idx"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
     let agg = new_bound_agg_instance(agg_plan, cfg)?
+    let local_snap = bh_agg.TopKThresholdSnap.empty()
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
@@ -1213,7 +1422,8 @@ priv fn lane_parquet_agg_worker(
             lane_agg_reserve_bytes(tracker_child, chunk_bytes)
             defer lane_agg_release_bytes(tracker_child, chunk_bytes)
             lane_agg_feed_block(
-                mut agg, agg_plan, out, tracker_child, spilled_once_child,
+                mut agg, agg_plan, move out, tracker_child, spilled_once_child,
+                gate_child, mut local_snap,
                 high_water_pct, low_water_pct, min_worker_spill_bytes,
                 mut stats, mut trace
             )?
@@ -1294,7 +1504,8 @@ pub fn exec_parallel_scan_to_agg(
     agg_plan: BoundAggPlan,
     fusion: Option<BoundPostAggFusion>,
     mut stats: bh_storage.ScanStats,
-    mut trace: bh_trace.TraceMetrics
+    mut trace: bh_trace.TraceMetrics,
+    empty_output: bool = false
 ) -> BoundAggFinalizeResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
     fails { Error } {
@@ -1315,6 +1526,9 @@ pub fn exec_parallel_scan_to_agg(
     defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
     let spilled_once = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once)
+    let topk_order = lane_topk_order_or_dummy(agg_plan)
+    let shared_gate = bh_agg.TopKKeyGate.new_shared(topk_order, agg_plan.dyn_key_types.clone())
+    defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
         std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
@@ -1323,12 +1537,14 @@ pub fn exec_parallel_scan_to_agg(
             |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
                 let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
                 let spilled_child = spilled_once.share()
+                let gate_child = std.sync.Shared.share<bh_agg.TopKKeyGate>(shared_gate)
                 try {
                     .Ok(lane_scan_agg_worker(
                         prepared, chunks, total, ops, agg_plan, next_chunk,
                         wi, workers, total_budget, spill_dir,
                         high_water_pct, low_water_pct, min_worker_spill_bytes,
-                        move tracker_child, move spilled_child
+                        empty_output,
+                        move tracker_child, move spilled_child, move gate_child
                     )?)
                 } catch {
                     Error { code, msg } => .Err(Error { code: code, msg: msg }),
@@ -1380,6 +1596,9 @@ pub fn exec_parallel_numbers_to_agg(
     defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
     let spilled_once = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once)
+    let topk_order = lane_topk_order_or_dummy(agg_plan)
+    let shared_gate = bh_agg.TopKKeyGate.new_shared(topk_order, agg_plan.dyn_key_types.clone())
+    defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
         std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
@@ -1388,12 +1607,13 @@ pub fn exec_parallel_numbers_to_agg(
             |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
                 let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
                 let spilled_child = spilled_once.share()
+                let gate_child = std.sync.Shared.share<bh_agg.TopKKeyGate>(shared_gate)
                 try {
                     .Ok(lane_numbers_agg_worker(
                         num_plan, n_morsels, bs, ops, agg_plan, next_chunk,
                         wi, workers, total_budget, spill_dir,
                         high_water_pct, low_water_pct, min_worker_spill_bytes,
-                        move tracker_child, move spilled_child
+                        move tracker_child, move spilled_child, move gate_child
                     )?)
                 } catch {
                     Error { code, msg } => .Err(Error { code: code, msg: msg }),
@@ -1433,6 +1653,9 @@ pub fn exec_parallel_parquet_to_agg(
     defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
     let spilled_once = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once)
+    let topk_order = lane_topk_order_or_dummy(agg_plan)
+    let shared_gate = bh_agg.TopKKeyGate.new_shared(topk_order, agg_plan.dyn_key_types.clone())
+    defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
         std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
@@ -1441,12 +1664,13 @@ pub fn exec_parallel_parquet_to_agg(
             |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
                 let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
                 let spilled_child = spilled_once.share()
+                let gate_child = std.sync.Shared.share<bh_agg.TopKKeyGate>(shared_gate)
                 try {
                     .Ok(lane_parquet_agg_worker(
                         pq_plan, total, ops, agg_plan, next_chunk,
                         wi, workers, total_budget, spill_dir,
                         high_water_pct, low_water_pct, min_worker_spill_bytes,
-                        move tracker_child, move spilled_child
+                        move tracker_child, move spilled_child, move gate_child
                     )?)
                 } catch {
                     Error { code, msg } => .Err(Error { code: code, msg: msg }),
