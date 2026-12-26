@@ -108,3 +108,12 @@ Historical Phase 4–5 telemetry showed `oc-worker` taking **45–50% of total w
 - **Keep worker inner loops tight:** Tell workers to iterate with `blood test packages/<touched_pkg> -k <filter> --format=compact` and run full `blood check && blood lint packages/<touched_pkg>` **once** before committing.
 - **Avoid tiny edit thrashing:** For large new modules or sweeping edits, write clean complete files or batched edits instead of 50+ single-line edits.
 - **Don't run remote `ssh rust-worker` benchmarks from inside `oc-worker`:** Keep workers focused on local Pure-Blood code + unit/interop tests; the orchestrator runs remote 100M checks only at wave/phase checkpoints where they add signal.
+
+---
+
+## 6. Writing Phase Docs (Outcome Charters)
+
+- **Write *what*, not *how*:** Phase docs (`docs/phase*.md`) are short outcome charters (~40–55 lines) covering: **Goal**, **Focus & What We Want to Achieve**, **What This Sets Up for the Next Phase**, **Out of Scope**, and **Done Looks Like (Outcome Gate)**.
+- **No premature low-level detail:** Do **not** put line numbers, struct/API shapes, or wave breakdowns into future phase docs — those go stale after earlier phases refactor the codebase. Let the swarm planner ground the *how* against the live repo at kickoff.
+- **One cohesive system per phase:** Give each real subsystem its own phase so a swarm stays focused rather than split-braining unrelated systems, without over-fragmenting into trivial micro-phases.
+- **Phases are ephemeral:** Once a phase lands, its capabilities are simply how BloodHouse works — don't refer to phase numbers in `README.md` or user-facing docs, and keep `docs/ROADMAP.md` a short index of upcoming plans and backlog items.
