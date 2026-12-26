@@ -1,0 +1,1387 @@
+// Shared memory-tracked typed Robin Hood hash table substrate.
+//
+// Powers Phase 14 (DISTINCT / UNION DISTINCT / LIMIT BY), Phase 15 (hash JOIN /
+// IN subqueries), and Phase 16 (WINDOW PARTITION BY) with dense typed keys and
+// zero stringified `OrderedMap<str>` keys.
+namespace bh_exec
+
+/// Typed key specialization for a `RobinHoodKeyTable`.
+@derive(Copy, Eq, Show)
+pub enum RHKeyKind {
+    U64
+    I64
+    PairU64
+    String
+    Binary
+}
+
+/// Open-addressed Robin Hood hash table with dense key storage (`0 .. len-1`).
+pub struct RobinHoodKeyTable {
+    pub kind: RHKeyKind
+    pub len: u64
+    pub cap: u64
+    pub slots: Vec<u32>
+    pub psl: Vec<u8>
+    pub fp: Vec<u8>
+    // Dense key storage (only the fields for `kind` are populated).
+    pub u64_keys: Vec<u64>
+    pub i64_keys: Vec<i64>
+    pub pair_k0: Vec<u64>
+    pub pair_k1: Vec<u64>
+    pub arena: Vec<u8>
+    pub offsets: Vec<u64>
+    pub lens: Vec<u32>
+    pub hashes: Vec<u64>
+    // Reusable scratch for Binary key encoding (zero per-row allocation).
+    priv scratch: std.bytes.Bytes
+}
+
+// ---------------------------------------------------------------------------
+// Float equality canonicalization (ClickHouse 27.1 semantics)
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn rh_canon_f64_bits(x: f64) -> u64 {
+    if std.f64.is_nan(x) {
+        0x7ff8_0000_0000_0000u64
+    } else if x == 0.0f64 {
+        0u64
+    } else {
+        std.f64.to_bits(x)
+    }
+}
+
+@inline
+pub fn rh_canon_f32_bits(x: f32) -> u64 {
+    if std.f32.is_nan(x) {
+        0x7fc0_0000u64
+    } else if x == 0.0f32 {
+        0u64
+    } else {
+        std.f32.to_bits(x).to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key-kind selection and hashing helpers
+// ---------------------------------------------------------------------------
+
+priv fn rh_is_pair_scalar(dt: bh_types.DataType) -> bool {
+    match dt {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Int8 | .Int16 | .Int32 | .Int64
+        | .Float32 | .Float64
+        | .Bool | .Date | .DateTime | .Date32
+        | .DateTime64 { .. } | .Decimal32 { .. } | .Decimal64 { .. }
+        | .Enum8(_) | .Enum16(_) | .IPv4 | .Interval(_) => true,
+        _ => false,
+    }
+}
+
+/// Selects the tightest exact key specialization for the given key data types.
+pub fn rh_select_key_kind(dtypes: [bh_types.DataType]) -> RHKeyKind {
+    if dtypes.len() == 1u64 {
+        return match dtypes[0] {
+            .UInt8 | .UInt16 | .UInt32 | .UInt64
+            | .Bool | .Date | .DateTime | .IPv4
+            | .Float32 | .Float64 => .U64,
+            .Int8 | .Int16 | .Int32 | .Int64
+            | .Date32 | .DateTime64 { .. }
+            | .Decimal32 { .. } | .Decimal64 { .. }
+            | .Enum8(_) | .Enum16(_) | .Interval(_) => .I64,
+            .String => .String,
+            _ => .Binary,
+        }
+    }
+    if dtypes.len() == 2u64 {
+        if rh_is_pair_scalar(dtypes[0]) && rh_is_pair_scalar(dtypes[1]) {
+            return .PairU64
+        }
+    }
+    .Binary
+}
+
+@inline
+priv fn rh_kind_uses_fp(kind: RHKeyKind) -> bool {
+    match kind {
+        .U64 | .I64 => false,
+        .PairU64 | .String | .Binary => true,
+    }
+}
+
+@inline
+priv fn rh_hash_u64(k: u64) -> u64 {
+    bh_hash.fast_hash_u64(k)
+}
+
+@inline
+priv fn rh_hash_i64(k: i64) -> u64 {
+    bh_hash.fast_hash_u64(k.to_u64())
+}
+
+@inline
+priv fn rh_hash_pair(k0: u64, k1: u64) -> u64 {
+    bh_hash.fast_hash_u64_pair(k0, k1)
+}
+
+@inline
+priv fn rh_hash_bytes(key: [u8]) -> u64 {
+    bh_hash.fast_hash_bytes(key)
+}
+
+@inline
+priv fn rh_fp_of(h: u64, use_fp: bool) -> u8 {
+    if use_fp { (h >> 56u64).to_u8() } else { 0u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Capacity and construction
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn rh_capacity_for(expected_keys: u64) -> u64 {
+    if expected_keys == 0u64 {
+        return 0u64
+    }
+    let cap = 16u64
+    while expected_keys * 10u64 > cap * 8u64 {
+        cap *= 2u64
+    }
+    cap
+}
+
+pub fn RobinHoodKeyTable.new(kind: RHKeyKind) -> RobinHoodKeyTable {
+    RobinHoodKeyTable {
+        kind: kind
+        len: 0u64
+        cap: 0u64
+        slots: []
+        psl: []
+        fp: []
+        u64_keys: []
+        i64_keys: []
+        pair_k0: []
+        pair_k1: []
+        arena: []
+        offsets: []
+        lens: []
+        hashes: []
+        scratch: std.bytes.Bytes.new()
+    }
+}
+
+pub fn RobinHoodKeyTable.with_capacity(kind: RHKeyKind, expected_keys: u64) -> RobinHoodKeyTable {
+    let cap = rh_capacity_for(expected_keys)
+    let slots: Vec<u32> = if cap == 0u64 { [] } else { Vec.filled<u32>(cap, 0u32) }
+    let psl: Vec<u8> = if cap == 0u64 { [] } else { Vec.filled<u8>(cap, 0u8) }
+    let uses_fp = rh_kind_uses_fp(kind)
+    let fp: Vec<u8> = if cap == 0u64 || !uses_fp { [] } else { Vec.filled<u8>(cap, 0u8) }
+    let u64_keys: Vec<u64> = match kind {
+        .U64 => Vec.with_capacity<u64>(expected_keys),
+        _ => [],
+    }
+    let i64_keys: Vec<i64> = match kind {
+        .I64 => Vec.with_capacity<i64>(expected_keys),
+        _ => [],
+    }
+    let pair_k0: Vec<u64> = match kind {
+        .PairU64 => Vec.with_capacity<u64>(expected_keys),
+        _ => [],
+    }
+    let pair_k1: Vec<u64> = match kind {
+        .PairU64 => Vec.with_capacity<u64>(expected_keys),
+        _ => [],
+    }
+    let offsets: Vec<u64> = match kind {
+        .String | .Binary => Vec.with_capacity<u64>(expected_keys),
+        _ => [],
+    }
+    let lens: Vec<u32> = match kind {
+        .String | .Binary => Vec.with_capacity<u32>(expected_keys),
+        _ => [],
+    }
+    let hashes: Vec<u64> = match kind {
+        .String | .Binary => Vec.with_capacity<u64>(expected_keys),
+        _ => [],
+    }
+    RobinHoodKeyTable {
+        kind: kind
+        len: 0u64
+        cap: cap
+        slots: slots
+        psl: psl
+        fp: fp
+        u64_keys: u64_keys
+        i64_keys: i64_keys
+        pair_k0: pair_k0
+        pair_k1: pair_k1
+        arena: []
+        offsets: offsets
+        lens: lens
+        hashes: hashes
+        scratch: std.bytes.Bytes.new()
+    }
+}
+
+@inline
+pub fn RobinHoodKeyTable.estimated_bytes(t: RobinHoodKeyTable) -> u64 {
+    let total = t.slots.cap() * 4u64
+        + t.psl.cap()
+        + t.fp.cap()
+    match t.kind {
+        .U64 => total + t.u64_keys.cap() * 8u64,
+        .I64 => total + t.i64_keys.cap() * 8u64,
+        .PairU64 => total + t.pair_k0.cap() * 8u64 + t.pair_k1.cap() * 8u64,
+        .String | .Binary => {
+            total + t.arena.cap() + t.offsets.cap() * 8u64
+                + t.lens.cap() * 4u64 + t.hashes.cap() * 8u64
+        }
+    }
+}
+
+pub fn RobinHoodKeyTable.clear(mut t: RobinHoodKeyTable) {
+    t.len = 0u64
+    t.cap = 0u64
+    t.slots = []
+    t.psl = []
+    t.fp = []
+    t.u64_keys = []
+    t.i64_keys = []
+    t.pair_k0 = []
+    t.pair_k1 = []
+    t.arena = []
+    t.offsets = []
+    t.lens = []
+    t.hashes = []
+    t.scratch = std.bytes.Bytes.new()
+}
+
+/// Returns the exact 64-bit hash of dense key `id`.
+pub fn RobinHoodKeyTable.key_hash_at(t: RobinHoodKeyTable, id: u64) -> u64 {
+    match t.kind {
+        .U64 => rh_hash_u64(t.u64_keys[id]),
+        .I64 => rh_hash_i64(t.i64_keys[id]),
+        .PairU64 => rh_hash_pair(t.pair_k0[id], t.pair_k1[id]),
+        .String | .Binary => t.hashes[id],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Robin Hood bucket operations
+// ---------------------------------------------------------------------------
+
+priv fn rh_place_bucket(
+    mut slots: Vec<u32>,
+    mut psl: Vec<u8>,
+    mut fp: Vec<u8>,
+    cap: u64,
+    id_slot: u32,
+    h: u64,
+    fp_val: u8,
+    use_fp: bool
+) {
+    let mask = cap - 1u64
+    let idx = h & mask
+    let ins_slot = id_slot
+    let ins_psl = 1u64
+    let ins_fp = fp_val
+    loop {
+        let cur_psl = psl[idx].to_u64()
+        if cur_psl == 0u64 {
+            slots[idx] = ins_slot
+            psl[idx] = ins_psl.to_u8()
+            if use_fp { fp[idx] = ins_fp }
+            break
+        }
+        if ins_psl > cur_psl {
+            let tmp_slot = slots[idx]
+            slots[idx] = ins_slot
+            ins_slot = tmp_slot
+            psl[idx] = ins_psl.to_u8()
+            ins_psl = cur_psl
+            if use_fp {
+                let tmp_fp = fp[idx]
+                fp[idx] = ins_fp
+                ins_fp = tmp_fp
+            }
+        }
+        idx = (idx + 1u64) & mask
+        ins_psl += 1u64
+    }
+}
+
+priv fn rh_rebuild_table(mut t: RobinHoodKeyTable, count: u64, new_cap: u64) {
+    let use_fp = rh_kind_uses_fp(t.kind)
+    let new_slots: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+    let new_psl: Vec<u8> = Vec.filled<u8>(new_cap, 0u8)
+    let new_fp: Vec<u8> = if use_fp { Vec.filled<u8>(new_cap, 0u8) } else { [] }
+    let id = 0u64
+    while id < count {
+        let h = RobinHoodKeyTable.key_hash_at(t, id)
+        let fp_val = rh_fp_of(h, use_fp)
+        rh_place_bucket(
+            mut new_slots, mut new_psl, mut new_fp, new_cap,
+            (id + 1u64).to_u32(), h, fp_val, use_fp
+        )
+        id += 1u64
+    }
+    t.slots = new_slots
+    t.psl = new_psl
+    t.fp = new_fp
+    t.cap = new_cap
+}
+
+priv fn rh_bucket_matches(
+    t: RobinHoodKeyTable,
+    slot: u32,
+    k_u64: u64,
+    k_i64: i64,
+    k0: u64,
+    k1: u64,
+    key: [u8]
+) -> bool {
+    let id = slot.to_u64() - 1u64
+    match t.kind {
+        .U64 => t.u64_keys[id] == k_u64,
+        .I64 => t.i64_keys[id] == k_i64,
+        .PairU64 => t.pair_k0[id] == k0 && t.pair_k1[id] == k1,
+        .String | .Binary => {
+            let len = t.lens[id].to_u64()
+            if len != key.len() {
+                false
+            } else {
+                let off = t.offsets[id]
+                std.bytes.eq(t.arena.view_of()[off..off + len], key)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn rh_insert_core(
+    mut t: RobinHoodKeyTable,
+    h: u64,
+    k_u64: u64,
+    k_i64: i64,
+    k0: u64,
+    k1: u64,
+    key: [u8]
+) -> (u32, bool) {
+    let kind = t.kind
+    if t.cap == 0u64 || (t.len + 1u64) * 10u64 > t.cap * 8u64 {
+        let new_cap = if t.cap == 0u64 { 16u64 } else { t.cap * 2u64 }
+        rh_rebuild_table(mut t, t.len, new_cap)
+    }
+    let new_id = t.len
+    let old_arena = t.arena.len()
+    match kind {
+        .U64 => t.u64_keys.push(k_u64),
+        .I64 => t.i64_keys.push(k_i64),
+        .PairU64 => {
+            t.pair_k0.push(k0)
+            t.pair_k1.push(k1)
+        }
+        .String | .Binary => {
+            t.arena.push_bytes(key)
+            t.offsets.push(old_arena)
+            t.lens.push(key.len().to_u32())
+            t.hashes.push(h)
+        }
+    }
+    let use_fp = rh_kind_uses_fp(kind)
+    let ins_fp = rh_fp_of(h, use_fp)
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let ins_slot = (new_id + 1u64).to_u32()
+    let ins_psl = 1u64
+    let result = loop {
+        if ins_psl >= 250u64 {
+            rh_rebuild_table(mut t, t.len + 1u64, t.cap * 2u64)
+            t.len += 1u64
+            break (new_id.to_u32(), true)
+        }
+        let cur_psl = t.psl[idx].to_u64()
+        if cur_psl == 0u64 {
+            t.slots[idx] = ins_slot
+            t.psl[idx] = ins_psl.to_u8()
+            if use_fp { t.fp[idx] = ins_fp }
+            t.len += 1u64
+            break (new_id.to_u32(), true)
+        }
+        if cur_psl == ins_psl {
+            let same = if use_fp && t.fp[idx] != ins_fp {
+                false
+            } else {
+                rh_bucket_matches(t, t.slots[idx], k_u64, k_i64, k0, k1, key)
+            }
+            if same {
+                let existing = (t.slots[idx].to_u64() - 1u64).to_u32()
+                match kind {
+                    .U64 => t.u64_keys.truncate(t.len),
+                    .I64 => t.i64_keys.truncate(t.len),
+                    .PairU64 => {
+                        t.pair_k0.truncate(t.len)
+                        t.pair_k1.truncate(t.len)
+                    }
+                    .String | .Binary => {
+                        t.arena.truncate(old_arena)
+                        t.offsets.truncate(t.len)
+                        t.lens.truncate(t.len)
+                        t.hashes.truncate(t.len)
+                    }
+                }
+                break (existing, false)
+            }
+        }
+        if ins_psl > cur_psl {
+            let tmp_slot = t.slots[idx]
+            t.slots[idx] = ins_slot
+            ins_slot = tmp_slot
+            t.psl[idx] = ins_psl.to_u8()
+            ins_psl = cur_psl
+            if use_fp {
+                let tmp_fp = t.fp[idx]
+                t.fp[idx] = ins_fp
+                ins_fp = tmp_fp
+            }
+        }
+        idx = (idx + 1u64) & mask
+        ins_psl += 1u64
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Direct typed probe and insert
+// ---------------------------------------------------------------------------
+
+pub fn RobinHoodKeyTable.find_u64(t: RobinHoodKeyTable, k: u64) -> Option<u32> {
+    if t.cap == 0u64 { return .None }
+    let h = rh_hash_u64(k)
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let dist = 1u64
+    let result: Option<u32> = .None
+    while true {
+        let cur_psl = t.psl[idx].to_u64()
+        if cur_psl == 0u64 || dist > cur_psl {
+            break
+        }
+        if cur_psl == dist {
+            let slot = t.slots[idx]
+            let id = slot.to_u64() - 1u64
+            if t.u64_keys[id] == k {
+                result = .Some(id.to_u32())
+                break
+            }
+        }
+        idx = (idx + 1u64) & mask
+        dist += 1u64
+    }
+    result
+}
+
+pub fn RobinHoodKeyTable.insert_u64(mut t: RobinHoodKeyTable, k: u64) -> (u32, bool) {
+    let h = rh_hash_u64(k)
+    rh_insert_core(mut t, h, k, 0i64, 0u64, 0u64, [])
+}
+
+pub fn RobinHoodKeyTable.find_i64(t: RobinHoodKeyTable, k: i64) -> Option<u32> {
+    if t.cap == 0u64 { return .None }
+    let h = rh_hash_i64(k)
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let dist = 1u64
+    let result: Option<u32> = .None
+    while true {
+        let cur_psl = t.psl[idx].to_u64()
+        if cur_psl == 0u64 || dist > cur_psl {
+            break
+        }
+        if cur_psl == dist {
+            let slot = t.slots[idx]
+            let id = slot.to_u64() - 1u64
+            if t.i64_keys[id] == k {
+                result = .Some(id.to_u32())
+                break
+            }
+        }
+        idx = (idx + 1u64) & mask
+        dist += 1u64
+    }
+    result
+}
+
+pub fn RobinHoodKeyTable.insert_i64(mut t: RobinHoodKeyTable, k: i64) -> (u32, bool) {
+    let h = rh_hash_i64(k)
+    rh_insert_core(mut t, h, 0u64, k, 0u64, 0u64, [])
+}
+
+pub fn RobinHoodKeyTable.find_pair_u64(
+    t: RobinHoodKeyTable,
+    k0: u64,
+    k1: u64
+) -> Option<u32> {
+    if t.cap == 0u64 { return .None }
+    let h = rh_hash_pair(k0, k1)
+    let use_fp = rh_kind_uses_fp(t.kind)
+    let fp_val = rh_fp_of(h, use_fp)
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let dist = 1u64
+    let result: Option<u32> = .None
+    while true {
+        let cur_psl = t.psl[idx].to_u64()
+        if cur_psl == 0u64 || dist > cur_psl {
+            break
+        }
+        if cur_psl == dist && (!use_fp || t.fp[idx] == fp_val) {
+            let slot = t.slots[idx]
+            let id = slot.to_u64() - 1u64
+            if t.pair_k0[id] == k0 && t.pair_k1[id] == k1 {
+                result = .Some(id.to_u32())
+                break
+            }
+        }
+        idx = (idx + 1u64) & mask
+        dist += 1u64
+    }
+    result
+}
+
+pub fn RobinHoodKeyTable.insert_pair_u64(
+    mut t: RobinHoodKeyTable,
+    k0: u64,
+    k1: u64
+) -> (u32, bool) {
+    let h = rh_hash_pair(k0, k1)
+    rh_insert_core(mut t, h, 0u64, 0i64, k0, k1, [])
+}
+
+pub fn RobinHoodKeyTable.find_bytes(t: RobinHoodKeyTable, key: [u8]) -> Option<u32> {
+    if t.cap == 0u64 { return .None }
+    let h = rh_hash_bytes(key)
+    let use_fp = rh_kind_uses_fp(t.kind)
+    let fp_val = rh_fp_of(h, use_fp)
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let dist = 1u64
+    let result: Option<u32> = .None
+    while true {
+        let cur_psl = t.psl[idx].to_u64()
+        if cur_psl == 0u64 || dist > cur_psl {
+            break
+        }
+        if cur_psl == dist && (!use_fp || t.fp[idx] == fp_val) {
+            let slot = t.slots[idx]
+            let id = slot.to_u64() - 1u64
+            let len = t.lens[id].to_u64()
+            if len == key.len() {
+                let off = t.offsets[id]
+                if std.bytes.eq(t.arena.view_of()[off..off + len], key) {
+                    result = .Some(id.to_u32())
+                    break
+                }
+            }
+        }
+        idx = (idx + 1u64) & mask
+        dist += 1u64
+    }
+    result
+}
+
+pub fn RobinHoodKeyTable.insert_bytes(
+    mut t: RobinHoodKeyTable,
+    key: [u8]
+) -> (u32, bool) {
+    let h = rh_hash_bytes(key)
+    rh_insert_core(mut t, h, 0u64, 0i64, 0u64, 0u64, key)
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized column extraction helpers (match ColumnData once per column)
+// ---------------------------------------------------------------------------
+
+priv fn rh_extract_scalar_u64_col(col: bh_types.ColumnData, rows: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(rows)
+    match col {
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .UInt16(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .UInt32(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r]); r += 1u64 }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .Int32(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .Float32(v) => {
+            let r = 0u64
+            while r < rows { out.push(rh_canon_f32_bits(v[r])); r += 1u64 }
+        }
+        .Float64(v) => {
+            let r = 0u64
+            while r < rows { out.push(rh_canon_f64_bits(v[r])); r += 1u64 }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                out.push(if v[r] != 0u8 { 1u64 } else { 0u64 })
+                r += 1u64
+            }
+        }
+        .Date(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .DateTime(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .Date32(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .DateTime64 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_u64()); r += 1u64 }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .Decimal64 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_u64()); r += 1u64 }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_i64().to_u64()); r += 1u64 }
+        }
+        .IPv4(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_u64()); r += 1u64 }
+        }
+        .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_u64()); r += 1u64 }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows { out.push(0u64); r += 1u64 }
+        }
+    }
+    out
+}
+
+priv fn rh_extract_i64_col(col: bh_types.ColumnData, rows: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(rows)
+    match col {
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64()); r += 1u64 }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64()); r += 1u64 }
+        }
+        .Int32(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64()); r += 1u64 }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r]); r += 1u64 }
+        }
+        .Date32(v) => {
+            let r = 0u64
+            while r < rows { out.push(v[r].to_i64()); r += 1u64 }
+        }
+        .DateTime64 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r]); r += 1u64 }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_i64()); r += 1u64 }
+        }
+        .Decimal64 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r]); r += 1u64 }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_i64()); r += 1u64 }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r].to_i64()); r += 1u64 }
+        }
+        .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows { out.push(values[r]); r += 1u64 }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows { out.push(0i64); r += 1u64 }
+        }
+    }
+    out
+}
+
+// Per-row insert ids + inserted flags for one block.
+priv fn rh_block_insert_ids(
+    mut t: RobinHoodKeyTable,
+    key_cols: [bh_types.ColumnData],
+    rows: u64,
+    mut ids: Vec<u32>,
+    mut flags: Vec<u8>
+) {
+    ids.clear()
+    flags.clear()
+    if rows == 0u64 {
+        return
+    }
+    match t.kind {
+        .U64 => {
+            let vals = rh_extract_scalar_u64_col(key_cols[0], rows)
+            let r = 0u64
+            while r < rows {
+                let (id, ins) = t.insert_u64(vals[r])
+                ids.push(id)
+                flags.push(if ins { 1u8 } else { 0u8 })
+                r += 1u64
+            }
+        }
+        .I64 => {
+            let vals = rh_extract_i64_col(key_cols[0], rows)
+            let r = 0u64
+            while r < rows {
+                let (id, ins) = t.insert_i64(vals[r])
+                ids.push(id)
+                flags.push(if ins { 1u8 } else { 0u8 })
+                r += 1u64
+            }
+        }
+        .PairU64 => {
+            let v0 = rh_extract_scalar_u64_col(key_cols[0], rows)
+            let v1 = rh_extract_scalar_u64_col(key_cols[1], rows)
+            let r = 0u64
+            while r < rows {
+                let (id, ins) = t.insert_pair_u64(v0[r], v1[r])
+                ids.push(id)
+                flags.push(if ins { 1u8 } else { 0u8 })
+                r += 1u64
+            }
+        }
+        .String => {
+            match key_cols[0] {
+                .String(sc) => {
+                    let r = 0u64
+                    while r < rows {
+                        let (id, ins) = t.insert_bytes(sc.get_view(r))
+                        ids.push(id)
+                        flags.push(if ins { 1u8 } else { 0u8 })
+                        r += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Binary => {
+            let scratch = std.mem.take(mut t.scratch)
+            let r = 0u64
+            while r < rows {
+                scratch.clear()
+                let kc = 0u64
+                while kc < key_cols.len() {
+                    rh_encode_col_row(key_cols[kc], r, mut scratch)
+                    kc += 1u64
+                }
+                let (id, ins) = t.insert_bytes(scratch.view_of())
+                ids.push(id)
+                flags.push(if ins { 1u8 } else { 0u8 })
+                r += 1u64
+            }
+            t.scratch = scratch
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized batch operators
+// ---------------------------------------------------------------------------
+
+pub fn RobinHoodKeyTable.process_block_distinct(
+    mut t: RobinHoodKeyTable,
+    key_cols: [bh_types.ColumnData],
+    rows: u64,
+    mut keep_idxs: Vec<u64>
+) {
+    if rows == 0u64 {
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(rows)
+    let flags: Vec<u8> = Vec.with_capacity(rows)
+    rh_block_insert_ids(mut t, key_cols, rows, mut ids, mut flags)
+    let r = 0u64
+    while r < rows {
+        if flags[r] != 0u8 {
+            keep_idxs.push(r)
+        }
+        r += 1u64
+    }
+}
+
+priv fn rh_counts_pad(mut counts: Vec<u64>, target: u64) {
+    if counts.len() < target {
+        let missing = target - counts.len()
+        counts.reserve(missing)
+        let k = 0u64
+        while k < missing {
+            counts.push(0u64)
+            k += 1u64
+        }
+    }
+}
+
+pub fn RobinHoodKeyTable.process_block_limit_by(
+    mut t: RobinHoodKeyTable,
+    mut counts: Vec<u64>,
+    key_cols: [bh_types.ColumnData],
+    rows: u64,
+    offset: u64,
+    limit: u64,
+    mut keep_idxs: Vec<u64>
+) {
+    if rows == 0u64 {
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(rows)
+    let flags: Vec<u8> = Vec.with_capacity(rows)
+    rh_block_insert_ids(mut t, key_cols, rows, mut ids, mut flags)
+    let cap = offset + limit
+    let r = 0u64
+    while r < rows {
+        let id = ids[r].to_u64()
+        let seen = 0u64
+        if flags[r] != 0u8 {
+            rh_counts_pad(mut counts, id)
+            if counts.len() == id {
+                counts.push(1u64)
+            } else {
+                counts[id] = 1u64
+            }
+            seen = 1u64
+        } else {
+            rh_counts_pad(mut counts, id + 1u64)
+            counts[id] += 1u64
+            seen = counts[id]
+        }
+        if seen > offset && seen <= cap {
+            keep_idxs.push(r)
+        }
+        r += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partitioning (top hash bits, salted when level > 0)
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+pub fn rh_partition_of_hash(h: u64, num_parts: u64, level: u64) -> u64 {
+    if num_parts <= 1u64 {
+        return 0u64
+    }
+    let mask = num_parts - 1u64
+    if level == 0u64 {
+        (h >> 58u64) & mask
+    } else {
+        let mh = bh_hash.fast_hash_u64(h ^ (level * 0x9e37_79b9_7f4a_7c15u64))
+        (mh >> 58u64) & mask
+    }
+}
+
+pub fn rh_compute_block_partitions(
+    kind: RHKeyKind,
+    key_cols: [bh_types.ColumnData],
+    rows: u64,
+    num_parts: u64,
+    level: u64
+) -> Vec<u8> {
+    if rows == 0u64 || num_parts == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(rows)
+    match kind {
+        .U64 => {
+            let vals = rh_extract_scalar_u64_col(key_cols[0], rows)
+            let r = 0u64
+            while r < rows {
+                let h = rh_hash_u64(vals[r])
+                out.push(rh_partition_of_hash(h, num_parts, level).to_u8())
+                r += 1u64
+            }
+        }
+        .I64 => {
+            let vals = rh_extract_i64_col(key_cols[0], rows)
+            let r = 0u64
+            while r < rows {
+                let h = rh_hash_i64(vals[r])
+                out.push(rh_partition_of_hash(h, num_parts, level).to_u8())
+                r += 1u64
+            }
+        }
+        .PairU64 => {
+            let v0 = rh_extract_scalar_u64_col(key_cols[0], rows)
+            let v1 = rh_extract_scalar_u64_col(key_cols[1], rows)
+            let r = 0u64
+            while r < rows {
+                let h = rh_hash_pair(v0[r], v1[r])
+                out.push(rh_partition_of_hash(h, num_parts, level).to_u8())
+                r += 1u64
+            }
+        }
+        .String => {
+            match key_cols[0] {
+                .String(sc) => {
+                    let r = 0u64
+                    while r < rows {
+                        let h = rh_hash_bytes(sc.get_view(r))
+                        out.push(rh_partition_of_hash(h, num_parts, level).to_u8())
+                        r += 1u64
+                    }
+                }
+                _ => {
+                    let r = 0u64
+                    while r < rows {
+                        out.push(0u8)
+                        r += 1u64
+                    }
+                }
+            }
+        }
+        .Binary => {
+            let scratch = std.bytes.Bytes.new()
+            let r = 0u64
+            while r < rows {
+                scratch.clear()
+                let kc = 0u64
+                while kc < key_cols.len() {
+                    rh_encode_col_row(key_cols[kc], r, mut scratch)
+                    kc += 1u64
+                }
+                let h = rh_hash_bytes(scratch.view_of())
+                out.push(rh_partition_of_hash(h, num_parts, level).to_u8())
+                r += 1u64
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Injective per-row key encoding (`Binary` mode)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rh_encode_col_row(cd: bh_types.ColumnData, row: u64, mut out: std.bytes.Bytes) {
+    match cd {
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                out.push_byte(0u8)
+            } else {
+                out.push_byte(1u8)
+                rh_encode_col_row(std.Box.view(inner), row, mut out)
+            }
+        }
+        .UInt8(v) => out.push_byte(v[row]),
+        .UInt16(v) | .Date(v) => out.push_u16_le(v[row]),
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => out.push_u32_le(v[row]),
+        .UInt64(v) => out.push_u64_le(v[row]),
+        .Int8(v) => out.push_byte(v[row].to_u8()),
+        .Int16(v) => out.push_u16_le(v[row].to_u16()),
+        .Int32(v) | .Date32(v) => out.push_u32_le(v[row].to_u32()),
+        .Int64(v) => out.push_u64_le(v[row].to_u64()),
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => out.push_u64_le(values[row].to_u64()),
+        .Decimal32 { values, .. } => out.push_u32_le(values[row].to_u32()),
+        .Float32(v) => out.push_u32_le(rh_canon_f32_bits(v[row]).to_u32()),
+        .Float64(v) => out.push_u64_le(rh_canon_f64_bits(v[row])),
+        .Bool(v) => out.push_byte(if v[row] != 0u8 { 1u8 } else { 0u8 }),
+        .Enum8 { values, .. } => out.push_byte(values[row].to_u8()),
+        .Enum16 { values, .. } => out.push_u16_le(values[row].to_u16()),
+        .Int128(v) => bh_types.write_i128_le(v[row], mut out),
+        .Decimal128 { values, .. } => bh_types.write_i128_le(values[row], mut out),
+        .UInt128(v) | .UUID(v) | .IPv6(v) => bh_types.write_u128_le(v[row], mut out),
+        .String(sc) => {
+            let s = sc.get_view(row)
+            bh_types.write_varuint(s.len(), mut out)
+            out.push_bytes(s)
+        }
+        .FixedString(c) => {
+            let s = c.get_view(row)
+            out.push_bytes(s)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row].to_u64()
+            if lc.is_nullable && di == 0u64 {
+                out.push_byte(0u8)
+            } else {
+                if lc.is_nullable {
+                    out.push_byte(1u8)
+                }
+                rh_encode_col_row(std.Box.view(lc.dict), di, mut out)
+            }
+        }
+        .Array(col) => {
+            let a = col.offsets[row]
+            let b = col.offsets[row + 1u64]
+            bh_types.write_varuint(b - a, mut out)
+            let j = a
+            while j < b {
+                rh_encode_col_row(std.Box.view(col.elements), j, mut out)
+                j += 1u64
+            }
+        }
+        .Tuple(col) => {
+            let f = 0u64
+            while f < col.fields.len() {
+                rh_encode_col_row(col.fields[f], row, mut out)
+                f += 1u64
+            }
+        }
+        .Map(col) => {
+            let a = col.offsets[row]
+            let b = col.offsets[row + 1u64]
+            bh_types.write_varuint(b - a, mut out)
+            let j = a
+            while j < b {
+                rh_encode_col_row(std.Box.view(col.keys), j, mut out)
+                rh_encode_col_row(std.Box.view(col.values), j, mut out)
+                j += 1u64
+            }
+        }
+        .Nothing(_) => out.push_byte(0u8),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partition key / (key, count) serialization
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn rh_append_key_to_buf(
+    t: RobinHoodKeyTable,
+    id: u64,
+    mut buf: Vec<u8>
+) {
+    match t.kind {
+        .U64 => buf.push_u64_le(t.u64_keys[id]),
+        .I64 => buf.push_u64_le(t.i64_keys[id].to_u64()),
+        .PairU64 => {
+            buf.push_u64_le(t.pair_k0[id])
+            buf.push_u64_le(t.pair_k1[id])
+        }
+        .String | .Binary => {
+            let len = t.lens[id].to_u64()
+            let off = t.offsets[id]
+            rh_write_uvar_vec(mut buf, len)
+            buf.push_bytes(t.arena.view_of()[off..off + len])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn rh_write_uvar_vec(mut out: Vec<u8>, val: u64) {
+    let x = val
+    while true {
+        if x < 128u64 {
+            out.push_byte(x.to_u8())
+            break
+        }
+        out.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+}
+
+@overflow(wrap)
+priv fn rh_read_varuint(src: [u8], pos: u64) -> (u64, u64) fails { Error } {
+    let cur = pos
+    let shift = 0u64
+    let acc = 0u64
+    while shift <= 63u64 {
+        if cur >= src.len() {
+            fail Error { code: 42u32, msg: "truncated partition varuint" }
+        }
+        let b = src[cur]
+        let payload = (b & 0x7fu8).to_u64()
+        let cont = (b & 0x80u8) != 0u8
+        if shift == 63u64 {
+            if payload > 1u64 || cont {
+                fail Error { code: 42u32, msg: "invalid partition varuint" }
+            }
+            return (acc | (payload << 63u64), cur + 1u64)
+        }
+        let next = acc | (payload << shift)
+        if !cont {
+            return (next, cur + 1u64)
+        }
+        acc = next
+        shift += 7u64
+        cur += 1u64
+    }
+    fail Error { code: 42u32, msg: "invalid partition varuint" }
+}
+
+priv fn rh_read_bytes_key(src: [u8], pos: u64) -> ([u8], u64) fails { Error } {
+    let (len, next) = rh_read_varuint(src, pos)?
+    if next > src.len() || len > src.len() - next {
+        fail Error { code: 42u32, msg: "truncated partition key" }
+    }
+    (src[next..next + len], next + len)
+}
+
+priv fn rh_empty_partition_buffers(num_parts: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(num_parts)
+    let i = 0u64
+    while i < num_parts {
+        let b: Vec<u8> = []
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+pub fn RobinHoodKeyTable.encode_partition_keys(
+    t: RobinHoodKeyTable,
+    num_parts: u64,
+    level: u64
+) -> Vec<Vec<u8>> {
+    let out = rh_empty_partition_buffers(num_parts)
+    if num_parts == 0u64 {
+        return out
+    }
+    match t.kind {
+        .U64 => {
+            let id = 0u64
+            while id < t.len {
+                let p = rh_partition_of_hash(RobinHoodKeyTable.key_hash_at(t, id), num_parts, level)
+                let buf = std.mem.take(mut out[p])
+                buf.push_u64_le(t.u64_keys[id])
+                out[p] = buf
+                id += 1u64
+            }
+        }
+        .I64 => {
+            let id = 0u64
+            while id < t.len {
+                let p = rh_partition_of_hash(RobinHoodKeyTable.key_hash_at(t, id), num_parts, level)
+                let buf = std.mem.take(mut out[p])
+                buf.push_u64_le(t.i64_keys[id].to_u64())
+                out[p] = buf
+                id += 1u64
+            }
+        }
+        .PairU64 => {
+            let id = 0u64
+            while id < t.len {
+                let p = rh_partition_of_hash(RobinHoodKeyTable.key_hash_at(t, id), num_parts, level)
+                let buf = std.mem.take(mut out[p])
+                buf.push_u64_le(t.pair_k0[id])
+                buf.push_u64_le(t.pair_k1[id])
+                out[p] = buf
+                id += 1u64
+            }
+        }
+        .String | .Binary => {
+            let id = 0u64
+            while id < t.len {
+                let p = rh_partition_of_hash(t.hashes[id], num_parts, level)
+                let buf = std.mem.take(mut out[p])
+                rh_append_key_to_buf(t, id, mut buf)
+                out[p] = buf
+                id += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn RobinHoodKeyTable.encode_partition_key_counts(
+    t: RobinHoodKeyTable,
+    counts: [u64],
+    num_parts: u64,
+    level: u64
+) -> Vec<Vec<u8>> {
+    let out = rh_empty_partition_buffers(num_parts)
+    if num_parts == 0u64 {
+        return out
+    }
+    let id = 0u64
+    while id < t.len {
+        let p = rh_partition_of_hash(RobinHoodKeyTable.key_hash_at(t, id), num_parts, level)
+        let cnt = if id < counts.len() { counts[id] } else { 0u64 }
+        let buf = std.mem.take(mut out[p])
+        rh_append_key_to_buf(t, id, mut buf)
+        rh_write_uvar_vec(mut buf, cnt)
+        out[p] = buf
+        id += 1u64
+    }
+    out
+}
+
+pub fn RobinHoodKeyTable.decode_and_insert_keys(
+    mut t: RobinHoodKeyTable,
+    data: [u8]
+) -> () fails { Error } {
+    let pos = 0u64
+    match t.kind {
+        .U64 => {
+            while pos < data.len() {
+                if data.len() - pos < 8u64 {
+                    fail Error { code: 42u32, msg: "truncated partition u64 key" }
+                }
+                let k = std.bytes.load_u64_le(data, pos)
+                pos += 8u64
+                let _ = t.insert_u64(k)
+            }
+        }
+        .I64 => {
+            while pos < data.len() {
+                if data.len() - pos < 8u64 {
+                    fail Error { code: 42u32, msg: "truncated partition i64 key" }
+                }
+                let k = std.bytes.load_u64_le(data, pos).to_i64()
+                pos += 8u64
+                let _ = t.insert_i64(k)
+            }
+        }
+        .PairU64 => {
+            while pos < data.len() {
+                if data.len() - pos < 16u64 {
+                    fail Error { code: 42u32, msg: "truncated partition pair key" }
+                }
+                let k0 = std.bytes.load_u64_le(data, pos)
+                let k1 = std.bytes.load_u64_le(data, pos + 8u64)
+                pos += 16u64
+                let _ = t.insert_pair_u64(k0, k1)
+            }
+        }
+        .String | .Binary => {
+            while pos < data.len() {
+                let (key, next) = rh_read_bytes_key(data, pos)?
+                let _ = t.insert_bytes(key)
+                pos = next
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn rh_merge_decoded_count(
+    mut counts: Vec<u64>,
+    id: u64,
+    cnt: u64,
+    inserted: bool
+) {
+    if inserted {
+        rh_counts_pad(mut counts, id)
+        if counts.len() == id {
+            counts.push(cnt)
+        } else {
+            counts[id] = cnt
+        }
+    } else {
+        rh_counts_pad(mut counts, id + 1u64)
+        counts[id] += cnt
+    }
+}
+
+pub fn RobinHoodKeyTable.decode_and_insert_key_counts(
+    mut t: RobinHoodKeyTable,
+    mut counts: Vec<u64>,
+    data: [u8]
+) -> () fails { Error } {
+    let pos = 0u64
+    match t.kind {
+        .U64 => {
+            while pos < data.len() {
+                if data.len() - pos < 8u64 {
+                    fail Error { code: 42u32, msg: "truncated partition u64 key count" }
+                }
+                let k = std.bytes.load_u64_le(data, pos)
+                pos += 8u64
+                let (cnt, next) = rh_read_varuint(data, pos)?
+                pos = next
+                let (id, ins) = t.insert_u64(k)
+                rh_merge_decoded_count(mut counts, id.to_u64(), cnt, ins)
+            }
+        }
+        .I64 => {
+            while pos < data.len() {
+                if data.len() - pos < 8u64 {
+                    fail Error { code: 42u32, msg: "truncated partition i64 key count" }
+                }
+                let k = std.bytes.load_u64_le(data, pos).to_i64()
+                pos += 8u64
+                let (cnt, next) = rh_read_varuint(data, pos)?
+                pos = next
+                let (id, ins) = t.insert_i64(k)
+                rh_merge_decoded_count(mut counts, id.to_u64(), cnt, ins)
+            }
+        }
+        .PairU64 => {
+            while pos < data.len() {
+                if data.len() - pos < 16u64 {
+                    fail Error { code: 42u32, msg: "truncated partition pair key count" }
+                }
+                let k0 = std.bytes.load_u64_le(data, pos)
+                let k1 = std.bytes.load_u64_le(data, pos + 8u64)
+                pos += 16u64
+                let (cnt, next) = rh_read_varuint(data, pos)?
+                pos = next
+                let (id, ins) = t.insert_pair_u64(k0, k1)
+                rh_merge_decoded_count(mut counts, id.to_u64(), cnt, ins)
+            }
+        }
+        .String | .Binary => {
+            while pos < data.len() {
+                let (key, next) = rh_read_bytes_key(data, pos)?
+                let (cnt, next2) = rh_read_varuint(data, next)?
+                pos = next2
+                let (id, ins) = t.insert_bytes(key)
+                rh_merge_decoded_count(mut counts, id.to_u64(), cnt, ins)
+            }
+        }
+    }
+}
