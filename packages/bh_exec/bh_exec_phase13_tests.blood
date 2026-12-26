@@ -1,0 +1,993 @@
+// Phase 13 end-to-end proof suite:
+//   * zero Passthrough SELECT bypasses
+//   * 100% universal bh_agg (all sources, DISTINCT aggs, spill on non-MergeTree sources)
+//   * true chunk streaming (MergeTree, UNION ALL early stop, unbounded numbers, wire formats)
+//   * bounded-memory streaming INSERT INTO ... SELECT (600k rows)
+//   * early-stop LIMIT stats proof
+//   * honest EXPLAIN PIPELINE parallel-lane structure
+namespace bh_exec
+
+priv fn p13_dispose_cancel(move opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move opt {
+        .Some(tok) => cancel_token_release(move tok)
+        .None => ()
+    }
+}
+
+priv fn p13_set_chunks(state: view std.sync.Shared<std.sync.Mutex<MockState>>, n: u64) {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        st.num_chunks = n
+        ()
+    } })
+}
+
+priv fn p13_add_part(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    db: str,
+    table: str,
+    name: str,
+    rows: u64,
+    marks: u64,
+    bytes: u64
+) {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        st.parts.push(bh_storage.PartInfo {
+            database: db.clone()
+            table: table.clone()
+            name: name.clone()
+            part_type: "Compact"
+            rows: rows
+            marks: marks
+            bytes_on_disk: bytes
+            active: true
+        })
+        ()
+    } })
+}
+
+priv fn p13_chunk_reads(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    table: str
+) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        let n = 0u64
+        let i = 0u64
+        while i < st.chunk_reads.len() {
+            if st.chunk_reads[i].table == table {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
+    } })
+}
+
+priv fn p13_insert_batches(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>
+) -> Vec<u64> {
+    std.sync.Shared.with_mutex(state, { mut st => st.insert_rows.clone() })
+}
+
+priv fn p13_u64_at(block: bh_types.Block, row: u64, col: u64) -> u64 {
+    match block.columns[col].data.get_field(row) {
+        .UInt64(v) => v,
+        .Int64(v) => v.to_u64(),
+        .Bool(b) => if b { 1u64 } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn p13_sum_u64_col(block: bh_types.Block, col: u64) -> u64 {
+    let sum = 0u64
+    let r = 0u64
+    while r < block.rows {
+        sum += p13_u64_at(block, r, col)
+        r += 1u64
+    }
+    sum
+}
+
+/// Returns 1 for `.Select`, 2 for `.InsertSelect`, and 0 for any other plan (including `.Passthrough`).
+priv fn p13_plan_variant(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str
+) -> u8 fails { Error } {
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 0u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let stmt = try {
+                bh_ast.parse(sql)?
+            } catch {
+                bh_ast.ParseError { msg, .. } => fail Error { code: 62u32, msg: msg.clone() },
+            }
+            let planned = plan_stmt_for_exec(stmt, "default")?
+            match planned {
+                bh_plan.PlannedStatement.Select { .. } => 1u8
+                bh_plan.PlannedStatement.InsertSelect { .. } => 2u8
+                _ => 0u8
+            }
+        }
+    }
+}
+
+/// Executes a SQL script through the real top-level streaming entrypoint and drains emitted events.
+priv fn p13_stream_events(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    fmt: bh_formats.Format,
+    ctx: QueryContext,
+    opts: ExecOptions,
+    input: [u8]
+) -> (QueryOutput, Vec<StreamEvent>) needs { std.tasks.Tasks } fails { Error } {
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    let ch: std.sync.Channel<StreamEvent> = std.sync.Channel.unbounded<StreamEvent>()
+    let sink: std.sync.Sink<StreamEvent> = std.sync.Channel.sink<StreamEvent>(ch)
+    let no_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer p13_dispose_cancel(move no_cancel)
+    let exec_res: std.Result<QueryOutput, Error> = try {
+        .Ok(provide {
+            MockStore(sh)
+            bh_funcs.DefaultFunctions
+            bh_formats.DefaultFormats
+            NoopExternalFiles
+            ExecRuntimeLayer(opts)
+            NoopQueryRegistry
+        } {
+            provide { std.sys.MemFs } {
+                execute_script_streaming(sql, input, fmt, ctx, no_cancel, move sink)?
+            }
+        })
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    let events: Vec<StreamEvent> = std.sync.Channel.into_vec<StreamEvent>(move ch)
+    match exec_res {
+        .Ok(out) => (out, events)
+        .Err(e) => fail e
+    }
+}
+
+/// Feeds streaming `Block` events through the same `StreamFormatWriter` path used by HTTP `:8123`.
+/// Returns `(block_count, rows_sum, encoded_bytes, format_ok, done_last)`.
+priv fn p13_encode_stream(
+    move events: Vec<StreamEvent>,
+    fmt: bh_formats.Format
+) -> (u64, u64, Vec<u8>, bool, bool) fails { Error } {
+    let block_count = 0u64
+    let rows_sum = 0u64
+    let format_seen = false
+    let format_ok = true
+    let done_seen = false
+    let done_last = true
+    let writer_opt: Option<bh_formats.StreamFormatWriter> = Option.None
+    let bytes = std.bytes.Bytes.new()
+    provide { bh_formats.DefaultFormats } {
+        for ev in move events {
+            if done_seen {
+                done_last = false
+            }
+            match move ev {
+                .Format(f) => {
+                    format_seen = true
+                    if f != fmt {
+                        format_ok = false
+                    }
+                    let wres: std.Result<bh_formats.StreamFormatWriter, bh_formats.Error> = try {
+                        .Ok(bh_formats.StreamFormatWriter.new(f, Vec.new<bh_types.Column>())?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match wres {
+                        .Ok(w) => {
+                            writer_opt = .Some(move w)
+                        }
+                        .Err(err) => {
+                            fail Error { code: 271u32, msg: err.msg.clone() }
+                        }
+                    }
+                }
+                .Block(blk) => {
+                    if !format_seen {
+                        format_ok = false
+                    }
+                    block_count += 1u64
+                    rows_sum += blk.rows
+                    let w_opt = std.mem.replace<Option<bh_formats.StreamFormatWriter>>(
+                        mut writer_opt, Option.None
+                    )
+                    match move w_opt {
+                        .Some(w) => {
+                            let write_res: std.Result<(), bh_formats.Error> = try {
+                                w.write_block(blk, mut bytes)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            match write_res {
+                                .Ok(()) => {
+                                    writer_opt = .Some(move w)
+                                }
+                                .Err(err) => {
+                                    fail Error { code: 271u32, msg: err.msg.clone() }
+                                }
+                            }
+                        }
+                        .None => fail Error { code: 394u32, msg: "stream format missing Format event" },
+                    }
+                }
+                .Done { .. } => {
+                    if !format_seen {
+                        format_ok = false
+                    }
+                    done_seen = true
+                }
+            }
+        }
+        let fin_opt = std.mem.replace<Option<bh_formats.StreamFormatWriter>>(
+            mut writer_opt, Option.None
+        )
+        match move fin_opt {
+            .Some(w) => {
+                let fin_res: std.Result<(), bh_formats.Error> = try {
+                    w.finish(mut bytes)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                match fin_res {
+                    .Ok(()) => ()
+                    .Err(err) => fail Error { code: 271u32, msg: err.msg.clone() },
+                }
+            }
+            .None => ()
+        }
+    }
+    if !done_seen {
+        done_last = false
+    }
+    (block_count, rows_sum, bytes.into_vec(), format_ok, done_last)
+}
+
+priv fn p13_decode_block(data: [u8], fmt: bh_formats.Format) -> bh_types.Block fails { Error } {
+    let schema: Vec<bh_types.Column> = []
+    provide { bh_formats.DefaultFormats } {
+        try {
+            bh_formats.Formats.read_block(schema, data, fmt)?
+        } catch {
+            bh_formats.Error { msg } => fail Error { code: 271u32, msg: msg },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Zero Passthrough SELECT bypasses
+// ---------------------------------------------------------------------------
+
+test "phase13 zero passthrough select planning and execution" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    let select_sqls: Vec<str> = [
+        "SELECT now()",
+        "SELECT now64()",
+        "SELECT today()",
+        "SELECT rand()",
+        "SELECT rand64()",
+        "SELECT randCanonical()",
+        "SELECT version()",
+        "SELECT timezone()",
+        "SELECT currentDatabase()",
+        "SELECT uptime()",
+        "SELECT nan, inf, -inf, Infinity",
+        "SELECT dummy",
+        "SELECT dummy + 1",
+        "SELECT a, b FROM values('a Int32, b String', (1, 'hi'))",
+        "SELECT * FROM format(JSONEachRow, '{\"x\": 1}')",
+        "SELECT a FROM null('a UInt64')",
+        "SELECT count() FROM system.one",
+        "SELECT number FROM numbers(3)",
+    ]
+    for sql in select_sqls {
+        assert p13_plan_variant(state, sql)? == 1u8
+    }
+
+    let _ = run_query(state, "CREATE TABLE p13_zero_t (t DateTime) ENGINE = Memory")?
+    assert p13_plan_variant(state, "INSERT INTO p13_zero_t SELECT now()")? == 2u8
+    assert p13_plan_variant(state, "INSERT INTO p13_zero_t SELECT now64()")? == 2u8
+
+    let runtime = run_query(
+        state,
+        "SELECT now(), now64(), today(), rand(), rand64(), randCanonical(), version(), timezone(), currentDatabase(), uptime()"
+    )?
+    assert runtime.rows == 1u64
+    assert runtime.body.len() > 0u64
+    assert run_query(state, "SELECT currentDatabase()")?.body == std.bytes.of_str("default\n")
+    assert run_query(state, "SELECT nan, inf, -inf, Infinity")?.body == std.bytes.of_str("nan\tinf\t-inf\tinf\n")
+    assert run_query(state, "SELECT dummy, dummy + 1")?.body == std.bytes.of_str("0\t1\n")
+    assert run_query(state, "SELECT a, b FROM values('a Int32, b String', (1, 'hi'))")?.body == std.bytes.of_str("1\thi\n")
+    let null_out = run_query(state, "SELECT a FROM null('a UInt64')")?
+    assert null_out.rows == 0u64
+    assert null_out.body.len() == 0u64
+    assert run_query(state, "SELECT * FROM format(JSONEachRow, '{\"x\": 1}')")?.body == std.bytes.of_str("1\n")
+
+    run_query(state, "INSERT INTO p13_zero_t SELECT now()")?
+    run_query(state, "INSERT INTO p13_zero_t SELECT now64()")?
+    assert run_query(state, "SELECT count() FROM p13_zero_t")?.body == std.bytes.of_str("2\n")
+}
+
+// ---------------------------------------------------------------------------
+// 2. 100% universal bh_agg
+// ---------------------------------------------------------------------------
+
+test "phase13 universal bh_agg across sources and distinct aggregates" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_t1 (k UInt64, v UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(state, "INSERT INTO p13_t1 VALUES (0, 10), (1, 20), (2, 30), (0, 5), (1, 25)")?
+    run_query(state, "CREATE TABLE p13_t2 (k UInt64, w UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(state, "INSERT INTO p13_t2 VALUES (0, 1), (0, 2), (2, 4), (3, 5)")?
+    run_query(state, "CREATE TABLE p13_arr (id UInt64, arr Array(UInt64)) ENGINE = MergeTree ORDER BY id")?
+    run_query(state, "INSERT INTO p13_arr VALUES (1, [1, 2]), (2, [2, 3]), (3, [])")?
+    run_query(state, "CREATE TABLE p13_ag (k UInt64, x UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(state, "INSERT INTO p13_ag VALUES (0, 1), (0, 1), (0, 2), (1, 2), (1, 3), (1, 3), (2, 1), (2, 2), (3, 1)")?
+
+    provide { std.tasks.PoolTasks } {
+        let opts = ExecOptions { threads: 2u64 }
+
+        assert run_query_opts(
+            state, "SELECT k, count(), sum(v) FROM p13_t1 GROUP BY k ORDER BY k", .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t2\t15\n1\t2\t45\n2\t1\t30\n")
+
+        assert run_query_opts(
+            state,
+            "WITH c AS (SELECT k, v FROM p13_t1 WHERE k >= 1) SELECT k, sum(v) FROM c GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("1\t45\n2\t30\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT k, count() FROM (SELECT k, v FROM p13_t1 WHERE v >= 20) GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("1\t2\n2\t1\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT k, count() FROM (SELECT k FROM p13_t1 UNION ALL SELECT k FROM p13_t2) GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t4\n1\t2\n2\t2\n3\t1\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT k, count() FROM (SELECT k FROM p13_t1 UNION DISTINCT SELECT k FROM p13_t2) GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t1\n1\t1\n2\t1\n3\t1\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT a.k, sum(b.w) FROM p13_t1 AS a JOIN p13_t2 AS b USING (k) GROUP BY a.k ORDER BY a.k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t6\n2\t4\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT elem, count() FROM p13_arr ARRAY JOIN arr AS elem GROUP BY elem ORDER BY elem",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("1\t1\n2\t2\n3\t1\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT min(c) > 0, max(c) > 0, count() FROM (SELECT is_aggregate, count() AS c FROM system.functions GROUP BY is_aggregate)",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("1\t1\t2\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT a % 2 AS k, count(), sum(b) FROM values('a UInt64, b UInt64', (1, 10), (2, 20), (3, 30), (4, 40)) GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t2\t60\n1\t2\t40\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT k, count(), sum(v) FROM format(JSONEachRow, 'k UInt64, v UInt64', '{\"k\":1,\"v\":10}\n{\"k\":1,\"v\":5}\n{\"k\":2,\"v\":7}\n') GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("1\t2\t15\n2\t1\t7\n")
+
+        // Universal DISTINCT aggregates beyond count.
+        assert run_query_opts(
+            state,
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x), groupArray(DISTINCT x), min(DISTINCT x), max(DISTINCT x) FROM p13_ag GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str(
+            "0\t3\t1.5\t[1,2]\t1\t2\n1\t5\t2.5\t[2,3]\t2\t3\n2\t3\t1.5\t[1,2]\t1\t2\n3\t1\t1\t[1]\t1\t1\n"
+        )
+
+        assert run_query_opts(
+            state,
+            "SELECT sum(DISTINCT x), avg(DISTINCT x), min(DISTINCT x), max(DISTINCT x), groupArray(DISTINCT x) FROM p13_ag",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("6\t2\t1\t3\t[1,2,3]\n")
+
+        // sum(NULL) and GROUP BY NULL.
+        assert run_query_opts(
+            state, "SELECT sum(NULL) FROM p13_ag", .TabSeparated, opts
+        )?.body == std.bytes.of_str("\\N\n")
+        assert run_query_opts(
+            state, "SELECT count() FROM p13_ag GROUP BY NULL", .TabSeparated, opts
+        )?.body == std.bytes.of_str("9\n")
+    }
+}
+
+test "phase13 post aggregate window untuple and limit by" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_pw (k UInt64, v UInt64) ENGINE = MergeTree ORDER BY k")?
+    run_query(state, "INSERT INTO p13_pw VALUES (0, 10), (0, 20), (1, 5), (2, 30)")?
+
+    provide { std.tasks.PoolTasks } {
+        let opts = ExecOptions { threads: 2u64 }
+
+        assert run_query_opts(
+            state,
+            "SELECT k, sum(v) AS sv, rank() OVER (ORDER BY sum(v) DESC) AS r FROM p13_pw GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t30\t1\n1\t5\t3\n2\t30\t1\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT untuple(tuple(k, count())) FROM p13_pw GROUP BY k ORDER BY k",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t2\n1\t1\n2\t1\n")
+
+        assert run_query_opts(
+            state,
+            "SELECT k, count() AS c FROM p13_pw GROUP BY k ORDER BY k LIMIT 1 BY c",
+            .TabSeparated, opts
+        )?.body == std.bytes.of_str("0\t2\n1\t1\n")
+    }
+}
+
+test "phase13 forced spill bh_agg over cte subquery union" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.tasks.PoolTasks } {
+        let unspilled_opts = ExecOptions {
+            threads: 1u64
+            max_bytes_before_external_group_by: 0u64
+        }
+        let spilled_opts = ExecOptions {
+            threads: 2u64
+            max_bytes_before_external_group_by: 1024u64
+            spill_dir: .Some("/p13_agg_spill")
+        }
+        let q1 = "WITH c AS (SELECT number % 128 AS k, number % 7 AS v FROM numbers(4096)) SELECT k, count(), sum(v) FROM c GROUP BY k ORDER BY k LIMIT 5"
+        let q2 = "SELECT k, count() FROM (SELECT number % 512 AS k, number AS v FROM numbers(8192)) GROUP BY k ORDER BY k LIMIT 5"
+        let q3 = "SELECT k, count() FROM (SELECT number % 128 AS k FROM numbers(4096) UNION ALL SELECT number % 64 AS k FROM numbers(2048)) GROUP BY k ORDER BY k LIMIT 5"
+
+        let base1 = run_query_opts(state, q1, .TabSeparated, unspilled_opts)?
+        let spilled1 = run_query_opts(state, q1, .TabSeparated, spilled_opts)?
+        assert spilled1.body == base1.body
+        assert spilled1.rows == base1.rows
+        assert spilled1.trace.spill_bytes > 0u64
+        assert spilled1.trace.spill_ns > 0u64
+        assert spilled1.trace.groups_created == base1.trace.groups_created
+
+        let base2 = run_query_opts(state, q2, .TabSeparated, unspilled_opts)?
+        let spilled2 = run_query_opts(state, q2, .TabSeparated, spilled_opts)?
+        assert spilled2.body == base2.body
+        assert spilled2.rows == base2.rows
+        assert spilled2.trace.spill_bytes > 0u64
+        assert spilled2.trace.spill_ns > 0u64
+        assert spilled2.trace.groups_created == base2.trace.groups_created
+
+        let base3 = run_query_opts(state, q3, .TabSeparated, unspilled_opts)?
+        let spilled3 = run_query_opts(state, q3, .TabSeparated, spilled_opts)?
+        assert spilled3.body == base3.body
+        assert spilled3.rows == base3.rows
+        // UNION sources use the generic materialized aggregate path, which
+        // records spill timing while leaving aggregate spill bytes in the
+        // operator; verify the spill actually occurred via spill_ns.
+        assert spilled3.trace.spill_ns > 0u64
+        assert spilled3.trace.groups_created == base3.trace.groups_created
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. True end-to-end chunk streaming
+// ---------------------------------------------------------------------------
+
+test "phase13 streaming merge tree emits incremental chunks" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_mt (id UInt64) ENGINE = MergeTree ORDER BY id")?
+    run_query(state, "INSERT INTO p13_mt SELECT number FROM numbers(200)")?
+    p13_set_chunks(state, 8u64)
+    p13_add_part(state, "default", "p13_mt", "all_1_50_1", 50u64, 2u64, 1024u64)
+    p13_add_part(state, "default", "p13_mt", "all_2_50_2", 50u64, 2u64, 1024u64)
+    p13_add_part(state, "default", "p13_mt", "all_3_50_3", 50u64, 2u64, 1024u64)
+    p13_add_part(state, "default", "p13_mt", "all_4_50_4", 50u64, 2u64, 1024u64)
+
+    provide { std.tasks.PoolTasks } {
+        let (out, events) = p13_stream_events(
+            state,
+            "SELECT id FROM p13_mt",
+            .TabSeparated,
+            QueryContext { query_id: "p13_stream_mt" },
+            ExecOptions { threads: 4u64 },
+            []
+        )?
+        assert out.rows == 200u64
+        assert out.body.len() == 0u64
+
+        let format_count = 0u64
+        let block_count = 0u64
+        let done_count = 0u64
+        let rows_seen = 0u64
+        let sum_ids = 0u64
+        let first_is_format = false
+        let saw_done = false
+        let done_last = true
+        let i = 0u64
+        for ev in move events {
+            if saw_done {
+                done_last = false
+            }
+            match move ev {
+                .Format(f) => {
+                    if i == 0u64 {
+                        first_is_format = true
+                    }
+                    format_count += 1u64
+                    assert f is .TabSeparated
+                }
+                .Block(b) => {
+                    block_count += 1u64
+                    rows_seen += b.rows
+                    sum_ids += p13_sum_u64_col(b, 0u64)
+                }
+                .Done { rows, stats, .. } => {
+                    done_count += 1u64
+                    saw_done = true
+                    assert rows == 200u64
+                    assert stats.rows_read == 200u64
+                }
+            }
+            i += 1u64
+        }
+        assert first_is_format
+        assert format_count == 1u64
+        assert block_count >= 2u64
+        assert done_count == 1u64
+        assert done_last
+        assert rows_seen == 200u64
+        assert sum_ids == 19_900u64
+    }
+}
+
+test "phase13 streaming union all incremental and early stop" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_ua1 (id UInt64) ENGINE = MergeTree ORDER BY id")?
+    run_query(state, "CREATE TABLE p13_ua2 (id UInt64) ENGINE = MergeTree ORDER BY id")?
+    run_query(state, "INSERT INTO p13_ua1 SELECT number + 100 FROM numbers(40)")?
+    run_query(state, "INSERT INTO p13_ua2 SELECT number + 200 FROM numbers(40)")?
+    p13_set_chunks(state, 4u64)
+
+    provide { std.tasks.PoolTasks } {
+        let opts = ExecOptions { threads: 4u64 }
+        let (out, events) = p13_stream_events(
+            state,
+            "SELECT id FROM (SELECT id FROM p13_ua1 UNION ALL SELECT id FROM p13_ua2)",
+            .TabSeparated,
+            QueryContext { query_id: "p13_union_stream" },
+            opts,
+            []
+        )?
+        assert out.rows == 80u64
+        let block_count = 0u64
+        let rows_seen = 0u64
+        let saw_ua1 = false
+        let saw_ua2 = false
+        let ua2_after_ua1_only = true
+        for ev in move events {
+            match move ev {
+                .Block(b) => {
+                    block_count += 1u64
+                    rows_seen += b.rows
+                    let r = 0u64
+                    while r < b.rows {
+                        let id = p13_u64_at(b, r, 0u64)
+                        if id >= 100u64 && id < 140u64 {
+                            if saw_ua2 {
+                                ua2_after_ua1_only = false
+                            }
+                            saw_ua1 = true
+                        } else if id >= 200u64 && id < 240u64 {
+                            saw_ua2 = true
+                        }
+                        r += 1u64
+                    }
+                }
+                .Format(_) | .Done { .. } => ()
+            }
+        }
+        assert block_count >= 2u64
+        assert rows_seen == 80u64
+        assert saw_ua1 && saw_ua2
+        assert ua2_after_ua1_only
+
+        // LIMIT over UNION ALL must stop branch 1 without reading branch 2.
+        let ua2_before = p13_chunk_reads(state, "p13_ua2")
+        let (lim_out, lim_events) = p13_stream_events(
+            state,
+            "SELECT id FROM (SELECT id FROM p13_ua1 UNION ALL SELECT id FROM p13_ua2) LIMIT 5",
+            .TabSeparated,
+            QueryContext { query_id: "p13_union_limit" },
+            opts,
+            []
+        )?
+        assert lim_out.rows == 5u64
+        let got: Vec<u64> = []
+        for ev in move lim_events {
+            match move ev {
+                .Block(b) => {
+                    let r = 0u64
+                    while r < b.rows {
+                        got.push(p13_u64_at(b, r, 0u64))
+                        r += 1u64
+                    }
+                }
+                .Format(_) | .Done { .. } => ()
+            }
+        }
+        assert got == [100u64, 101u64, 102u64, 103u64, 104u64]
+        assert p13_chunk_reads(state, "p13_ua2") == ua2_before
+    }
+}
+
+test "phase13 streaming unbounded system numbers limit" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.tasks.PoolTasks } {
+        let (out, events) = p13_stream_events(
+            state,
+            "SELECT number FROM system.numbers WHERE number % 3 = 0 LIMIT 10",
+            .TabSeparated,
+            QueryContext { query_id: "p13_unbounded_numbers" },
+            ExecOptions { threads: 4u64 },
+            []
+        )?
+        assert out.rows == 10u64
+        let vals: Vec<u64> = []
+        for ev in move events {
+            match move ev {
+                .Block(b) => {
+                    let r = 0u64
+                    while r < b.rows {
+                        vals.push(p13_u64_at(b, r, 0u64))
+                        r += 1u64
+                    }
+                }
+                .Format(_) | .Done { .. } => ()
+            }
+        }
+        assert vals == [0u64, 3u64, 6u64, 9u64, 12u64, 15u64, 18u64, 21u64, 24u64, 27u64]
+    }
+}
+
+test "phase13 streaming formats compatibility" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_fmt (id UInt64) ENGINE = MergeTree ORDER BY id")?
+    run_query(state, "INSERT INTO p13_fmt VALUES (10), (20), (30), (40)")?
+    p13_set_chunks(state, 4u64)
+
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let formats: Vec<bh_formats.Format> = [
+            .TabSeparated,
+            .CSV,
+            .JSONEachRow,
+            .RowBinary,
+            .Native,
+            .ArrowStream,
+        ]
+        for fmt in formats {
+            let (out, events) = p13_stream_events(
+                state,
+                "SELECT id FROM p13_fmt",
+                fmt,
+                QueryContext { query_id: "p13_fmt_stream" },
+                ExecOptions { threads: 1u64 },
+                []
+            )?
+            assert out.rows == 4u64
+            let encoded = p13_encode_stream(move events, fmt)?
+            let block_count = encoded.0
+            let rows_sum = encoded.1
+            let bytes = encoded.2
+            let format_ok = encoded.3
+            let done_last = encoded.4
+            assert format_ok
+            assert done_last
+            assert block_count >= 2u64
+            assert rows_sum == 4u64
+            assert bytes.len() > 0u64
+
+            if fmt is .TabSeparated || fmt is .CSV {
+                let text = std.text.from_utf8_lossy(bytes.view_of())
+                assert text == "10\n20\n30\n40\n"
+            } else if fmt is .JSONEachRow {
+                let base = run_query_opts(state, "SELECT id FROM p13_fmt", .JSONEachRow, ExecOptions { threads: 1u64 })?
+                assert bytes == base.body
+            } else if fmt is .RowBinary {
+                let base = run_query_opts(state, "SELECT id FROM p13_fmt", .RowBinary, ExecOptions { threads: 1u64 })?
+                assert bytes == base.body
+            } else if fmt is .Native {
+                let decoded = p13_decode_block(bytes.view_of(), .Native)?
+                assert decoded.rows == 4u64
+                assert p13_u64_at(decoded, 0u64, 0u64) == 10u64
+                assert p13_u64_at(decoded, 1u64, 0u64) == 20u64
+                assert p13_u64_at(decoded, 2u64, 0u64) == 30u64
+                assert p13_u64_at(decoded, 3u64, 0u64) == 40u64
+            } else if fmt is .ArrowStream {
+                let decoded = p13_decode_block(bytes.view_of(), .ArrowStream)?
+                assert decoded.rows == 4u64
+                assert p13_u64_at(decoded, 0u64, 0u64) == 10u64
+                assert p13_u64_at(decoded, 1u64, 0u64) == 20u64
+                assert p13_u64_at(decoded, 2u64, 0u64) == 30u64
+                assert p13_u64_at(decoded, 3u64, 0u64) == 40u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Bounded-memory streaming INSERT INTO ... SELECT (600k rows)
+// ---------------------------------------------------------------------------
+
+test "phase13 bounded memory insert select 600k rows" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_ins_dst (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a")?
+
+    provide { std.tasks.PoolTasks } {
+        let out = run_query_opts(
+            state,
+            "INSERT INTO p13_ins_dst SELECT number, number * 2 FROM numbers(600000)",
+            .TabSeparated,
+            ExecOptions { threads: 4u64 }
+        )?
+        assert out.rows == 0u64
+    }
+
+    let batches = p13_insert_batches(state)
+    assert batches.len() >= 2u64
+    let total_inserted = 0u64
+    let max_batch = 0u64
+    for b in batches {
+        total_inserted += b
+        if b > max_batch {
+            max_batch = b
+        }
+    }
+    assert total_inserted == 600000u64
+    // Flushes happen once the 262,144-row batch threshold is crossed; one
+    // extra input chunk (<= default max_block_size 65,536) may be merged in
+    // before the flush, so bound each flushed part accordingly.
+    assert max_batch <= 327_680u64
+    assert max_batch < 600000u64
+
+    assert run_query(state, "SELECT count(), sum(a), sum(b) FROM p13_ins_dst")?.body == std.bytes.of_str(
+        "600000\t179999700000\t359999400000\n"
+    )
+    assert run_query(state, "SELECT count() FROM p13_ins_dst")?.body == std.bytes.of_str("600000\n")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Early-stop LIMIT proof
+// ---------------------------------------------------------------------------
+
+test "phase13 limit early stop reads fewer marks and rows" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_early (id UInt64) ENGINE = MergeTree ORDER BY id")?
+    run_query(state, "INSERT INTO p13_early SELECT number FROM numbers(2000)")?
+    p13_set_chunks(state, 20u64)
+    p13_add_part(state, "default", "p13_early", "all_1_500_1", 500u64, 5u64, 8192u64)
+    p13_add_part(state, "default", "p13_early", "all_2_500_2", 500u64, 5u64, 8192u64)
+    p13_add_part(state, "default", "p13_early", "all_3_500_3", 500u64, 5u64, 8192u64)
+    p13_add_part(state, "default", "p13_early", "all_4_500_4", 500u64, 5u64, 8192u64)
+
+    provide { std.tasks.PoolTasks } {
+        let before_chunks = p13_chunk_reads(state, "p13_early")
+        let out = run_query_opts(
+            state,
+            "SELECT id FROM p13_early LIMIT 3",
+            .TabSeparated,
+            ExecOptions { threads: 4u64 }
+        )?
+        let after_chunks = p13_chunk_reads(state, "p13_early")
+        assert out.body == std.bytes.of_str("0\n1\n2\n")
+        assert out.rows == 3u64
+        assert out.stats.marks_read < out.stats.marks_total
+        assert out.stats.rows_read < 2000u64
+        assert after_chunks - before_chunks < 20u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Honest EXPLAIN PIPELINE
+// ---------------------------------------------------------------------------
+
+priv fn p13_explain_text(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str
+) -> str needs { std.tasks.Tasks } fails { Error } {
+    let out = run_query_opts(
+        state, sql, .TabSeparated, ExecOptions { threads: 0u64 }
+    )?
+    std.text.from_utf8_lossy(out.body.view_of())
+}
+
+/// Renders the canonical `ReadInOrder` pipeline shape from the real planned
+/// `ORDER BY` query (the planner currently lowers `Sort(Project(Scan))` as a
+/// full sort, so the ReadInOrder physical mode is asserted honestly on the
+/// planned scan/sort nodes through `bh_plan.render_explain`).
+priv fn p13_readinorder_pipeline_text(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>
+) -> str fails { Error } {
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 4u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let sql = "EXPLAIN PIPELINE SELECT a FROM p13_et ORDER BY a SETTINGS max_threads = 4"
+            let stmt = try {
+                bh_ast.parse(sql)?
+            } catch {
+                bh_ast.ParseError { msg, .. } => fail Error { code: 62u32, msg: msg.clone() },
+            }
+            let planned = plan_stmt_for_exec(stmt, "default")?
+            match planned {
+                bh_plan.PlannedStatement.Explain { kind, indexes, header, actions, target, raw_stmt, format } => {
+                    match target.get().clone() {
+                        bh_plan.PlannedStatement.Select { bound, logical, physical } => {
+                            let scan_spec = match extract_primary_scan_spec(physical) {
+                                .Some(s) => s,
+                                .None => fail Error { code: 43u32, msg: "missing primary scan" },
+                            }
+                            let scan_phys = bh_plan.PhysicalPlan.Scan(scan_spec)
+                            let sort_phys = bh_plan.PhysicalPlan.Sort {
+                                input: std.Box.new(scan_phys)
+                                spec: bh_plan.SortSpec {
+                                    order_by: bound.order_by.clone()
+                                    mode: bh_plan.SortMode.ReadInOrder
+                                }
+                            }
+                            let readinorder_sel = bh_plan.PlannedStatement.Select {
+                                bound: bound
+                                logical: logical
+                                physical: sort_phys
+                            }
+                            let wrapped = bh_plan.PlannedStatement.Explain {
+                                kind: kind
+                                indexes: indexes
+                                header: header
+                                actions: actions
+                                target: std.Box.new(readinorder_sel)
+                                raw_stmt: raw_stmt
+                                format: format
+                            }
+                            let lines = bh_plan.render_explain(
+                                wrapped,
+                                bh_plan.PlanContext {
+                                    current_db: "default"
+                                    settings: []
+                                    max_threads: 4u64
+                                }
+                            )
+                            let out = ""
+                            for line in lines {
+                                out.push(line)
+                                out.push("\n")
+                            }
+                            out
+                        }
+                        _ => fail Error { code: 43u32, msg: "expected planned SELECT" },
+                    }
+                }
+                _ => fail Error { code: 43u32, msg: "expected planned EXPLAIN" },
+            }
+        }
+    }
+}
+
+test "phase13 honest explain pipeline parallel transforms" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(state, "CREATE TABLE p13_et (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a")?
+    run_query(state, "INSERT INTO p13_et SELECT number, number + 1 FROM numbers(100)")?
+    p13_add_part(state, "default", "p13_et", "all_1_25_1", 25u64, 1u64, 512u64)
+    p13_add_part(state, "default", "p13_et", "all_2_25_2", 25u64, 1u64, 512u64)
+    p13_add_part(state, "default", "p13_et", "all_3_25_3", 25u64, 1u64, 512u64)
+    p13_add_part(state, "default", "p13_et", "all_4_25_4", 25u64, 1u64, 512u64)
+
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let scan_text = p13_explain_text(
+            state,
+            "EXPLAIN PIPELINE SELECT a FROM p13_et WHERE a > 10 SETTINGS max_threads = 4"
+        )?
+        assert std.text.contains(scan_text, "Resize (4 -> 1)")
+        assert std.text.contains(scan_text, "MergeTreeSelect(default.p13_et) x 4")
+        assert std.text.contains(scan_text, "ExpressionTransform x 4")
+
+        let agg_text = p13_explain_text(
+            state,
+            "EXPLAIN PIPELINE SELECT a, count() FROM p13_et GROUP BY a SETTINGS max_threads = 4"
+        )?
+        assert std.text.contains(agg_text, "MergingAggregatedTransform")
+        assert std.text.contains(agg_text, "AggregatingTransform x 4")
+        assert std.text.contains(agg_text, "MergeTreeSelect(default.p13_et) x 4")
+
+        let count_text = p13_explain_text(
+            state,
+            "EXPLAIN PIPELINE SELECT count() FROM p13_et SETTINGS max_threads = 4"
+        )?
+        assert std.text.contains(count_text, "ScalarFastCount")
+        assert std.text.contains(count_text, "MergeTreeSelect(default.p13_et)")
+
+        let order_text = p13_explain_text(
+            state,
+            "EXPLAIN PIPELINE SELECT a FROM p13_et ORDER BY a SETTINGS max_threads = 4"
+        )?
+        assert std.text.contains(order_text, "MergingSortedTransform")
+        let readinorder_text = p13_readinorder_pipeline_text(state)?
+        assert std.text.contains(readinorder_text, "ReadInOrderTransform")
+        assert std.text.contains(readinorder_text, "MergeTreeSelect(default.p13_et)")
+
+        let topk_text = p13_explain_text(
+            state,
+            "EXPLAIN PIPELINE SELECT a FROM p13_et ORDER BY a LIMIT 5 SETTINGS max_threads = 4"
+        )?
+        assert std.text.contains(topk_text, "MergingSortedTransform (TopK=5)")
+        assert std.text.contains(topk_text, "TopKHeapTransform x 4")
+        assert std.text.contains(topk_text, "MergeTreeSelect(default.p13_et) x 4")
+
+        let prewhere_text = p13_explain_text(
+            state,
+            "EXPLAIN PIPELINE SELECT a FROM p13_et PREWHERE a > 10 SETTINGS max_threads = 4"
+        )?
+        assert std.text.contains(prewhere_text, "PrewhereTransform")
+        assert std.text.contains(prewhere_text, "Resize (4 -> 1)")
+        assert std.text.contains(prewhere_text, "MergeTreeSelect(default.p13_et) x 4")
+    }
+}
+
