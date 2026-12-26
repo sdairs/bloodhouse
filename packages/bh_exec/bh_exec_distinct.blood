@@ -1,0 +1,565 @@
+/// Streaming and hash-partitioned spillable `DISTINCT` / `UNION DISTINCT` operator.
+///
+/// The in-memory fast path stores only deduplicated keys in a typed [[RobinHoodKeyTable]]
+/// and emits newly seen payload rows immediately, so duplicate-heavy inputs never buffer
+/// payloads and never spill. When the spill budget is exceeded, already-emitted keys are
+/// hash-partitioned into seen-key files and all subsequent blocks are scattered into a
+/// [[SpillPartitionRouter]]. Finishing replays each partition against its seen keys,
+/// recursively sub-partitioning up to four levels when a single partition still exceeds
+/// the budget.
+namespace bh_exec
+
+const DISTINCT_NUM_PARTS: u64 = 32u64
+const DISTINCT_REC_MAX_LEVEL: u64 = 4u64
+const DISTINCT_ROUTER_FLUSH_ROWS: u64 = 8_192u64
+const DISTINCT_ROUTER_FLUSH_BYTES: u64 = 2_097_152u64
+
+/// Spillable streaming `DISTINCT` operator over typed key columns.
+pub struct DistinctOperator {
+    pub kind: RHKeyKind
+    pub key_col_idxs: Vec<u64>
+    pub num_out_cols: u64
+    pub budget: SpillBudget
+    pub arena: SpillArena
+    pub table: RobinHoodKeyTable
+    pub mem: OpMemAccount
+    pub spilled: bool
+    pub seen_paths: Vec<str>
+    pub router: Option<SpillPartitionRouter>
+    pub schema_sample: Option<bh_types.Block>
+    pub spill_disk_bytes: u64
+    pub spill_ns: u64
+    pub spill_count: u64
+}
+
+priv fn distinct_seen_paths_empty() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(DISTINCT_NUM_PARTS)
+    let p = 0u64
+    while p < DISTINCT_NUM_PARTS {
+        out.push("")
+        p += 1u64
+    }
+    out
+}
+
+/// Creates a `DistinctOperator` using the ambient runtime spill directory.
+pub fn DistinctOperator.new(
+    key_col_idxs: Vec<u64>,
+    key_dtypes: Vec<bh_types.DataType>,
+    num_out_cols: u64,
+    budget: SpillBudget
+) -> DistinctOperator needs { ExecRuntime, std.sys.Fs } {
+    let kind = rh_select_key_kind(key_dtypes.view_of())
+    let arena = SpillArena.new("distinct")
+    DistinctOperator {
+        kind: kind
+        key_col_idxs: key_col_idxs.clone()
+        num_out_cols: num_out_cols
+        budget: budget
+        arena: arena
+        table: RobinHoodKeyTable.new(kind)
+        mem: OpMemAccount.new()
+        spilled: false
+        seen_paths: distinct_seen_paths_empty()
+        router: .None
+        schema_sample: .None
+        spill_disk_bytes: 0u64
+        spill_ns: 0u64
+        spill_count: 0u64
+    }
+}
+
+/// Creates a `DistinctOperator` using an explicit spill base directory.
+pub fn DistinctOperator.new_in(
+    base_dir: str,
+    key_col_idxs: Vec<u64>,
+    key_dtypes: Vec<bh_types.DataType>,
+    num_out_cols: u64,
+    budget: SpillBudget
+) -> DistinctOperator needs { std.sys.Fs } {
+    let kind = rh_select_key_kind(key_dtypes.view_of())
+    let arena = SpillArena.new_in(base_dir, "distinct")
+    DistinctOperator {
+        kind: kind
+        key_col_idxs: key_col_idxs.clone()
+        num_out_cols: num_out_cols
+        budget: budget
+        arena: arena
+        table: RobinHoodKeyTable.new(kind)
+        mem: OpMemAccount.new()
+        spilled: false
+        seen_paths: distinct_seen_paths_empty()
+        router: .None
+        schema_sample: .None
+        spill_disk_bytes: 0u64
+        spill_ns: 0u64
+        spill_count: 0u64
+    }
+}
+
+priv fn distinct_out_ncols(block: bh_types.Block, num_out_cols: u64) -> u64 {
+    if num_out_cols == 0u64 || num_out_cols >= block.columns.len() {
+        block.columns.len()
+    } else {
+        num_out_cols
+    }
+}
+
+priv fn distinct_empty_schema(block: bh_types.Block, num_out_cols: u64) -> bh_types.Block {
+    let ncols = distinct_out_ncols(block, num_out_cols)
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let i = 0u64
+    while i < ncols {
+        let c = block.columns[i]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: bh_types.ColumnData.new_empty(c.dtype)
+        })
+        i += 1u64
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn distinct_extract_key_cols(
+    block: bh_types.Block,
+    key_col_idxs: Vec<u64>
+) -> Vec<bh_types.ColumnData> {
+    let out: Vec<bh_types.ColumnData> = Vec.with_capacity(key_col_idxs.len())
+    let i = 0u64
+    while i < key_col_idxs.len() {
+        let ci = key_col_idxs[i]
+        out.push(block.columns[ci].data.clone_data())
+        i += 1u64
+    }
+    out
+}
+
+priv fn take_block_cols(
+    block: bh_types.Block,
+    idxs: Vec<u64>,
+    num_out_cols: u64
+) -> bh_types.Block {
+    let ncols = distinct_out_ncols(block, num_out_cols)
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let i = 0u64
+    while i < ncols {
+        let c = block.columns[i]
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(idxs.view_of())
+        })
+        i += 1u64
+    }
+    bh_types.Block { columns: cols, rows: idxs.len() }
+}
+
+priv fn distinct_release_tracker_opt(
+    move opt: Option<std.sync.Shared<bh_storage.MemoryTracker>>
+) {
+    match move opt {
+        .Some(t) => bh_storage.MemoryTracker.release_shared(move t),
+        .None => (),
+    }
+}
+
+priv fn distinct_should_spill(
+    budget: SpillBudget,
+    held_bytes: u64
+) -> bool needs { ExecGuard } {
+    let tracker_opt = ExecGuard.memory_tracker()
+    let result = budget.should_spill(held_bytes, tracker_opt)
+    distinct_release_tracker_opt(move tracker_opt)
+    result
+}
+
+priv fn distinct_maybe_push_schema(
+    move sample_opt: Option<bh_types.Block>,
+    mut sink: PipeSink
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    if sink.emitted_rows > 0u64 || sink.schema_sample.is_some() {
+        return ()
+    }
+    match move sample_opt {
+        .Some(sample) => {
+            let _ = pipe_sink_push(mut sink, move sample)?
+        }
+        .None => (),
+    }
+}
+
+pub fn DistinctOperator.feed_block(
+    mut d: DistinctOperator,
+    block: bh_types.Block,
+    mut sink: PipeSink
+) -> bool needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if sink.reached_limit {
+        return true
+    }
+    if d.schema_sample.is_none() && block.columns.len() > 0u64 {
+        d.schema_sample = .Some(distinct_empty_schema(block, d.num_out_cols))
+    }
+    if block.rows == 0u64 {
+        return false
+    }
+    let key_cols = distinct_extract_key_cols(block, d.key_col_idxs)
+    if d.spilled {
+        let part_ids = rh_compute_block_partitions(
+            d.kind, key_cols.view_of(), block.rows, DISTINCT_NUM_PARTS, 0u64
+        )
+        match std.mem.replace(mut d.router, Option<SpillPartitionRouter>.None) {
+            .Some(r) => {
+                r.scatter_block(block, part_ids.view_of(), mut d.mem)?
+                d.router = .Some(r)
+            }
+            .None => fail Error { code: 43u32, msg: "distinct spill router missing" },
+        }
+        return sink.reached_limit
+    }
+
+    let keep_idxs: Vec<u64> = []
+    d.table.process_block_distinct(key_cols.view_of(), block.rows, mut keep_idxs)
+    d.mem.sync_to(d.table.estimated_bytes(), d.budget.enabled)?
+    if keep_idxs.len() > 0u64 {
+        let out = take_block_cols(block, keep_idxs, d.num_out_cols)
+        if pipe_sink_push(mut sink, move out)? {
+            return true
+        }
+    }
+    if distinct_should_spill(d.budget, d.mem.held_bytes) {
+        d.transition_to_spill()?
+    }
+    sink.reached_limit
+}
+
+priv fn DistinctOperator.transition_to_spill(
+    mut d: DistinctOperator
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let t0 = bh_trace.now_ns()
+    let part_bufs = d.table.encode_partition_keys(DISTINCT_NUM_PARTS, 0u64)
+    let p = 0u64
+    while p < DISTINCT_NUM_PARTS {
+        if part_bufs[p].len() > 0u64 {
+            let path = d.arena.alloc_path("dist_seen_l0_p${p}")?
+            let w = SpillBlockWriter.new(path)
+            w.write_raw(part_bufs[p].view_of())?
+            d.spill_disk_bytes += w.meta().disk_bytes
+            d.seen_paths[p] = path
+        } else {
+            d.seen_paths[p] = ""
+        }
+        p += 1u64
+    }
+    d.table.clear()
+    d.mem.sync_to(0u64, true)?
+    d.router = .Some(SpillPartitionRouter.new(
+        mut d.arena,
+        "dist_l0",
+        DISTINCT_NUM_PARTS,
+        DISTINCT_ROUTER_FLUSH_ROWS,
+        DISTINCT_ROUTER_FLUSH_BYTES
+    )?)
+    d.spilled = true
+    d.spill_count += 1u64
+    d.spill_ns += bh_trace.elapsed_since(t0)
+    ()
+}
+
+pub fn DistinctOperator.finish(
+    mut d: DistinctOperator,
+    mut sink: PipeSink,
+    mut trace: bh_trace.TraceMetrics
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    if !d.spilled {
+        distinct_maybe_push_schema(move d.schema_sample.clone(), mut sink)?
+        d.mem.release_all()
+        d.arena.cleanup()
+        return ()
+    }
+
+    let t0 = bh_trace.now_ns()
+    let router = match std.mem.replace(mut d.router, Option<SpillPartitionRouter>.None) {
+        .Some(r) => r,
+        .None => fail Error { code: 43u32, msg: "distinct spill router missing" },
+    }
+    router.flush_all(mut d.mem)?
+    d.spill_disk_bytes += router.total_disk_bytes
+    let p = 0u64
+    while p < DISTINCT_NUM_PARTS {
+        if sink.reached_limit {
+            break
+        }
+        if router.writers[p].frames == 0u64 {
+            if d.seen_paths[p].len() > 0u64 {
+                d.arena.remove_file(d.seen_paths[p].clone())
+                d.seen_paths[p] = ""
+            }
+            d.arena.remove_file(router.paths[p].clone())
+            p += 1u64
+            continue
+        }
+        distinct_replay_partition(
+            d.kind,
+            d.key_col_idxs.clone(),
+            d.num_out_cols,
+            d.seen_paths[p].clone(),
+            router.paths[p].clone(),
+            0u64,
+            d.budget,
+            mut d.arena,
+            mut d.spill_disk_bytes,
+            mut d.spill_count,
+            mut sink
+        )?
+        p += 1u64
+    }
+    d.spill_ns += bh_trace.elapsed_since(t0)
+    trace.spill_bytes += d.spill_disk_bytes
+    trace.spill_ns += d.spill_ns
+    distinct_maybe_push_schema(move d.schema_sample.clone(), mut sink)?
+    d.mem.release_all()
+    d.router = .Some(router)
+    d.arena.cleanup()
+    ()
+}
+
+pub fn DistinctOperator.cleanup(
+    mut d: DistinctOperator
+) -> () needs { std.sys.Fs, ExecGuard } {
+    d.mem.release_all()
+    d.table.clear()
+    d.router = .None
+    d.arena.cleanup()
+    ()
+}
+
+/// Replays one spill partition against its previously emitted seen keys, optionally
+/// recursively sub-partitioning remaining blocks when the local key table exceeds budget.
+priv fn distinct_replay_partition(
+    kind: RHKeyKind,
+    key_col_idxs: Vec<u64>,
+    num_out_cols: u64,
+    seen_path: str,
+    data_path: str,
+    level: u64,
+    budget: SpillBudget,
+    mut arena: SpillArena,
+    mut spill_disk_bytes: u64,
+    mut spill_count: u64,
+    mut sink: PipeSink
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    ExecGuard.check_cancelled_or_timeout()?
+    let table = RobinHoodKeyTable.new(kind)
+    let mem = OpMemAccount.new()
+    defer mem.release_all()
+
+    if seen_path.len() > 0u64 {
+        let sr = SpillBlockReader.open(seen_path)?
+        let seen_more = true
+        while seen_more {
+            match sr.next_raw()? {
+                .Some(raw) => table.decode_and_insert_keys(raw.view_of())?,
+                .None => seen_more = false,
+            }
+        }
+    }
+
+    let rec_router_opt: Option<SpillPartitionRouter> = .None
+    let rec_spilled = false
+    let sub_seen_paths: Vec<str> = []
+    let dr = SpillBlockReader.open(data_path)?
+    let reading = true
+    while reading {
+        if sink.reached_limit {
+            break
+        }
+        ExecGuard.check_cancelled_or_timeout()?
+        match dr.next_block()? {
+            .None => reading = false,
+            .Some(block) => {
+                if rec_spilled {
+                    let key_cols = distinct_extract_key_cols(block, key_col_idxs)
+                    let part_ids = rh_compute_block_partitions(
+                        kind, key_cols.view_of(), block.rows,
+                        DISTINCT_NUM_PARTS, level + 1u64
+                    )
+                    match std.mem.replace(mut rec_router_opt, Option<SpillPartitionRouter>.None) {
+                        .Some(rr) => {
+                            rr.scatter_block(block, part_ids.view_of(), mut mem)?
+                            rec_router_opt = .Some(rr)
+                        }
+                        .None => fail Error {
+                            code: 43u32
+                            msg: "distinct recursive spill router missing"
+                        },
+                    }
+                } else {
+                    let key_cols = distinct_extract_key_cols(block, key_col_idxs)
+                    let keep_idxs: Vec<u64> = []
+                    table.process_block_distinct(
+                        key_cols.view_of(), block.rows, mut keep_idxs
+                    )
+                    mem.sync_to(table.estimated_bytes(), budget.enabled)?
+                    let stop = false
+                    if keep_idxs.len() > 0u64 {
+                        let out = take_block_cols(block, keep_idxs, num_out_cols)
+                        if pipe_sink_push(mut sink, move out)? {
+                            stop = true
+                        }
+                    }
+                    if stop {
+                        reading = false
+                    } else if level < DISTINCT_REC_MAX_LEVEL
+                        && distinct_should_spill(budget, mem.held_bytes)
+                    {
+                        let next_level = level + 1u64
+                        let part_bufs = table.encode_partition_keys(
+                            DISTINCT_NUM_PARTS, next_level
+                        )
+                        let p = 0u64
+                        while p < DISTINCT_NUM_PARTS {
+                            if part_bufs[p].len() > 0u64 {
+                                let path = arena.alloc_path(
+                                    "dist_seen_l${next_level}_p${p}"
+                                )?
+                                let w = SpillBlockWriter.new(path)
+                                w.write_raw(part_bufs[p].view_of())?
+                                spill_disk_bytes += w.meta().disk_bytes
+                                sub_seen_paths.push(path)
+                            } else {
+                                sub_seen_paths.push("")
+                            }
+                            p += 1u64
+                        }
+                        table.clear()
+                        mem.sync_to(0u64, true)?
+                        rec_router_opt = .Some(SpillPartitionRouter.new(
+                            mut arena,
+                            "dist_l${next_level}",
+                            DISTINCT_NUM_PARTS,
+                            DISTINCT_ROUTER_FLUSH_ROWS,
+                            DISTINCT_ROUTER_FLUSH_BYTES
+                        )?)
+                        rec_spilled = true
+                        spill_count += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if seen_path.len() > 0u64 {
+        arena.remove_file(seen_path)
+    }
+    arena.remove_file(data_path)
+
+    if rec_spilled {
+        match std.mem.replace(mut rec_router_opt, Option<SpillPartitionRouter>.None) {
+            .Some(rr) => {
+                rr.flush_all(mut mem)?
+                spill_disk_bytes += rr.total_disk_bytes
+                let sp = 0u64
+                while sp < DISTINCT_NUM_PARTS {
+                    if sink.reached_limit {
+                        break
+                    }
+                    if rr.writers[sp].frames == 0u64 {
+                        if sp < sub_seen_paths.len() && sub_seen_paths[sp].len() > 0u64 {
+                            arena.remove_file(sub_seen_paths[sp].clone())
+                        }
+                        arena.remove_file(rr.paths[sp].clone())
+                        sp += 1u64
+                        continue
+                    }
+                    distinct_replay_partition(
+                        kind,
+                        key_col_idxs,
+                        num_out_cols,
+                        sub_seen_paths[sp].clone(),
+                        rr.paths[sp].clone(),
+                        level + 1u64,
+                        budget,
+                        mut arena,
+                        mut spill_disk_bytes,
+                        mut spill_count,
+                        mut sink
+                    )?
+                    sp += 1u64
+                }
+            }
+            .None => (),
+        }
+    }
+    ()
+}
+
+/// Synchronous columnar deduplication of a single block (replaces legacy `dedup_block_rows`).
+pub fn dedup_block_columnar(block: bh_types.Block) -> bh_types.Block {
+    if block.rows == 0u64 {
+        return block.clone_block()
+    }
+    let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(block.columns.len())
+    let key_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(block.columns.len())
+    let i = 0u64
+    while i < block.columns.len() {
+        dtypes.push(block.columns[i].dtype.clone())
+        key_cols.push(block.columns[i].data.clone_data())
+        i += 1u64
+    }
+    let kind = rh_select_key_kind(dtypes.view_of())
+    let table = RobinHoodKeyTable.new(kind)
+    let keep: Vec<u64> = []
+    table.process_block_distinct(key_cols.view_of(), block.rows, mut keep)
+    take_block_cols(block, keep, block.columns.len())
+}
+
+/// Synchronous columnar deduplication of a list of columns (replaces legacy `OrderedMap` in agg DISTINCT).
+pub fn dedup_columns_columnar(
+    cols: Vec<bh_types.Column>,
+    rows: u64
+) -> (Vec<bh_types.Column>, u64) {
+    if rows == 0u64 {
+        let empty_out: Vec<bh_types.Column> = Vec.with_capacity(cols.len())
+        let ei = 0u64
+        while ei < cols.len() {
+            let c = cols[ei]
+            empty_out.push(bh_types.Column {
+                name: c.name.clone()
+                dtype: c.dtype.clone()
+                data: c.data.clone_data()
+            })
+            ei += 1u64
+        }
+        return (empty_out, 0u64)
+    }
+    let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(cols.len())
+    let key_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(cols.len())
+    let i = 0u64
+    while i < cols.len() {
+        dtypes.push(cols[i].dtype.clone())
+        key_cols.push(cols[i].data.clone_data())
+        i += 1u64
+    }
+    let kind = rh_select_key_kind(dtypes.view_of())
+    let table = RobinHoodKeyTable.new(kind)
+    let keep: Vec<u64> = []
+    table.process_block_distinct(key_cols.view_of(), rows, mut keep)
+    let out_rows = keep.len()
+    let out: Vec<bh_types.Column> = Vec.with_capacity(cols.len())
+    let j = 0u64
+    while j < cols.len() {
+        let c = cols[j]
+        out.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.clone_data().take_indices(keep.view_of())
+        })
+        j += 1u64
+    }
+    (out, out_rows)
+}
