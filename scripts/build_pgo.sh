@@ -172,6 +172,7 @@ mkdir -p "$WORK_DIR/data"
 DATA_DIR="${WORK_DIR}/data"
 INSTRUMENTED_BIN="${WORK_DIR}/bloodhouse-local-instrumented"
 TSV_FILE="${WORK_DIR}/pgo_rows.tsv"
+KEYS_TSV_FILE="${WORK_DIR}/pgo_keys.tsv"
 QUERIES_FILE="${WORK_DIR}/training_queries.sql"
 MERGED_PROFDATA="${WORK_DIR}/merged.profdata"
 
@@ -184,13 +185,15 @@ echo "    work-dir=${WORK_DIR}"
 # columns. Deterministic and completely general (no ClickBench names).
 # `s` and `uid` have ~100,000 and ~110,000 distinct values so two-level
 # aggregation tables and adaptive radix scatter are profiled too.
+# Also emits a 60,000-row deterministic join/dimension table (`pgo_keys`).
 # ---------------------------------------------------------------------------
-python3 - "$TSV_FILE" <<'PY'
+python3 - "$TSV_FILE" "$KEYS_TSV_FILE" <<'PY'
 import datetime
 import random
 import sys
 
 out_path = sys.argv[1]
+keys_out_path = sys.argv[2]
 n = 120000
 rng = random.Random(20241223)
 base_date = datetime.date(2020, 1, 1)
@@ -222,6 +225,14 @@ with open(out_path, "w", encoding="utf-8") as f:
             dt.strftime("%Y-%m-%d %H:%M:%S"), s, tag,
         ]
         f.write("\t".join(fields) + "\n")
+
+kinds = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+with open(keys_out_path, "w", encoding="utf-8") as f:
+    for i in range(60000):
+        k = i
+        kind = kinds[i % len(kinds)]
+        val = ((i * 37) + 11) % 2001 - 1000
+        f.write(f"{k}\t{kind}\t{val}\n")
 PY
 
 cat > "$QUERIES_FILE" <<'SQL'
@@ -269,6 +280,32 @@ SELECT s FROM pgo_bench WHERE s <> '' ORDER BY s LIMIT 10
 SELECT grp, COUNT(DISTINCT uid) AS u FROM pgo_bench GROUP BY grp ORDER BY grp
 SELECT COUNT(DISTINCT s) FROM pgo_bench
 SELECT s, COUNT(*) AS c, SUM(n1) AS total FROM pgo_bench GROUP BY s ORDER BY c DESC LIMIT 20 -- spill
+SELECT j.kind, COUNT(*) AS c, SUM(b.n1) AS total, AVG(b.score) AS avg_score FROM pgo_bench AS b INNER JOIN pgo_keys AS j ON b.uid = j.k GROUP BY j.kind ORDER BY total DESC, j.kind ASC LIMIT 20
+SELECT b.id, b.uid, j.kind, j.val FROM pgo_bench AS b LEFT JOIN pgo_keys AS j ON b.uid = j.k WHERE b.id < 5000 ORDER BY b.id ASC LIMIT 20
+SELECT j.kind, COUNT(*) AS c, SUM(b.n2) AS s, MAX(b.score) AS mx FROM pgo_bench AS b LEFT JOIN pgo_keys AS j ON b.uid = j.k WHERE b.flag = 0 AND b.grp IN (1, 3, 5, 7) GROUP BY j.kind HAVING COUNT(*) > 10 ORDER BY c DESC, j.kind ASC LIMIT 20
+SELECT j.kind, COUNT(*) AS c, SUM(b.n1) AS total FROM pgo_bench AS b INNER JOIN pgo_keys AS j ON b.uid = j.k GROUP BY j.kind ORDER BY c DESC LIMIT 20 -- spill-join
+SELECT grp, COUNT(*) AS c FROM pgo_bench WHERE uid IN (SELECT k FROM pgo_keys WHERE val > 0) GROUP BY grp ORDER BY grp ASC LIMIT 20
+SELECT grp, COUNT(*) AS c FROM pgo_bench WHERE uid NOT IN (SELECT k FROM pgo_keys WHERE kind = 'alpha') GROUP BY grp ORDER BY grp ASC LIMIT 20
+SELECT grp, COUNT(*) AS c FROM pgo_bench WHERE EXISTS (SELECT 1 FROM pgo_keys WHERE kind = 'alpha' AND val > 0) GROUP BY grp ORDER BY grp ASC LIMIT 20
+SELECT b.grp, COUNT(*) AS c FROM pgo_bench AS b WHERE EXISTS (SELECT 1 FROM pgo_keys AS j WHERE j.k = b.uid AND j.val > 0) GROUP BY b.grp ORDER BY b.grp ASC LIMIT 20
+SELECT b.grp, COUNT(*) AS c FROM pgo_bench AS b WHERE NOT EXISTS (SELECT 1 FROM pgo_keys AS j WHERE j.k = b.uid AND j.val > 500) GROUP BY b.grp ORDER BY b.grp ASC LIMIT 20
+SELECT DISTINCT cat, tag FROM pgo_bench
+SELECT DISTINCT uid, tag FROM pgo_bench ORDER BY uid ASC, tag ASC LIMIT 50
+SELECT DISTINCT id, grp, sub, cat, uid, flag, n1, n2, score, d, dt, s, tag FROM pgo_bench -- spill-distinct
+SELECT id, grp, sub, cat, uid, flag, n1, n2, score, d, dt, s, tag FROM pgo_bench ORDER BY s ASC, score DESC, id ASC -- spill-sort
+SELECT id, grp, cat, score FROM pgo_bench WHERE grp < 4 ORDER BY grp ASC, score DESC, id ASC LIMIT 2 BY grp
+SELECT id, grp, cat, score FROM pgo_bench WHERE grp < 4 ORDER BY score DESC, id ASC LIMIT 2 OFFSET 1 BY grp
+SELECT id, grp, sub, cat, uid, flag, n1, n2, score, d, dt, s, tag FROM pgo_bench ORDER BY score DESC, id ASC LIMIT 3 BY grp -- spill-limit-by
+SELECT id, grp, cat, row_number() OVER (PARTITION BY grp ORDER BY score DESC, id ASC) AS rn, rank() OVER (PARTITION BY grp ORDER BY cat ASC) AS rk, dense_rank() OVER (PARTITION BY grp ORDER BY cat ASC) AS dr, ntile(4) OVER (PARTITION BY grp ORDER BY id ASC) AS nt FROM pgo_bench WHERE grp < 4 QUALIFY rn <= 3 ORDER BY grp ASC, rn ASC, id ASC LIMIT 50
+SELECT id, grp, n1, score, SUM(n1) OVER w AS s, AVG(score) OVER w AS a, MIN(n1) OVER w AS mn, MAX(n2) OVER w AS mx, COUNT(*) OVER w AS c, COUNT(n1) OVER w AS cn, LAG(n1, 1, toInt64(0)) OVER w AS lg, LEAD(n2, 1, toInt64(0)) OVER w AS ld, lagInFrame(n1, 1, toInt64(0)) OVER w AS lif, leadInFrame(n2, 1, toInt64(0)) OVER w AS ldf, FIRST_VALUE(n1) OVER w AS fv, LAST_VALUE(n1) OVER w AS lv, NTH_VALUE(n1, 2) OVER w AS nv FROM pgo_bench WHERE grp < 2 WINDOW w AS (PARTITION BY grp ORDER BY id ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING) ORDER BY grp ASC, id ASC LIMIT 200
+SELECT id, grp, cat, n1, SUM(n1) OVER w AS s, AVG(score) OVER w AS a, MIN(n1) OVER w AS mn, MAX(n1) OVER w AS mx, COUNT(*) OVER w AS c FROM pgo_bench WHERE grp < 2 WINDOW w AS (PARTITION BY grp ORDER BY cat ASC RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) ORDER BY grp ASC, cat ASC, id ASC LIMIT 200
+SELECT uid, s, COUNT(*) AS c FROM pgo_bench GROUP BY uid, s LIMIT 10
+SELECT grp, sub, cat, COUNT(*) AS c, SUM(n1) AS total FROM pgo_bench GROUP BY grp, sub, cat ORDER BY grp ASC, sub ASC, cat ASC LIMIT 20 OFFSET 5
+SELECT tag, cat, COUNT(*) AS c, SUM(score) AS total FROM pgo_bench GROUP BY tag, cat ORDER BY tag DESC, cat ASC LIMIT 25
+SELECT tag, cat, COUNT(DISTINCT uid) AS u, uniqExact(s) AS us, COUNT(*) AS c FROM pgo_bench GROUP BY tag, cat ORDER BY u DESC, tag ASC, cat ASC LIMIT 15
+SELECT tag, uniqExact(uid) AS uq_uid, uniqExact(s) AS uq_s, uniqExact(tag) AS uq_tag, COUNT(*) AS c FROM pgo_bench GROUP BY tag ORDER BY c DESC LIMIT 20
+SELECT s, COUNT(*) AS c, AVG(score) AS a, MIN(n1), MAX(n2) FROM pgo_bench WHERE s <> '' GROUP BY s ORDER BY c DESC LIMIT 25 -- spill
+SELECT s, grp, tag, COUNT(*) AS c, SUM(n1) AS total FROM pgo_bench GROUP BY s, grp, tag ORDER BY c DESC LIMIT 25 -- spill
 SQL
 
 cd "$REPO_ROOT"
@@ -281,41 +318,83 @@ echo "==> [PGO 2/3] Training on synthetic general analytical workload ..."
 export LLVM_PROFILE_FILE="${WORK_DIR}/prof_%p.profraw"
 
 "$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "CREATE TABLE pgo_bench (
-    id UInt64,
-    grp UInt32,
-    sub UInt16,
-    cat UInt32,
-    uid UInt64,
-    flag UInt8,
-    n1 Int64,
-    n2 Int64,
-    score Float64,
-    d Date,
-    dt DateTime,
-    s String,
-    tag String
+    id UInt64 CODEC(T64, ZSTD),
+    grp UInt32 CODEC(T64, ZSTD),
+    sub UInt16 CODEC(T64, ZSTD),
+    cat UInt32 CODEC(T64, ZSTD),
+    uid UInt64 CODEC(T64, ZSTD),
+    flag UInt8 CODEC(T64, ZSTD),
+    n1 Int64 CODEC(T64, ZSTD),
+    n2 Int64 CODEC(T64, ZSTD),
+    score Float64 CODEC(LZ4),
+    d Date CODEC(T64, ZSTD),
+    dt DateTime CODEC(T64, ZSTD),
+    s String CODEC(ZSTD),
+    tag String CODEC(ZSTD)
 ) ENGINE = MergeTree ORDER BY id" >/dev/null
 
 "$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "INSERT INTO pgo_bench FORMAT TabSeparated" < "$TSV_FILE" >/dev/null
 
+"$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "CREATE TABLE pgo_keys (
+    k UInt64,
+    kind String,
+    val Int64
+) ENGINE = MergeTree ORDER BY k" >/dev/null
+
+"$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "INSERT INTO pgo_keys FORMAT TabSeparated" < "$KEYS_TSV_FILE" >/dev/null
+
 query_count=0
-spill_query_count=0
+spill_group_by_count=0
+spill_sort_count=0
+spill_distinct_count=0
+spill_limit_by_count=0
+spill_join_count=0
 while IFS= read -r query; do
     if [[ -z "$query" || "$query" == \#* ]]; then
         continue
     fi
     query_count=$((query_count + 1))
-    if [[ "$query" == *"-- spill" ]]; then
-        spill_query="${query% -- spill}"
-        spill_query_count=$((spill_query_count + 1))
-        "$INSTRUMENTED_BIN" --path "$DATA_DIR" \
-            --max-bytes-before-external-group-by 8388608 \
-            -q "$spill_query" >/dev/null
+    spill_flag=""
+    spill_value=""
+    case "$query" in
+        *" -- spill-join")
+            query="${query% -- spill-join}"
+            spill_flag="--max-bytes-in-join"
+            spill_value="8388608"
+            spill_join_count=$((spill_join_count + 1))
+            ;;
+        *" -- spill-limit-by")
+            query="${query% -- spill-limit-by}"
+            spill_flag="--max-bytes-before-external-limit-by"
+            spill_value="8388608"
+            spill_limit_by_count=$((spill_limit_by_count + 1))
+            ;;
+        *" -- spill-distinct")
+            query="${query% -- spill-distinct}"
+            spill_flag="--max-bytes-before-external-distinct"
+            spill_value="8388608"
+            spill_distinct_count=$((spill_distinct_count + 1))
+            ;;
+        *" -- spill-sort")
+            query="${query% -- spill-sort}"
+            spill_flag="--max-bytes-before-external-sort"
+            spill_value="8388608"
+            spill_sort_count=$((spill_sort_count + 1))
+            ;;
+        *" -- spill")
+            query="${query% -- spill}"
+            spill_flag="--max-bytes-before-external-group-by"
+            spill_value="8388608"
+            spill_group_by_count=$((spill_group_by_count + 1))
+            ;;
+    esac
+    if [[ -n "$spill_flag" ]]; then
+        "$INSTRUMENTED_BIN" --path "$DATA_DIR" "$spill_flag" "$spill_value" -q "$query" >/dev/null
     else
         "$INSTRUMENTED_BIN" --path "$DATA_DIR" -q "$query" >/dev/null
     fi
 done < "$QUERIES_FILE"
-echo "    executed ${query_count} synthetic analytical training queries (${spill_query_count} under 8 MiB spill budget)"
+echo "    executed ${query_count} synthetic analytical training queries (group-by spill=${spill_group_by_count}, sort spill=${spill_sort_count}, distinct spill=${spill_distinct_count}, limit-by spill=${spill_limit_by_count}, join spill=${spill_join_count})"
 
 PROFDATA_CMD=()
 if [[ -n "${LLVM_PROFDATA:-}" ]]; then
