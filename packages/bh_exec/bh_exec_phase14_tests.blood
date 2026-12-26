@@ -1,0 +1,434 @@
+// Phase 14 end-to-end SQL spill suite:
+//   * external ORDER BY without LIMIT
+//   * DISTINCT duplicate-heavy fast path and high-cardinality spill
+//   * multi-branch UNION DISTINCT spill
+//   * spilled LIMIT BY strict global order preservation (LIMIT/OFFSET/hidden BY)
+//   * combined DISTINCT + ORDER BY + LIMIT BY + LIMIT OFFSET spill
+//   * MergeTree table spilled ORDER BY, DISTINCT, LIMIT BY
+//   * max_memory_usage auto-spill coordination without OOM
+//   * pre-cancelled mid-spill queries leave zero leaked spill files
+namespace bh_exec
+
+priv fn p14_dispose_cancel(move opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move opt {
+        .Some(tok) => cancel_token_release(move tok)
+        .None => ()
+    }
+}
+
+priv fn p14_exec_ctx(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions,
+    cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+) -> QueryOutput needs { std.sys.Fs } fails { Error } {
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(opts)
+        NoopQueryRegistry
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        execute_script_with_context(sql, [], .TabSeparated, ctx, cancel)?
+    }
+}
+
+priv fn p14_exec(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions
+) -> QueryOutput needs { std.sys.Fs } fails { Error } {
+    let no_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer p14_dispose_cancel(move no_cancel)
+    p14_exec_ctx(state, sql, ctx, opts, no_cancel)?
+}
+
+priv fn p14_code_ctx(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions,
+    cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+) -> u32 needs { std.sys.Fs } {
+    try {
+        let _ = p14_exec_ctx(state, sql, ctx, opts, cancel)?
+        0u32
+    } catch {
+        Error { code, .. } => code,
+    }
+}
+
+priv fn p14_cancelled_code(
+    state: view std.sync.Shared<std.sync.Mutex<MockState>>,
+    sql: str,
+    ctx: QueryContext,
+    opts: ExecOptions
+) -> u32 needs { std.sys.Fs } {
+    let cancel = new_cancel_token()
+    cancel_token_cancel(cancel)
+    let cancel_opt: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(cancel)
+    defer p14_dispose_cancel(move cancel_opt)
+    p14_code_ctx(state, sql, ctx, opts, cancel_opt)
+}
+
+test "phase14 external ORDER BY without LIMIT spills and matches in-memory exactly" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_sort_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let sql = "SELECT number, toString(number % 100) AS s, (number * 7919) % 100003 AS k FROM numbers(40000) ORDER BY k DESC, number ASC"
+
+        let out_mem = p14_exec(
+            state,
+            sql,
+            QueryContext {},
+            ExecOptions { threads: 0u64 }
+        )?
+        assert out_mem.rows == 40000u64
+        assert out_mem.trace.spill_bytes == 0u64
+
+        let out_spill = p14_exec(
+            state,
+            "$sql SETTINGS max_bytes_before_external_sort = 65536",
+            QueryContext {},
+            ExecOptions {
+                threads: 0u64
+                spill_dir: .Some(base.clone())
+            }
+        )?
+        assert out_spill.body == out_mem.body
+        assert out_spill.rows == 40000u64
+        assert out_spill.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 DISTINCT duplicate-heavy avoids spill and high-cardinality spills cleanly" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_distinct_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts_spill = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+
+        // Duplicate-heavy DISTINCT fast path consumes only 50 keys and must not spill.
+        let dup = p14_exec(
+            state,
+            "SELECT DISTINCT number % 50 AS k FROM numbers(30000) SETTINGS max_bytes_before_external_distinct = 65536",
+            QueryContext {},
+            opts_spill
+        )?
+        assert dup.rows == 50u64
+        assert dup.trace.spill_bytes == 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+
+        // High-cardinality DISTINCT spills and matches in-memory byte-for-byte.
+        let sql = "SELECT DISTINCT number % 15000 AS k, toString(number % 15000) AS s FROM numbers(30000) ORDER BY k ASC"
+        let mem = p14_exec(
+            state,
+            sql,
+            QueryContext {},
+            ExecOptions { threads: 0u64 }
+        )?
+        let spilled = p14_exec(
+            state,
+            "$sql SETTINGS max_bytes_before_external_distinct = 32768",
+            QueryContext {},
+            opts_spill
+        )?
+        assert spilled.rows == 15000u64
+        assert spilled.rows == mem.rows
+        assert spilled.body == mem.body
+        assert spilled.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+
+        // ClickHouse 27.1 edge values: -0.0 deduplicates with 0.0, NaN deduplicates,
+        // and Nullable(Int64) NULL deduplicates to exactly one NULL row.
+        let floats = p14_exec(
+            state,
+            "SELECT DISTINCT x FROM (SELECT toFloat64(0.0) AS x UNION ALL SELECT -0.0 UNION ALL SELECT nan UNION ALL SELECT nan UNION ALL SELECT 1.0) ORDER BY x",
+            QueryContext {},
+            ExecOptions { threads: 0u64 }
+        )?
+        assert floats.rows == 3u64
+        assert floats.body == std.bytes.of_str("0\n1\nnan\n")
+
+        let nulls = p14_exec(
+            state,
+            "SELECT DISTINCT x FROM VALUES('x Nullable(Int64)', NULL, 1, NULL, 2, 1, NULL) ORDER BY x",
+            QueryContext {},
+            ExecOptions { threads: 0u64 }
+        )?
+        assert nulls.rows == 3u64
+        assert nulls.body == std.bytes.of_str("1\n2\n\\N\n")
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 multi-branch UNION DISTINCT spills and matches in-memory" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_union_distinct_spill"
+        std.sys.Fs.make_dir_all(base)?
+
+        let sql = "SELECT k FROM (SELECT number % 8000 AS k FROM numbers(12000) UNION DISTINCT SELECT (number + 4000) % 12000 AS k FROM numbers(12000) UNION DISTINCT SELECT number % 1000 AS k FROM numbers(2000)) ORDER BY k ASC"
+        let mem = p14_exec(
+            state,
+            sql,
+            QueryContext {},
+            ExecOptions { threads: 0u64 }
+        )?
+        let spilled = p14_exec(
+            state,
+            "$sql SETTINGS max_bytes_before_external_distinct = 16384",
+            QueryContext {},
+            ExecOptions {
+                threads: 0u64
+                spill_dir: .Some(base.clone())
+            }
+        )?
+        assert spilled.rows == 12000u64
+        assert spilled.body == mem.body
+        assert spilled.trace.spill_bytes > 0u64
+
+        let expected = ""
+        let i = 0u64
+        while i < 12000u64 {
+            std.text.push_u64(mut expected, i)
+            expected.push("\n")
+            i += 1u64
+        }
+        assert spilled.body == std.bytes.of_str(expected)
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 spilled LIMIT BY strictly preserves global ORDER BY order" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_limit_by_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts_mem = ExecOptions { threads: 0u64 }
+        let opts_spill = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+        let settings = "SETTINGS max_bytes_before_external_sort = 65536, max_bytes_before_external_limit_by = 16384"
+
+        let q_limit = "SELECT number % 5000 AS k, number AS v FROM numbers(20000) ORDER BY v DESC LIMIT 2 BY k"
+        let mem_limit = p14_exec(state, q_limit, QueryContext {}, opts_mem)?
+        let sp_limit = p14_exec(
+            state,
+            "$q_limit $settings",
+            QueryContext {},
+            opts_spill
+        )?
+        assert sp_limit.body == mem_limit.body
+        assert sp_limit.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+
+        let q_offset = "SELECT number % 5000 AS k, number AS v FROM numbers(20000) ORDER BY v DESC LIMIT 1, 2 BY k"
+        let mem_offset = p14_exec(state, q_offset, QueryContext {}, opts_mem)?
+        let sp_offset = p14_exec(
+            state,
+            "$q_offset $settings",
+            QueryContext {},
+            opts_spill
+        )?
+        assert sp_offset.body == mem_offset.body
+        assert sp_offset.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+
+        let q_hidden = "SELECT number AS v FROM numbers(20000) ORDER BY v DESC LIMIT 1 BY (number % 4000)"
+        let mem_hidden = p14_exec(state, q_hidden, QueryContext {}, opts_mem)?
+        let sp_hidden = p14_exec(
+            state,
+            "$q_hidden $settings",
+            QueryContext {},
+            opts_spill
+        )?
+        assert sp_hidden.body == mem_hidden.body
+        assert sp_hidden.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 combined DISTINCT + ORDER BY + LIMIT BY + LIMIT OFFSET under spill" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_combined_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let sql = "SELECT DISTINCT number % 6000 AS k, (number % 18000) AS v FROM numbers(24000) ORDER BY v DESC LIMIT 2 BY k LIMIT 50 OFFSET 10"
+
+        let mem = p14_exec(
+            state,
+            sql,
+            QueryContext {},
+            ExecOptions { threads: 0u64 }
+        )?
+        let spilled = p14_exec(
+            state,
+            "$sql SETTINGS max_bytes_before_external_distinct = 16384, max_bytes_before_external_sort = 65536, max_bytes_before_external_limit_by = 16384",
+            QueryContext {},
+            ExecOptions {
+                threads: 0u64
+                spill_dir: .Some(base.clone())
+            }
+        )?
+        assert spilled.rows == 50u64
+        assert spilled.rows == mem.rows
+        assert spilled.body == mem.body
+        assert spilled.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 MergeTree table ORDER BY, DISTINCT, LIMIT BY under spill" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_mt_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts_mem = ExecOptions { threads: 0u64 }
+        let opts_spill = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+
+        let _ = p14_exec(
+            state,
+            "CREATE TABLE p14_mt (id UInt64, k UInt64, s String, f Float64, i Int64, n Nullable(Int64)) ENGINE = MergeTree ORDER BY id",
+            QueryContext {},
+            opts_mem
+        )?
+
+        let batch = 0u64
+        while batch < 4u64 {
+            let off = batch * 5000u64
+            let sql = "INSERT INTO p14_mt SELECT number + $off, (number + $off) % 4000, concat('s', toString((number + $off) % 7000)), toFloat64(((number + $off) * 13) % 99991) / 7.0, toInt64((number + $off) % 100003) - 50001, if((number + $off) % 11 = 0, NULL, toInt64((number + $off) % 977) - 488) FROM numbers(5000)"
+            let _ = p14_exec(state, sql, QueryContext {}, opts_mem)?
+            batch += 1u64
+        }
+        assert p14_exec(state, "SELECT count() FROM p14_mt", QueryContext {}, opts_mem)?.body
+            == std.bytes.of_str("20000\n")
+
+        let q_order = "SELECT id, k, s, f, i, n FROM p14_mt ORDER BY s ASC, f DESC, i ASC, id ASC"
+        let mem_order = p14_exec(state, q_order, QueryContext {}, opts_mem)?
+        let sp_order = p14_exec(
+            state,
+            "$q_order SETTINGS max_bytes_before_external_sort = 32768",
+            QueryContext {},
+            opts_spill
+        )?
+        assert sp_order.rows == 20000u64
+        assert sp_order.body == mem_order.body
+        assert sp_order.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+
+        let q_distinct = "SELECT DISTINCT k, s FROM p14_mt ORDER BY k ASC, s ASC"
+        let mem_distinct = p14_exec(state, q_distinct, QueryContext {}, opts_mem)?
+        let sp_distinct = p14_exec(
+            state,
+            "$q_distinct SETTINGS max_bytes_before_external_distinct = 32768",
+            QueryContext {},
+            opts_spill
+        )?
+        assert sp_distinct.rows == 20000u64
+        assert sp_distinct.body == mem_distinct.body
+        assert sp_distinct.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+
+        let q_limit_by = "SELECT id, k, s, n FROM p14_mt ORDER BY f DESC, id ASC LIMIT 2 BY k"
+        let mem_limit_by = p14_exec(state, q_limit_by, QueryContext {}, opts_mem)?
+        let sp_limit_by = p14_exec(
+            state,
+            "$q_limit_by SETTINGS max_bytes_before_external_sort = 32768, max_bytes_before_external_limit_by = 16384",
+            QueryContext {},
+            opts_spill
+        )?
+        assert sp_limit_by.body == mem_limit_by.body
+        assert sp_limit_by.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 max_memory_usage auto-spills without OOM" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_auto_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let sql = "SELECT number, toString(number) AS s FROM numbers(40000) ORDER BY s DESC"
+
+        let mem = p14_exec(
+            state,
+            sql,
+            QueryContext {},
+            ExecOptions {
+                threads: 0u64
+                max_bytes_before_external_sort: 0u64
+            }
+        )?
+        assert mem.rows == 40000u64
+        assert mem.trace.spill_bytes == 0u64
+
+        let auto = p14_exec(
+            state,
+            sql,
+            QueryContext { max_memory_usage: 1_500_000u64 },
+            ExecOptions {
+                threads: 0u64
+                max_bytes_before_external_sort: 0u64
+                spill_dir: .Some(base.clone())
+            }
+        )?
+        assert auto.rows == 40000u64
+        assert auto.body == mem.body
+        assert auto.trace.spill_bytes > 0u64
+        assert std.sys.Fs.list(base)?.len() == 0u64
+    }
+}
+
+test "phase14 cancellation leaves zero leaked spill files" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.MemFs } {
+        let base = "/tmp/p14_cancel_spill"
+        std.sys.Fs.make_dir_all(base)?
+        let opts = ExecOptions {
+            threads: 0u64
+            spill_dir: .Some(base.clone())
+        }
+        let queries: Vec<str> = [
+            "SELECT number, toString(number) AS s FROM numbers(40000) ORDER BY s DESC SETTINGS max_bytes_before_external_sort = 65536",
+            "SELECT DISTINCT number % 15000 AS k FROM numbers(30000) SETTINGS max_bytes_before_external_distinct = 32768",
+            "SELECT k FROM (SELECT number % 8000 AS k FROM numbers(12000) UNION DISTINCT SELECT (number + 4000) % 12000 AS k FROM numbers(12000)) ORDER BY k ASC SETTINGS max_bytes_before_external_distinct = 16384",
+            "SELECT number % 5000 AS k, number AS v FROM numbers(20000) ORDER BY v DESC LIMIT 2 BY k SETTINGS max_bytes_before_external_sort = 65536, max_bytes_before_external_limit_by = 16384",
+        ]
+        for q in queries {
+            assert p14_cancelled_code(state, q, QueryContext {}, opts) == 394u32
+            assert std.sys.Fs.list(base)?.len() == 0u64
+        }
+    }
+}
