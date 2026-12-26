@@ -461,3 +461,395 @@ pub fn SpillBlockReader.next_raw(
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     r.next_frame(SPILL_KIND_RAW)?
 }
+
+// ---------------------------------------------------------------------------
+// Spill budget resolution
+// ---------------------------------------------------------------------------
+
+/// Resolved spill budget for one spillable operator.
+@derive(Copy, Eq, Show)
+pub struct SpillBudget {
+    pub enabled: bool
+    pub soft_bytes: u64
+    pub hard_limit: u64
+}
+
+/// Resolves an operator spill budget from an explicit setting, the query memory guard cap,
+/// and an optional hierarchical memory tracker.
+pub fn resolve_spill_budget(
+    explicit_setting: u64,
+    guard_mem_limit: u64,
+    tracker_opt: Option<std.sync.Shared<bh_storage.MemoryTracker>>
+) -> SpillBudget {
+    let tracker_lim: u64 = match tracker_opt {
+        .Some(t) => std.sync.Shared.with<bh_storage.MemoryTracker, u64>(
+            t,
+            |mt: bh_storage.MemoryTracker| -> u64 { mt.effective_limit() },
+        ),
+        .None => 0u64,
+    }
+    let hard_limit: u64 = if guard_mem_limit == 0u64 {
+        tracker_lim
+    } else if tracker_lim == 0u64 {
+        guard_mem_limit
+    } else if guard_mem_limit < tracker_lim {
+        guard_mem_limit
+    } else {
+        tracker_lim
+    }
+    if explicit_setting > 0u64 {
+        let soft: u64 = if hard_limit > 0u64 {
+            let cap_half = hard_limit / 2u64
+            if explicit_setting < cap_half {
+                explicit_setting
+            } else if cap_half > 0u64 {
+                cap_half
+            } else {
+                explicit_setting
+            }
+        } else {
+            explicit_setting
+        }
+        SpillBudget {
+            enabled: true
+            soft_bytes: soft
+            hard_limit
+        }
+    } else if hard_limit > 0u64 {
+        let raw_soft = (hard_limit * 45u64) / 100u64
+        let soft = if raw_soft == 0u64 { 1u64 } else { raw_soft }
+        SpillBudget {
+            enabled: true
+            soft_bytes: soft
+            hard_limit
+        }
+    } else {
+        SpillBudget {
+            enabled: false
+            soft_bytes: 0u64
+            hard_limit: 0u64
+        }
+    }
+}
+
+/// Whether an operator holding `op_held_bytes` should spill under this budget.
+pub fn SpillBudget.should_spill(
+    b: SpillBudget,
+    op_held_bytes: u64,
+    tracker_opt: Option<std.sync.Shared<bh_storage.MemoryTracker>>
+) -> bool {
+    if !b.enabled {
+        return false
+    }
+    if op_held_bytes >= b.soft_bytes {
+        return true
+    }
+    match tracker_opt {
+        .Some(t) => {
+            let global_high = std.sync.Shared.with<bh_storage.MemoryTracker, bool>(
+                t,
+                |mt: bh_storage.MemoryTracker| -> bool { mt.should_spill(75u64) },
+            )
+            if !global_high {
+                return false
+            }
+            let min_trigger = if b.soft_bytes < 4_194_304u64 {
+                b.soft_bytes
+            } else {
+                4_194_304u64
+            }
+            if op_held_bytes >= min_trigger {
+                return true
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn release_tracker_opt(move opt: Option<std.sync.Shared<bh_storage.MemoryTracker>>) {
+    match move opt {
+        .Some(t) => bh_storage.MemoryTracker.release_shared(move t),
+        .None => (),
+    }
+}
+
+/// Resolves the ambient spill budget for external sorting.
+pub fn spill_budget_for_sort() -> SpillBudget needs { ExecRuntime, ExecGuard } {
+    let explicit = ExecGuard.effective_max_bytes_before_external_sort(
+        ExecRuntime.max_bytes_before_external_sort()
+    )
+    let t_opt = ExecGuard.memory_tracker()
+    defer release_tracker_opt(move t_opt)
+    resolve_spill_budget(explicit, ExecGuard.max_memory_usage(), t_opt)
+}
+
+/// Resolves the ambient spill budget for external `DISTINCT`.
+pub fn spill_budget_for_distinct() -> SpillBudget needs { ExecRuntime, ExecGuard } {
+    let explicit = ExecGuard.effective_max_bytes_before_external_distinct(
+        ExecRuntime.max_bytes_before_external_distinct()
+    )
+    let t_opt = ExecGuard.memory_tracker()
+    defer release_tracker_opt(move t_opt)
+    resolve_spill_budget(explicit, ExecGuard.max_memory_usage(), t_opt)
+}
+
+/// Resolves the ambient spill budget for external `LIMIT BY`.
+pub fn spill_budget_for_limit_by() -> SpillBudget needs { ExecRuntime, ExecGuard } {
+    let explicit = ExecGuard.effective_max_bytes_before_external_limit_by(
+        ExecRuntime.max_bytes_before_external_limit_by()
+    )
+    let t_opt = ExecGuard.memory_tracker()
+    defer release_tracker_opt(move t_opt)
+    resolve_spill_budget(explicit, ExecGuard.max_memory_usage(), t_opt)
+}
+
+// ---------------------------------------------------------------------------
+// Per-operator memory account
+// ---------------------------------------------------------------------------
+
+/// Leak-free per-operator memory accounting helper over `ExecGuard`.
+@derive(Copy)
+pub struct OpMemAccount {
+    pub held_bytes: u64
+    pub peak_bytes: u64
+}
+
+/// Creates an empty operator memory account.
+pub fn OpMemAccount.new() -> OpMemAccount {
+    OpMemAccount { held_bytes: 0u64, peak_bytes: 0u64 }
+}
+
+/// Accounts `bytes` for an operator. With `allow_over_soft`, the reservation bypasses the
+/// hard cap so a spillable operator can detect and flush over-budget chunks; an entire
+/// single allocation larger than the cap is still rejected when the account is empty.
+pub fn OpMemAccount.add(
+    mut acc: OpMemAccount,
+    bytes: u64,
+    allow_over_soft: bool
+) -> () needs { ExecGuard } fails { Error } {
+    if bytes == 0u64 {
+        return ()
+    }
+    if allow_over_soft {
+        match ExecGuard.memory_tracker() {
+            .Some(t) => {
+                let lim = std.sync.Shared.with<bh_storage.MemoryTracker, u64>(
+                    t,
+                    |mt: bh_storage.MemoryTracker| -> u64 { mt.effective_limit() },
+                )
+                if acc.held_bytes == 0u64 && lim > 0u64 && bytes > lim {
+                    bh_storage.MemoryTracker.release_shared(move t)
+                    fail Error { code: 241u32, msg: "MEMORY_LIMIT_EXCEEDED" }
+                }
+                std.sync.Shared.with<bh_storage.MemoryTracker, ()>(
+                    t,
+                    |mt: bh_storage.MemoryTracker| -> () { mt.reserve(bytes) },
+                )
+                bh_storage.MemoryTracker.release_shared(move t)
+            },
+            .None => (),
+        }
+    } else {
+        ExecGuard.reserve_memory(bytes)?
+    }
+    acc.held_bytes += bytes
+    if acc.held_bytes > acc.peak_bytes {
+        acc.peak_bytes = acc.held_bytes
+    }
+    ()
+}
+
+/// Releases `bytes` (clamped to the account's held amount) back to `ExecGuard`.
+pub fn OpMemAccount.sub(mut acc: OpMemAccount, bytes: u64) -> () needs { ExecGuard } {
+    let rel = if bytes > acc.held_bytes { acc.held_bytes } else { bytes }
+    acc.held_bytes -= rel
+    ExecGuard.release_memory(rel)
+}
+
+/// Adjusts the account to exactly `target_bytes`.
+pub fn OpMemAccount.sync_to(
+    mut acc: OpMemAccount,
+    target_bytes: u64,
+    allow_over_soft: bool
+) -> () needs { ExecGuard } fails { Error } {
+    if target_bytes > acc.held_bytes {
+        let delta = target_bytes - acc.held_bytes
+        acc.add(delta, allow_over_soft)?
+    } else if target_bytes < acc.held_bytes {
+        let delta = acc.held_bytes - target_bytes
+        acc.sub(delta)
+    }
+    ()
+}
+
+/// Releases everything currently held by the account.
+pub fn OpMemAccount.release_all(mut acc: OpMemAccount) -> () needs { ExecGuard } {
+    let held = acc.held_bytes
+    acc.sub(held)
+}
+
+// ---------------------------------------------------------------------------
+// Hash-partition spill router
+// ---------------------------------------------------------------------------
+
+/// Buffered hash-partition block scatterer writing compressed `.bhspill` partition files.
+pub struct SpillPartitionRouter {
+    pub num_parts: u64
+    pub stem: str
+    pub flush_rows_threshold: u64
+    pub flush_bytes_threshold: u64
+    pub writers: Vec<SpillBlockWriter>
+    pub paths: Vec<str>
+    pub part_bufs: Vec<Vec<bh_types.Block>>
+    pub part_rows: Vec<u64>
+    pub part_bytes: Vec<u64>
+    pub total_buf_bytes: u64
+    pub total_rows_written: u64
+    pub total_disk_bytes: u64
+}
+
+/// Creates a router with `num_parts` lazily-opened partition writers.
+pub fn SpillPartitionRouter.new(
+    mut arena: SpillArena,
+    stem: str,
+    num_parts: u64,
+    flush_rows_threshold: u64,
+    flush_bytes_threshold: u64
+) -> SpillPartitionRouter needs { std.sys.Fs } fails { Error } {
+    let writers: Vec<SpillBlockWriter> = []
+    let paths: Vec<str> = []
+    let part_bufs: Vec<Vec<bh_types.Block>> = []
+    let part_rows: Vec<u64> = []
+    let part_bytes: Vec<u64> = []
+    let p = 0u64
+    while p < num_parts {
+        let path = arena.alloc_path("${stem}_p${p}")?
+        paths.push(path.clone())
+        writers.push(SpillBlockWriter.new(path))
+        let empty: Vec<bh_types.Block> = []
+        part_bufs.push(empty)
+        part_rows.push(0u64)
+        part_bytes.push(0u64)
+        p += 1u64
+    }
+    SpillPartitionRouter {
+        num_parts
+        stem: stem.clone()
+        flush_rows_threshold
+        flush_bytes_threshold
+        writers
+        paths
+        part_bufs
+        part_rows
+        part_bytes
+        total_buf_bytes: 0u64
+        total_rows_written: 0u64
+        total_disk_bytes: 0u64
+    }
+}
+
+/// Scatters one block into partition buffers by `part_ids[row]`, flushing any partition that
+/// crosses its row or byte threshold.
+pub fn SpillPartitionRouter.scatter_block(
+    mut r: SpillPartitionRouter,
+    block: bh_types.Block,
+    part_ids: [u8],
+    mut mem: OpMemAccount
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let buckets: Vec<Vec<u64>> = []
+    let p = 0u64
+    while p < r.num_parts {
+        let empty: Vec<u64> = []
+        buckets.push(empty)
+        p += 1u64
+    }
+    let row = 0u64
+    while row < block.rows {
+        let pid = part_ids[row].to_u64()
+        if pid >= r.num_parts {
+            fail Error { code: 33u32, msg: "spill partition id out of range" }
+        }
+        buckets[pid].push(row)
+        row += 1u64
+    }
+    let p = 0u64
+    while p < r.num_parts {
+        let idxs = buckets[p]
+        if idxs.len() > 0u64 {
+            let sub = take_block(block, idxs)
+            let sub_rows = sub.rows
+            let sb = bh_types.Block.approx_bytes(sub)
+            r.part_bufs[p].push(sub)
+            r.part_rows[p] += sub_rows
+            r.part_bytes[p] += sb
+            r.total_buf_bytes += sb
+            mem.add(sb, true)?
+            if r.part_rows[p] >= r.flush_rows_threshold
+                || r.part_bytes[p] >= r.flush_bytes_threshold {
+                r.flush_partition(p, mut mem)?
+            }
+        }
+        p += 1u64
+    }
+    ()
+}
+
+/// Merges and writes one partition's buffered blocks, then releases its accounted bytes.
+pub fn SpillPartitionRouter.flush_partition(
+    mut r: SpillPartitionRouter,
+    p: u64,
+    mut mem: OpMemAccount
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    if r.part_bufs[p].len() == 0u64 {
+        return ()
+    }
+    let bufs = r.part_bufs[p]
+    let merged: bh_types.Block = if bufs.len() == 1u64 {
+        bufs[0u64].clone_block()
+    } else {
+        let acc = bufs[0u64].clone_block()
+        let i = 1u64
+        while i < bufs.len() {
+            acc = bh_types.Block.concat(acc, bufs[i].clone_block())
+            i += 1u64
+        }
+        acc
+    }
+    let flushed_bytes = r.part_bytes[p]
+    r.writers[p].write_block(merged)?
+    r.part_bufs[p].clear()
+    if r.total_buf_bytes >= flushed_bytes {
+        r.total_buf_bytes -= flushed_bytes
+    } else {
+        r.total_buf_bytes = 0u64
+    }
+    r.part_rows[p] = 0u64
+    r.part_bytes[p] = 0u64
+    mem.sub(flushed_bytes)
+    ()
+}
+
+/// Flushes every partition and refreshes cumulative writer totals.
+pub fn SpillPartitionRouter.flush_all(
+    mut r: SpillPartitionRouter,
+    mut mem: OpMemAccount
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    let p = 0u64
+    while p < r.num_parts {
+        r.flush_partition(p, mut mem)?
+        p += 1u64
+    }
+    let rows = 0u64
+    let disk = 0u64
+    let i = 0u64
+    while i < r.writers.len() {
+        let m = r.writers[i].meta()
+        rows += m.rows
+        disk += m.disk_bytes
+        i += 1u64
+    }
+    r.total_rows_written = rows
+    r.total_disk_bytes = disk
+    ()
+}
