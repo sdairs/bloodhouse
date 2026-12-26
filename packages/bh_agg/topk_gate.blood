@@ -1,0 +1,1295 @@
+// Shared dynamic Top-K key gate and vectorized chunk filtering for GROUP BY Top-K.
+//
+// A `TopKKeyGate` is shared across lanes/workers of one aggregate query and keeps the
+// tightest published ordered key tuple (the worst key currently kept for the Top-K).
+// Readers refresh a cheap `TopKThresholdSnap` on epoch changes; unchanged epochs are
+// handled lock-free. The primary key component is also encoded as a compact `u64`
+// bound so chunk filtering can reject rows without touching full key tuples.
+//
+// `TopKKeyOrder.key_order_idxs` maps ordered key positions to original key column
+// indices, and `key_order_idxs.len() == key_dirs.len()`. Threshold tuples and arguments
+// to `topk_cmp_key_tuples` are stored in `key_order_idxs` order.
+namespace bh_agg
+
+@derive(Copy, Eq, Show)
+pub struct TopKKeyDir {
+    pub desc: bool
+    pub nulls_first: bool
+}
+
+@derive(Eq, Show)
+pub struct TopKKeyOrder {
+    pub limit: u64
+    pub key_order_idxs: Vec<u64>
+    pub key_dirs: Vec<TopKKeyDir>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TopKPrimaryKind {
+    None
+    I64
+    U64
+    F64
+    StrPrefix
+}
+
+pub struct TopKThresholdSnap {
+    pub epoch: u64
+    pub active: bool
+    pub primary_kind: TopKPrimaryKind
+    pub primary_bits: u64
+    pub primary_desc: bool
+    pub primary_nulls_first: bool
+    pub threshold: Vec<bh_types.Field>
+}
+
+pub fn TopKThresholdSnap.empty() -> TopKThresholdSnap {
+    TopKThresholdSnap {
+        epoch: 0u64
+        active: false
+        primary_kind: .None
+        primary_bits: 0u64
+        primary_desc: false
+        primary_nulls_first: false
+        threshold: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound big-endian 8-byte string prefix bounds
+// ---------------------------------------------------------------------------
+
+/// Loads the first at most 8 bytes big-endian, padding missing trailing bytes with `0x00`.
+@inline
+pub fn topk_str_prefix_be8_lo(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let take = if n < 8u64 { n } else { 8u64 }
+    let acc = 0u64
+    let i = 0u64
+    while i < take {
+        acc = (acc << 8u64) | bytes[i].to_u64()
+        i += 1u64
+    }
+    if take == 8u64 {
+        acc
+    } else {
+        acc << ((8u64 - take) * 8u64)
+    }
+}
+
+/// Loads the first at most 8 bytes big-endian, padding missing trailing bytes with `0xFF`.
+@inline
+pub fn topk_str_prefix_be8_hi(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0u64 {
+        return std.u64.MAX
+    }
+    let take = if n < 8u64 { n } else { 8u64 }
+    let acc = 0u64
+    let i = 0u64
+    while i < take {
+        acc = (acc << 8u64) | bytes[i].to_u64()
+        i += 1u64
+    }
+    if take == 8u64 {
+        acc
+    } else {
+        let shift = (8u64 - take) * 8u64
+        (acc << shift) | ((1u64 << shift) - 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact ordering helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn topk_gate_rev(o: Ordering) -> Ordering {
+    if o == .Less {
+        .Greater
+    } else if o == .Greater {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+@inline
+priv fn topk_gate_dir(o: Ordering, dir: TopKKeyDir) -> Ordering {
+    if dir.desc { topk_gate_rev(o) } else { o }
+}
+
+@inline
+priv fn topk_gate_cmp_u64_dir(a: u64, b: u64, dir: TopKKeyDir) -> Ordering {
+    topk_gate_dir(a.cmp(b), dir)
+}
+
+@inline
+priv fn topk_gate_cmp_i64_dir(a: i64, b: i64, dir: TopKKeyDir) -> Ordering {
+    topk_gate_dir(a.cmp(b), dir)
+}
+
+@inline
+priv fn topk_gate_cmp_bool_dir(a: bool, b: bool, dir: TopKKeyDir) -> Ordering {
+    let x: u64 = if a { 1u64 } else { 0u64 }
+    let y: u64 = if b { 1u64 } else { 0u64 }
+    topk_gate_dir(x.cmp(y), dir)
+}
+
+@inline
+priv fn topk_gate_cmp_f64_raw(a: f64, b: f64) -> Ordering {
+    let an = std.f64.is_nan(a)
+    let bn = std.f64.is_nan(b)
+    if an {
+        if bn { .Equal } else { .Greater }
+    } else if bn {
+        .Less
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@inline
+priv fn topk_gate_cmp_f64_dir(a: f64, b: f64, dir: TopKKeyDir) -> Ordering {
+    topk_gate_dir(topk_gate_cmp_f64_raw(a, b), dir)
+}
+
+priv fn topk_gate_cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    std.bytes.cmp(a, b)
+}
+
+priv fn topk_gate_cmp_str_bytes(s: str, bytes: [u8]) -> Ordering {
+    let sl = std.text.len(s)
+    let bl = bytes.len()
+    let n = if sl < bl { sl } else { bl }
+    let i = 0u64
+    while i < n {
+        let a = std.text.byte(s, i)
+        let b = bytes[i]
+        if a != b {
+            return if a < b { .Less } else { .Greater }
+        }
+        i += 1u64
+    }
+    sl.cmp(bl)
+}
+
+priv fn topk_gate_cmp_bytes_str(bytes: [u8], s: str) -> Ordering {
+    topk_gate_rev(topk_gate_cmp_str_bytes(s, bytes))
+}
+
+priv fn topk_gate_cmp_field_slices(a: [bh_types.Field], b: [bh_types.Field]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        let o = topk_cmp_fields(
+            a[i],
+            b[i],
+            TopKKeyDir { desc: false, nulls_first: true }
+        )
+        if o != .Equal {
+            return o
+        }
+        i += 1u64
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn topk_gate_cmp_field_maps(a: [(bh_types.Field, bh_types.Field)], b: [(bh_types.Field, bh_types.Field)]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        let (ak, av) = a[i]
+        let (bk, bv) = b[i]
+        let ko = topk_cmp_fields(
+            ak,
+            bk,
+            TopKKeyDir { desc: false, nulls_first: true }
+        )
+        if ko != .Equal {
+            return ko
+        }
+        let vo = topk_cmp_fields(
+            av,
+            bv,
+            TopKKeyDir { desc: false, nulls_first: true }
+        )
+        if vo != .Equal {
+            return vo
+        }
+        i += 1u64
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn topk_gate_cmp_nonnull_raw(a: bh_types.Field, b: bh_types.Field) -> Ordering {
+    match (a, b) {
+        (.UInt64(x), .UInt64(y)) => x.cmp(y),
+        (.Int64(x), .Int64(y)) => x.cmp(y),
+        (.Float64(x), .Float64(y)) => topk_gate_cmp_f64_raw(x, y),
+        (.Bool(x), .Bool(y)) => {
+            let xv: u64 = if x { 1u64 } else { 0u64 }
+            let yv: u64 = if y { 1u64 } else { 0u64 }
+            xv.cmp(yv)
+        }
+        (.Date(x), .Date(y)) => x.to_u64().cmp(y.to_u64()),
+        (.DateTime(x), .DateTime(y)) => x.to_u64().cmp(y.to_u64()),
+        (.Date32(x), .Date32(y)) => x.to_i64().cmp(y.to_i64()),
+        (.DateTime64 { ticks: x, .. }, .DateTime64 { ticks: y, .. }) => x.cmp(y),
+        (.Decimal32 { val: x, .. }, .Decimal32 { val: y, .. }) => x.to_i64().cmp(y.to_i64()),
+        (.Decimal64 { val: x, .. }, .Decimal64 { val: y, .. }) => x.cmp(y),
+        (.Decimal128 { val: x, .. }, .Decimal128 { val: y, .. }) => x.cmp(y),
+        (.Int128(x), .Int128(y)) => x.cmp(y),
+        (.UInt128(x), .UInt128(y)) => uint.U128.cmp(x, y),
+        (.UUID(x), .UUID(y)) => uint.U128.cmp(x, y),
+        (.IPv4(x), .IPv4(y)) => x.cmp(y),
+        (.IPv6(x), .IPv6(y)) => uint.U128.cmp(x, y),
+        (.Enum8(x), .Enum8(y)) => x.to_i64().cmp(y.to_i64()),
+        (.Enum16(x), .Enum16(y)) => x.to_i64().cmp(y.to_i64()),
+        (.Interval { value: x, .. }, .Interval { value: y, .. }) => x.cmp(y),
+        (.String(x), .String(y)) => std.text.cmp(x, y),
+        (.String(x), .FixedString(y)) => topk_gate_cmp_str_bytes(x, y.view_of()),
+        (.FixedString(x), .String(y)) => topk_gate_cmp_bytes_str(x.view_of(), y),
+        (.FixedString(x), .FixedString(y)) => topk_gate_cmp_bytes(x.view_of(), y.view_of()),
+        (.Array(x), .Array(y)) => topk_gate_cmp_field_slices(x.view_of(), y.view_of()),
+        (.Tuple(x), .Tuple(y)) => topk_gate_cmp_field_slices(x.view_of(), y.view_of()),
+        (.Map(x), .Map(y)) => topk_gate_cmp_field_maps(x.view_of(), y.view_of()),
+        _ => {
+            // Mixed variants never occur for one typed key column; keep a deterministic
+            // fallback by printing the two fields.
+            std.text.cmp(std.text.show(a), std.text.show(b))
+        }
+    }
+}
+
+/// Exact comparison of two `Field` values using ClickHouse null placement and `desc`.
+pub fn topk_cmp_fields(a: bh_types.Field, b: bh_types.Field, dir: TopKKeyDir) -> Ordering {
+    let a_null = a is .Null
+    let b_null = b is .Null
+    if a_null && b_null {
+        return .Equal
+    }
+    if a_null {
+        return if dir.nulls_first { .Less } else { .Greater }
+    }
+    if b_null {
+        return if dir.nulls_first { .Greater } else { .Less }
+    }
+    let raw = topk_gate_cmp_nonnull_raw(a, b)
+    topk_gate_dir(raw, dir)
+}
+
+/// Compares two ordered key tuples. Both tuples and `order.key_dirs` are in
+/// `order.key_order_idxs` order (length `order.key_order_idxs.len()`).
+pub fn topk_cmp_key_tuples(a: [bh_types.Field], b: [bh_types.Field], order: TopKKeyOrder) -> Ordering {
+    let n = order.key_order_idxs.len()
+    let la = if a.len() < n { a.len() } else { n }
+    let lb = if b.len() < n { b.len() } else { n }
+    let limit = if la < lb { la } else { lb }
+    let i = 0u64
+    while i < limit {
+        let dir = if i < order.key_dirs.len() {
+            order.key_dirs[i]
+        } else {
+            TopKKeyDir { desc: false, nulls_first: false }
+        }
+        let o = topk_cmp_fields(a[i], b[i], dir)
+        if o != .Equal {
+            return o
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Fast row-of-column vs threshold `Field` comparison; falls back to `topk_cmp_fields`
+/// for nullables, low cardinality, and rare types.
+pub fn topk_cmp_col_row_to_field(
+    col: bh_types.ColumnData,
+    row: u64,
+    thresh: bh_types.Field,
+    dir: TopKKeyDir
+) -> Ordering {
+    let th_null = thresh is .Null
+    match col {
+        .UInt8(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .UInt64(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .UInt16(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .UInt64(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .UInt32(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .UInt64(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .UInt64(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .UInt64(v) => topk_gate_cmp_u64_dir(xs[row], v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Int8(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Int64(v) => topk_gate_cmp_i64_dir(xs[row].to_i64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Int16(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Int64(v) => topk_gate_cmp_i64_dir(xs[row].to_i64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Int32(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Int64(v) => topk_gate_cmp_i64_dir(xs[row].to_i64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Int64(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Int64(v) => topk_gate_cmp_i64_dir(xs[row], v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Float32(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Float64(v) => topk_gate_cmp_f64_dir(xs[row].to_f64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Float64(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Float64(v) => topk_gate_cmp_f64_dir(xs[row], v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .String(sc) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .String(s) => topk_gate_dir(topk_gate_cmp_bytes_str(sc.get_view(row), s), dir),
+                .FixedString(fs) => topk_gate_dir(topk_gate_cmp_bytes(sc.get_view(row), fs.view_of()), dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Bool(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Bool(b) => topk_gate_cmp_bool_dir(xs[row] != 0u8, b, dir),
+                .UInt64(v) => topk_gate_cmp_u64_dir(
+                    if xs[row] != 0u8 { 1u64 } else { 0u64 },
+                    v,
+                    dir
+                ),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .Date(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .Date(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v.to_u64(), dir),
+                .UInt64(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        .DateTime(xs) => {
+            if th_null {
+                return if dir.nulls_first { .Greater } else { .Less }
+            }
+            match thresh {
+                .DateTime(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v.to_u64(), dir),
+                .UInt64(v) => topk_gate_cmp_u64_dir(xs[row].to_u64(), v, dir),
+                _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+            }
+        }
+        _ => topk_cmp_fields(col.get_field_view(row), thresh, dir),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary key kind and threshold snapshot helpers
+// ---------------------------------------------------------------------------
+
+priv fn topk_primary_kind_for(dt: bh_types.DataType) -> TopKPrimaryKind {
+    match dt {
+        .Int8 | .Int16 | .Int32 | .Int64 => .I64
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime | .Bool => .U64
+        .Float32 | .Float64 => .F64
+        .String => .StrPrefix
+        _ => .None
+    }
+}
+
+priv fn topk_gate_primary_bits_from_threshold(
+    threshold: [bh_types.Field],
+    kind: TopKPrimaryKind,
+    desc: bool
+) -> u64 {
+    if threshold.len() == 0u64 {
+        return 0u64
+    }
+    match kind {
+        .None => 0u64
+        .I64 => match threshold[0] {
+            .Int64(v) => v.to_u64(),
+            _ => 0u64,
+        },
+        .U64 => match threshold[0] {
+            .UInt64(v) => v,
+            .Date(d) => d.to_u64(),
+            .DateTime(t) => t.to_u64(),
+            .Bool(b) => if b { 1u64 } else { 0u64 },
+            _ => 0u64,
+        },
+        .F64 => match threshold[0] {
+            .Float64(x) => std.f64.to_bits(x),
+            _ => 0u64,
+        },
+        .StrPrefix => match threshold[0] {
+            .String(s) => {
+                let bytes: Vec<u8> = std.bytes.of_str(s)
+                if desc {
+                    topk_str_prefix_be8_lo(bytes.view_of())
+                } else {
+                    topk_str_prefix_be8_hi(bytes.view_of())
+                }
+            }
+            .FixedString(bytes) => {
+                if desc {
+                    topk_str_prefix_be8_lo(bytes.view_of())
+                } else {
+                    topk_str_prefix_be8_hi(bytes.view_of())
+                }
+            }
+            _ => 0u64,
+        },
+    }
+}
+
+priv fn topk_gate_apply_snap(
+    mut snap: TopKThresholdSnap,
+    move threshold: Vec<bh_types.Field>,
+    epoch: u64,
+    kind: TopKPrimaryKind,
+    desc: bool,
+    nulls_first: bool
+) {
+    let bits = topk_gate_primary_bits_from_threshold(threshold.view_of(), kind, desc)
+    snap.threshold = threshold
+    snap.primary_kind = kind
+    snap.primary_bits = bits
+    snap.primary_desc = desc
+    snap.primary_nulls_first = nulls_first
+    snap.epoch = epoch
+    snap.active = true
+}
+
+// ---------------------------------------------------------------------------
+// Shared dynamic key gate
+// ---------------------------------------------------------------------------
+
+pub struct TopKKeyGate {
+    priv order: TopKKeyOrder
+    priv primary_kind: TopKPrimaryKind
+    priv primary_desc: bool
+    priv primary_nulls_first: bool
+    priv epoch: std.sync.Atomic<u64>
+    priv state: std.sync.Mutex<Option<Vec<bh_types.Field>>>
+}
+
+pub fn TopKKeyGate.new_shared(
+    order: TopKKeyOrder,
+    key_types: Vec<bh_types.DataType>
+) -> std.sync.Shared<TopKKeyGate> {
+    let n = order.key_order_idxs.len()
+    let pidx = if n > 0u64 { order.key_order_idxs[0] } else { 0u64 }
+    let kind = if n > 0u64 && pidx < key_types.len() {
+        topk_primary_kind_for(key_types[pidx])
+    } else {
+        TopKPrimaryKind.None
+    }
+    let dir = if n > 0u64 && order.key_dirs.len() > 0u64 {
+        order.key_dirs[0]
+    } else {
+        TopKKeyDir { desc: false, nulls_first: false }
+    }
+    let gate = TopKKeyGate {
+        order: order.clone()
+        primary_kind: kind
+        primary_desc: dir.desc
+        primary_nulls_first: dir.nulls_first
+        epoch: std.sync.Atomic.new<u64>(0u64)
+        state: std.sync.Mutex.new<Option<Vec<bh_types.Field>>>(Option.None)
+    }
+    std.sync.Shared.new<TopKKeyGate>(move gate)
+}
+
+pub fn TopKKeyGate.release_shared(move gate: std.sync.Shared<TopKKeyGate>) {
+    std.sync.Shared.release_with<TopKKeyGate>(move gate, |move g: TopKKeyGate| {
+        let TopKKeyGate {
+            order,
+            primary_kind,
+            primary_desc,
+            primary_nulls_first,
+            epoch,
+            state,
+        } = move g
+        let _ = order
+        let _ = primary_kind
+        let _ = primary_desc
+        let _ = primary_nulls_first
+        let _ = std.sync.Atomic.into_inner<u64>(epoch)
+        let _ = std.sync.Mutex.into_inner<Option<Vec<bh_types.Field>>>(move state)
+    })
+}
+
+/// Refreshes `snap` from the gate if the gate epoch changed. The unchanged path is
+/// lock-free.
+pub fn TopKKeyGate.refresh_snap(
+    gate: std.sync.Shared<TopKKeyGate>,
+    mut snap: TopKThresholdSnap
+) {
+    let cur_epoch = gate.with(|g: TopKKeyGate| -> u64 {
+        g.epoch.load(std.sync.Ordering.Acquire)
+    })
+    if cur_epoch == snap.epoch {
+        return
+    }
+    let info = gate.with(|g: TopKKeyGate| -> Option<(Vec<bh_types.Field>, u64, TopKPrimaryKind, bool, bool)> {
+        g.state.with(|mut st: Option<Vec<bh_types.Field>>| -> Option<(Vec<bh_types.Field>, u64, TopKPrimaryKind, bool, bool)> {
+            match st {
+                .Some(t) => {
+                    .Some((
+                        t.clone(),
+                        cur_epoch,
+                        g.primary_kind,
+                        g.primary_desc,
+                        g.primary_nulls_first
+                    ))
+                }
+                .None => .None,
+            }
+        })
+    })
+    match info {
+        .Some((threshold, epoch, kind, desc, nf)) => {
+            topk_gate_apply_snap(mut snap, move threshold, epoch, kind, desc, nf)
+        }
+        .None => {
+            snap.epoch = cur_epoch
+            snap.active = false
+        }
+    }
+}
+
+/// Publishes a candidate threshold (in `key_order_idxs` order) if it strictly tightens
+/// the current threshold, then refreshes `snap` with the latest winning threshold.
+pub fn TopKKeyGate.publish_threshold(
+    gate: std.sync.Shared<TopKKeyGate>,
+    candidate: Vec<bh_types.Field>,
+    mut snap: TopKThresholdSnap
+) {
+    let info = gate.with(|g: TopKKeyGate| -> (Vec<bh_types.Field>, u64, TopKPrimaryKind, bool, bool) {
+        g.state.with(|mut st: Option<Vec<bh_types.Field>>| -> (Vec<bh_types.Field>, u64, TopKPrimaryKind, bool, bool) {
+            let replace = match st {
+                .None => true,
+                .Some(cur) => {
+                    topk_cmp_key_tuples(candidate.view_of(), cur.view_of(), g.order) == .Less
+                }
+            }
+            if replace {
+                st = .Some(candidate.clone())
+                let _ = g.epoch.fetch_add(1u64, std.sync.Ordering.Release)
+            }
+            let epoch = g.epoch.load(std.sync.Ordering.Acquire)
+            let latest = match st {
+                .Some(t) => t.clone(),
+                .None => candidate.clone(),
+            }
+            (latest, epoch, g.primary_kind, g.primary_desc, g.primary_nulls_first)
+        })
+    })
+    let (threshold, epoch, kind, desc, nf) = info
+    topk_gate_apply_snap(mut snap, move threshold, epoch, kind, desc, nf)
+}
+
+// ---------------------------------------------------------------------------
+// Fast vectorized chunk filters
+// ---------------------------------------------------------------------------
+
+pub fn topk_filter_primary_col(
+    col: bh_types.ColumnData,
+    rows: u64,
+    snap: TopKThresholdSnap,
+    mut keep_idxs: Vec<u64>
+) -> bool {
+    if !snap.active || snap.primary_kind == .None {
+        return false
+    }
+    let kind = snap.primary_kind
+    let compatible = match (kind, col) {
+        (.U64, .UInt8(_)) | (.U64, .UInt16(_)) | (.U64, .UInt32(_))
+            | (.U64, .UInt64(_)) | (.U64, .Date(_)) | (.U64, .DateTime(_))
+            | (.U64, .Bool(_)) => true,
+        (.I64, .Int8(_)) | (.I64, .Int16(_)) | (.I64, .Int32(_))
+            | (.I64, .Int64(_)) => true,
+        (.F64, .Float32(_)) | (.F64, .Float64(_)) => true,
+        (.StrPrefix, .String(_)) => true,
+        _ => false,
+    }
+    if !compatible {
+        return false
+    }
+    keep_idxs.clear()
+    let reserved = false
+    let desc = snap.primary_desc
+    match kind {
+        .U64 => {
+            let bound = snap.primary_bits
+            let i = 0u64
+            match col {
+                .UInt8(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_u64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .UInt16(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_u64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .UInt32(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_u64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .UInt64(xs) => {
+                    while i < rows {
+                        let v = xs[i]
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .Date(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_u64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .DateTime(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_u64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .Bool(xs) => {
+                    while i < rows {
+                        let v: u64 = if xs[i] != 0u8 { 1u64 } else { 0u64 }
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                _ => return false,
+            }
+        }
+        .I64 => {
+            let bound = snap.primary_bits.to_i64()
+            let i = 0u64
+            match col {
+                .Int8(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_i64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .Int16(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_i64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .Int32(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_i64()
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .Int64(xs) => {
+                    while i < rows {
+                        let v = xs[i]
+                        if (if desc { v >= bound } else { v <= bound }) {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                _ => return false,
+            }
+        }
+        .F64 => {
+            let bound = std.f64.from_bits(snap.primary_bits)
+            let dir = TopKKeyDir { desc: desc, nulls_first: snap.primary_nulls_first }
+            let i = 0u64
+            match col {
+                .Float32(xs) => {
+                    while i < rows {
+                        let v = xs[i].to_f64()
+                        let o = topk_gate_cmp_f64_dir(v, bound, dir)
+                        if std.f64.is_nan(bound) || o != .Greater {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                .Float64(xs) => {
+                    while i < rows {
+                        let v = xs[i]
+                        let o = topk_gate_cmp_f64_dir(v, bound, dir)
+                        if std.f64.is_nan(bound) || o != .Greater {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                _ => return false,
+            }
+        }
+        .StrPrefix => {
+            let bound = snap.primary_bits
+            match col {
+                .String(sc) => {
+                    let i = 0u64
+                    while i < rows {
+                        let bytes = sc.get_view(i)
+                        let keep = if desc {
+                            topk_str_prefix_be8_hi(bytes) >= bound
+                        } else {
+                            topk_str_prefix_be8_lo(bytes) <= bound
+                        }
+                        if keep {
+                            if !reserved {
+                                keep_idxs.reserve(rows)
+                                reserved = true
+                            }
+                            keep_idxs.push(i)
+                        }
+                        i += 1u64
+                    }
+                }
+                _ => return false,
+            }
+        }
+        .None => return false,
+    }
+    true
+}
+
+priv fn topk_gate_row_within_threshold(
+    key_cols: Vec<bh_types.ColumnData>,
+    row: u64,
+    order: TopKKeyOrder,
+    snap: TopKThresholdSnap
+) -> bool {
+    let n = order.key_order_idxs.len()
+    if snap.threshold.len() < n {
+        return true
+    }
+    let i = 0u64
+    while i < n {
+        let ki = order.key_order_idxs[i]
+        if ki >= key_cols.len() {
+            return true
+        }
+        let dir = if i < order.key_dirs.len() {
+            order.key_dirs[i]
+        } else {
+            TopKKeyDir { desc: false, nulls_first: false }
+        }
+        let o = topk_cmp_col_row_to_field(key_cols[ki], row, snap.threshold[i], dir)
+        if o == .Less {
+            return true
+        }
+        if o == .Greater {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn topk_filter_chunk_indices(
+    key_cols: Vec<bh_types.ColumnData>,
+    rows: u64,
+    order: TopKKeyOrder,
+    snap: TopKThresholdSnap,
+    mut out_idxs: Vec<u64>
+) -> bool {
+    if !snap.active {
+        return false
+    }
+    let nkeys = order.key_order_idxs.len()
+    if nkeys == 0u64 {
+        return false
+    }
+    let pidx = order.key_order_idxs[0]
+    if pidx >= key_cols.len() {
+        return false
+    }
+    let cand_idxs: Vec<u64> = []
+    let primary_filtered = topk_filter_primary_col(
+        key_cols[pidx],
+        rows,
+        snap,
+        mut cand_idxs
+    )
+    if primary_filtered && cand_idxs.len() == 0u64 {
+        out_idxs.clear()
+        return true
+    }
+    if primary_filtered
+        && nkeys == 1u64
+        && snap.primary_kind != .StrPrefix
+        && snap.primary_kind != .None
+        && snap.primary_kind != .F64
+    {
+        let _ = std.mem.replace(mut out_idxs, cand_idxs)
+        return true
+    }
+    out_idxs.clear()
+    if primary_filtered {
+        let ci = 0u64
+        while ci < cand_idxs.len() {
+            let r = cand_idxs[ci]
+            if topk_gate_row_within_threshold(key_cols, r, order, snap) {
+                out_idxs.push(r)
+            }
+            ci += 1u64
+        }
+    } else {
+        let r = 0u64
+        while r < rows {
+            if topk_gate_row_within_threshold(key_cols, r, order, snap) {
+                out_idxs.push(r)
+            }
+            r += 1u64
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Exact K-th group selector (O(G log K) binary max-heap)
+// ---------------------------------------------------------------------------
+
+priv fn topk_gate_col_row_is_null(col: bh_types.ColumnData, row: u64) -> bool {
+    match col {
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                true
+            } else {
+                topk_gate_col_row_is_null(std.Box.view(inner), row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 {
+                true
+            } else {
+                topk_gate_col_row_is_null(std.Box.view(lc.dict), di.to_u64())
+            }
+        }
+        .Nothing(_) => true,
+        _ => false,
+    }
+}
+
+priv fn topk_gate_cmp_col_rows(
+    col_a: bh_types.ColumnData,
+    ra: u64,
+    col_b: bh_types.ColumnData,
+    rb: u64,
+    dir: TopKKeyDir
+) -> Ordering {
+    let a_null = topk_gate_col_row_is_null(col_a, ra)
+    let b_null = topk_gate_col_row_is_null(col_b, rb)
+    if a_null && b_null {
+        return .Equal
+    }
+    if a_null {
+        return if dir.nulls_first { .Less } else { .Greater }
+    }
+    if b_null {
+        return if dir.nulls_first { .Greater } else { .Less }
+    }
+    let raw = match (col_a, col_b) {
+        (.Nullable { inner: ia, .. }, .Nullable { inner: ib, .. }) => {
+            return topk_gate_cmp_col_rows(
+                std.Box.view(ia),
+                ra,
+                std.Box.view(ib),
+                rb,
+                dir
+            )
+        }
+        (.UInt8(xs), .UInt8(ys)) => xs[ra].to_u64().cmp(ys[rb].to_u64()),
+        (.UInt16(xs), .UInt16(ys)) => xs[ra].to_u64().cmp(ys[rb].to_u64()),
+        (.UInt32(xs), .UInt32(ys)) => xs[ra].to_u64().cmp(ys[rb].to_u64()),
+        (.UInt64(xs), .UInt64(ys)) => xs[ra].cmp(ys[rb]),
+        (.Int8(xs), .Int8(ys)) => xs[ra].to_i64().cmp(ys[rb].to_i64()),
+        (.Int16(xs), .Int16(ys)) => xs[ra].to_i64().cmp(ys[rb].to_i64()),
+        (.Int32(xs), .Int32(ys)) => xs[ra].to_i64().cmp(ys[rb].to_i64()),
+        (.Int64(xs), .Int64(ys)) => xs[ra].cmp(ys[rb]),
+        (.Float32(xs), .Float32(ys)) => topk_gate_cmp_f64_raw(xs[ra].to_f64(), ys[rb].to_f64()),
+        (.Float64(xs), .Float64(ys)) => topk_gate_cmp_f64_raw(xs[ra], ys[rb]),
+        (.String(xs), .String(ys)) => std.bytes.cmp(xs.get_view(ra), ys.get_view(rb)),
+        (.Date(xs), .Date(ys)) => xs[ra].to_u64().cmp(ys[rb].to_u64()),
+        (.DateTime(xs), .DateTime(ys)) => xs[ra].to_u64().cmp(ys[rb].to_u64()),
+        (.Bool(xs), .Bool(ys)) => {
+            let xv: u64 = if xs[ra] != 0u8 { 1u64 } else { 0u64 }
+            let yv: u64 = if ys[rb] != 0u8 { 1u64 } else { 0u64 }
+            xv.cmp(yv)
+        }
+        (.Date32(xs), .Date32(ys)) => xs[ra].to_i64().cmp(ys[rb].to_i64()),
+        (.DateTime64 { values: xs, scale: sa, .. }, .DateTime64 { values: ys, scale: sb, .. }) => {
+            if sa == sb {
+                xs[ra].cmp(ys[rb])
+            } else {
+                topk_cmp_fields(
+                    col_a.get_field_view(ra),
+                    col_b.get_field_view(rb),
+                    dir
+                )
+            }
+        }
+        (.Decimal32 { values: xs, scale: sa, .. }, .Decimal32 { values: ys, scale: sb, .. }) => {
+            if sa == sb {
+                xs[ra].to_i64().cmp(ys[rb].to_i64())
+            } else {
+                topk_cmp_fields(
+                    col_a.get_field_view(ra),
+                    col_b.get_field_view(rb),
+                    dir
+                )
+            }
+        }
+        (.Decimal64 { values: xs, scale: sa, .. }, .Decimal64 { values: ys, scale: sb, .. }) => {
+            if sa == sb {
+                xs[ra].cmp(ys[rb])
+            } else {
+                topk_cmp_fields(
+                    col_a.get_field_view(ra),
+                    col_b.get_field_view(rb),
+                    dir
+                )
+            }
+        }
+        (.Decimal128 { values: xs, scale: sa, .. }, .Decimal128 { values: ys, scale: sb, .. }) => {
+            if sa == sb {
+                xs[ra].cmp(ys[rb])
+            } else {
+                topk_cmp_fields(
+                    col_a.get_field_view(ra),
+                    col_b.get_field_view(rb),
+                    dir
+                )
+            }
+        }
+        (.Int128(xs), .Int128(ys)) => xs[ra].cmp(ys[rb]),
+        (.UInt128(xs), .UInt128(ys)) => uint.U128.cmp(xs[ra], ys[rb]),
+        (.UUID(xs), .UUID(ys)) => uint.U128.cmp(xs[ra], ys[rb]),
+        (.IPv4(xs), .IPv4(ys)) => xs[ra].cmp(ys[rb]),
+        (.IPv6(xs), .IPv6(ys)) => uint.U128.cmp(xs[ra], ys[rb]),
+        (.Enum8 { values: xs, .. }, .Enum8 { values: ys, .. }) => {
+            xs[ra].to_i64().cmp(ys[rb].to_i64())
+        }
+        (.Enum16 { values: xs, .. }, .Enum16 { values: ys, .. }) => {
+            xs[ra].to_i64().cmp(ys[rb].to_i64())
+        }
+        (.FixedString(xs), .FixedString(ys)) => {
+            std.bytes.cmp(xs.get_view(ra), ys.get_view(rb))
+        }
+        (.Interval { values: xs, .. }, .Interval { values: ys, .. }) => xs[ra].cmp(ys[rb]),
+        _ => {
+            return topk_cmp_fields(
+                col_a.get_field_view(ra),
+                col_b.get_field_view(rb),
+                dir
+            )
+        }
+    }
+    topk_gate_dir(raw, dir)
+}
+
+/// Compares rows `a` and `b` across the ordered key columns directly on `ColumnData`.
+priv fn topk_cmp_gids(
+    key_cols: Vec<bh_types.ColumnData>,
+    a: u64,
+    b: u64,
+    order: TopKKeyOrder
+) -> Ordering {
+    let n = order.key_order_idxs.len()
+    let i = 0u64
+    while i < n {
+        let ki = order.key_order_idxs[i]
+        if ki >= key_cols.len() {
+            break
+        }
+        let dir = if i < order.key_dirs.len() {
+            order.key_dirs[i]
+        } else {
+            TopKKeyDir { desc: false, nulls_first: false }
+        }
+        let o = topk_gate_cmp_col_rows(key_cols[ki], a, key_cols[ki], b, dir)
+        if o != .Equal {
+            return o
+        }
+        i += 1u64
+    }
+    .Equal
+}
+
+priv fn topk_gate_extract_key_tuple(
+    key_cols: Vec<bh_types.ColumnData>,
+    gid: u64,
+    order: TopKKeyOrder
+) -> Vec<bh_types.Field> {
+    let n = order.key_order_idxs.len()
+    let out: Vec<bh_types.Field> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let ki = order.key_order_idxs[i]
+        out.push(key_cols[ki].get_field_view(gid))
+        i += 1u64
+    }
+    out
+}
+
+priv fn topk_gate_heap_sift_down(
+    key_cols: Vec<bh_types.ColumnData>,
+    mut heap: Vec<u64>,
+    root: u64,
+    size: u64,
+    order: TopKKeyOrder
+) {
+    let i = root
+    let done = false
+    while !done {
+        let l = i * 2u64 + 1u64
+        if l >= size {
+            done = true
+        } else {
+            let r = l + 1u64
+            let largest = if r < size && topk_cmp_gids(key_cols, heap[r], heap[l], order) == .Greater {
+                r
+            } else {
+                l
+            }
+            if topk_cmp_gids(key_cols, heap[largest], heap[i], order) == .Greater {
+                let tmp = heap[i]
+                heap[i] = heap[largest]
+                heap[largest] = tmp
+                i = largest
+            } else {
+                done = true
+            }
+        }
+    }
+}
+
+/// Selects the at most `order.limit` best group ids and optionally returns the exact
+/// worst-kept key tuple (in `key_order_idxs` order) usable as a threshold.
+pub fn topk_select_keep_gids(
+    key_cols: Vec<bh_types.ColumnData>,
+    groups: u64,
+    order: TopKKeyOrder
+) -> (Vec<u64>, Option<Vec<bh_types.Field>>) {
+    if groups == 0u64 || order.limit == 0u64 {
+        let empty: Vec<u64> = []
+        return (empty, .None)
+    }
+    let all_gids: Vec<u64> = Vec.with_capacity(groups)
+    if groups <= order.limit {
+        let i = 0u64
+        while i < groups {
+            all_gids.push(i)
+            i += 1u64
+        }
+        if groups == order.limit {
+            let worst = 0u64
+            let g = 1u64
+            while g < groups {
+                if topk_cmp_gids(key_cols, g, worst, order) == .Greater {
+                    worst = g
+                }
+                g += 1u64
+            }
+            let th = topk_gate_extract_key_tuple(key_cols, worst, order)
+            return (all_gids, .Some(th))
+        }
+        return (all_gids, .None)
+    }
+    let k = order.limit
+    let heap: Vec<u64> = Vec.with_capacity(k)
+    let seed = 0u64
+    while seed < k {
+        heap.push(seed)
+        seed += 1u64
+    }
+    let start = k / 2u64
+    let hi = start
+    while hi > 0u64 {
+        let idx = hi - 1u64
+        topk_gate_heap_sift_down(key_cols, mut heap, idx, k, order)
+        hi -= 1u64
+    }
+    let g = k
+    while g < groups {
+        if topk_cmp_gids(key_cols, g, heap[0], order) == .Less {
+            heap[0] = g
+            topk_gate_heap_sift_down(key_cols, mut heap, 0u64, k, order)
+        }
+        g += 1u64
+    }
+    let th = topk_gate_extract_key_tuple(key_cols, heap[0], order)
+    (heap, .Some(th))
+}
