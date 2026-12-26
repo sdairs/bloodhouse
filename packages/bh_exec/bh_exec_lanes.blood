@@ -1349,3 +1349,728 @@ pub fn exec_parallel_parquet_to_agg(
         agg_plan, fusion, move raw_results, shared_tracker, mut stats, mut trace
     )?
 }
+
+// ---------------------------------------------------------------------------
+// Parallel-lane run-sorting + streaming LIMIT BY composition
+// ---------------------------------------------------------------------------
+
+/// Specification for parallel-lane run-sorting + optional streaming `LIMIT BY`.
+pub struct ParallelSortSpec {
+    pub project_items: Option<Vec<bh_plan.BoundProjectionItem>>
+    pub project_schema: Option<Vec<bh_plan.OutputColumn>>
+    pub order_by: Vec<bh_plan.BoundOrderItem>
+    pub limit_by: Option<bh_plan.BoundLimitBy>
+}
+
+/// Prepared column-index metadata extracted from one evaluated sort/limit-by chunk.
+pub struct SortChunkLayout {
+    pub block: bh_types.Block
+    pub num_out_cols: u64
+    pub sort_key_idxs: Vec<u64>
+    pub descs: Vec<bool>
+    pub nulls_firsts: Vec<bool>
+    pub lb_by_idxs: Vec<u64>
+    pub lb_by_dtypes: Vec<bh_types.DataType>
+}
+
+/// Evaluates the optional projection and resolves sort/limit-by key columns for one chunk.
+pub fn eval_chunk_for_sort_and_limit_by(
+    raw: bh_types.Block,
+    spec: ParallelSortSpec,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> SortChunkLayout
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let result: bh_types.Block = match spec.project_items.clone() {
+        .Some(items) => project_bound_items(raw.clone_block(), items, mut stats, mut trace)?
+        .None => raw.clone_block()
+    }
+    let num_out_cols = result.columns.len()
+    let eval_cols: Vec<bh_types.Column> = result.columns.clone()
+    let ri = 0u64
+    while ri < raw.columns.len() {
+        let cand = raw.columns[ri].clone()
+        let dup = false
+        let k = 0u64
+        while k < result.columns.len() {
+            if result.columns[k].name == cand.name {
+                dup = true
+                break
+            }
+            k += 1u64
+        }
+        if !dup {
+            eval_cols.push(cand)
+        }
+        ri += 1u64
+    }
+    let eval_block = bh_types.Block { columns: eval_cols, rows: result.rows }
+    let run_cols: Vec<bh_types.Column> = result.columns.clone()
+    let sort_key_idxs: Vec<u64> = []
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    let order_items = spec.order_by.clone()
+    let oi = 0u64
+    while oi < order_items.len() {
+        let item = order_items[oi].clone()
+        let matched_idx: Option<u64> = .None
+        match item.expr.clone() {
+            .Column { cref, dtype } => {
+                let ci = 0u64
+                while ci < num_out_cols && matched_idx is .None {
+                    if result.columns[ci].name == cref.name
+                        && result.columns[ci].dtype == dtype {
+                        matched_idx = .Some(ci)
+                    }
+                    ci += 1u64
+                }
+            }
+            _ => ()
+        }
+        match matched_idx {
+            .Some(found) => sort_key_idxs.push(found)
+            .None => {
+                let key_name = "__bh_sk_$oi"
+                let mcol = eval_bound_expr_chunk(
+                    item.expr, eval_block.clone_block(),
+                    mut stats, mut trace
+                )?
+                let col = bh_types.Column {
+                    name: key_name.clone()
+                    dtype: mcol.dtype.clone()
+                    data: mcol.data
+                }
+                let idx = run_cols.len()
+                run_cols.push(col)
+                sort_key_idxs.push(idx)
+            }
+        }
+        descs.push(item.desc)
+        nulls_firsts.push(item.nulls_first ?? false)
+        oi += 1u64
+    }
+    let lb_by_idxs: Vec<u64> = []
+    let lb_by_dtypes: Vec<bh_types.DataType> = []
+    match spec.limit_by.clone() {
+        .Some(lb_clause) => {
+            let lbi = 0u64
+            while lbi < lb_clause.by.len() {
+                let b = lb_clause.by[lbi].clone()
+                let matched: Option<u64> = .None
+                match b.clone() {
+                    .Column { cref, dtype } => {
+                        let ci = 0u64
+                        while ci < num_out_cols && matched is .None {
+                            if result.columns[ci].name == cref.name
+                                && result.columns[ci].dtype == dtype {
+                                matched = .Some(ci)
+                            }
+                            ci += 1u64
+                        }
+                    }
+                    _ => ()
+                }
+                match matched {
+                    .Some(found) => {
+                        lb_by_idxs.push(found)
+                        lb_by_dtypes.push(result.columns[found].dtype.clone())
+                    }
+                    .None => {
+                        let jname = "__bh_lb_$lbi"
+                        let mcol = eval_bound_expr_chunk(
+                            b, eval_block.clone_block(),
+                            mut stats, mut trace
+                        )?
+                        let col = bh_types.Column {
+                            name: jname.clone()
+                            dtype: mcol.dtype.clone()
+                            data: mcol.data
+                        }
+                        let idx = run_cols.len()
+                        lb_by_dtypes.push(col.dtype.clone())
+                        run_cols.push(col)
+                        lb_by_idxs.push(idx)
+                    }
+                }
+                lbi += 1u64
+            }
+        }
+        .None => ()
+    }
+    SortChunkLayout {
+        block: bh_types.Block { columns: run_cols, rows: result.rows }
+        num_out_cols
+        sort_key_idxs
+        descs
+        nulls_firsts
+        lb_by_idxs
+        lb_by_dtypes
+    }
+}
+
+priv struct LaneSortWorkerResult {
+    runs: Vec<SortedRun>
+    layout_opt: Option<SortChunkLayout>
+    stats: bh_storage.ScanStats
+    trace: bh_trace.TraceMetrics
+    read_cols: Vec<str>
+    spill_files: Vec<str>
+    spill_disk_bytes: u64
+    spill_ns: u64
+}
+
+priv fn lane_sort_should_spill(budget: SpillBudget, held_bytes: u64) -> bool needs { ExecGuard } {
+    if !budget.enabled {
+        return false
+    }
+    let tracker_opt = ExecGuard.memory_tracker()
+    let trigger = budget.should_spill(held_bytes, tracker_opt)
+    match move tracker_opt {
+        .Some(t) => bh_storage.MemoryTracker.release_shared(move t)
+        .None => ()
+    }
+    trigger
+}
+
+priv fn lane_sort_spill_pending(
+    mut pending: Vec<bh_types.Block>,
+    mut lane_mem: OpMemAccount,
+    mut arena: SpillArena,
+    mut runs: Vec<SortedRun>,
+    key_col_idxs: [u64],
+    descs: [bool],
+    nulls_firsts: [bool],
+    stem: str,
+    mut spill_disk_bytes: u64,
+    mut spill_ns: u64,
+    mut spill_count: u64
+) -> () needs { std.sys.Fs, ExecGuard } fails { Error } {
+    if pending.len() == 0u64 {
+        return ()
+    }
+    let start_ns = bh_trace.now_ns()
+    let empty_blocks: Vec<bh_types.Block> = []
+    let blocks = std.mem.replace(mut pending, move empty_blocks)
+    let (run, disk_bytes) = sort_blocks_to_spill_run(
+        blocks,
+        key_col_idxs,
+        descs,
+        nulls_firsts,
+        mut arena,
+        stem
+    )?
+    runs.push(run)
+    lane_mem.release_all()
+    spill_disk_bytes += disk_bytes
+    spill_ns += bh_trace.elapsed_since(start_ns)
+    spill_count += 1u64
+    ()
+}
+
+priv fn lane_sort_worker(
+    source_kind: u64,
+    prepared: PreparedScanPlan,
+    num_plan: NumberSourcePlan,
+    pq_plan: ParquetSourcePlan,
+    chunks: Vec<bh_storage.ScanChunkRef>,
+    total: u64,
+    bs: u64,
+    ops: Vec<StatelessOp>,
+    spec: ParallelSortSpec,
+    next_idx: std.sync.Atomic<u64>,
+    worker_idx: u64,
+    workers: u64,
+    budget: SpillBudget,
+    spill_base_dir: str
+) -> LaneSortWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let read_cols: Vec<str> = []
+    let pending: Vec<bh_types.Block> = []
+    let lane_mem = OpMemAccount.new()
+    defer lane_mem.release_all()
+    let runs: Vec<SortedRun> = []
+    let spill_files: Vec<str> = []
+    let spill_disk_bytes = 0u64
+    let spill_ns = 0u64
+    let spill_count = 0u64
+    let layout_opt: Option<SortChunkLayout> = .None
+    let key_idxs: Vec<u64> = []
+    let descs: Vec<bool> = []
+    let nfs: Vec<bool> = []
+    let arena = SpillArena.new_in(spill_base_dir, "sort_w$worker_idx")
+    let lane_soft_bytes = if budget.enabled {
+        let a = budget.soft_bytes / workers
+        let b = min_u64(budget.soft_bytes, 4_194_304u64)
+        if a > b { a } else { b }
+    } else {
+        0u64
+    }
+    let work_err: Option<Error> = try {
+        loop {
+            ExecGuard.check_cancelled_or_timeout()?
+            let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= total {
+                break
+            }
+            let raw: bh_types.Block = if source_kind == 0u64 {
+                let sc = scan_chunk_filtered_bound(
+                    prepared, chunks[idx].clone(), Option.None, Option.None,
+                    mut stats, mut trace
+                )?
+                add_unique_cols(mut read_cols, sc.read_cols)
+                trace.rows_filtered += sc.rows
+                lane_merge_blocks(sc.blocks)
+            } else if source_kind == 1u64 {
+                let total_count = match num_plan.count {
+                    .Some(t) => t
+                    .None => 0u64
+                }
+                let off = idx * bs
+                let rows = if total_count - off > bs { bs } else { total_count - off }
+                build_number_morsel_block(num_plan, off, rows)?
+            } else {
+                read_parquet_morsel_block(pq_plan, idx, mut stats, mut trace)?
+            }
+            let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            } else {
+                raw
+            }
+            let chunk_layout = eval_chunk_for_sort_and_limit_by(
+                out, spec, mut stats, mut trace
+            )?
+            if layout_opt is .None {
+                key_idxs = chunk_layout.sort_key_idxs.clone()
+                descs = chunk_layout.descs.clone()
+                nfs = chunk_layout.nulls_firsts.clone()
+                layout_opt = .Some(SortChunkLayout {
+                    block: bh_types.Block.slice_rows(chunk_layout.block, 0u64, 0u64)
+                    num_out_cols: chunk_layout.num_out_cols
+                    sort_key_idxs: chunk_layout.sort_key_idxs.clone()
+                    descs: chunk_layout.descs.clone()
+                    nulls_firsts: chunk_layout.nulls_firsts.clone()
+                    lb_by_idxs: chunk_layout.lb_by_idxs.clone()
+                    lb_by_dtypes: chunk_layout.lb_by_dtypes.clone()
+                })
+            }
+            let chunk_block = chunk_layout.block
+            if chunk_block.rows > 0u64 {
+                let bbytes = bh_types.Block.approx_bytes(chunk_block)
+                lane_mem.add(bbytes, budget.enabled)?
+                pending.push(chunk_block)
+                let should = budget.enabled && (
+                    lane_mem.held_bytes >= lane_soft_bytes
+                    || lane_sort_should_spill(budget, lane_mem.held_bytes)
+                )
+                if should {
+                    lane_sort_spill_pending(
+                        mut pending, mut lane_mem, mut arena, mut runs,
+                        key_idxs.view_of(), descs.view_of(), nfs.view_of(),
+                        "sort_run", mut spill_disk_bytes, mut spill_ns,
+                        mut spill_count
+                    )?
+                }
+            }
+        }
+        Option.None
+    } catch {
+        Error { code, msg } => Option.Some(Error { code: code, msg: msg }),
+    }
+    match work_err {
+        .Some(e) => {
+            arena.cleanup()
+            fail e
+        }
+        .None => ()
+    }
+    if pending.len() > 0u64 {
+        if spill_count > 0u64 {
+            lane_sort_spill_pending(
+                mut pending, mut lane_mem, mut arena, mut runs,
+                key_idxs.view_of(), descs.view_of(), nfs.view_of(),
+                "sort_run", mut spill_disk_bytes, mut spill_ns, mut spill_count
+            )?
+        } else {
+            let empty_blocks: Vec<bh_types.Block> = []
+            let blocks = std.mem.replace(mut pending, move empty_blocks)
+            let sorted = sort_blocks_in_memory(
+                blocks, key_idxs.view_of(), descs.view_of(), nfs.view_of()
+            )
+            lane_mem.release_all()
+            runs.push(SortedRun.InMemory([sorted]))
+        }
+    }
+    spill_files = arena.files.clone()
+    LaneSortWorkerResult {
+        runs
+        layout_opt
+        stats
+        trace
+        read_cols
+        spill_files
+        spill_disk_bytes
+        spill_ns
+    }
+}
+
+priv fn lane_sort_empty_from_schema(schema: Vec<bh_plan.OutputColumn>) -> bh_types.Block {
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(schema.len())
+    let i = 0u64
+    while i < schema.len() {
+        cols.push(empty_column(schema[i].name.clone(), schema[i].dtype.clone()))
+        i += 1u64
+    }
+    bh_types.Block { columns: cols, rows: 0u64 }
+}
+
+priv fn lane_finish_sort_results(
+    spec: ParallelSortSpec,
+    sort_budget: SpillBudget,
+    mut shared_arena: SpillArena,
+    move raw_results: Vec<std.Result<LaneSortWorkerResult, Error>>,
+    empty_fallback: bh_types.Block,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    defer shared_arena.cleanup()
+    let runs: Vec<SortedRun> = []
+    let spill_files: Vec<str> = []
+    let cols_seen: Vec<str> = []
+    let first_err: Option<Error> = .None
+    let spill_disk_bytes = 0u64
+    let spill_ns = 0u64
+    let have_layout = false
+    let num_out_cols = 0u64
+    let sort_key_idxs: Vec<u64> = []
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    let lb_by_idxs: Vec<u64> = []
+    let lb_by_dtypes: Vec<bh_types.DataType> = []
+    for raw in move raw_results {
+        match raw {
+            .Ok(res) => {
+                stats_add(mut stats, res.stats)
+                trace.accumulate(res.trace)
+                add_unique_cols(mut cols_seen, res.read_cols)
+                spill_disk_bytes += res.spill_disk_bytes
+                spill_ns += res.spill_ns
+                for path in move res.spill_files {
+                    spill_files.push(path)
+                }
+                for run in move res.runs {
+                    runs.push(run)
+                }
+                if !have_layout {
+                    match res.layout_opt.clone() {
+                        .Some(lay) => {
+                            have_layout = true
+                            num_out_cols = lay.num_out_cols
+                            sort_key_idxs = lay.sort_key_idxs.clone()
+                            descs = lay.descs.clone()
+                            nulls_firsts = lay.nulls_firsts.clone()
+                            lb_by_idxs = lay.lb_by_idxs.clone()
+                            lb_by_dtypes = lay.lb_by_dtypes.clone()
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .Err(e) => {
+                if first_err is .None {
+                    first_err = .Some(e)
+                }
+            }
+        }
+    }
+    trace.cols_read += cols_seen.len()
+    match first_err {
+        .Some(e) => fail e
+        .None => ()
+    }
+    if runs.len() == 0u64 {
+        let out = match spec.project_schema.clone() {
+            .Some(schema) => lane_sort_empty_from_schema(schema)
+            .None => bh_types.Block.slice_rows(empty_fallback, 0u64, 0u64)
+        }
+        let _ = pipe_sink_push(mut sink, move out)?
+        return ()
+    }
+    let sorter = ExternalSorter.new_in(
+        shared_arena.dir,
+        sort_key_idxs,
+        descs,
+        nulls_firsts,
+        0u64,
+        sort_budget
+    )
+    defer sorter.cleanup()
+    for path in spill_files.clone() {
+        if !sorter.arena.files.contains(path.clone()) {
+            sorter.arena.files.push(path.clone())
+        }
+    }
+    for run in move runs {
+        sorter.add_presorted_run(run, 0u64, 0u64)
+    }
+    sorter.spill_disk_bytes += spill_disk_bytes
+    sorter.spill_ns += spill_ns
+    match spec.limit_by.clone() {
+        .None => {
+            sorter.num_out_cols = num_out_cols
+            sorter.finish_to_sink(mut sink, mut trace)?
+        }
+        .Some(lb_clause) => {
+            let cur = sorter.open_merge_cursor()?
+            defer cur.close(mut sorter.arena)
+            let lb = LimitByOperator.new(
+                lb_by_idxs,
+                lb_by_dtypes,
+                num_out_cols,
+                lb_clause.limit,
+                lb_clause.offset,
+                spill_budget_for_limit_by()
+            )
+            defer lb.cleanup()
+            let done = false
+            while !done {
+                match cur.next_block(SORT_MERGE_OUT_ROWS, mut sorter.arena)? {
+                    .Some(blk) => {
+                        if lb.feed_block(blk, mut sink)? {
+                            done = true
+                        }
+                    }
+                    .None => done = true,
+                }
+            }
+            lb.finish(mut sink, mut trace)?
+            trace.spill_bytes += sorter.spill_disk_bytes
+            trace.spill_ns += sorter.spill_ns
+            ()
+        }
+    }
+    ()
+}
+
+priv fn lane_sort_empty_prepared() -> PreparedScanPlan {
+    PreparedScanPlan {
+        db: ""
+        table: ""
+        table_spec: empty_table_spec()
+        projected: []
+        where_cols: []
+        extra_cols: []
+        var_width_cols: []
+        prewhere_stages: []
+        combined_filter: Option.None
+        scan_plan: bh_storage.ScanPlan {
+            chunks: []
+            parts_total: 0u64
+            marks_total: 0u64
+            marks_selected: 0u64
+        }
+    }
+}
+
+priv fn lane_sort_empty_number_plan() -> NumberSourcePlan {
+    NumberSourcePlan {
+        start: 0u64
+        count: Option.Some(0u64)
+        is_zeros: false
+        col_name: ""
+    }
+}
+
+priv fn lane_sort_empty_parquet_plan() -> ParquetSourcePlan {
+    ParquetSourcePlan {
+        files: []
+        morsels: []
+        projected: []
+        target_schema: Option.None
+        empty_schema: bh_types.Block.empty()
+    }
+}
+
+priv fn lane_sort_empty_fallback_for_ops(
+    raw: bh_types.Block,
+    ops: Vec<StatelessOp>
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if raw.columns.len() == 0u64 {
+        return raw.clone_block()
+    }
+    let fstats = bh_storage.ScanStats.zero()
+    let ftrace = bh_trace.TraceMetrics.zero()
+    apply_stateless_ops(raw, ops, mut fstats, mut ftrace)?
+}
+
+/// Runs morsel-stealing parallel lanes of a prepared MergeTree scan, sorting each
+/// lane's local runs in parallel and streaming the merged result into `sink`.
+pub fn exec_parallel_scan_to_sort(
+    prepared: PreparedScanPlan,
+    ops: Vec<StatelessOp>,
+    spec: ParallelSortSpec,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let chunks = prepared.scan_plan.chunks.clone()
+    let total = chunks.len()
+    let threads = effective_threads()
+    let bs = effective_block_size()
+    let workers = if total >= 2u64 && threads >= 2u64 {
+        min_u64(threads, total)
+    } else {
+        1u64
+    }
+    let sort_budget = spill_budget_for_sort()
+    let shared_arena = SpillArena.new("lane_sort_scan")
+    let spill_base = shared_arena.dir.clone()
+    let empty_fallback = lane_sort_empty_fallback_for_ops(
+        prepared_scan_empty_block(prepared), ops
+    )?
+    let next_chunk = std.sync.Atomic.new<u64>(0u64)
+    let raw_results: Vec<std.Result<LaneSortWorkerResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
+            workers,
+            workers,
+            |wi: u64| -> std.Result<LaneSortWorkerResult, Error> {
+                try {
+                    .Ok(lane_sort_worker(
+                        0u64, prepared, lane_sort_empty_number_plan(),
+                        lane_sort_empty_parquet_plan(), chunks, total, bs, ops,
+                        spec.clone(), next_chunk, wi, workers, sort_budget,
+                        spill_base.clone()
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    lane_finish_sort_results(
+        spec, sort_budget, mut shared_arena, move raw_results,
+        empty_fallback, mut sink, mut stats, mut trace
+    )?
+}
+
+/// Runs morsel-stealing parallel lanes of a bounded `numbers()`/`zeros()` source,
+/// sorting each lane's local runs in parallel and streaming the merged result into `sink`.
+pub fn exec_parallel_numbers_to_sort(
+    num_plan: NumberSourcePlan,
+    ops: Vec<StatelessOp>,
+    spec: ParallelSortSpec,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let total_count = match num_plan.count {
+        .Some(t) => t
+        .None => fail Error {
+            code: 48u32
+            msg: "unbounded generator source cannot be sorted without a limit"
+        },
+    }
+    let bs = effective_block_size()
+    let n_morsels = if total_count == 0u64 {
+        0u64
+    } else {
+        total_count / bs + if total_count % bs == 0u64 { 0u64 } else { 1u64 }
+    }
+    let threads = effective_threads()
+    let workers = if n_morsels >= 2u64 && threads >= 2u64 {
+        min_u64(threads, n_morsels)
+    } else {
+        1u64
+    }
+    let sort_budget = spill_budget_for_sort()
+    let shared_arena = SpillArena.new("lane_sort_numbers")
+    let spill_base = shared_arena.dir.clone()
+    let empty_raw = build_number_morsel_block(num_plan, 0u64, 0u64)?
+    let empty_fallback = lane_sort_empty_fallback_for_ops(empty_raw, ops)?
+    let next_chunk = std.sync.Atomic.new<u64>(0u64)
+    let raw_results: Vec<std.Result<LaneSortWorkerResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
+            workers,
+            workers,
+            |wi: u64| -> std.Result<LaneSortWorkerResult, Error> {
+                try {
+                    .Ok(lane_sort_worker(
+                        1u64, lane_sort_empty_prepared(), num_plan,
+                        lane_sort_empty_parquet_plan(), [], n_morsels, bs, ops,
+                        spec.clone(), next_chunk, wi, workers, sort_budget,
+                        spill_base.clone()
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    lane_finish_sort_results(
+        spec, sort_budget, mut shared_arena, move raw_results,
+        empty_fallback, mut sink, mut stats, mut trace
+    )?
+}
+
+/// Runs morsel-stealing parallel lanes of Parquet row groups, sorting each lane's
+/// local runs in parallel and streaming the merged result into `sink`.
+pub fn exec_parallel_parquet_to_sort(
+    pq_plan: ParquetSourcePlan,
+    ops: Vec<StatelessOp>,
+    spec: ParallelSortSpec,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let total = pq_plan.morsels.len()
+    let threads = effective_threads()
+    let bs = effective_block_size()
+    let workers = if total >= 2u64 && threads >= 2u64 {
+        min_u64(threads, total)
+    } else {
+        1u64
+    }
+    let sort_budget = spill_budget_for_sort()
+    let shared_arena = SpillArena.new("lane_sort_parquet")
+    let spill_base = shared_arena.dir.clone()
+    let empty_raw = if pq_plan.empty_schema.columns.len() > 0u64 {
+        pq_plan.empty_schema.clone_block()
+    } else {
+        bh_types.Block.empty()
+    }
+    let empty_fallback = lane_sort_empty_fallback_for_ops(empty_raw, ops)?
+    let next_chunk = std.sync.Atomic.new<u64>(0u64)
+    let raw_results: Vec<std.Result<LaneSortWorkerResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
+            workers,
+            workers,
+            |wi: u64| -> std.Result<LaneSortWorkerResult, Error> {
+                try {
+                    .Ok(lane_sort_worker(
+                        2u64, lane_sort_empty_prepared(),
+                        lane_sort_empty_number_plan(), pq_plan, [], total, bs,
+                        ops, spec.clone(), next_chunk, wi, workers,
+                        sort_budget, spill_base.clone()
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    lane_finish_sort_results(
+        spec, sort_budget, mut shared_arena, move raw_results,
+        empty_fallback, mut sink, mut stats, mut trace
+    )?
+}
