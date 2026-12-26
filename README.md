@@ -29,16 +29,16 @@ Evaluated on the full **100,000,000-row ClickBench dataset** (`99,997,497` rows 
 
 ### Latest — Byte-for-Byte Identical ClickHouse 27.1 Parts
 
-BloodHouse directly attaches ClickHouse 27.1's exact on-disk **`ZSTD + T64 + Sparse`** MergeTree part directories (`27` active Wide parts, `8.43 GiB`) via btrfs reflink, passes `CHECK TABLE hits = 1` and `SELECT COUNT(*) = 99,997,497`, and runs all 43 queries on the **exact same files on disk** as ClickHouse 27.1 (see [report_100m_p10.md](oracle/clickbench/report_100m_p10.md) for the full 3-run per-query breakdown and [report_100m_p5.md](oracle/clickbench/report_100m_p5.md) for the pure-`LZ4` codec isolation comparison):
+BloodHouse directly attaches ClickHouse 27.1's exact on-disk **`ZSTD + T64 + Sparse`** MergeTree part directories (`27` active Wide parts, `8.43 GiB`) via btrfs reflink, passes `CHECK TABLE hits = 1` and `SELECT COUNT(*) = 99,997,497`, and runs all 43 queries on the **exact same files on disk** as ClickHouse 27.1 (see [report_100m_p16_5.md](oracle/clickbench/report_100m_p16_5.md) for the latest 3-run non-PGO & PGO per-query breakdown and [report_100m_p5.md](oracle/clickbench/report_100m_p5.md) for the pure-`LZ4` codec isolation comparison):
 
 | Configuration (Same 27 `ZSTD+T64+Sparse` Parts) | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH Total | GeoMean vs CH | Faster than CH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **BloodHouse (In-Mem, no spill)** | **43/43** | **12.12** | **179.7** | **1,248.9** | **8.40 GiB** | **1.41×** | **0.99×** | **21 / 43** |
-| **BloodHouse (3 GiB External Spill)** | **43/43** | **21.90** | **188.9** | **3,141.1** | **3.31 GiB** | **2.55×** | **1.14×** | **20 / 43** |
+| **BloodHouse (In-Mem, no spill, Non-PGO)** | **43/43** | **12.54** | **172.3** | **1,245.0** | **7.92 GiB** | **1.46×** | **1.17×** | **14 / 43** |
+| **BloodHouse (3 GiB External Spill, Non-PGO)** | **43/43** | **19.87** | **170.5** | **3,079.2** | **3.04 GiB** | **2.32×** | **1.31×** | **14 / 43** |
 | Stock ClickHouse 27.1.1.1793 (same 27 parts) | 43/43 | 8.58 | 127.4 | 796.1 | 6.30 GiB | 1.00× | 1.000× | — |
 
 - **Fresh 100M Ingest & Background Compaction:** Streaming all 100 Parquet files (`13.73 GiB`, `99,997,497` rows) with open-once batched parallel Parquet decode, column-by-column Wide writes, 2-phase Vertical/Columnar K-way merges, and disjoint parallel merges per table (`--background-merges --wait-for-merges --merge-threads 4`) completes in **`158.72 s`** (down from `683.25 s`, **4.30× faster**; vs ClickHouse's `44.56 s`), compacting down to **12 clean active parts** (`0` outdated directories vs ClickHouse's `312`, `CHECK TABLE hits = 1`) at **`12.25 GiB` Peak RSS** vs ClickHouse's `14.38 GiB` (`-2.13 GiB` lower RAM).
-- **Codec Isolation (`LZ4`):** On a single ClickHouse-merged `CODEC(LZ4)` part (`13.64 GiB`), BloodHouse In-Mem drops from `12.57 s` → **`10.96 s`** (vs ClickHouse `5.74 s`).
+- **Codec Isolation (`LZ4`):** On a single ClickHouse-merged `CODEC(LZ4)` part (`13.64 GiB`), BloodHouse In-Mem measures **`11.78 s`** non-PGO / `11.81 s` PGO (vs ClickHouse `5.74 s`).
 
 ### Multi-Million-Row Relational, Join, Spill & Window Benchmarks
 
@@ -46,10 +46,10 @@ Verified directly against **Stock ClickHouse 27.1.1.1793** on the same machine w
 
 | Workload | BloodHouse | ClickHouse 27.1 | Notes |
 |---|---:|---:|---|
-| **2M-Row 3-Way Star `JOIN`** | **34.6 ms** (`98.5 MiB` RSS) | 58.0 ms | **1.68× faster** · single-build 16-shard Robin Hood `JoinHashTable`, zero-boxing gather |
-| **Forced 4 MiB Grace Hash `JOIN` Spill** | **156.6 ms** | — | 32 disk-backed partitions under 3 GiB cap · `0` OOM, `0` leaked spill files |
-| **Hash-Set Subquery (`200K IN 100K`)** | **11.4 ms** | 23.5 ms | **2.06× faster** · `O(N + M)` spillable typed hash-set + `SubqueryCache` |
-| **2M-Row Partitioned Sliding `WINDOW`s** | **421–666 ms** | Exact checksum parity | `ROWS` (`666.4 ms`), `RANGE` (`421.0 ms`), `Float64` SWAG (`470.6 ms`) · **`1.91×–2.02×`** linear `O(N)` scaling from 1M → 2M |
+| **2M-Row 3-Way Star `JOIN`** | **32.9 ms** PGO / 40.5 ms Non-PGO (`95.3 MiB` RSS) | 54.5–58.6 ms | **1.66× faster** · single-build 16-shard Robin Hood `JoinHashTable`, zero-boxing gather |
+| **Forced 4 MiB Grace Hash `JOIN` Spill** | **169.4 ms** (`189.5 MiB` RSS) | 48.4–67.9 ms | 32 disk-backed partitions under 3 GiB cap · `0` OOM, `0` leaked spill files |
+| **Hash-Set Subquery (`200K IN 100K`)** | **8.2 ms** PGO / 11.8 ms Non-PGO | 26.0–34.6 ms | **4.2× faster** · `O(N + M)` spillable typed hash-set + `SubqueryCache` |
+| **2M-Row Partitioned Sliding `WINDOW`s** | **214–310 ms** | Exact checksum parity | `ROWS` (`310.3 ms` PGO), `RANGE` (`214.0 ms` Non-PGO), `Float64` SWAG (`292.7 ms` PGO) · **1.6×–2.15× faster**, linear `O(N)` scaling from 1M → 2M |
 | **2M-Row External Spill (`ORDER BY`, `DISTINCT`, `LIMIT BY`)** | **6/6 pass** | Exact row parity | Bounded under 3 GiB `MemoryTracker` cap · order-preserving `LIMIT BY`, `0` OOM, `0` leaked files |
 
 ### Engine Optimization Progression (LZ4 Parts)
@@ -134,14 +134,14 @@ BloodHouse is organized as a workspace of **20 pure-Blood library packages**, **
 
 Because it's easy for autonomous agents to accidentally overfit to a fixed benchmark, we guard against ClickBench-specific shortcuts with differential testing, fuzzing, live multi-client HTTP/driver tests, and bidirectional on-disk compatibility checks against stock ClickHouse `27.1.1.1793`:
 
-- **Unit & Interop Suite:** `1,478/1,478` workspace unit & bidirectional interop tests passing (`blood check`, `blood lint packages apps` exit `0`), including concurrent reader/writer/merge & DDL torture tests, planner/pruning tests, parallel pipeline/spill/join/window/`QUALIFY` E2E proofs, sandbox escape tests, and `QueryRegistry` / `KILL QUERY` / streaming block tests (`0` errors, `0` `ENOENT`, `0` leaked `tmp_*` dirs or spill files).
+- **Unit & Interop Suite:** `1,542/1,542` workspace unit & bidirectional interop tests passing (`blood check` ok), including concurrent reader/writer/merge & DDL torture tests, planner/pruning tests, parallel pipeline/spill/join/window/`QUALIFY` E2E proofs, sandbox escape tests, and `QueryRegistry` / `KILL QUERY` / streaming block tests (`0` errors, `0` `ENOENT`, `0` leaked `tmp_*` dirs or spill files).
 - **Live HTTP `:8123` & Driver Interop Suite (`oracle/http/test_http_phase11.py`):** `16/16` live scenarios passing against release `bloodhouse-server`, verifying multi-DB routing, live advancing `now()`/`today()`/`uptime()`, `gzip`/`zstd`/`lz4` & `?compress=1`/`?decompress=1` (`curl --compressed` + Python), `> 11 MiB` POST ingest, chunked streaming first-byte-before-completion, `< 50 ms` `/ping` & `system.processes` under concurrent heavy queries, `KILL QUERY TEST/ASYNC/SYNC` (`Code: 394`), mid-stream TCP disconnect cancel (`Exchange.on_close`), `max_execution_time` (`Code: 159`), per-query & `--max-server-memory-usage` (`Code: 241`), `readonly=1` (`Code: 164`), unknown setting rejection (`Code: 115`), default-deny & `--user-files-path` sandbox (`Code: 48`), all 13 `system.*` tables + structured JSON stderr logs, `SIGTERM` clean drain, and **Python `clickhouse-connect 1.14.0`** full DDL/insert/query/`Native`/compression round-trip.
-- **ClickHouse `0_stateless` Parity (`oracle/run_stateless.py`):** Honest parity across `v1` (`165/173`, `95.38%`), `v2` (`170/181`, `93.92%`), `v3` (`571/653`, `87.44%`), and `v4` (`625/713`, `87.66%`, incl. `12/12` window tests) with `0` timeouts and `0` regressions.
+- **ClickHouse `0_stateless` Parity (`oracle/run_stateless.py`):** Honest parity across `v1` (`165/173`, `95.38%`), `v2` (`170/181`, `93.92%`), `v3` (`579/653`, `88.67%`), and `v4` (`625/713`, `87.66%`, incl. `12/12` window tests) with `0` timeouts and `0` regressions.
 - **Relational, Join, Spill & Window Parity Suites:** `6/6` 2M-row 3 GiB external spill parity (`ORDER BY`/`DISTINCT`/`UNION DISTINCT`/order-preserving `LIMIT BY`), `61/61` ClickHouse `27.1` `JOIN`/`ASOF`/`IN`/`EXISTS` & Grace Hash Join spill parity (`oracle/phase15_parity_bench.py`), and `106/106` ClickHouse `27.1` `WINDOW` & `QUALIFY` parity + multi-million-row `O(N)` scaling verification (`oracle/phase16_parity_bench.py`) — all with `0` OOM and `0` leaked spill files.
 - **Wire & Format Interop:** Verified against `pyarrow 27.0`, ClickHouse `27.1` `Native` (`client_revision = 0`), and full-spec `Parquet` read/write, `SELECT ... INTO OUTFILE`, and generalized `file()`/`DESCRIBE file()`/`INFILE`.
 - **Differential & Anti-Cheating Fuzzing:** `1,000/1,000` differential SQL fuzzer seeds (`oracle/fuzz_diff.py`, `0` regressions) and `200/200` ClickBench mutant queries (`oracle/clickbench/fuzz_clickbench_mutants.py`) across randomized tables, columns, filters, and literals.
 - **Bidirectional Layer-1 MergeTree Interop:** ClickHouse 27.1 ↔ BloodHouse `ATTACH PART`, `CHECK TABLE = 1`, and exact `SELECT` parity in both directions across Compact, Wide, sparse Wide, multi-codec (`0x91`–`0x95`), `PARTITION BY`, 5-component mutated part names, and all supported scalar, composite (`Array`/`Tuple`/`Map`), and `LowCardinality` types.
-- **100M ClickBench Gate:** `43/43` exact pass on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts in both In-Memory (**`12.12 s`** 3-run / `13.14 s` latest 1-run gate) and 3 GiB Spill (**`21.90 s`** 3-run / **`3.31 GiB`** Peak RSS, `20.10 s` 13-query spill gate, `0/6` false spills on `Q8, Q9, Q12–Q15`, `0` leftover spill files) modes, plus `158.72 s` fresh 100M ingest/merge (`12/12` parts, `CHECK TABLE hits = 1`).
+- **100M ClickBench Gate:** `43/43` exact pass on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts in both In-Memory (**`12.54 s`** 3-run Non-PGO; **Q17** `72.5 ms / 90 MiB`, **Q20** `424.6 ms / 913 MiB`) and 3 GiB Spill (**`19.87 s`** 3-run Non-PGO / **`3.04 GiB`** max Peak RSS, `0/6` false spills on `Q8, Q9, Q12–Q15`, `0` leftover spill files) modes, plus `11.78 s` on `lz4` 1-part and `158.72 s` fresh 100M ingest/merge (`12/12` parts, `CHECK TABLE hits = 1`).
 
 ---
 
