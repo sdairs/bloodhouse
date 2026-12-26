@@ -1,0 +1,1224 @@
+// Morsel-driven parallel-lane execution primitives (Phase 13).
+//
+// This module implements:
+//   * a stateless per-lane transform chain (Filter, ArrayJoin, Project, Coerce)
+//   * bounded-channel morsel streaming from MergeTree scans, numbers()/zeros(), and
+//     Parquet row groups into PipeSink (Collect, Stream, batched Insert)
+//   * morsel-stealing parallel-lane feeds into worker-local bh_agg.Aggregators
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Stateless per-lane transform chain
+// ---------------------------------------------------------------------------
+
+/// One stateless transform in a lane-local chain, applied in bottom-up order.
+pub enum StatelessOp {
+    Filter(bh_plan.BoundExpr)
+    ArrayJoin(bh_plan.BoundArrayJoin)
+    Project {
+        items: Vec<bh_plan.BoundProjectionItem>
+        output_schema: Vec<bh_plan.OutputColumn>
+    }
+    Coerce(Vec<bh_plan.OutputColumn>)
+}
+
+/// Evaluates a bound projection list into a block, expanding `untuple(...)`
+/// items into their constituent columns and recording `project_ns`.
+pub fn project_bound_items(
+    block: bh_types.Block,
+    items: Vec<bh_plan.BoundProjectionItem>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let out_rows = block.rows
+    let result_cols: Vec<bh_types.Column> = []
+    let project_start = bh_trace.now_ns()
+    for item in items.clone() {
+        let out_name = item.output_name.clone()
+        match bound_expr_untuple_arg(item.expr) {
+            .Some(arg_expr) => {
+                let col = eval_bound_expr_chunk(
+                    arg_expr, block.clone_block(), mut stats, mut trace
+                )?
+                let expanded = untuple_bound_columns(col, arg_expr, out_rows)?
+                for c in move expanded {
+                    result_cols.push(move c)
+                }
+            }
+            .None => {
+                let col = eval_bound_expr(
+                    item.expr, block.clone_block(), out_rows, mut stats, mut trace
+                )?
+                let name = if out_name.len() > 0u64 { out_name } else { col.name.clone() }
+                result_cols.push(bh_types.Column {
+                    name: name
+                    dtype: col.dtype.clone()
+                    data: col.data
+                })
+            }
+        }
+    }
+    trace.project_ns += bh_trace.elapsed_since(project_start)
+    bh_types.Block { columns: result_cols, rows: out_rows }
+}
+
+/// Applies a lane-local stateless transform chain to one chunk.
+pub fn apply_stateless_ops(
+    block: bh_types.Block,
+    ops: Vec<StatelessOp>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if ops.len() == 0u64 {
+        return block.clone_block()
+    }
+    let cur = block.clone_block()
+    for op in ops.clone() {
+        match op {
+            .Filter(pred) => {
+                if cur.rows > 0u64 {
+                    let cond = eval_bound_expr_chunk(
+                        pred, cur.clone_block(), mut stats, mut trace
+                    )?
+                    cur = filter_block(cur, cond)
+                    trace.rows_filtered += cur.rows
+                }
+            }
+            .ArrayJoin(clause) => {
+                cur = apply_array_join_bound(cur, clause, mut stats, mut trace)?
+            }
+            .Project { items, output_schema: _ } => {
+                cur = project_bound_items(cur, items, mut stats, mut trace)?
+            }
+            .Coerce(target_schema) => {
+                if cur.columns.len() == target_schema.len() {
+                    let cols: Vec<bh_types.Column> = Vec.with_capacity(cur.columns.len())
+                    let ci = 0u64
+                    while ci < cur.columns.len() {
+                        let c = cur.columns[ci].clone()
+                        let coerced = coerce_column_to(c, target_schema[ci].dtype.clone())?
+                        cols.push(bh_types.Column {
+                            name: target_schema[ci].name.clone()
+                            dtype: coerced.dtype.clone()
+                            data: coerced.data
+                        })
+                        ci += 1u64
+                    }
+                    cur = bh_types.Block { columns: cols, rows: cur.rows }
+                }
+            }
+        }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Shared lane helpers
+// ---------------------------------------------------------------------------
+
+priv fn lane_set_stop(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    stop_flag.with(|a: std.sync.Atomic<bool>| -> () {
+        a.store(true, std.sync.Ordering.Release)
+    })
+}
+
+priv fn lane_is_stopped(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stop_flag.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn lane_claim_next(next_idx: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    next_idx.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    })
+}
+
+priv fn lane_merge_blocks(move blocks: Vec<bh_types.Block>) -> bh_types.Block {
+    if blocks.len() == 0u64 {
+        return bh_types.Block.empty()
+    }
+    let acc = std.mem.replace(mut blocks[0u64], bh_types.Block.empty())
+    let i = 1u64
+    while i < blocks.len() {
+        let b = std.mem.replace(mut blocks[i], bh_types.Block.empty())
+        if acc.columns.len() == 0u64 && acc.rows == 0u64 {
+            acc = b
+        } else if b.columns.len() == 0u64 && b.rows == 0u64 {
+            ()
+        } else {
+            acc = bh_types.Block.concat(acc, b)
+        }
+        i += 1u64
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-channel streaming lane protocol
+// ---------------------------------------------------------------------------
+
+priv enum LaneMsg {
+    Chunk {
+        chunk_idx: u64
+        block: bh_types.Block
+        stats: bh_storage.ScanStats
+        trace: bh_trace.TraceMetrics
+        read_cols: Vec<str>
+    }
+    Err(Error)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming source workers
+// ---------------------------------------------------------------------------
+
+priv fn lane_scan_stream_worker(
+    prepared: PreparedScanPlan,
+    chunks: Vec<bh_storage.ScanChunkRef>,
+    total: u64,
+    ops: Vec<StatelessOp>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    next_idx: std.sync.Shared<std.sync.Atomic<u64>>,
+    worker_sink: std.sync.Sink<LaneMsg>
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } {
+    while !lane_is_stopped(stop_flag) {
+        let ci = lane_claim_next(next_idx)
+        if ci >= total {
+            break
+        }
+        let ws = bh_storage.ScanStats.zero()
+        let wt = bh_trace.TraceMetrics.zero()
+        let read_cols: Vec<str> = []
+        let res: std.Result<LaneMsg, Error> = try {
+            let sc = scan_chunk_filtered_bound(
+                prepared, chunks[ci].clone(), Option.None, Option.None, mut ws, mut wt
+            )?
+            add_unique_cols(mut read_cols, sc.read_cols)
+            wt.rows_filtered += sc.rows
+            let raw = lane_merge_blocks(sc.blocks)
+            let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                apply_stateless_ops(raw, ops, mut ws, mut wt)?
+            } else {
+                raw
+            }
+            .Ok(LaneMsg.Chunk {
+                chunk_idx: ci
+                block: out
+                stats: ws
+                trace: wt
+                read_cols: read_cols
+            })
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match res {
+            .Ok(msg) => {
+                let send_res = std.sync.Sink.send<LaneMsg>(worker_sink, move msg)
+                match send_res {
+                    .Ok(()) => ()
+                    .Err(_) => break,
+                }
+            }
+            .Err(e) => {
+                lane_set_stop(stop_flag)
+                let _ = std.sync.Sink.send<LaneMsg>(worker_sink, LaneMsg.Err(e))
+                break
+            }
+        }
+    }
+}
+
+priv fn lane_numbers_stream_worker(
+    num_plan: NumberSourcePlan,
+    total: u64,
+    bs: u64,
+    ops: Vec<StatelessOp>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    next_idx: std.sync.Shared<std.sync.Atomic<u64>>,
+    worker_sink: std.sync.Sink<LaneMsg>
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } {
+    let total_count = match num_plan.count {
+        .Some(t) => t
+        .None => 0u64
+    }
+    while !lane_is_stopped(stop_flag) {
+        let ci = lane_claim_next(next_idx)
+        if ci >= total {
+            break
+        }
+        let woff = ci * bs
+        let wrows = if total_count - woff > bs { bs } else { total_count - woff }
+        let ws = bh_storage.ScanStats.zero()
+        let wt = bh_trace.TraceMetrics.zero()
+        let res: std.Result<LaneMsg, Error> = try {
+            let raw = build_number_morsel_block(num_plan, woff, wrows)?
+            let out = apply_stateless_ops(raw, ops, mut ws, mut wt)?
+            .Ok(LaneMsg.Chunk {
+                chunk_idx: ci
+                block: out
+                stats: ws
+                trace: wt
+                read_cols: []
+            })
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match res {
+            .Ok(msg) => {
+                let send_res = std.sync.Sink.send<LaneMsg>(worker_sink, move msg)
+                match send_res {
+                    .Ok(()) => ()
+                    .Err(_) => break,
+                }
+            }
+            .Err(e) => {
+                lane_set_stop(stop_flag)
+                let _ = std.sync.Sink.send<LaneMsg>(worker_sink, LaneMsg.Err(e))
+                break
+            }
+        }
+    }
+}
+
+priv fn lane_parquet_stream_worker(
+    pq_plan: ParquetSourcePlan,
+    total: u64,
+    ops: Vec<StatelessOp>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    next_idx: std.sync.Shared<std.sync.Atomic<u64>>,
+    worker_sink: std.sync.Sink<LaneMsg>
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry } {
+    while !lane_is_stopped(stop_flag) {
+        let ci = lane_claim_next(next_idx)
+        if ci >= total {
+            break
+        }
+        let ws = bh_storage.ScanStats.zero()
+        let wt = bh_trace.TraceMetrics.zero()
+        let res: std.Result<LaneMsg, Error> = try {
+            let raw = read_parquet_morsel_block(pq_plan, ci, mut ws, mut wt)?
+            let out = apply_stateless_ops(raw, ops, mut ws, mut wt)?
+            .Ok(LaneMsg.Chunk {
+                chunk_idx: ci
+                block: out
+                stats: ws
+                trace: wt
+                read_cols: []
+            })
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match res {
+            .Ok(msg) => {
+                let send_res = std.sync.Sink.send<LaneMsg>(worker_sink, move msg)
+                match send_res {
+                    .Ok(()) => ()
+                    .Err(_) => break,
+                }
+            }
+            .Err(e) => {
+                lane_set_stop(stop_flag)
+                let _ = std.sync.Sink.send<LaneMsg>(worker_sink, LaneMsg.Err(e))
+                break
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming coordinator
+// ---------------------------------------------------------------------------
+
+priv fn lane_stream_coordinator(
+    ch: std.sync.Channel<LaneMsg>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let ordered_collect = sink.kind is .Collect && sink.limit.is_none()
+    let cols_seen: Vec<str> = []
+    let slots: Vec<Option<bh_types.Block>> = []
+    let first_err: Option<Error> = Option.None
+    let running = !sink.reached_limit
+    while running {
+        let recv_res: std.Result<LaneMsg, std.sync.ChannelClosed> = try {
+            .Ok(std.sync.Channel.recv<LaneMsg>(ch)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+        }
+        match recv_res {
+            .Err(_) => break,
+            .Ok(msg) => {
+                match move msg {
+                    .Err(e) => {
+                        if first_err is .None {
+                            first_err = .Some(e)
+                        }
+                        lane_set_stop(stop_flag)
+                        std.sync.Channel.close<LaneMsg>(ch)
+                        break
+                    }
+                    .Chunk { chunk_idx, block, stats: ws, trace: wt, read_cols } => {
+                        stats_add(mut stats, ws)
+                        trace.accumulate(wt)
+                        add_unique_cols(mut cols_seen, read_cols)
+                        if ordered_collect {
+                            if slots.len() <= chunk_idx {
+                                let need = chunk_idx + 1u64
+                                let grow = need - slots.len()
+                                slots.reserve(grow)
+                                while slots.len() < need {
+                                    slots.push(Option<bh_types.Block>.None)
+                                }
+                            }
+                            slots[chunk_idx] = Option.Some(block)
+                        } else {
+                            let push_res: std.Result<bool, Error> = try {
+                                .Ok(pipe_sink_push(mut sink, move block)?)
+                            } catch {
+                                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                            }
+                            match push_res {
+                                .Ok(done) => {
+                                    if done {
+                                        lane_set_stop(stop_flag)
+                                        std.sync.Channel.close<LaneMsg>(ch)
+                                        break
+                                    }
+                                }
+                                .Err(e) => {
+                                    if first_err is .None {
+                                        first_err = .Some(e)
+                                    }
+                                    lane_set_stop(stop_flag)
+                                    std.sync.Channel.close<LaneMsg>(ch)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if first_err is .None && ordered_collect {
+        let i = 0u64
+        while i < slots.len() {
+            match std.mem.replace(mut slots[i], Option<bh_types.Block>.None) {
+                .Some(b) => {
+                    let push_res: std.Result<bool, Error> = try {
+                        .Ok(pipe_sink_push(mut sink, move b)?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                    match push_res {
+                        .Ok(done) => if done { break },
+                        .Err(e) => {
+                            first_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+                .None => ()
+            }
+            i += 1u64
+        }
+    }
+    trace.cols_read += cols_seen.len()
+    match first_err {
+        .Some(e) => fail e
+        .None => ()
+    }
+}
+
+priv fn lane_run_streaming(
+    source_kind: u64,
+    prepared: PreparedScanPlan,
+    num_plan: NumberSourcePlan,
+    pq_plan: ParquetSourcePlan,
+    total: u64,
+    bs: u64,
+    ops: Vec<StatelessOp>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let threads = effective_threads()
+    let workers = min_u64(threads, total)
+    let ch: std.sync.Channel<LaneMsg> = std.sync.Channel.new<LaneMsg>(workers * 2u64)
+    defer std.sync.Channel.release<LaneMsg>(move ch)
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move stop_flag)
+    let next_idx = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move next_idx)
+    let chunks = prepared.scan_plan.chunks.clone()
+    let outcome: std.Result<(), Error> = scope {
+        let prod_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            defer std.sync.Channel.close<LaneMsg>(ch)
+            let _ = std.tasks.for_n_bounded<()>(workers, workers, |wi: u64| -> () {
+                let _ = wi
+                let stop_child = std.sync.Shared.share<std.sync.Atomic<bool>>(stop_flag)
+                defer std.sync.Shared.release_atomic<bool>(move stop_child)
+                let next_child = std.sync.Shared.share<std.sync.Atomic<u64>>(next_idx)
+                defer std.sync.Shared.release_atomic<u64>(move next_child)
+                let worker_sink = std.sync.Channel.sink<LaneMsg>(ch)
+                defer std.sync.Sink.release<LaneMsg>(move worker_sink)
+                if source_kind == 0u64 {
+                    lane_scan_stream_worker(
+                        prepared, chunks.clone(), total, ops.clone(),
+                        stop_child, next_child, worker_sink
+                    )
+                } else if source_kind == 1u64 {
+                    lane_numbers_stream_worker(
+                        num_plan, total, bs, ops.clone(),
+                        stop_child, next_child, worker_sink
+                    )
+                } else {
+                    lane_parquet_stream_worker(
+                        pq_plan, total, ops.clone(),
+                        stop_child, next_child, worker_sink
+                    )
+                }
+            })
+            ()
+        }
+        let coord_res: std.Result<(), Error> = try {
+            .Ok(lane_stream_coordinator(
+                ch, stop_flag, mut sink, mut stats, mut trace
+            )?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move prod_task)
+        coord_res
+    }
+    match outcome {
+        .Ok(()) => ()
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public streaming entry points
+// ---------------------------------------------------------------------------
+
+/// Streams a prepared MergeTree scan through stateless transforms into `sink`.
+pub fn exec_parallel_scan_to_sink(
+    prepared: PreparedScanPlan,
+    ops: Vec<StatelessOp>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if sink.reached_limit {
+        return ()
+    }
+    let chunks = prepared.scan_plan.chunks.clone()
+    let total = chunks.len()
+    let threads = effective_threads()
+    let bs = effective_block_size()
+    let tiny_limit = match sink.limit {
+        .Some(lim) => lim + sink.offset <= bs,
+        .None => false,
+    }
+    if total == 0u64 {
+        return ()
+    }
+    if total <= 1u64 || threads <= 1u64 || tiny_limit {
+        let cols_seen: Vec<str> = []
+        let i = 0u64
+        while i < total && !sink.reached_limit {
+            ExecGuard.check_cancelled_or_timeout()?
+            let ws = bh_storage.ScanStats.zero()
+            let wt = bh_trace.TraceMetrics.zero()
+            let sc = scan_chunk_filtered_bound(
+                prepared, chunks[i].clone(), Option.None, Option.None, mut ws, mut wt
+            )?
+            add_unique_cols(mut cols_seen, sc.read_cols)
+            wt.rows_filtered += sc.rows
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+            let raw = lane_merge_blocks(sc.blocks)
+            if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+                let _ = pipe_sink_push(mut sink, move out)?
+            }
+            i += 1u64
+        }
+        trace.cols_read += cols_seen.len()
+        return ()
+    }
+    lane_run_streaming(
+        0u64, prepared, NumberSourcePlan { start: 0u64, count: Option.Some(0u64), is_zeros: false, col_name: "" },
+        ParquetSourcePlan { files: [], morsels: [], projected: [], target_schema: Option.None, empty_schema: bh_types.Block.empty() },
+        total, bs, ops, mut sink, mut stats, mut trace
+    )?
+}
+
+/// Streams a `numbers()`/`zeros()` source through stateless transforms into `sink`.
+/// Unbounded (`count == None`) sources run sequentially and stop the moment `sink` hits LIMIT.
+pub fn exec_parallel_numbers_to_sink(
+    num_plan: NumberSourcePlan,
+    ops: Vec<StatelessOp>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if sink.reached_limit {
+        return ()
+    }
+    let bs = effective_block_size()
+    match num_plan.count {
+        .None => {
+            let off = 0u64
+            let running = true
+            while running {
+                ExecGuard.check_cancelled_or_timeout()?
+                let raw = build_number_morsel_block(num_plan, off, bs)?
+                let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+                let done = pipe_sink_push(mut sink, move out)?
+                if done {
+                    running = false
+                } else {
+                    off += bs
+                }
+            }
+        }
+        .Some(total) => {
+            if total == 0u64 {
+                return ()
+            }
+            let n_morsels = total / bs + if total % bs == 0u64 { 0u64 } else { 1u64 }
+            let threads = effective_threads()
+            let tiny_limit = match sink.limit {
+                .Some(lim) => lim + sink.offset <= bs,
+                .None => false,
+            }
+            if n_morsels >= 2u64 && threads >= 2u64 && !tiny_limit {
+                lane_run_streaming(
+                    1u64,
+                    PreparedScanPlan {
+                        db: ""
+                        table: ""
+                        table_spec: empty_table_spec()
+                        projected: []
+                        where_cols: []
+                        extra_cols: []
+                        var_width_cols: []
+                        prewhere_stages: []
+                        combined_filter: Option.None
+                        scan_plan: bh_storage.ScanPlan { chunks: [], parts_total: 0u64, marks_total: 0u64, marks_selected: 0u64 }
+                    },
+                    num_plan,
+                    ParquetSourcePlan { files: [], morsels: [], projected: [], target_schema: Option.None, empty_schema: bh_types.Block.empty() },
+                    n_morsels, bs, ops, mut sink, mut stats, mut trace
+                )?
+            } else {
+                let off = 0u64
+                let running = true
+                while running && off < total && !sink.reached_limit {
+                    ExecGuard.check_cancelled_or_timeout()?
+                    let remain = total - off
+                    let rows = if remain > bs { bs } else { remain }
+                    let raw = build_number_morsel_block(num_plan, off, rows)?
+                    let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+                    let done = pipe_sink_push(mut sink, move out)?
+                    if done {
+                        running = false
+                    } else {
+                        off += rows
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn empty_table_spec() -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: ""
+        columns: []
+        order_by: []
+        engine: bh_storage.EngineKind.MergeTree
+        index_granularity: 0u64
+        default_codec: ""
+        create_sql: ""
+    }
+}
+
+/// Streams Parquet row-group morsels through stateless transforms into `sink`.
+pub fn exec_parallel_parquet_to_sink(
+    pq_plan: ParquetSourcePlan,
+    ops: Vec<StatelessOp>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if sink.reached_limit {
+        return ()
+    }
+    let total = pq_plan.morsels.len()
+    if total == 0u64 {
+        return ()
+    }
+    let threads = effective_threads()
+    let bs = effective_block_size()
+    let tiny_limit = match sink.limit {
+        .Some(lim) => lim + sink.offset <= bs,
+        .None => false,
+    }
+    if total <= 1u64 || threads <= 1u64 || tiny_limit {
+        let i = 0u64
+        while i < total && !sink.reached_limit {
+            ExecGuard.check_cancelled_or_timeout()?
+            let raw = read_parquet_morsel_block(
+                pq_plan, i, mut stats, mut trace
+            )?
+            let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            let _ = pipe_sink_push(mut sink, move out)?
+            i += 1u64
+        }
+        return ()
+    }
+    lane_run_streaming(
+        2u64,
+        PreparedScanPlan {
+            db: ""
+            table: ""
+            table_spec: empty_table_spec()
+            projected: []
+            where_cols: []
+            extra_cols: []
+            var_width_cols: []
+            prewhere_stages: []
+            combined_filter: Option.None
+            scan_plan: bh_storage.ScanPlan { chunks: [], parts_total: 0u64, marks_total: 0u64, marks_selected: 0u64 }
+        },
+        NumberSourcePlan { start: 0u64, count: Option.Some(0u64), is_zeros: false, col_name: "" },
+        pq_plan, total, bs, ops, mut sink, mut stats, mut trace
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Parallel aggregation lane workers
+// ---------------------------------------------------------------------------
+
+priv struct LaneAggWorkerResult {
+    agg: bh_agg.Aggregator
+    stats: bh_storage.ScanStats
+    trace: bh_trace.TraceMetrics
+    read_cols: Vec<str>
+}
+
+priv fn lane_agg_feed_block(
+    mut agg: bh_agg.Aggregator,
+    agg_plan: BoundAggPlan,
+    work: bh_types.Block,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    spilled_once: std.sync.Shared<std.sync.Atomic<bool>>,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if work.rows == 0u64 {
+        return ()
+    }
+    let already_spilled = spilled_once.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    let effective_pct = if already_spilled { low_water_pct } else { high_water_pct }
+    let effective_min_worker = if already_spilled && min_worker_spill_bytes > 8_388_608u64 {
+        8_388_608u64
+    } else {
+        min_worker_spill_bytes
+    }
+    bound_agg_feed_tracked(
+        mut agg, agg_plan, work, tracker,
+        effective_pct, effective_min_worker, mut stats, mut trace
+    )?
+    if !already_spilled && agg.has_spilled() {
+        spilled_once.with(|a: std.sync.Atomic<bool>| -> () {
+            a.store(true, std.sync.Ordering.Release)
+        })
+    }
+}
+
+priv fn lane_agg_reserve_bytes(
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    bytes: u64
+) -> () {
+    if bytes > 0u64 {
+        tracker.with(|mt: bh_storage.MemoryTracker| -> () {
+            mt.reserve(bytes)
+        })
+    }
+}
+
+priv fn lane_agg_release_bytes(
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    bytes: u64
+) -> () {
+    if bytes > 0u64 {
+        tracker.with(|mt: bh_storage.MemoryTracker| -> () {
+            mt.release(bytes)
+        })
+    }
+}
+
+priv fn lane_agg_worker_fail_cleanup(
+    mut agg: bh_agg.Aggregator,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    move err: Error
+) -> () needs { std.sys.Fs } fails { Error } {
+    tracker.with(|mt: bh_storage.MemoryTracker| -> () {
+        agg.release_tracked_memory(mt)
+    })
+    agg.cleanup_spill_files()
+    fail err
+}
+
+priv fn lane_scan_agg_worker(
+    prepared: PreparedScanPlan,
+    chunks: Vec<bh_storage.ScanChunkRef>,
+    total: u64,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    next_idx: std.sync.Atomic<u64>,
+    worker_idx: u64,
+    workers: u64,
+    total_budget: u64,
+    spill_dir: Option<str>,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>
+) -> LaneAggWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    defer bh_storage.MemoryTracker.release_shared(move tracker_child)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
+    let prefix = "agg_w$worker_idx"
+    let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
+    let agg = new_bound_agg_instance(agg_plan, cfg)?
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let read_cols: Vec<str> = []
+    let feed_err: Option<Error> = try {
+        loop {
+            let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= total {
+                break
+            }
+            let sc = scan_chunk_filtered_bound(
+                prepared, chunks[idx].clone(), Option.None, Option.None, mut stats, mut trace
+            )?
+            add_unique_cols(mut read_cols, sc.read_cols)
+            trace.rows_filtered += sc.rows
+            let raw = lane_merge_blocks(sc.blocks)
+            let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            } else {
+                raw
+            }
+            let chunk_bytes = estimate_block_mem_bytes(out) * 2u64
+            lane_agg_reserve_bytes(tracker_child, chunk_bytes)
+            defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+            lane_agg_feed_block(
+                mut agg, agg_plan, out, tracker_child, spilled_once_child,
+                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                mut stats, mut trace
+            )?
+        }
+        Option.None
+    } catch {
+        Error { code, msg } => Option.Some(Error { code: code, msg: msg }),
+    }
+    match feed_err {
+        .Some(e) => lane_agg_worker_fail_cleanup(mut agg, tracker_child, move e)?,
+        .None => (),
+    }
+    trace.spill_bytes = agg.spill_bytes()
+    trace.spill_ns = agg.spill_ns()
+    LaneAggWorkerResult {
+        agg: agg
+        stats: stats
+        trace: trace
+        read_cols: read_cols
+    }
+}
+
+priv fn lane_numbers_agg_worker(
+    num_plan: NumberSourcePlan,
+    total: u64,
+    bs: u64,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    next_idx: std.sync.Atomic<u64>,
+    worker_idx: u64,
+    workers: u64,
+    total_budget: u64,
+    spill_dir: Option<str>,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>
+) -> LaneAggWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    defer bh_storage.MemoryTracker.release_shared(move tracker_child)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
+    let prefix = "agg_w$worker_idx"
+    let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
+    let agg = new_bound_agg_instance(agg_plan, cfg)?
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let read_cols: Vec<str> = []
+    let feed_err: Option<Error> = try {
+        loop {
+            let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= total {
+                break
+            }
+            let total_count = match num_plan.count {
+                .Some(t) => t
+                .None => 0u64
+            }
+            let off = idx * bs
+            let rows = if total_count - off > bs { bs } else { total_count - off }
+            let raw = build_number_morsel_block(num_plan, off, rows)?
+            let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            let chunk_bytes = estimate_block_mem_bytes(out) * 2u64
+            lane_agg_reserve_bytes(tracker_child, chunk_bytes)
+            defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+            lane_agg_feed_block(
+                mut agg, agg_plan, out, tracker_child, spilled_once_child,
+                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                mut stats, mut trace
+            )?
+        }
+        Option.None
+    } catch {
+        Error { code, msg } => Option.Some(Error { code: code, msg: msg }),
+    }
+    match feed_err {
+        .Some(e) => lane_agg_worker_fail_cleanup(mut agg, tracker_child, move e)?,
+        .None => (),
+    }
+    trace.spill_bytes = agg.spill_bytes()
+    trace.spill_ns = agg.spill_ns()
+    LaneAggWorkerResult {
+        agg: agg
+        stats: stats
+        trace: trace
+        read_cols: read_cols
+    }
+}
+
+priv fn lane_parquet_agg_worker(
+    pq_plan: ParquetSourcePlan,
+    total: u64,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    next_idx: std.sync.Atomic<u64>,
+    worker_idx: u64,
+    workers: u64,
+    total_budget: u64,
+    spill_dir: Option<str>,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    move spilled_once_child: std.sync.Shared<std.sync.Atomic<bool>>
+) -> LaneAggWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    defer bh_storage.MemoryTracker.release_shared(move tracker_child)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
+    let prefix = "agg_w$worker_idx"
+    let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers)
+    let agg = new_bound_agg_instance(agg_plan, cfg)?
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let read_cols: Vec<str> = []
+    let feed_err: Option<Error> = try {
+        loop {
+            let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= total {
+                break
+            }
+            let raw = read_parquet_morsel_block(pq_plan, idx, mut stats, mut trace)?
+            let out = apply_stateless_ops(raw, ops, mut stats, mut trace)?
+            let chunk_bytes = estimate_block_mem_bytes(out) * 2u64
+            lane_agg_reserve_bytes(tracker_child, chunk_bytes)
+            defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+            lane_agg_feed_block(
+                mut agg, agg_plan, out, tracker_child, spilled_once_child,
+                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                mut stats, mut trace
+            )?
+        }
+        Option.None
+    } catch {
+        Error { code, msg } => Option.Some(Error { code: code, msg: msg }),
+    }
+    match feed_err {
+        .Some(e) => lane_agg_worker_fail_cleanup(mut agg, tracker_child, move e)?,
+        .None => (),
+    }
+    trace.spill_bytes = agg.spill_bytes()
+    trace.spill_ns = agg.spill_ns()
+    LaneAggWorkerResult {
+        agg: agg
+        stats: stats
+        trace: trace
+        read_cols: read_cols
+    }
+}
+
+priv fn lane_finish_agg_results(
+    agg_plan: BoundAggPlan,
+    fusion: Option<BoundPostAggFusion>,
+    move raw_results: Vec<std.Result<LaneAggWorkerResult, Error>>,
+    shared_tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let aggs: Vec<bh_agg.Aggregator> = []
+    let first_err: Option<Error> = Option.None
+    let cols_seen: Vec<str> = []
+    for raw in move raw_results {
+        match raw {
+            .Ok(res) => {
+                stats_add(mut stats, res.stats)
+                trace.accumulate(res.trace)
+                add_unique_cols(mut cols_seen, res.read_cols)
+                aggs.push(move res.agg)
+            }
+            .Err(e) => {
+                if first_err is .None {
+                    first_err = .Some(e)
+                }
+            }
+        }
+    }
+    match first_err {
+        .Some(e) => {
+            cleanup_agg_list_tracked(mut aggs, shared_tracker)
+            fail e
+        }
+        .None => ()
+    }
+    let out = finalize_bound_aggs(
+        agg_plan, mut aggs, shared_tracker, fusion, mut stats, mut trace
+    )?
+    trace.cols_read += cols_seen.len()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public aggregation entry points
+// ---------------------------------------------------------------------------
+
+/// Runs morsel-stealing parallel lanes of a prepared MergeTree scan feeding
+/// worker-local aggregators, then finalizes them.
+///
+/// Note: callers should rewrite `agg_plan` expressions for FIPS/size
+/// subcolumns in `prepared.table_spec` before calling when needed (mirroring
+/// `build_bound_agg_plan` on the prepared schema).
+pub fn exec_parallel_scan_to_agg(
+    prepared: PreparedScanPlan,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    fusion: Option<BoundPostAggFusion>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let chunks = prepared.scan_plan.chunks.clone()
+    let total = chunks.len()
+    let threads = effective_threads()
+    let workers = if total >= 2u64 && threads >= 2u64 {
+        min_u64(threads, total)
+    } else {
+        1u64
+    }
+    let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
+        ExecRuntime.max_bytes_before_external_group_by()
+    )
+    let spill_dir = ExecRuntime.spill_dir()
+    let (high_water_pct, low_water_pct, min_worker_spill_bytes) = agg_spill_policy(total_budget, workers)
+    let shared_tracker = new_agg_memory_tracker(total_budget)
+    defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
+    let spilled_once = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once)
+    let next_chunk = std.sync.Atomic.new<u64>(0u64)
+    let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
+            workers,
+            workers,
+            |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
+                let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
+                let spilled_child = spilled_once.share()
+                try {
+                    .Ok(lane_scan_agg_worker(
+                        prepared, chunks, total, ops, agg_plan, next_chunk,
+                        wi, workers, total_budget, spill_dir,
+                        high_water_pct, low_water_pct, min_worker_spill_bytes,
+                        move tracker_child, move spilled_child
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    lane_finish_agg_results(
+        agg_plan, fusion, move raw_results, shared_tracker, mut stats, mut trace
+    )?
+}
+
+/// Runs morsel-stealing parallel lanes of a bounded `numbers()`/`zeros()` source
+/// feeding worker-local aggregators, then finalizes them.
+pub fn exec_parallel_numbers_to_agg(
+    num_plan: NumberSourcePlan,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    fusion: Option<BoundPostAggFusion>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let total_count = match num_plan.count {
+        .Some(t) => t,
+        .None => fail Error {
+            code: 48u32
+            msg: "unbounded generator source cannot be aggregated without a limit"
+        },
+    }
+    let bs = effective_block_size()
+    let n_morsels = if total_count == 0u64 {
+        0u64
+    } else {
+        total_count / bs + if total_count % bs == 0u64 { 0u64 } else { 1u64 }
+    }
+    let threads = effective_threads()
+    let workers = if n_morsels >= 2u64 && threads >= 2u64 {
+        min_u64(threads, n_morsels)
+    } else {
+        1u64
+    }
+    let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
+        ExecRuntime.max_bytes_before_external_group_by()
+    )
+    let spill_dir = ExecRuntime.spill_dir()
+    let (high_water_pct, low_water_pct, min_worker_spill_bytes) = agg_spill_policy(total_budget, workers)
+    let shared_tracker = new_agg_memory_tracker(total_budget)
+    defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
+    let spilled_once = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once)
+    let next_chunk = std.sync.Atomic.new<u64>(0u64)
+    let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
+            workers,
+            workers,
+            |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
+                let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
+                let spilled_child = spilled_once.share()
+                try {
+                    .Ok(lane_numbers_agg_worker(
+                        num_plan, n_morsels, bs, ops, agg_plan, next_chunk,
+                        wi, workers, total_budget, spill_dir,
+                        high_water_pct, low_water_pct, min_worker_spill_bytes,
+                        move tracker_child, move spilled_child
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    lane_finish_agg_results(
+        agg_plan, fusion, move raw_results, shared_tracker, mut stats, mut trace
+    )?
+}
+
+/// Runs morsel-stealing parallel lanes of Parquet row groups feeding
+/// worker-local aggregators, then finalizes them.
+pub fn exec_parallel_parquet_to_agg(
+    pq_plan: ParquetSourcePlan,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    fusion: Option<BoundPostAggFusion>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let total = pq_plan.morsels.len()
+    let threads = effective_threads()
+    let workers = if total >= 2u64 && threads >= 2u64 {
+        min_u64(threads, total)
+    } else {
+        1u64
+    }
+    let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
+        ExecRuntime.max_bytes_before_external_group_by()
+    )
+    let spill_dir = ExecRuntime.spill_dir()
+    let (high_water_pct, low_water_pct, min_worker_spill_bytes) = agg_spill_policy(total_budget, workers)
+    let shared_tracker = new_agg_memory_tracker(total_budget)
+    defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
+    let spilled_once = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move spilled_once)
+    let next_chunk = std.sync.Atomic.new<u64>(0u64)
+    let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
+            workers,
+            workers,
+            |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
+                let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
+                let spilled_child = spilled_once.share()
+                try {
+                    .Ok(lane_parquet_agg_worker(
+                        pq_plan, total, ops, agg_plan, next_chunk,
+                        wi, workers, total_budget, spill_dir,
+                        high_water_pct, low_water_pct, min_worker_spill_bytes,
+                        move tracker_child, move spilled_child
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    lane_finish_agg_results(
+        agg_plan, fusion, move raw_results, shared_tracker, mut stats, mut trace
+    )?
+}
