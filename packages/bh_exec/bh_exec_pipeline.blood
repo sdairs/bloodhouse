@@ -483,6 +483,1189 @@ priv fn pipeline_block_has_col(block: bh_types.Block, name: str) -> bool {
     false
 }
 
+priv fn pipeline_cleanup_distinct_opt(
+    mut opt: Option<DistinctOperator>
+) -> () needs { std.sys.Fs, ExecGuard } {
+    match std.mem.replace(mut opt, Option<DistinctOperator>.None) {
+        .Some(d) => d.cleanup()
+        .None => ()
+    }
+}
+
+priv fn pipeline_cleanup_lb_opt(
+    mut opt: Option<LimitByOperator>
+) -> () needs { std.sys.Fs, ExecGuard } {
+    match std.mem.replace(mut opt, Option<LimitByOperator>.None) {
+        .Some(lb) => lb.cleanup()
+        .None => ()
+    }
+}
+
+priv struct PipelineSortMeta {
+    sort_key_idxs: Vec<u64>
+    descs: Vec<bool>
+    nulls_firsts: Vec<bool>
+    lb_by_idxs: Vec<u64>
+    lb_by_dtypes: Vec<bh_types.DataType>
+}
+
+/// Streams a child `PhysicalPlan` (plus `post_ops`) through a bounded channel of
+/// capacity 8 into a synchronous block consumer. Early stops close the channel
+/// before joining the producer task so a blocked producer always unblocks.
+priv fn stream_plan_blocks(
+    plan: bh_plan.PhysicalPlan,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    post_ops: Vec<StatelessOp>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    on_block: (bh_types.Block, mut bh_storage.ScanStats, mut bh_trace.TraceMetrics) -> std.Result<bool, Error>
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let ch: std.sync.Channel<StreamEvent> = std.sync.Channel.new<StreamEvent>(8u64)
+    let stopped = false
+    let producer_res: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> =
+        .Ok((bh_storage.ScanStats.zero(), bh_trace.TraceMetrics.zero()))
+    let consume_res: std.Result<(), Error> = scope {
+        let prod_task: std.tasks.Task<std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error>, std.tasks.NoError> = fork {
+            let ws = bh_storage.ScanStats.zero()
+            let wt = bh_trace.TraceMetrics.zero()
+            let ch_sink = pipe_sink_stream(
+                std.sync.Channel.sink<StreamEvent>(ch),
+                Option.None,
+                Option.None
+            )
+            let run_res: std.Result<(), Error> = try {
+                exec_physical_inner(
+                    plan.clone(), src_opt.clone(), db, qs, post_ops.clone(),
+                    mut ch_sink, mut ws, mut wt
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match run_res {
+                .Ok(()) => {
+                    let finish_res: std.Result<PipeSinkResult, Error> = try {
+                        .Ok(pipe_sink_finish(move ch_sink, Option.None)?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                    let pr_out: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> = match finish_res {
+                        .Ok(_) => .Ok((ws, wt)),
+                        .Err(e) => .Err(e),
+                    }
+                    pr_out
+                }
+                .Err(e) => {
+                    pipe_sink_release(move ch_sink)
+                    let err_out: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> = .Err(e)
+                    err_out
+                }
+            }
+        }
+        let cr: std.Result<(), Error> = try {
+            let running = true
+            while running {
+                let recv_res: std.Result<StreamEvent, std.sync.ChannelClosed> = try {
+                    .Ok(std.sync.Channel.recv<StreamEvent>(ch)?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+                }
+                match recv_res {
+                    .Err(_) => running = false,
+                    .Ok(ev) => match move ev {
+                        .Block(blk) => match on_block(blk, mut stats, mut trace) {
+                            .Ok(stop) => if stop {
+                                stopped = true
+                                running = false
+                            },
+                            .Err(e) => fail e,
+                        },
+                        _ => ()
+                    }
+                }
+            }
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        if stopped || cr.is_err() {
+            std.sync.Channel.close<StreamEvent>(ch)
+        }
+        producer_res = std.tasks.Task.join_ok<std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error>>(move prod_task)
+        cr
+    }
+    std.sync.Channel.release<StreamEvent>(move ch)
+    match consume_res {
+        .Err(ce) => fail ce,
+        .Ok(()) => ()
+    }
+    match producer_res {
+        .Ok((ws, wt)) => {
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+        }
+        .Err(e) => {
+            ExecGuard.check_cancelled_or_timeout()?
+            if !(stopped && e.code == 394u32) {
+                fail e
+            }
+        }
+    }
+}
+
+/// Applies a stage frame's `(limit, offset)` to a `PipeSink`. When the outer
+/// sink already carries a limit/offset, the stage runs into a local `Collect`
+/// sink and its finished block is pushed to the outer sink.
+priv fn pipeline_with_frame_sink(
+    mut sink: PipeSink,
+    frame_limit: Option<u64>,
+    frame_offset: Option<u64>,
+    run: (mut PipeSink) -> std.Result<(), Error>
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let frame_has = frame_limit.is_some() || frame_offset.is_some()
+    let outer_has = sink.limit.is_some() || sink.offset > 0u64
+    if frame_has && outer_has {
+        let local = pipe_sink_collect(frame_limit, frame_offset)
+        let run_res: std.Result<(), Error> = run(mut local)
+        match run_res {
+            .Ok(()) => {
+                let fin = pipe_sink_finish(move local, Option.None)?
+                let _ = pipe_sink_push(mut sink, move fin.block)?
+            }
+            .Err(e) => {
+                pipe_sink_release(move local)
+                fail e
+            }
+        }
+        return ()
+    }
+    if frame_has {
+        sink.limit = frame_limit
+        sink.offset = frame_offset ?? 0u64
+        sink.reached_limit = match sink.limit {
+            .Some(lim) => lim == 0u64,
+            .None => false,
+        }
+    }
+    match run(mut sink) {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn pipeline_rewrite_sort_lane_spec(
+    spec: ParallelSortSpec,
+    pairs: Vec<(str, str)>
+) -> ParallelSortSpec {
+    if pairs.len() == 0u64 {
+        return spec.clone()
+    }
+    let new_proj: Option<Vec<bh_plan.BoundProjectionItem>> = match spec.project_items.clone() {
+        .Some(items) => Option.Some(pipeline_rewrite_proj_size(items, pairs.clone())),
+        .None => Option.None,
+    }
+    let items: Vec<bh_plan.BoundOrderItem> = []
+    for item in spec.order_by.clone() {
+        items.push(bh_plan.BoundOrderItem {
+            expr: pipeline_rewrite_expr_pairs(item.expr, pairs)
+            desc: item.desc
+            nulls_first: item.nulls_first
+        })
+    }
+    let new_lb: Option<bh_plan.BoundLimitBy> = match spec.limit_by.clone() {
+        .Some(clause) => {
+            let by: Vec<bh_plan.BoundExpr> = []
+            for b in clause.by.clone() {
+                by.push(pipeline_rewrite_expr_pairs(b, pairs))
+            }
+            Option.Some(bh_plan.BoundLimitBy {
+                limit: clause.limit
+                offset: clause.offset
+                by: by
+            })
+        }
+        .None => Option.None,
+    }
+    ParallelSortSpec {
+        project_items: new_proj
+        project_schema: spec.project_schema.clone()
+        order_by: items
+        limit_by: new_lb
+    }
+}
+
+/// Builds sort/limit-by key metadata for an already-projected + key-appended
+/// block emitted by `DistinctOperator` in Case 2C Subcase B.
+priv fn pipeline_sort_meta_from_emitted(
+    block: bh_types.Block,
+    spec: ParallelSortSpec,
+    num_out_cols: u64
+) -> PipelineSortMeta {
+    let sort_key_idxs: Vec<u64> = []
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    let run_idx = num_out_cols
+    for item in spec.order_by.clone() {
+        let matched_idx: Option<u64> = Option.None
+        match item.expr.clone() {
+            .Column { cref, dtype } => {
+                let ci = 0u64
+                while ci < num_out_cols && matched_idx is .None {
+                    if block.columns[ci].name == cref.name
+                        && block.columns[ci].dtype == dtype
+                    {
+                        matched_idx = Option.Some(ci)
+                    }
+                    ci += 1u64
+                }
+            }
+            _ => ()
+        }
+        match matched_idx {
+            .Some(found) => sort_key_idxs.push(found),
+            .None => {
+                sort_key_idxs.push(run_idx)
+                run_idx += 1u64
+            }
+        }
+        descs.push(item.desc)
+        nulls_firsts.push(item.nulls_first ?? false)
+    }
+    let lb_by_idxs: Vec<u64> = []
+    let lb_by_dtypes: Vec<bh_types.DataType> = []
+    match spec.limit_by.clone() {
+        .Some(clause) => {
+            let lbi = 0u64
+            while lbi < clause.by.len() {
+                let b = clause.by[lbi].clone()
+                let matched: Option<u64> = Option.None
+                match b {
+                    .Column { cref, dtype } => {
+                        let ci = 0u64
+                        while ci < num_out_cols && matched is .None {
+                            if block.columns[ci].name == cref.name
+                                && block.columns[ci].dtype == dtype
+                            {
+                                matched = Option.Some(ci)
+                            }
+                            ci += 1u64
+                        }
+                    }
+                    _ => ()
+                }
+                match matched {
+                    .Some(found) => {
+                        lb_by_idxs.push(found)
+                        lb_by_dtypes.push(block.columns[found].dtype.clone())
+                    }
+                    .None => {
+                        lb_by_idxs.push(run_idx)
+                        if run_idx < block.columns.len() {
+                            lb_by_dtypes.push(block.columns[run_idx].dtype.clone())
+                        } else {
+                            lb_by_dtypes.push(bh_types.DataType.UInt64)
+                        }
+                        run_idx += 1u64
+                    }
+                }
+                lbi += 1u64
+            }
+        }
+        .None => ()
+    }
+    PipelineSortMeta {
+        sort_key_idxs: sort_key_idxs
+        descs: descs
+        nulls_firsts: nulls_firsts
+        lb_by_idxs: lb_by_idxs
+        lb_by_dtypes: lb_by_dtypes
+    }
+}
+
+/// Evaluates ORDER BY / LIMIT BY key expressions on an already-projected
+/// `eval_block` whose first `num_out_cols` columns are the visible output.
+priv fn pipeline_eval_post_tail_layout(
+    eval_block: bh_types.Block,
+    num_out_cols: u64,
+    order_by: Vec<bh_plan.BoundOrderItem>,
+    limit_by: Option<bh_plan.BoundLimitBy>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> SortChunkLayout
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let run_cols: Vec<bh_types.Column> = []
+    let ci = 0u64
+    while ci < num_out_cols && ci < eval_block.columns.len() {
+        run_cols.push(eval_block.columns[ci].clone())
+        ci += 1u64
+    }
+    let sort_key_idxs: Vec<u64> = []
+    let descs: Vec<bool> = []
+    let nulls_firsts: Vec<bool> = []
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi].clone()
+        let matched_idx: Option<u64> = Option.None
+        match item.expr.clone() {
+            .Column { cref, dtype } => {
+                let k = 0u64
+                while k < num_out_cols && matched_idx is .None {
+                    if eval_block.columns[k].name == cref.name
+                        && eval_block.columns[k].dtype == dtype
+                    {
+                        matched_idx = Option.Some(k)
+                    }
+                    k += 1u64
+                }
+            }
+            _ => ()
+        }
+        match matched_idx {
+            .Some(found) => sort_key_idxs.push(found),
+            .None => {
+                let mcol = eval_bound_expr_chunk(
+                    item.expr, eval_block.clone_block(), mut stats, mut trace
+                )?
+                let idx = run_cols.len()
+                run_cols.push(bh_types.Column {
+                    name: "__bh_sk_$oi"
+                    dtype: mcol.dtype.clone()
+                    data: mcol.data
+                })
+                sort_key_idxs.push(idx)
+            }
+        }
+        descs.push(item.desc)
+        nulls_firsts.push(item.nulls_first ?? false)
+        oi += 1u64
+    }
+    let lb_by_idxs: Vec<u64> = []
+    let lb_by_dtypes: Vec<bh_types.DataType> = []
+    match limit_by {
+        .Some(lb_clause) => {
+            let lbi = 0u64
+            while lbi < lb_clause.by.len() {
+                let b = lb_clause.by[lbi].clone()
+                let matched: Option<u64> = Option.None
+                match b {
+                    .Column { cref, dtype } => {
+                        let k = 0u64
+                        while k < num_out_cols && matched is .None {
+                            if eval_block.columns[k].name == cref.name
+                                && eval_block.columns[k].dtype == dtype
+                            {
+                                matched = Option.Some(k)
+                            }
+                            k += 1u64
+                        }
+                    }
+                    _ => ()
+                }
+                match matched {
+                    .Some(found) => {
+                        lb_by_idxs.push(found)
+                        lb_by_dtypes.push(eval_block.columns[found].dtype.clone())
+                    }
+                    .None => {
+                        let mcol = eval_bound_expr_chunk(
+                            b, eval_block.clone_block(), mut stats, mut trace
+                        )?
+                        let idx = run_cols.len()
+                        let dt = mcol.dtype.clone()
+                        run_cols.push(bh_types.Column {
+                            name: "__bh_lb_$lbi"
+                            dtype: dt.clone()
+                            data: mcol.data
+                        })
+                        lb_by_idxs.push(idx)
+                        lb_by_dtypes.push(dt)
+                    }
+                }
+                lbi += 1u64
+            }
+        }
+        .None => ()
+    }
+    SortChunkLayout {
+        block: bh_types.Block { columns: run_cols, rows: eval_block.rows }
+        num_out_cols: num_out_cols
+        sort_key_idxs: sort_key_idxs
+        descs: descs
+        nulls_firsts: nulls_firsts
+        lb_by_idxs: lb_by_idxs
+        lb_by_dtypes: lb_by_dtypes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Case 2B/2C/2D streaming stage helpers
+// ---------------------------------------------------------------------------
+
+priv fn exec_sort_frame_2b_into_sink(
+    frame: PostFrame,
+    sort_spec: bh_plan.SortSpec,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    match frame.limit_by.clone() {
+        .Some(lb_clause) => if lb_clause.limit == 0u64 {
+            let empty = match frame.project_schema.clone() {
+                .Some(sc) => pipeline_empty_block(sc)
+                .None => bh_types.Block.empty()
+            }
+            let _ = pipe_sink_push(mut sink, move empty)?
+            return ()
+        },
+        .None => ()
+    }
+    // Preserve deterministic input-order tie breaking by running the merge
+    // sort with one ordered lane (external sort stable within each run and
+    // across runs in production order).
+    let prev_ov = ExecGuard.current_overrides()
+    let next_ov = prev_ov
+    next_ov.threads_override = Option.Some(1u64)
+    let saved_ov = ExecGuard.swap_overrides(next_ov)
+    defer { let _ = ExecGuard.swap_overrides(saved_ov) }
+    let spec = ParallelSortSpec {
+        project_items: frame.project_items.clone()
+        project_schema: frame.project_schema.clone()
+        order_by: sort_spec.order_by.clone()
+        limit_by: frame.limit_by.clone()
+    }
+    let (ops, leaf) = pipeline_peel_stateless(frame.base_input.clone())
+    let needed_cols: Vec<str> = []
+    pipeline_add_unique_cols(
+        mut needed_cols, pipeline_collect_ops_cols(ops.clone())
+    )
+    match frame.project_items.clone() {
+        .Some(items) => pipeline_collect_proj_cols(items, mut needed_cols)
+        .None => ()
+    }
+    pipeline_collect_order_cols(sort_spec.order_by.clone(), mut needed_cols)
+    match frame.limit_by.clone() {
+        .Some(clause) => {
+            for b in clause.by.clone() {
+                collect_bound_col_names(b, mut needed_cols)
+            }
+        }
+        .None => ()
+    }
+    let lane_done = false
+    match leaf.clone() {
+        .Scan(scan_spec) => {
+            let (extra_filters, rem_ops) = pipeline_split_leading_filters(ops.clone())
+            let size_pairs = scan_spec.size_subcols.clone()
+            let rem_rewritten = pipeline_rewrite_ops_size(rem_ops, size_pairs.clone())
+            let spec_lane = if !pipeline_ops_has_project(rem_rewritten.clone()) {
+                pipeline_rewrite_sort_lane_spec(spec.clone(), size_pairs)
+            } else {
+                spec.clone()
+            }
+            let prepared = prepare_bound_scan_plan(
+                scan_spec, extra_filters, needed_cols.clone(), db, mut trace
+            )?
+            defer ts_release_scan_quiet(
+                prepared.db, prepared.table, prepared.scan_plan.snapshot_id
+            )
+            exec_parallel_scan_to_sort(
+                prepared, rem_rewritten, spec_lane,
+                mut sink, mut stats, mut trace
+            )?
+            lane_done = true
+        }
+        .TableFuncScan { name, args, .. } => {
+            let num_opted = prepare_number_table_func_bound(
+                name.clone(), args.clone(), mut stats, mut trace
+            )?
+            match num_opted {
+                .Some(num_plan) => if num_plan.count.is_some() {
+                    exec_parallel_numbers_to_sort(
+                        num_plan, ops.clone(), spec.clone(),
+                        mut sink, mut stats, mut trace
+                    )?
+                    lane_done = true
+                },
+                .None => if std.text.eq_ignore_ascii_case(name, "file") {
+                    let pq_opted = prepare_parquet_source_bound(
+                        args, needed_cols.clone(), mut stats, mut trace
+                    )?
+                    match pq_opted {
+                        .Some(pq_plan) => {
+                            exec_parallel_parquet_to_sort(
+                                pq_plan, ops.clone(), spec.clone(),
+                                mut sink, mut stats, mut trace
+                            )?
+                            lane_done = true
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        .SystemScan { table, .. } => {
+            match prepare_system_number_source(table) {
+                .Some(num_plan) => if num_plan.count.is_some() {
+                    exec_parallel_numbers_to_sort(
+                        num_plan, ops.clone(), spec.clone(),
+                        mut sink, mut stats, mut trace
+                    )?
+                    lane_done = true
+                },
+                .None => ()
+            }
+        }
+        _ => ()
+    }
+    if lane_done {
+        return ()
+    }
+
+    // Generic child fallback: stream chunks through the bounded channel into
+    // eval_chunk_for_sort_and_limit_by -> ExternalSorter -> optional LimitBy.
+    let sorter = ExternalSorter.new(
+        [], [], [], 0u64, spill_budget_for_sort()
+    )
+    defer sorter.cleanup()
+    let lb_opt: Option<LimitByOperator> = .None
+    defer pipeline_cleanup_lb_opt(mut lb_opt)
+    let initialized = false
+    let num_out_cols = 0u64
+    stream_plan_blocks(
+        frame.base_input, src_opt, db, qs, [], mut stats, mut trace,
+        { blk, s, t => try {
+            let layout = eval_chunk_for_sort_and_limit_by(
+                blk, spec.clone(), mut s, mut t
+            )?
+            if !initialized {
+                initialized = true
+                num_out_cols = layout.num_out_cols
+                sorter.key_col_idxs = layout.sort_key_idxs.clone()
+                sorter.descs = layout.descs.clone()
+                sorter.nulls_firsts = layout.nulls_firsts.clone()
+                sorter.num_out_cols = if spec.limit_by.is_none() {
+                    layout.num_out_cols
+                } else {
+                    0u64
+                }
+                match spec.limit_by.clone() {
+                    .Some(lb_clause) => {
+                        lb_opt = .Some(LimitByOperator.new(
+                            layout.lb_by_idxs.clone(),
+                            layout.lb_by_dtypes.clone(),
+                            layout.num_out_cols,
+                            lb_clause.limit,
+                            lb_clause.offset,
+                            spill_budget_for_limit_by()
+                        ))
+                    }
+                    .None => ()
+                }
+            }
+            if layout.block.columns.len() > 0u64 {
+                sorter.feed_block(layout.block)?
+            }
+            .Ok(false)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }}
+    )?
+    if !initialized {
+        match spec.project_schema.clone() {
+            .Some(sc) => {
+                let empty = pipeline_empty_block(sc)
+                let _ = pipe_sink_push(mut sink, move empty)?
+            }
+            .None => ()
+        }
+        return ()
+    }
+    let _ = num_out_cols
+    match spec.limit_by.clone() {
+        .Some(_lb_clause) => {
+            match std.mem.replace(mut lb_opt, Option<LimitByOperator>.None) {
+                .Some(lb_op) => {
+                    defer lb_op.cleanup()
+                    let cur = sorter.open_merge_cursor()?
+                    defer cur.close(mut sorter.arena)
+                    let done = false
+                    while !done {
+                        match cur.next_block(SORT_MERGE_OUT_ROWS, mut sorter.arena)? {
+                            .Some(blk) => {
+                                if lb_op.feed_block(blk, mut sink)? {
+                                    done = true
+                                }
+                            }
+                            .None => done = true,
+                        }
+                    }
+                    lb_op.finish(mut sink, mut trace)?
+                    trace.spill_bytes += sorter.spill_disk_bytes
+                    trace.spill_ns += sorter.spill_ns
+                }
+                .None => ()
+            }
+            if sink.schema_sample.is_none() {
+                match spec.project_schema.clone() {
+                    .Some(sc) => {
+                        let empty = pipeline_empty_block(sc)
+                        let _ = pipe_sink_push(mut sink, move empty)?
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .None => {
+            sorter.finish_to_sink(mut sink, mut trace)?
+        }
+    }
+}
+
+priv fn exec_distinct_plain_2c_into_sink(
+    frame: PostFrame,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let child_ops: Vec<StatelessOp> = []
+    match frame.project_items.clone() {
+        .Some(items) => {
+            let schema = match frame.project_schema.clone() {
+                .Some(sc) => sc
+                .None => []
+            }
+            child_ops.push(StatelessOp.Project {
+                items: items
+                output_schema: schema
+            })
+        }
+        .None => ()
+    }
+    let dist_opt: Option<DistinctOperator> = .None
+    defer pipeline_cleanup_distinct_opt(mut dist_opt)
+    match frame.project_schema.clone() {
+        .Some(sc) => {
+            let n = sc.len()
+            let idxs: Vec<u64> = Vec.with_capacity(n)
+            let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(n)
+            let i = 0u64
+            while i < n {
+                idxs.push(i)
+                dtypes.push(sc[i].dtype.clone())
+                i += 1u64
+            }
+            dist_opt = .Some(DistinctOperator.new(
+                idxs, dtypes, n, spill_budget_for_distinct()
+            ))
+        }
+        .None => ()
+    }
+    stream_plan_blocks(
+        frame.base_input, src_opt, db, qs, child_ops, mut stats, mut trace,
+        { blk, _s, _t => {
+            if dist_opt is .None && blk.columns.len() > 0u64 {
+                let n = blk.columns.len()
+                let idxs: Vec<u64> = Vec.with_capacity(n)
+                let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(n)
+                let i = 0u64
+                while i < n {
+                    idxs.push(i)
+                    dtypes.push(blk.columns[i].dtype.clone())
+                    i += 1u64
+                }
+                dist_opt = .Some(DistinctOperator.new(
+                    idxs, dtypes, n, spill_budget_for_distinct()
+                ))
+            }
+            match std.mem.replace(mut dist_opt, Option<DistinctOperator>.None) {
+                .Some(d) => {
+                    let feed_res: std.Result<bool, Error> = try {
+                        .Ok(d.feed_block(blk, mut sink)?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                    match feed_res {
+                        .Ok(stop) => {
+                            dist_opt = .Some(d)
+                            .Ok(stop)
+                        }
+                        .Err(e) => {
+                            d.cleanup()
+                            .Err(e)
+                        }
+                    }
+                }
+                .None => .Ok(false)
+            }
+        }}
+    )?
+    match std.mem.replace(mut dist_opt, Option<DistinctOperator>.None) {
+        .Some(d) => {
+            defer d.cleanup()
+            d.finish(mut sink, mut trace)?
+        }
+        .None => ()
+    }
+    if sink.schema_sample.is_none() {
+        match frame.project_schema.clone() {
+            .Some(sc) => {
+                let empty = pipeline_empty_block(sc)
+                let _ = pipe_sink_push(mut sink, move empty)?
+            }
+            .None => ()
+        }
+    }
+}
+
+priv fn pipeline_plan_to_distinct_stream(
+    plan: bh_plan.PhysicalPlan,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    spec: ParallelSortSpec,
+    project_schema: Option<Vec<bh_plan.OutputColumn>>,
+    ch: std.sync.Channel<StreamEvent>,
+    mut ws: bh_storage.ScanStats,
+    mut wt: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let sink = pipe_sink_stream(
+        std.sync.Channel.sink<StreamEvent>(ch), Option.None, Option.None
+    )
+    let dist_opt: Option<DistinctOperator> = .None
+    defer pipeline_cleanup_distinct_opt(mut dist_opt)
+    match project_schema.clone() {
+        .Some(sc) => {
+            let n = sc.len()
+            let idxs: Vec<u64> = Vec.with_capacity(n)
+            let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(n)
+            let i = 0u64
+            while i < n {
+                idxs.push(i)
+                dtypes.push(sc[i].dtype.clone())
+                i += 1u64
+            }
+            dist_opt = .Some(DistinctOperator.new(
+                idxs, dtypes, 0u64, spill_budget_for_distinct()
+            ))
+        }
+        .None => ()
+    }
+    let run_res: std.Result<(), Error> = try {
+        stream_plan_blocks(
+            plan, src_opt, db, qs, [], mut ws, mut wt,
+            { blk, s, t => try {
+                let layout = eval_chunk_for_sort_and_limit_by(
+                    blk, spec.clone(), mut s, mut t
+                )?
+                if dist_opt is .None && layout.block.columns.len() > 0u64 {
+                    let n = layout.num_out_cols
+                    let idxs: Vec<u64> = Vec.with_capacity(n)
+                    let dtypes: Vec<bh_types.DataType> = Vec.with_capacity(n)
+                    let i = 0u64
+                    while i < n {
+                        idxs.push(i)
+                        dtypes.push(layout.block.columns[i].dtype.clone())
+                        i += 1u64
+                    }
+                    dist_opt = .Some(DistinctOperator.new(
+                        idxs, dtypes, 0u64, spill_budget_for_distinct()
+                    ))
+                }
+                if layout.block.columns.len() == 0u64 {
+                    .Ok(false)
+                } else {
+                    match std.mem.replace(mut dist_opt, Option<DistinctOperator>.None) {
+                        .Some(d) => {
+                            let feed_res: std.Result<bool, Error> = try {
+                                .Ok(d.feed_block(layout.block, mut sink)?)
+                            } catch {
+                                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                            }
+                            match feed_res {
+                                .Ok(stop) => {
+                                    dist_opt = .Some(d)
+                                    .Ok(stop)
+                                }
+                                .Err(e) => {
+                                    d.cleanup()
+                                    .Err(e)
+                                }
+                            }
+                        }
+                        .None => .Ok(false)
+                    }
+                }
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }}
+        )?
+        match std.mem.replace(mut dist_opt, Option<DistinctOperator>.None) {
+            .Some(d) => {
+                defer d.cleanup()
+                d.finish(mut sink, mut wt)?
+            }
+            .None => ()
+        }
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match run_res {
+        .Ok(()) => {
+            let finish_res: std.Result<PipeSinkResult, Error> = try {
+                .Ok(pipe_sink_finish(move sink, Option.None)?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match finish_res {
+                .Ok(_) => ()
+                .Err(e) => fail e,
+            }
+        }
+        .Err(e) => {
+            pipe_sink_release(move sink)
+            fail e
+        }
+    }
+}
+
+priv fn exec_distinct_sorted_2c_into_sink(
+    frame: PostFrame,
+    spec: ParallelSortSpec,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let has_sort = frame.sort.is_some()
+    let num_out_cols = match frame.project_schema.clone() {
+        .Some(sc) => sc.len()
+        .None => 0u64
+    }
+    let ch: std.sync.Channel<StreamEvent> = std.sync.Channel.new<StreamEvent>(8u64)
+    let stopped = false
+    let producer_res: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> =
+        .Ok((bh_storage.ScanStats.zero(), bh_trace.TraceMetrics.zero()))
+    let sorter = ExternalSorter.new(
+        [], [], [], 0u64, spill_budget_for_sort()
+    )
+    defer sorter.cleanup()
+    let lb_opt: Option<LimitByOperator> = .None
+    defer pipeline_cleanup_lb_opt(mut lb_opt)
+    let meta_ready = false
+    let consume_res: std.Result<(), Error> = .Ok(())
+    scope {
+        let prod_task: std.tasks.Task<std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error>, std.tasks.NoError> = fork {
+            let ws = bh_storage.ScanStats.zero()
+            let wt = bh_trace.TraceMetrics.zero()
+            let pr: std.Result<(), Error> = try {
+                pipeline_plan_to_distinct_stream(
+                    frame.base_input.clone(), src_opt.clone(), db, qs,
+                    spec.clone(), frame.project_schema.clone(),
+                    ch, mut ws, mut wt
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            let prod_out: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> = match pr {
+                .Ok(()) => .Ok((ws, wt)),
+                .Err(e) => .Err(e),
+            }
+            prod_out
+        }
+        let cr: std.Result<(), Error> = try {
+            let running = true
+            while running {
+                let recv_res: std.Result<StreamEvent, std.sync.ChannelClosed> = try {
+                    .Ok(std.sync.Channel.recv<StreamEvent>(ch)?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+                }
+                match recv_res {
+                    .Err(_) => running = false,
+                    .Ok(ev) => match move ev {
+                        .Block(blk) => {
+                            if !meta_ready && blk.columns.len() > 0u64 {
+                                let meta = pipeline_sort_meta_from_emitted(
+                                    blk.clone_block(), spec, num_out_cols
+                                )
+                                if has_sort {
+                                    sorter.key_col_idxs = meta.sort_key_idxs.clone()
+                                    sorter.descs = meta.descs.clone()
+                                    sorter.nulls_firsts = meta.nulls_firsts.clone()
+                                    sorter.num_out_cols = if spec.limit_by.is_none() {
+                                        num_out_cols
+                                    } else {
+                                        0u64
+                                    }
+                                }
+                                match spec.limit_by {
+                                    .Some(lb_clause) => {
+                                        lb_opt = .Some(LimitByOperator.new(
+                                            meta.lb_by_idxs.clone(),
+                                            meta.lb_by_dtypes.clone(),
+                                            num_out_cols,
+                                            lb_clause.limit,
+                                            lb_clause.offset,
+                                            spill_budget_for_limit_by()
+                                        ))
+                                    }
+                                    .None => ()
+                                }
+                                meta_ready = true
+                            }
+                            if meta_ready {
+                                if has_sort {
+                                    sorter.feed_block(blk)?
+                                } else {
+                                    match std.mem.replace(mut lb_opt, Option<LimitByOperator>.None) {
+                                        .Some(lb_op) => {
+                                            let feed_res: std.Result<bool, Error> = try {
+                                                .Ok(lb_op.feed_block(blk, mut sink)?)
+                                            } catch {
+                                                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                                            }
+                                            match feed_res {
+                                                .Ok(stop) => {
+                                                    lb_opt = .Some(lb_op)
+                                                    if stop {
+                                                        stopped = true
+                                                        running = false
+                                                    }
+                                                }
+                                                .Err(e) => {
+                                                    lb_op.cleanup()
+                                                    fail e
+                                                }
+                                            }
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        if stopped || cr.is_err() {
+            std.sync.Channel.close<StreamEvent>(ch)
+        }
+        producer_res = std.tasks.Task.join_ok<std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error>>(move prod_task)
+        consume_res = cr
+    }
+    std.sync.Channel.release<StreamEvent>(move ch)
+    match consume_res {
+        .Err(ce) => fail ce,
+        .Ok(()) => ()
+    }
+    match producer_res {
+        .Ok((ws, wt)) => {
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+        }
+        .Err(e) => {
+            ExecGuard.check_cancelled_or_timeout()?
+            if !(stopped && e.code == 394u32) {
+                fail e
+            }
+        }
+    }
+    if !meta_ready {
+        if sink.schema_sample.is_none() {
+            match frame.project_schema.clone() {
+                .Some(sc) => {
+                    let empty = pipeline_empty_block(sc)
+                    let _ = pipe_sink_push(mut sink, move empty)?
+                }
+                .None => ()
+            }
+        }
+        return ()
+    }
+    if has_sort {
+        match spec.limit_by.clone() {
+            .Some(_lb_clause) => {
+                match std.mem.replace(mut lb_opt, Option<LimitByOperator>.None) {
+                    .Some(lb_op) => {
+                        defer lb_op.cleanup()
+                        let cur = sorter.open_merge_cursor()?
+                        defer cur.close(mut sorter.arena)
+                        let done = false
+                        while !done {
+                            match cur.next_block(SORT_MERGE_OUT_ROWS, mut sorter.arena)? {
+                                .Some(blk) => {
+                                    if lb_op.feed_block(blk, mut sink)? {
+                                        done = true
+                                    }
+                                }
+                                .None => done = true,
+                            }
+                        }
+                        lb_op.finish(mut sink, mut trace)?
+                        trace.spill_bytes += sorter.spill_disk_bytes
+                        trace.spill_ns += sorter.spill_ns
+                    }
+                    .None => ()
+                }
+                if sink.schema_sample.is_none() {
+                    match frame.project_schema.clone() {
+                        .Some(sc) => {
+                            let empty = pipeline_empty_block(sc)
+                            let _ = pipe_sink_push(mut sink, move empty)?
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .None => {
+                sorter.finish_to_sink(mut sink, mut trace)?
+            }
+        }
+    } else {
+        match std.mem.replace(mut lb_opt, Option<LimitByOperator>.None) {
+            .Some(lb_op) => {
+                defer lb_op.cleanup()
+                lb_op.finish(mut sink, mut trace)?
+            }
+            .None => ()
+        }
+        if sink.schema_sample.is_none() {
+            match frame.project_schema.clone() {
+                .Some(sc) => {
+                    let empty = pipeline_empty_block(sc)
+                    let _ = pipe_sink_push(mut sink, move empty)?
+                }
+                .None => ()
+            }
+        }
+    }
+    let _ = num_out_cols
+}
+
+priv fn exec_limit_by_plain_2d_into_sink(
+    frame: PostFrame,
+    lb_clause: bh_plan.BoundLimitBy,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if lb_clause.limit == 0u64 {
+        let empty = match frame.project_schema.clone() {
+            .Some(sc) => pipeline_empty_block(sc)
+            .None => bh_types.Block.empty()
+        }
+        let _ = pipe_sink_push(mut sink, move empty)?
+        return ()
+    }
+    let spec = ParallelSortSpec {
+        project_items: frame.project_items.clone()
+        project_schema: frame.project_schema.clone()
+        order_by: []
+        limit_by: Option.Some(lb_clause.clone())
+    }
+    let lb_opt: Option<LimitByOperator> = .None
+    defer pipeline_cleanup_lb_opt(mut lb_opt)
+    let initialized = false
+    stream_plan_blocks(
+        frame.base_input, src_opt, db, qs, [], mut stats, mut trace,
+        { blk, s, t => {
+            let layout_res: std.Result<SortChunkLayout, Error> = try {
+                .Ok(eval_chunk_for_sort_and_limit_by(
+                    blk, spec.clone(), mut s, mut t
+                )?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match layout_res {
+                .Err(e) => .Err(e),
+                .Ok(layout) => {
+                    if !initialized {
+                        initialized = true
+                        lb_opt = .Some(LimitByOperator.new(
+                            layout.lb_by_idxs.clone(),
+                            layout.lb_by_dtypes.clone(),
+                            layout.num_out_cols,
+                            lb_clause.limit,
+                            lb_clause.offset,
+                            spill_budget_for_limit_by()
+                        ))
+                    }
+                    match std.mem.replace(mut lb_opt, Option<LimitByOperator>.None) {
+                        .Some(lb) => {
+                            let feed_res: std.Result<bool, Error> = try {
+                                .Ok(lb.feed_block(layout.block, mut sink)?)
+                            } catch {
+                                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                            }
+                            match feed_res {
+                                .Ok(stop) => {
+                                    lb_opt = .Some(lb)
+                                    .Ok(stop)
+                                }
+                                .Err(e) => {
+                                    lb.cleanup()
+                                    .Err(e)
+                                }
+                            }
+                        }
+                        .None => .Ok(false)
+                    }
+                }
+            }
+        }}
+    )?
+    match std.mem.replace(mut lb_opt, Option<LimitByOperator>.None) {
+        .Some(lb) => {
+            defer lb.cleanup()
+            lb.finish(mut sink, mut trace)?
+        }
+        .None => ()
+    }
+    if sink.schema_sample.is_none() {
+        match frame.project_schema.clone() {
+            .Some(sc) => {
+                let empty = pipeline_empty_block(sc)
+                let _ = pipe_sink_push(mut sink, move empty)?
+            }
+            .None => ()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sink-into pipeline entry points
 // ---------------------------------------------------------------------------
@@ -605,24 +1788,15 @@ priv fn exec_physical_inner(
                     return ()
                 }
                 bh_ast.UnionMode.Distinct => {
-                    let lb = exec_physical_to_block(
-                        left, src_opt, db, qs, mut stats, mut trace
+                    let branches: Vec<bh_plan.PhysicalPlan> = []
+                    pipeline_flatten_union_distinct_left(
+                        left, right, qs, mut branches
                     )?
-                    let rb = exec_physical_to_block(
-                        right, src_opt, db, qs, mut stats, mut trace
+                    exec_union_distinct_into_sink(
+                        branches, output_schema, post_ops,
+                        u_limit, u_offset, src_opt, db, qs,
+                        mut sink, mut stats, mut trace
                     )?
-                    let combined = combine_union_blocks(lb, rb, bh_ast.UnionMode.Distinct)?
-                    let limited = post_process_block(
-                        combined, [], [], [], false, Option.None, u_limit, u_offset
-                    )
-                    if post_ops.len() > 0u64 {
-                        let out = apply_stateless_ops(
-                            limited, post_ops, mut stats, mut trace
-                        )?
-                        let _ = pipe_sink_push(mut sink, move out)?
-                    } else {
-                        let _ = pipe_sink_push(mut sink, move limited)?
-                    }
                     return ()
                 }
                 bh_ast.UnionMode.Default => {
@@ -1016,29 +2190,127 @@ priv fn exec_physical_inner(
                                 }
                                 .None => ()
                             }
-                            match try_exec_late_mat_topk_bound(
-                                prepared, sort_spec.order_by,
-                                proj_items, frame.limit, frame.offset,
-                                mut stats, mut trace
-                            )? {
-                                .Some(blk) => {
-                                    let _ = pipe_sink_push(mut sink, move blk)?
-                                    return ()
+                            if cap_val <= 262_144u64 {
+                                match try_exec_late_mat_topk_bound(
+                                    prepared, sort_spec.order_by,
+                                    proj_items, frame.limit, frame.offset,
+                                    mut stats, mut trace
+                                )? {
+                                    .Some(blk) => {
+                                        let _ = pipe_sink_push(mut sink, move blk)?
+                                        return ()
+                                    }
+                                    .None => ()
                                 }
-                                .None => ()
+                                let out = exec_parallel_topk_scan_bound(
+                                    prepared, sort_spec.order_by.clone(), proj_items,
+                                    cap_val, frame.offset ?? 0u64, mut stats, mut trace
+                                )?
+                                let _ = pipe_sink_push(mut sink, move out)?
+                                return ()
                             }
-                            let out = exec_parallel_topk_scan_bound(
-                                prepared, sort_spec.order_by.clone(), proj_items,
-                                cap_val, frame.offset ?? 0u64, mut stats, mut trace
-                            )?
-                            let _ = pipe_sink_push(mut sink, move out)?
-                            return ()
                         }
                     }
                     .None => ()
                 }
             }
             _ => ()
+        }
+    }
+
+    // ---- Case 2B: Parallel/streaming ORDER BY + optional LIMIT BY ----------
+    if frame.agg.is_none()
+        && frame.windows.is_none()
+        && !frame.distinct
+        && frame.sort.is_some()
+    {
+        let sort_spec = match frame.sort.clone() {
+            .Some(s) => s,
+            .None => fail Error { code: 43u32, msg: "missing sort spec" },
+        }
+        pipeline_with_frame_sink(
+            mut sink, frame.limit, frame.offset,
+            { work_sink => try {
+                exec_sort_frame_2b_into_sink(
+                    frame.clone(), sort_spec.clone(), src_opt, db, qs,
+                    mut work_sink, mut stats, mut trace
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }}
+        )?
+        return ()
+    }
+
+    // ---- Case 2C: Streaming DISTINCT ---------------------------------------
+    if frame.agg.is_none()
+        && frame.windows.is_none()
+        && frame.distinct
+    {
+        if frame.sort.is_none() && frame.limit_by.is_none() {
+            pipeline_with_frame_sink(
+                mut sink, frame.limit, frame.offset,
+                { work_sink => try {
+                    exec_distinct_plain_2c_into_sink(
+                        frame.clone(), src_opt, db, qs,
+                        mut work_sink, mut stats, mut trace
+                    )?
+                    .Ok(())
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }}
+            )?
+            return ()
+        }
+        let order_by: Vec<bh_plan.BoundOrderItem> = match frame.sort.clone() {
+            .Some(s) => s.order_by
+            .None => []
+        }
+        let spec = ParallelSortSpec {
+            project_items: frame.project_items.clone()
+            project_schema: frame.project_schema.clone()
+            order_by: order_by
+            limit_by: frame.limit_by.clone()
+        }
+        pipeline_with_frame_sink(
+            mut sink, frame.limit, frame.offset,
+            { work_sink => try {
+                exec_distinct_sorted_2c_into_sink(
+                    frame.clone(), spec.clone(), src_opt, db, qs,
+                    mut work_sink, mut stats, mut trace
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }}
+        )?
+        return ()
+    }
+
+    // ---- Case 2D: Streaming LIMIT BY without ORDER BY ----------------------
+    if frame.agg.is_none()
+        && frame.windows.is_none()
+        && !frame.distinct
+        && frame.sort.is_none()
+    {
+        match frame.limit_by.clone() {
+            .Some(lb_clause) => {
+                pipeline_with_frame_sink(
+                    mut sink, frame.limit, frame.offset,
+                    { work_sink => try {
+                        exec_limit_by_plain_2d_into_sink(
+                            frame.clone(), lb_clause.clone(), src_opt, db, qs,
+                            mut work_sink, mut stats, mut trace
+                        )?
+                        .Ok(())
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }}
+                )?
+                return ()
+            }
+            .None => ()
         }
     }
 
@@ -1241,6 +2513,235 @@ priv fn exec_physical_inner(
     )?
 }
 
+priv fn pipeline_flatten_union_distinct_left(
+    left: bh_plan.PhysicalPlan,
+    right: bh_plan.PhysicalPlan,
+    qs: QuerySettings,
+    mut branches: Vec<bh_plan.PhysicalPlan>
+) -> () needs { bh_funcs.Functions } fails { Error } {
+    match left.clone() {
+        .Union { left: ll, right: lr, mode, output_schema: _ } => {
+            let resolved = resolve_union_mode(mode, qs)?
+            if resolved == bh_ast.UnionMode.Distinct {
+                pipeline_flatten_union_distinct_left(
+                    ll.get().clone(), lr.get().clone(), qs, mut branches
+                )?
+            } else {
+                branches.push(left.clone())
+            }
+        }
+        _ => branches.push(left.clone())
+    }
+    branches.push(right.clone())
+}
+
+/// Streams every branch of a `UNION DISTINCT` through `Coerce(output_schema)`
+/// into one spillable `DistinctOperator`, emitting directly into `target_sink`.
+priv fn exec_union_distinct_emit(
+    branches: Vec<bh_plan.PhysicalPlan>,
+    output_schema: Vec<bh_plan.OutputColumn>,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut target_sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let ncols = output_schema.len()
+    let key_idxs: Vec<u64> = Vec.with_capacity(ncols)
+    let key_dtypes: Vec<bh_types.DataType> = Vec.with_capacity(ncols)
+    let i = 0u64
+    while i < ncols {
+        key_idxs.push(i)
+        key_dtypes.push(output_schema[i].dtype.clone())
+        i += 1u64
+    }
+    let dist = DistinctOperator.new(
+        key_idxs, key_dtypes, ncols, spill_budget_for_distinct()
+    )
+    defer dist.cleanup()
+    let branch_ops: Vec<StatelessOp> = [StatelessOp.Coerce(output_schema.clone())]
+    let stopped = false
+    for branch in branches.clone() {
+        if !stopped && !target_sink.reached_limit {
+            stream_plan_blocks(
+                branch.clone(), src_opt, db, qs, branch_ops,
+                mut stats, mut trace,
+                { blk, _s, _t => try {
+                    let stop = dist.feed_block(blk, mut target_sink)?
+                    if stop {
+                        stopped = true
+                    }
+                    .Ok(stopped)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }}
+            )?
+        }
+    }
+    dist.finish(mut target_sink, mut trace)?
+    if target_sink.schema_sample.is_none() {
+        let empty = pipeline_empty_block(output_schema)
+        let _ = pipe_sink_push(mut target_sink, move empty)?
+    }
+}
+
+/// Streams a `UNION DISTINCT` through a single spillable `DistinctOperator`,
+/// applying an optional union `LIMIT/OFFSET` and outer stateless `extra_ops`.
+priv fn exec_union_distinct_into_sink(
+    branches: Vec<bh_plan.PhysicalPlan>,
+    output_schema: Vec<bh_plan.OutputColumn>,
+    extra_ops: Vec<StatelessOp>,
+    u_limit: Option<u64>,
+    u_offset: Option<u64>,
+    src_opt: Option<bh_plan.BoundSource>,
+    db: str,
+    qs: QuerySettings,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    if extra_ops.len() == 0u64 {
+        pipeline_with_frame_sink(
+            mut sink, u_limit, u_offset,
+            { work_sink => try {
+                exec_union_distinct_emit(
+                    branches.clone(), output_schema.clone(),
+                    src_opt, db, qs, mut work_sink, mut stats, mut trace
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }}
+        )?
+        return ()
+    }
+    if u_limit.is_some() || u_offset.is_some() {
+        let local = pipe_sink_collect(u_limit, u_offset)
+        let run_res: std.Result<(), Error> = try {
+            exec_union_distinct_emit(
+                branches.clone(), output_schema.clone(),
+                src_opt, db, qs, mut local, mut stats, mut trace
+            )?
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match run_res {
+            .Ok(()) => {
+                let fin = pipe_sink_finish(move local, Option.None)?
+                let out = apply_stateless_ops(
+                    fin.block, extra_ops, mut stats, mut trace
+                )?
+                let _ = pipe_sink_push(mut sink, move out)?
+            }
+            .Err(e) => {
+                pipe_sink_release(move local)
+                fail e
+            }
+        }
+        return ()
+    }
+    let ch: std.sync.Channel<StreamEvent> = std.sync.Channel.new<StreamEvent>(8u64)
+    let stopped = false
+    let producer_res: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> =
+        .Ok((bh_storage.ScanStats.zero(), bh_trace.TraceMetrics.zero()))
+    let consume_res: std.Result<(), Error> = scope {
+        let prod_task: std.tasks.Task<std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error>, std.tasks.NoError> = fork {
+            let ws = bh_storage.ScanStats.zero()
+            let wt = bh_trace.TraceMetrics.zero()
+            let ch_sink = pipe_sink_stream(
+                std.sync.Channel.sink<StreamEvent>(ch),
+                Option.None,
+                Option.None
+            )
+            let pr: std.Result<(), Error> = try {
+                exec_union_distinct_emit(
+                    branches.clone(), output_schema.clone(),
+                    src_opt.clone(), db, qs, mut ch_sink, mut ws, mut wt
+                )?
+                .Ok(())
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            match pr {
+                .Ok(()) => {
+                    let finish_res: std.Result<PipeSinkResult, Error> = try {
+                        .Ok(pipe_sink_finish(move ch_sink, Option.None)?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                    let pr_out: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> = match finish_res {
+                        .Ok(_) => .Ok((ws, wt)),
+                        .Err(e) => .Err(e),
+                    }
+                    pr_out
+                }
+                .Err(e) => {
+                    pipe_sink_release(move ch_sink)
+                    let err_out: std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error> = .Err(e)
+                    err_out
+                }
+            }
+        }
+        let cr: std.Result<(), Error> = try {
+            let running = true
+            while running {
+                let recv_res: std.Result<StreamEvent, std.sync.ChannelClosed> = try {
+                    .Ok(std.sync.Channel.recv<StreamEvent>(ch)?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+                }
+                match recv_res {
+                    .Err(_) => running = false,
+                    .Ok(ev) => match move ev {
+                        .Block(blk) => {
+                            let out = apply_stateless_ops(
+                                blk, extra_ops, mut stats, mut trace
+                            )?
+                            let stop = pipe_sink_push(mut sink, move out)?
+                            if stop {
+                                stopped = true
+                                running = false
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        if stopped || cr.is_err() {
+            std.sync.Channel.close<StreamEvent>(ch)
+        }
+        producer_res = std.tasks.Task.join_ok<std.Result<(bh_storage.ScanStats, bh_trace.TraceMetrics), Error>>(move prod_task)
+        cr
+    }
+    std.sync.Channel.release<StreamEvent>(move ch)
+    match consume_res {
+        .Err(ce) => fail ce,
+        .Ok(()) => ()
+    }
+    match producer_res {
+        .Ok((ws, wt)) => {
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+        }
+        .Err(e) => {
+            ExecGuard.check_cancelled_or_timeout()?
+            if !(stopped && e.code == 394u32) {
+                fail e
+            }
+        }
+    }
+}
+
 /// Streams a UNION ALL as left branch then right branch through the same
 /// stateless post-op chain (`Coerce(output_schema)` followed by `extra_ops`),
 /// stopping before touching the right branch once `sink.reached_limit`.
@@ -1379,21 +2880,15 @@ priv fn exec_stateless_dispatch(
                     )?
                 }
                 bh_ast.UnionMode.Distinct => {
-                    let lb = exec_physical_to_block(
-                        left.get().clone(), src_opt, db, qs,
-                        mut stats, mut trace
+                    let branches: Vec<bh_plan.PhysicalPlan> = []
+                    pipeline_flatten_union_distinct_left(
+                        left.get().clone(), right.get().clone(), qs, mut branches
                     )?
-                    let rb = exec_physical_to_block(
-                        right.get().clone(), src_opt, db, qs,
-                        mut stats, mut trace
+                    exec_union_distinct_into_sink(
+                        branches, output_schema, ops,
+                        Option.None, Option.None, src_opt, db, qs,
+                        mut sink, mut stats, mut trace
                     )?
-                    let combined = combine_union_blocks(
-                        lb, rb, bh_ast.UnionMode.Distinct
-                    )?
-                    let out = apply_stateless_ops(
-                        combined, ops, mut stats, mut trace
-                    )?
-                    let _ = pipe_sink_push(mut sink, move out)?
                 }
                 bh_ast.UnionMode.Default => {
                     fail Error { code: 48u32, msg: "UNION mode unresolved" }
@@ -1702,6 +3197,151 @@ priv fn exec_agg_tail(
     )?
 }
 
+priv fn exec_post_tail_into_sink(
+    result: bh_types.Block,
+    eval_block: bh_types.Block,
+    num_out_cols: u64,
+    distinct: bool,
+    srt: Option<bh_plan.SortSpec>,
+    lb: Option<bh_plan.BoundLimitBy>,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry }
+    fails { Error } {
+    let work_eval = eval_block.clone_block()
+    if distinct {
+        let key_idxs: Vec<u64> = Vec.with_capacity(num_out_cols)
+        let key_dtypes: Vec<bh_types.DataType> = Vec.with_capacity(num_out_cols)
+        let i = 0u64
+        while i < num_out_cols && i < eval_block.columns.len() {
+            key_idxs.push(i)
+            key_dtypes.push(eval_block.columns[i].dtype.clone())
+            i += 1u64
+        }
+        let keep_all = srt.is_some() || lb.is_some()
+        let dist_num_out = if keep_all { 0u64 } else { num_out_cols }
+        let dist = DistinctOperator.new(
+            key_idxs, key_dtypes, dist_num_out, spill_budget_for_distinct()
+        )
+        defer dist.cleanup()
+        if !keep_all {
+            let _ = dist.feed_block(eval_block.clone_block(), mut sink)?
+            dist.finish(mut sink, mut trace)?
+            if sink.schema_sample.is_none() && result.columns.len() > 0u64 {
+                let empty = bh_types.Block.slice_rows(
+                    result.clone_block(), 0u64, 0u64
+                )
+                let _ = pipe_sink_push(mut sink, move empty)?
+            }
+            return ()
+        }
+        let local = pipe_sink_collect(Option.None, Option.None)
+        let run_res: std.Result<(), Error> = try {
+            let _ = dist.feed_block(eval_block.clone_block(), mut local)?
+            dist.finish(mut local, mut trace)?
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        match run_res {
+            .Ok(()) => {
+                let fin = pipe_sink_finish(move local, Option.None)?
+                work_eval = fin.block
+            }
+            .Err(e) => {
+                pipe_sink_release(move local)
+                fail e
+            }
+        }
+    }
+    match srt.clone() {
+        .Some(s) => {
+            let layout = pipeline_eval_post_tail_layout(
+                work_eval.clone_block(), num_out_cols,
+                s.order_by.clone(), lb.clone(), mut stats, mut trace
+            )?
+            let lb_present = lb.is_some()
+            let sorter = ExternalSorter.new(
+                layout.sort_key_idxs.clone(),
+                layout.descs.clone(),
+                layout.nulls_firsts.clone(),
+                if lb_present { 0u64 } else { num_out_cols },
+                spill_budget_for_sort()
+            )
+            defer sorter.cleanup()
+            sorter.feed_block(layout.block)?
+            match lb.clone() {
+                .Some(lb_clause) => {
+                    let lb_op = LimitByOperator.new(
+                        layout.lb_by_idxs.clone(),
+                        layout.lb_by_dtypes.clone(),
+                        num_out_cols,
+                        lb_clause.limit,
+                        lb_clause.offset,
+                        spill_budget_for_limit_by()
+                    )
+                    defer lb_op.cleanup()
+                    let cur = sorter.open_merge_cursor()?
+                    defer cur.close(mut sorter.arena)
+                    let done = false
+                    while !done {
+                        match cur.next_block(SORT_MERGE_OUT_ROWS, mut sorter.arena)? {
+                            .Some(blk) => {
+                                if lb_op.feed_block(blk, mut sink)? {
+                                    done = true
+                                }
+                            }
+                            .None => done = true,
+                        }
+                    }
+                    lb_op.finish(mut sink, mut trace)?
+                    trace.spill_bytes += sorter.spill_disk_bytes
+                    trace.spill_ns += sorter.spill_ns
+                    if sink.schema_sample.is_none() && result.columns.len() > 0u64 {
+                        let empty = bh_types.Block.slice_rows(
+                            result.clone_block(), 0u64, 0u64
+                        )
+                        let _ = pipe_sink_push(mut sink, move empty)?
+                    }
+                }
+                .None => {
+                    sorter.finish_to_sink(mut sink, mut trace)?
+                }
+            }
+        }
+        .None => match lb.clone() {
+            .Some(lb_clause) => {
+                let layout = pipeline_eval_post_tail_layout(
+                    work_eval.clone_block(), num_out_cols, [],
+                    Option.Some(lb_clause.clone()), mut stats, mut trace
+                )?
+                let lb_op = LimitByOperator.new(
+                    layout.lb_by_idxs.clone(),
+                    layout.lb_by_dtypes.clone(),
+                    num_out_cols,
+                    lb_clause.limit,
+                    lb_clause.offset,
+                    spill_budget_for_limit_by()
+                )
+                defer lb_op.cleanup()
+                let _ = lb_op.feed_block(layout.block, mut sink)?
+                lb_op.finish(mut sink, mut trace)?
+                if sink.schema_sample.is_none() && result.columns.len() > 0u64 {
+                    let empty = bh_types.Block.slice_rows(
+                        result.clone_block(), 0u64, 0u64
+                    )
+                    let _ = pipe_sink_push(mut sink, move empty)?
+                }
+            }
+            .None => {
+                let _ = pipe_sink_push(mut sink, move result.clone_block())?
+            }
+        }
+    }
+}
+
 priv fn exec_post_tail(
     work_in: bh_types.Block,
     windows: Option<Vec<bh_plan.BoundExpr>>,
@@ -1797,67 +3437,25 @@ priv fn exec_post_tail(
     }
     let eval_block = bh_types.Block { columns: eval_cols, rows: result.rows }
 
-    let row_keys: Vec<Vec<bh_types.Field>> = []
-    let descs: Vec<bool> = []
-    let nulls_firsts: Vec<bool> = []
-    match srt.clone() {
-        .Some(s) => {
-            let key_cols: Vec<bh_types.Column> = []
-            for item in s.order_by.clone() {
-                key_cols.push(eval_bound_expr_chunk(
-                    item.expr, eval_block.clone_block(),
-                    mut stats, mut trace
-                )?)
-                descs.push(item.desc)
-                match item.nulls_first {
-                    .Some(v) => nulls_firsts.push(v),
-                    .None => nulls_firsts.push(false),
-                }
-            }
-            let ncols_k = key_cols.len()
-            let r = 0u64
-            while r < result.rows {
-                let rowk: Vec<bh_types.Field> = Vec.with_capacity(ncols_k)
-                let ki = 0u64
-                while ki < ncols_k {
-                    rowk.push(key_cols[ki].data.get_field(r))
-                    ki += 1u64
-                }
-                row_keys.push(rowk)
-                r += 1u64
-            }
-        }
-        .None => ()
+    if limit is .Some(0u64) {
+        let empty = bh_types.Block.slice_rows(result.clone_block(), 0u64, 0u64)
+        let _ = pipe_sink_push(mut sink, move empty)?
+        return ()
     }
-
-    let lb_plan: Option<LimitByPlan> = match lb.clone() {
-        .None => Option.None,
-        .Some(clause) => {
-            let by_cols: Vec<bh_types.Column> = []
-            for b in clause.by.clone() {
-                by_cols.push(eval_bound_expr_chunk(
-                    b, eval_block.clone_block(), mut stats, mut trace
-                )?)
-            }
-            let keys: Vec<str> = []
-            let r = 0u64
-            while r < result.rows {
-                keys.push(row_key_from_columns(by_cols, r))
-                r += 1u64
-            }
-            Option.Some(LimitByPlan {
-                limit: clause.limit
-                offset: clause.offset
-                keys: keys
-            })
-        }
-    }
-
-    let post = post_process_block(
-        result, row_keys, descs, nulls_firsts, distinct,
-        lb_plan, limit, offset
-    )
-    let _ = pipe_sink_push(mut sink, move post)?
+    let num_out_cols = result.columns.len()
+    pipeline_with_frame_sink(
+        mut sink, limit, offset,
+        { work_sink => try {
+            exec_post_tail_into_sink(
+                result.clone_block(), eval_block.clone_block(), num_out_cols,
+                distinct, srt.clone(), lb.clone(),
+                mut work_sink, mut stats, mut trace
+            )?
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }}
+    )?
 }
 
 // ---------------------------------------------------------------------------
