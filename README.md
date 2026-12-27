@@ -147,7 +147,7 @@ Because it's easy for autonomous agents to accidentally overfit to a fixed bench
 
 ## Quick Start
 
-Requires **[Blood `0.0.23`](https://github.com/anomalyco/blood)** and **Clang 16+**.
+Requires **[Blood `0.0.25`](https://github.com/anomalyco/blood)** and **Clang 16+**.
 
 ### Build & Test
 
@@ -159,9 +159,6 @@ blood test --all-reaching --format=compact
 # Build optimized release binaries
 blood build apps/bloodhouse_local --release --opt 3 --lto thin -o dist/bloodhouse-local
 blood build apps/bloodhouse_server --release --opt 3 --lto thin -o dist/bloodhouse-server
-
-# Optional: 2-stage Profile-Guided Optimization build (general synthetic analytical workload)
-./scripts/build_pgo.sh
 ```
 
 ### Query Locally (`bloodhouse-local`)
