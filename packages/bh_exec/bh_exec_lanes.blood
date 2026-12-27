@@ -395,7 +395,7 @@ priv struct StreamWorkerProfile {
 priv fn lane_scan_stream_worker(
     prepared: PreparedScanPlan,
     chunks: Vec<bh_storage.ScanChunkRef>,
-    total: u64,
+    stripes: Vec<bh_storage.ChunkStripe>,
     ops: Vec<StatelessOp>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     next_idx: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -405,64 +405,75 @@ priv fn lane_scan_stream_worker(
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer } {
     let wscope = bh_trace.WorkerScope.begin(bh_trace.QueryTracer.is_enabled())
     defer finish_worker_scope(wscope)
+    let ctx = bh_storage.WorkerReadCtx.new()
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
-    while !lane_is_stopped(stop_flag) {
-        let ci = lane_claim_next(next_idx)
-        if ci >= total {
+    let n_stripes = stripes.len()
+    let n_chunks = chunks.len()
+    let done = false
+    while !done && !lane_is_stopped(stop_flag) {
+        let si = lane_claim_next(next_idx)
+        if si >= n_stripes {
             break
         }
-        let ws = bh_storage.ScanStats.zero()
-        let wt = bh_trace.TraceMetrics.zero()
-        let read_cols: Vec<str> = []
-        let res: std.Result<LaneMsg, Error> = try {
-            let scan_snap = op_perf_begin(leaf_node_id)
-            let sc = scan_chunk_filtered_bound(
-                prepared, chunks[ci].clone(), .None, .None, mut ws, mut wt
-            )?
-            add_unique_cols(mut read_cols, sc.read_cols)
-            wt.rows_filtered += sc.rows
-            let raw = lane_merge_blocks(sc.blocks)
-            if leaf_node_id > 0u64 {
-                let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
-                leaf_delta.rows_in += ws.rows_read
-                leaf_delta.rows_out += sc.rows
-                leaf_delta.blocks_out += 1u64
-                leaf_delta.output_bytes += bh_types.Block.approx_bytes(raw)
-                op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
-            }
-            let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
-                apply_stateless_ops_owned_prof(
-                    move raw, ops, mut ws, mut wt, mut op_deltas, true
+        let st = stripes[si]
+        let ci = st.start
+        while !done && ci < st.end && ci < n_chunks && !lane_is_stopped(stop_flag) {
+            let ws = bh_storage.ScanStats.zero()
+            let wt = bh_trace.TraceMetrics.zero()
+            let read_cols: Vec<str> = []
+            let res: std.Result<LaneMsg, Error> = try {
+                let scan_snap = op_perf_begin(leaf_node_id)
+                let sc = scan_chunk_filtered_bound_with_ctx(
+                    prepared, chunks[ci].clone(), .None, .None, mut ws, mut wt, mut ctx
                 )?
-            } else {
-                raw
+                add_unique_cols(mut read_cols, sc.read_cols)
+                wt.rows_filtered += sc.rows
+                let raw = lane_merge_blocks(sc.blocks)
+                if leaf_node_id > 0u64 {
+                    let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                    leaf_delta.rows_in += ws.rows_read
+                    leaf_delta.rows_out += sc.rows
+                    leaf_delta.blocks_out += 1u64
+                    leaf_delta.output_bytes += bh_types.Block.approx_bytes(raw)
+                    op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
+                }
+                let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                    apply_stateless_ops_owned_prof(
+                        move raw, ops, mut ws, mut wt, mut op_deltas, true
+                    )?
+                } else {
+                    raw
+                }
+                let pname = if ws.chunks_read > 0u64 { chunks[ci].part_name.clone() } else { "" }
+                .Ok(.Chunk {
+                    chunk_idx: ci
+                    block: out
+                    stats: ws
+                    trace: wt
+                    read_cols: read_cols
+                    part_name: pname
+                })
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
             }
-            let pname = if ws.chunks_read > 0u64 { chunks[ci].part_name.clone() } else { "" }
-            .Ok(.Chunk {
-                chunk_idx: ci
-                block: out
-                stats: ws
-                trace: wt
-                read_cols: read_cols
-                part_name: pname
-            })
-        } catch {
-            Error { code, msg } => .Err(Error { code: code, msg: msg }),
-        }
-        match res {
-            .Ok(msg) => {
-                let send_res = std.sync.Sink.send<LaneMsg>(worker_sink, move msg)
-                match send_res {
-                    .Ok(()) => ()
-                    .Err(_) => break,
+            match res {
+                .Ok(msg) => {
+                    let send_res = std.sync.Sink.send<LaneMsg>(worker_sink, move msg)
+                    match send_res {
+                        .Ok(()) => ()
+                        .Err(_) => {
+                            done = true
+                        },
+                    }
+                }
+                .Err(e) => {
+                    lane_set_stop(stop_flag)
+                    let _ = std.sync.Sink.send<LaneMsg>(worker_sink, .Err(e))
+                    done = true
                 }
             }
-            .Err(e) => {
-                lane_set_stop(stop_flag)
-                let _ = std.sync.Sink.send<LaneMsg>(worker_sink, .Err(e))
-                break
-            }
+            ci += 1u64
         }
     }
     let leaf_ns = leaf_delta.worker_sample_ns
@@ -765,15 +776,21 @@ priv fn lane_run_streaming(
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
+    let chunks = prepared.scan_plan.chunks.clone()
+    let stripes: Vec<bh_storage.ChunkStripe> = if source_kind == 0u64 {
+        bsn_effective_scan_stripes(prepared.scan_plan, total)
+    } else {
+        []
+    }
     let threads = effective_threads()
-    let workers = min_u64(threads, total)
+    let work_units = if source_kind == 0u64 { stripes.len() } else { total }
+    let workers = min_u64(threads, work_units)
     let ch: std.sync.Channel<LaneMsg> = std.sync.Channel.new<LaneMsg>(workers * 2u64)
     defer std.sync.Channel.release<LaneMsg>(move ch)
     let stop_flag = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic<bool>(move stop_flag)
     let next_idx = std.sync.Shared.new_atomic<u64>(0u64)
     defer std.sync.Shared.release_atomic<u64>(move next_idx)
-    let chunks = prepared.scan_plan.chunks.clone()
     let outcome: std.Result<(), Error> = scope {
         let prod_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             defer std.sync.Channel.close<LaneMsg>(ch)
@@ -787,7 +804,7 @@ priv fn lane_run_streaming(
                 defer std.sync.Sink.release<LaneMsg>(move worker_sink)
                 if source_kind == 0u64 {
                     lane_scan_stream_worker(
-                        prepared, chunks.clone(), total, ops.clone(),
+                        prepared, chunks.clone(), stripes.clone(), ops.clone(),
                         stop_child, next_child, worker_sink, leaf_node_id
                     )
                 } else if source_kind == 1u64 {
@@ -940,6 +957,7 @@ pub fn exec_parallel_scan_to_sink(
         return ()
     }
     if total <= 1u64 || threads <= 1u64 || tiny_limit {
+        let ser_ctx = bh_storage.WorkerReadCtx.new()
         let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
         let op_deltas = stateless_ops_init_deltas(ops)
         let cols_seen: Vec<str> = []
@@ -950,8 +968,8 @@ pub fn exec_parallel_scan_to_sink(
             let ws = bh_storage.ScanStats.zero()
             let wt = bh_trace.TraceMetrics.zero()
             let scan_snap = op_perf_begin(leaf_node_id)
-            let sc = scan_chunk_filtered_bound(
-                prepared, chunks[i].clone(), .None, .None, mut ws, mut wt
+            let sc = scan_chunk_filtered_bound_with_ctx(
+                prepared, chunks[i].clone(), .None, .None, mut ws, mut wt, mut ser_ctx
             )?
             if ws.chunks_read > 0u64 {
                 add_unique_part(mut parts_seen, chunks[i].part_name.clone())
@@ -1467,7 +1485,7 @@ priv fn lane_agg_worker_fail_cleanup(
 priv fn lane_scan_agg_worker(
     prepared: PreparedScanPlan,
     chunks: Vec<bh_storage.ScanChunkRef>,
-    total: u64,
+    stripes: Vec<bh_storage.ChunkStripe>,
     ops: Vec<StatelessOp>,
     agg_plan: BoundAggPlan,
     next_idx: std.sync.Atomic<u64>,
@@ -1493,6 +1511,7 @@ priv fn lane_scan_agg_worker(
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer std.sync.Shared.release_atomic<bool>(move spilled_once_child)
     defer bh_agg.TopKKeyGate.release_shared(move gate_child)
+    let ctx = bh_storage.WorkerReadCtx.new()
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let agg_delta = bh_trace.OperatorDelta.zero(agg_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
@@ -1520,208 +1539,217 @@ priv fn lane_scan_agg_worker(
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
     let parts_seen: Vec<str> = []
+    let n_stripes = stripes.len()
+    let n_chunks = chunks.len()
     let feed_err: Option<Error> = try {
         loop {
-            let idx = next_idx.fetch_add(1u64, .Relaxed)
-            if idx >= total {
+            let si = next_idx.fetch_add(1u64, .Relaxed)
+            if si >= n_stripes {
                 break
             }
-            let out: bh_types.Block = bh_types.Block.empty()
-            let used_prefilter = false
-            match pk_prefilter_col {
-                .Some(pk_col) => {
-                    bh_agg.TopKKeyGate.refresh_snap(gate_child, mut local_snap)
-                    if local_snap.active && local_snap.primary_kind != .None {
-                        used_prefilter = true
-                        let scan_snap = op_perf_begin(leaf_node_id)
-                        let s_before = if leaf_node_id > 0u64 { stats.clone() } else { bh_storage.ScanStats.zero() }
-                        let t_before = if leaf_node_id > 0u64 { trace.clone() } else { bh_trace.TraceMetrics.zero() }
-                        let pk_cols: Vec<str> = [pk_col.clone()]
-                        let ck_pk = bh_storage.ScanChunkRef {
-                            part_name: chunks[idx].part_name.clone()
-                            mark_start: chunks[idx].mark_start
-                            mark_end: chunks[idx].mark_end
-                            trace_enabled: trace_on
-                        }
-                        let res_pk = ts_read_chunk(
-                            prepared.db, prepared.table, ck_pk, pk_cols.clone()
-                        )?
-                        scan_handle_chunk_result(res_pk, mut stats, mut trace)
-                        add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
-                        add_unique_cols(mut read_cols, pk_cols)
-                        let pk_blk = lane_merge_blocks(res_pk.blocks)
-                        if pk_blk.rows == 0u64 {
-                            if leaf_node_id > 0u64 {
-                                let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
-                                leaf_delta.rows_in += stats.rows_read - s_before.rows_read
-                                leaf_delta.compressed_bytes += stats.compressed_bytes - s_before.compressed_bytes
-                                leaf_delta.uncompressed_bytes += stats.uncompressed_bytes - s_before.uncompressed_bytes
-                                leaf_delta.chunks_read += stats.chunks_read - s_before.chunks_read
-                                leaf_delta.io_read_ns += trace.io_read_ns - t_before.io_read_ns
-                                leaf_delta.decompress_ns += trace.decompress_ns - t_before.decompress_ns
-                                leaf_delta.decode_ns += trace.decode_ns - t_before.decode_ns
+            let st = stripes[si]
+            let next_ci = st.start
+            while next_ci < st.end && next_ci < n_chunks {
+                let idx = next_ci
+                next_ci += 1u64
+                let out: bh_types.Block = bh_types.Block.empty()
+                let used_prefilter = false
+                match pk_prefilter_col {
+                    .Some(pk_col) => {
+                        bh_agg.TopKKeyGate.refresh_snap(gate_child, mut local_snap)
+                        if local_snap.active && local_snap.primary_kind != .None {
+                            used_prefilter = true
+                            let scan_snap = op_perf_begin(leaf_node_id)
+                            let s_before = if leaf_node_id > 0u64 { stats.clone() } else { bh_storage.ScanStats.zero() }
+                            let t_before = if leaf_node_id > 0u64 { trace.clone() } else { bh_trace.TraceMetrics.zero() }
+                            let pk_cols: Vec<str> = [pk_col.clone()]
+                            let ck_pk = bh_storage.ScanChunkRef {
+                                part_name: chunks[idx].part_name.clone()
+                                mark_start: chunks[idx].mark_start
+                                mark_end: chunks[idx].mark_end
+                                trace_enabled: trace_on
                             }
-                            continue
-                        }
-                        match lane_find_col_idx(pk_blk, pk_col) {
-                            .Some(pk_ci) => {
-                                let pf_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-                                let keep_idxs: Vec<u64> = []
-                                let filtered = bh_agg.topk_filter_primary_col(
-                                    pk_blk.columns[pk_ci].data,
-                                    pk_blk.rows,
-                                    local_snap,
-                                    mut keep_idxs
-                                )
-                                if trace_on {
-                                    trace.filter_ns += bh_trace.elapsed_since(pf_t0)
-                                }
-                                if filtered && keep_idxs.len() == 0u64 {
-                                    if leaf_node_id > 0u64 {
-                                        let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
-                                        leaf_delta.rows_in += stats.rows_read - s_before.rows_read
-                                        leaf_delta.compressed_bytes += stats.compressed_bytes - s_before.compressed_bytes
-                                        leaf_delta.uncompressed_bytes += stats.uncompressed_bytes - s_before.uncompressed_bytes
-                                        leaf_delta.chunks_read += stats.chunks_read - s_before.chunks_read
-                                        leaf_delta.io_read_ns += trace.io_read_ns - t_before.io_read_ns
-                                        leaf_delta.decompress_ns += trace.decompress_ns - t_before.decompress_ns
-                                        leaf_delta.decode_ns += trace.decode_ns - t_before.decode_ns
-                                        leaf_delta.filter_ns += trace.filter_ns - t_before.filter_ns
-                                    }
-                                    continue
-                                }
-                                let other_cols = exclude_columns(
-                                    prepared.projected, [pk_col.clone()]
-                                )
-                                if filtered {
-                                    let orig_sel: Vec<u32> = Vec.with_capacity(keep_idxs.len())
-                                    for r in keep_idxs {
-                                        orig_sel.push(r.to_u32())
-                                    }
-                                    let any_read = true
-                                    let other_blk = if other_cols.len() > 0u64 {
-                                        read_chunk_selected_marks_gathered(
-                                            prepared.db,
-                                            prepared.table,
-                                            chunks[idx],
-                                            other_cols.clone(),
-                                            orig_sel,
-                                            prepared.table_spec.index_granularity,
-                                            prepared.var_width_cols,
-                                            mut stats,
-                                            mut trace,
-                                            mut any_read
-                                        )?
-                                    } else {
-                                        bh_types.Block.empty()
-                                    }
-                                    add_unique_cols(mut read_cols, other_cols)
-                                    let tk_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-                                    let pk_keep = take_block(pk_blk, keep_idxs)
-                                    if trace_on {
-                                        trace.filter_ns += bh_trace.elapsed_since(tk_t0)
-                                    }
-                                    out = if other_blk.columns.len() > 0u64 {
-                                        lane_combine_blocks_cols(move pk_keep, move other_blk)
-                                    } else {
-                                        pk_keep
-                                    }
-                                    trace.rows_filtered += out.rows
-                                } else {
-                                    let ck_rest = bh_storage.ScanChunkRef {
-                                        part_name: chunks[idx].part_name.clone()
-                                        mark_start: chunks[idx].mark_start
-                                        mark_end: chunks[idx].mark_end
-                                        trace_enabled: trace_on
-                                    }
-                                    let res_rest = ts_read_chunk(
-                                        prepared.db, prepared.table, ck_rest, other_cols.clone()
-                                    )?
-                                    scan_handle_chunk_result_addon(
-                                        res_rest, mut stats, mut trace
-                                    )
-                                    add_unique_cols(mut read_cols, other_cols)
-                                    let other_blk = lane_merge_blocks(res_rest.blocks)
-                                    out = if other_blk.columns.len() > 0u64 {
-                                        lane_combine_blocks_cols(move pk_blk, move other_blk)
-                                    } else {
-                                        pk_blk
-                                    }
-                                    trace.rows_filtered += out.rows
-                                }
+                            let res_pk = ts_read_chunk_with_ctx(
+                                prepared.db, prepared.table, ck_pk, pk_cols.clone(), mut ctx
+                            )?
+                            scan_handle_chunk_result(res_pk, mut stats, mut trace)
+                            add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
+                            add_unique_cols(mut read_cols, pk_cols)
+                            let pk_blk = lane_merge_blocks(res_pk.blocks)
+                            if pk_blk.rows == 0u64 {
                                 if leaf_node_id > 0u64 {
                                     let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
                                     leaf_delta.rows_in += stats.rows_read - s_before.rows_read
-                                    leaf_delta.rows_out += out.rows
-                                    leaf_delta.blocks_out += 1u64
-                                    leaf_delta.output_bytes += bh_types.Block.approx_bytes(out)
                                     leaf_delta.compressed_bytes += stats.compressed_bytes - s_before.compressed_bytes
                                     leaf_delta.uncompressed_bytes += stats.uncompressed_bytes - s_before.uncompressed_bytes
                                     leaf_delta.chunks_read += stats.chunks_read - s_before.chunks_read
                                     leaf_delta.io_read_ns += trace.io_read_ns - t_before.io_read_ns
                                     leaf_delta.decompress_ns += trace.decompress_ns - t_before.decompress_ns
                                     leaf_delta.decode_ns += trace.decode_ns - t_before.decode_ns
-                                    leaf_delta.prewhere_ns += trace.prewhere_ns - t_before.prewhere_ns
-                                    leaf_delta.filter_ns += trace.filter_ns - t_before.filter_ns
                                 }
+                                continue
                             }
-                            .None => {
-                                used_prefilter = false
+                            match lane_find_col_idx(pk_blk, pk_col) {
+                                .Some(pk_ci) => {
+                                    let pf_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                                    let keep_idxs: Vec<u64> = []
+                                    let filtered = bh_agg.topk_filter_primary_col(
+                                        pk_blk.columns[pk_ci].data,
+                                        pk_blk.rows,
+                                        local_snap,
+                                        mut keep_idxs
+                                    )
+                                    if trace_on {
+                                        trace.filter_ns += bh_trace.elapsed_since(pf_t0)
+                                    }
+                                    if filtered && keep_idxs.len() == 0u64 {
+                                        if leaf_node_id > 0u64 {
+                                            let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                                            leaf_delta.rows_in += stats.rows_read - s_before.rows_read
+                                            leaf_delta.compressed_bytes += stats.compressed_bytes - s_before.compressed_bytes
+                                            leaf_delta.uncompressed_bytes += stats.uncompressed_bytes - s_before.uncompressed_bytes
+                                            leaf_delta.chunks_read += stats.chunks_read - s_before.chunks_read
+                                            leaf_delta.io_read_ns += trace.io_read_ns - t_before.io_read_ns
+                                            leaf_delta.decompress_ns += trace.decompress_ns - t_before.decompress_ns
+                                            leaf_delta.decode_ns += trace.decode_ns - t_before.decode_ns
+                                            leaf_delta.filter_ns += trace.filter_ns - t_before.filter_ns
+                                        }
+                                        continue
+                                    }
+                                    let other_cols = exclude_columns(
+                                        prepared.projected, [pk_col.clone()]
+                                    )
+                                    if filtered {
+                                        let orig_sel: Vec<u32> = Vec.with_capacity(keep_idxs.len())
+                                        for r in keep_idxs {
+                                            orig_sel.push(r.to_u32())
+                                        }
+                                        let any_read = true
+                                        let other_blk = if other_cols.len() > 0u64 {
+                                            read_chunk_selected_marks_gathered_with_ctx(
+                                                prepared.db,
+                                                prepared.table,
+                                                chunks[idx],
+                                                other_cols.clone(),
+                                                orig_sel,
+                                                prepared.table_spec.index_granularity,
+                                                prepared.var_width_cols,
+                                                mut stats,
+                                                mut trace,
+                                                mut any_read,
+                                                mut ctx
+                                            )?
+                                        } else {
+                                            bh_types.Block.empty()
+                                        }
+                                        add_unique_cols(mut read_cols, other_cols)
+                                        let tk_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                                        let pk_keep = take_block(pk_blk, keep_idxs)
+                                        if trace_on {
+                                            trace.filter_ns += bh_trace.elapsed_since(tk_t0)
+                                        }
+                                        out = if other_blk.columns.len() > 0u64 {
+                                            lane_combine_blocks_cols(move pk_keep, move other_blk)
+                                        } else {
+                                            pk_keep
+                                        }
+                                        trace.rows_filtered += out.rows
+                                    } else {
+                                        let ck_rest = bh_storage.ScanChunkRef {
+                                            part_name: chunks[idx].part_name.clone()
+                                            mark_start: chunks[idx].mark_start
+                                            mark_end: chunks[idx].mark_end
+                                            trace_enabled: trace_on
+                                        }
+                                        let res_rest = ts_read_chunk_with_ctx(
+                                            prepared.db, prepared.table, ck_rest, other_cols.clone(), mut ctx
+                                        )?
+                                        scan_handle_chunk_result_addon(
+                                            res_rest, mut stats, mut trace
+                                        )
+                                        add_unique_cols(mut read_cols, other_cols)
+                                        let other_blk = lane_merge_blocks(res_rest.blocks)
+                                        out = if other_blk.columns.len() > 0u64 {
+                                            lane_combine_blocks_cols(move pk_blk, move other_blk)
+                                        } else {
+                                            pk_blk
+                                        }
+                                        trace.rows_filtered += out.rows
+                                    }
+                                    if leaf_node_id > 0u64 {
+                                        let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                                        leaf_delta.rows_in += stats.rows_read - s_before.rows_read
+                                        leaf_delta.rows_out += out.rows
+                                        leaf_delta.blocks_out += 1u64
+                                        leaf_delta.output_bytes += bh_types.Block.approx_bytes(out)
+                                        leaf_delta.compressed_bytes += stats.compressed_bytes - s_before.compressed_bytes
+                                        leaf_delta.uncompressed_bytes += stats.uncompressed_bytes - s_before.uncompressed_bytes
+                                        leaf_delta.chunks_read += stats.chunks_read - s_before.chunks_read
+                                        leaf_delta.io_read_ns += trace.io_read_ns - t_before.io_read_ns
+                                        leaf_delta.decompress_ns += trace.decompress_ns - t_before.decompress_ns
+                                        leaf_delta.decode_ns += trace.decode_ns - t_before.decode_ns
+                                        leaf_delta.prewhere_ns += trace.prewhere_ns - t_before.prewhere_ns
+                                        leaf_delta.filter_ns += trace.filter_ns - t_before.filter_ns
+                                    }
+                                }
+                                .None => {
+                                    used_prefilter = false
+                                }
                             }
                         }
                     }
+                    .None => ()
                 }
-                .None => ()
-            }
-            if !used_prefilter {
-                let ws = bh_storage.ScanStats.zero()
-                let wt = bh_trace.TraceMetrics.zero()
-                let scan_snap = op_perf_begin(leaf_node_id)
-                let sc = scan_chunk_filtered_bound(
-                    prepared, chunks[idx], output_cols_opt, .None,
-                    mut ws, mut wt
-                )?
-                if ws.chunks_read > 0u64 {
-                    add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
-                }
-                add_unique_cols(mut read_cols, sc.read_cols)
-                wt.rows_filtered += sc.rows
-                stats_add(mut stats, ws)
-                trace.accumulate(wt)
-                let raw = lane_merge_blocks(sc.blocks)
-                if leaf_node_id > 0u64 {
-                    let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
-                    leaf_delta.rows_in += ws.rows_read
-                    leaf_delta.rows_out += sc.rows
-                    leaf_delta.blocks_out += 1u64
-                    leaf_delta.output_bytes += bh_types.Block.approx_bytes(raw)
-                    op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
-                }
-                out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
-                    apply_stateless_ops_owned_prof(
-                        move raw, ops, mut stats, mut trace, mut op_deltas, true
+                if !used_prefilter {
+                    let ws = bh_storage.ScanStats.zero()
+                    let wt = bh_trace.TraceMetrics.zero()
+                    let scan_snap = op_perf_begin(leaf_node_id)
+                    let sc = scan_chunk_filtered_bound_with_ctx(
+                        prepared, chunks[idx], output_cols_opt, .None,
+                        mut ws, mut wt, mut ctx
                     )?
-                } else {
-                    raw
+                    if ws.chunks_read > 0u64 {
+                        add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
+                    }
+                    add_unique_cols(mut read_cols, sc.read_cols)
+                    wt.rows_filtered += sc.rows
+                    stats_add(mut stats, ws)
+                    trace.accumulate(wt)
+                    let raw = lane_merge_blocks(sc.blocks)
+                    if leaf_node_id > 0u64 {
+                        let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                        leaf_delta.rows_in += ws.rows_read
+                        leaf_delta.rows_out += sc.rows
+                        leaf_delta.blocks_out += 1u64
+                        leaf_delta.output_bytes += bh_types.Block.approx_bytes(raw)
+                        op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
+                    }
+                    out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                        apply_stateless_ops_owned_prof(
+                            move raw, ops, mut stats, mut trace, mut op_deltas, true
+                        )?
+                    } else {
+                        raw
+                    }
                 }
-            }
-            let chunk_bytes = estimate_block_mem_bytes(out)
-            lane_agg_reserve_bytes(tracker_child, chunk_bytes)
-            defer lane_agg_release_bytes(tracker_child, chunk_bytes)
-            let agg_in_rows = out.rows
-            let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(out) } else { 0u64 }
-            let agg_snap = op_perf_begin(agg_node_id)
-            lane_agg_feed_block(
-                mut agg, agg_plan, move out, tracker_child, spilled_once_child,
-                gate_child, mut local_snap,
-                high_water_pct, low_water_pct, min_worker_spill_bytes,
-                mut stats, mut trace
-            )?
-            if agg_node_id > 0u64 {
-                let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
-                agg_delta.rows_in += agg_in_rows
-                agg_delta.blocks_in += 1u64
-                agg_delta.input_bytes += agg_in_bytes
+                let chunk_bytes = estimate_block_mem_bytes(out)
+                lane_agg_reserve_bytes(tracker_child, chunk_bytes)
+                defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+                let agg_in_rows = out.rows
+                let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(out) } else { 0u64 }
+                let agg_snap = op_perf_begin(agg_node_id)
+                lane_agg_feed_block(
+                    mut agg, agg_plan, move out, tracker_child, spilled_once_child,
+                    gate_child, mut local_snap,
+                    high_water_pct, low_water_pct, min_worker_spill_bytes,
+                    mut stats, mut trace
+                )?
+                if agg_node_id > 0u64 {
+                    let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
+                    agg_delta.rows_in += agg_in_rows
+                    agg_delta.blocks_in += 1u64
+                    agg_delta.input_bytes += agg_in_bytes
+                }
             }
         }
         .None
@@ -2117,9 +2145,10 @@ pub fn exec_parallel_scan_to_agg(
     fails { Error } {
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
+    let stripes = bsn_effective_scan_stripes(prepared.scan_plan, total)
     let threads = effective_threads()
-    let workers = if total >= 2u64 && threads >= 2u64 {
-        min_u64(threads, total)
+    let workers = if stripes.len() >= 2u64 && threads >= 2u64 {
+        min_u64(threads, stripes.len())
     } else {
         1u64
     }
@@ -2146,7 +2175,7 @@ pub fn exec_parallel_scan_to_agg(
                 let gate_child = std.sync.Shared.share<bh_agg.TopKKeyGate>(shared_gate)
                 try {
                     .Ok(lane_scan_agg_worker(
-                        prepared, chunks, total, ops, agg_plan, next_chunk,
+                        prepared, chunks, stripes, ops, agg_plan, next_chunk,
                         wi, workers, total_budget, spill_dir,
                         high_water_pct, low_water_pct, min_worker_spill_bytes,
                         empty_output,
@@ -2594,6 +2623,7 @@ priv fn lane_sort_worker(
     num_plan: NumberSourcePlan,
     pq_plan: ParquetSourcePlan,
     chunks: Vec<bh_storage.ScanChunkRef>,
+    stripes: Vec<bh_storage.ChunkStripe>,
     total: u64,
     bs: u64,
     ops: Vec<StatelessOp>,
@@ -2611,6 +2641,7 @@ priv fn lane_sort_worker(
     let trace_on = bh_trace.QueryTracer.is_enabled()
     let wscope = bh_trace.WorkerScope.begin(trace_on)
     defer finish_worker_scope(wscope)
+    let ctx = bh_storage.WorkerReadCtx.new()
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
     let proj_delta = bh_trace.OperatorDelta.zero(if spec.project_items.is_some() { spec.project_node_id } else { 0u64 })
@@ -2639,137 +2670,145 @@ priv fn lane_sort_worker(
     } else {
         0u64
     }
+    let n_units = if source_kind == 0u64 { stripes.len() } else { total }
     let work_err: Option<Error> = try {
         loop {
-            ExecGuard.check_cancelled_or_timeout()?
-            let idx = next_idx.fetch_add(1u64, .Relaxed)
-            if idx >= total {
+            let unit = next_idx.fetch_add(1u64, .Relaxed)
+            if unit >= n_units {
                 break
             }
-            let raw: bh_types.Block = if source_kind == 0u64 {
-                let ws = bh_storage.ScanStats.zero()
-                let wt = bh_trace.TraceMetrics.zero()
-                let scan_snap = op_perf_begin(leaf_node_id)
-                let sc = scan_chunk_filtered_bound(
-                    prepared, chunks[idx].clone(), .None, .None,
-                    mut ws, mut wt
-                )?
-                if ws.chunks_read > 0u64 {
-                    add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
-                }
-                add_unique_cols(mut read_cols, sc.read_cols)
-                wt.rows_filtered += sc.rows
-                stats_add(mut stats, ws)
-                trace.accumulate(wt)
-                let blk = lane_merge_blocks(sc.blocks)
-                if leaf_node_id > 0u64 {
-                    let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
-                    leaf_delta.rows_in += ws.rows_read
-                    leaf_delta.rows_out += sc.rows
-                    leaf_delta.blocks_out += 1u64
-                    leaf_delta.output_bytes += bh_types.Block.approx_bytes(blk)
-                    op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
-                }
-                blk
-            } else if source_kind == 1u64 {
-                let total_count = match num_plan.count {
-                    .Some(t) => t
-                    .None => 0u64
-                }
-                let off = idx * bs
-                let rows = if total_count - off > bs { bs } else { total_count - off }
-                let gen_snap = op_perf_begin(leaf_node_id)
-                let blk = build_number_morsel_block(num_plan, off, rows)?
-                let gen_rows = blk.rows
-                let gen_bytes = gen_rows * 8u64
-                stats.rows_read += gen_rows
-                stats.uncompressed_bytes += gen_bytes
-                trace.rows_read += gen_rows
-                trace.uncompressed_bytes += gen_bytes
-                if leaf_node_id > 0u64 {
-                    let _ = op_perf_add_into(gen_snap, mut leaf_delta, true)
-                    leaf_delta.rows_in += gen_rows
-                    leaf_delta.rows_out += gen_rows
-                    leaf_delta.blocks_out += 1u64
-                    leaf_delta.uncompressed_bytes += gen_bytes
-                    leaf_delta.output_bytes += bh_types.Block.approx_bytes(blk)
-                    leaf_delta.chunks_read += 1u64
-                }
-                blk
-            } else {
-                let ws = bh_storage.ScanStats.zero()
-                let wt = bh_trace.TraceMetrics.zero()
-                let pq_snap = op_perf_begin(leaf_node_id)
-                let b = read_parquet_morsel_block(pq_plan, idx, mut ws, mut wt)?
-                stats_add(mut stats, ws)
-                trace.accumulate(wt)
-                if idx < pq_plan.morsels.len() {
-                    add_unique_part(mut parts_seen, pq_plan.files[pq_plan.morsels[idx].file_idx].clone())
-                }
-                if leaf_node_id > 0u64 {
-                    let _ = op_perf_add_into(pq_snap, mut leaf_delta, true)
-                    leaf_delta.rows_in += b.rows
-                    leaf_delta.rows_out += b.rows
-                    leaf_delta.blocks_out += 1u64
-                    leaf_delta.output_bytes += bh_types.Block.approx_bytes(b)
-                    op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
-                    if ws.chunks_read == 0u64 {
+            let r_start = if source_kind == 0u64 { stripes[unit].start } else { unit }
+            let r_end = if source_kind == 0u64 { stripes[unit].end } else { unit + 1u64 }
+            let next_ci = r_start
+            while next_ci < r_end && next_ci < total {
+                let idx = next_ci
+                next_ci += 1u64
+                ExecGuard.check_cancelled_or_timeout()?
+                let raw: bh_types.Block = if source_kind == 0u64 {
+                    let ws = bh_storage.ScanStats.zero()
+                    let wt = bh_trace.TraceMetrics.zero()
+                    let scan_snap = op_perf_begin(leaf_node_id)
+                    let sc = scan_chunk_filtered_bound_with_ctx(
+                        prepared, chunks[idx].clone(), .None, .None,
+                        mut ws, mut wt, mut ctx
+                    )?
+                    if ws.chunks_read > 0u64 {
+                        add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
+                    }
+                    add_unique_cols(mut read_cols, sc.read_cols)
+                    wt.rows_filtered += sc.rows
+                    stats_add(mut stats, ws)
+                    trace.accumulate(wt)
+                    let blk = lane_merge_blocks(sc.blocks)
+                    if leaf_node_id > 0u64 {
+                        let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                        leaf_delta.rows_in += ws.rows_read
+                        leaf_delta.rows_out += sc.rows
+                        leaf_delta.blocks_out += 1u64
+                        leaf_delta.output_bytes += bh_types.Block.approx_bytes(blk)
+                        op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
+                    }
+                    blk
+                } else if source_kind == 1u64 {
+                    let total_count = match num_plan.count {
+                        .Some(t) => t
+                        .None => 0u64
+                    }
+                    let off = idx * bs
+                    let rows = if total_count - off > bs { bs } else { total_count - off }
+                    let gen_snap = op_perf_begin(leaf_node_id)
+                    let blk = build_number_morsel_block(num_plan, off, rows)?
+                    let gen_rows = blk.rows
+                    let gen_bytes = gen_rows * 8u64
+                    stats.rows_read += gen_rows
+                    stats.uncompressed_bytes += gen_bytes
+                    trace.rows_read += gen_rows
+                    trace.uncompressed_bytes += gen_bytes
+                    if leaf_node_id > 0u64 {
+                        let _ = op_perf_add_into(gen_snap, mut leaf_delta, true)
+                        leaf_delta.rows_in += gen_rows
+                        leaf_delta.rows_out += gen_rows
+                        leaf_delta.blocks_out += 1u64
+                        leaf_delta.uncompressed_bytes += gen_bytes
+                        leaf_delta.output_bytes += bh_types.Block.approx_bytes(blk)
                         leaf_delta.chunks_read += 1u64
                     }
+                    blk
+                } else {
+                    let ws = bh_storage.ScanStats.zero()
+                    let wt = bh_trace.TraceMetrics.zero()
+                    let pq_snap = op_perf_begin(leaf_node_id)
+                    let b = read_parquet_morsel_block(pq_plan, idx, mut ws, mut wt)?
+                    stats_add(mut stats, ws)
+                    trace.accumulate(wt)
+                    if idx < pq_plan.morsels.len() {
+                        add_unique_part(mut parts_seen, pq_plan.files[pq_plan.morsels[idx].file_idx].clone())
+                    }
+                    if leaf_node_id > 0u64 {
+                        let _ = op_perf_add_into(pq_snap, mut leaf_delta, true)
+                        leaf_delta.rows_in += b.rows
+                        leaf_delta.rows_out += b.rows
+                        leaf_delta.blocks_out += 1u64
+                        leaf_delta.output_bytes += bh_types.Block.approx_bytes(b)
+                        op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
+                        if ws.chunks_read == 0u64 {
+                            leaf_delta.chunks_read += 1u64
+                        }
+                    }
+                    b
                 }
-                b
-            }
-            let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
-                apply_stateless_ops_owned_prof(
-                    move raw, ops, mut stats, mut trace, mut op_deltas, true
-                )?
-            } else {
-                raw
-            }
-            if out.rows == 0u64 && out.columns.len() == 0u64 {
-                continue
-            }
-            let chunk_layout = eval_chunk_for_sort_and_limit_by_prof(
-                out, spec, mut stats, mut trace, mut proj_delta, true
-            )?
-            if layout_opt is .None {
-                key_idxs = chunk_layout.sort_key_idxs.clone()
-                descs = chunk_layout.descs.clone()
-                nfs = chunk_layout.nulls_firsts.clone()
-                layout_opt = .Some(SortChunkLayout {
-                    block: bh_types.Block.slice_rows(chunk_layout.block, 0u64, 0u64)
-                    num_out_cols: chunk_layout.num_out_cols
-                    sort_key_idxs: chunk_layout.sort_key_idxs.clone()
-                    descs: chunk_layout.descs.clone()
-                    nulls_firsts: chunk_layout.nulls_firsts.clone()
-                    lb_by_idxs: chunk_layout.lb_by_idxs.clone()
-                    lb_by_dtypes: chunk_layout.lb_by_dtypes.clone()
-                })
-            }
-            let chunk_block = chunk_layout.block
-            if chunk_block.rows > 0u64 {
-                let s_snap = op_perf_begin(sort_node_id)
-                let bbytes = bh_types.Block.approx_bytes(chunk_block)
-                let crows = chunk_block.rows
-                lane_mem.add(bbytes, budget.enabled)?
-                pending.push(chunk_block)
-                let should = budget.enabled && (
-                    lane_mem.held_bytes >= lane_soft_bytes
-                    || lane_sort_should_spill(budget, lane_mem.held_bytes)
-                )
-                if should {
-                    lane_sort_spill_pending(
-                        mut pending, mut lane_mem, mut arena, mut runs,
-                        key_idxs.view_of(), descs.view_of(), nfs.view_of(),
-                        "sort_run", mut spill_disk_bytes, mut spill_ns,
-                        mut spill_count, trace_on
+                let out = if raw.rows > 0u64 || raw.columns.len() > 0u64 {
+                    apply_stateless_ops_owned_prof(
+                        move raw, ops, mut stats, mut trace, mut op_deltas, true
                     )?
+                } else {
+                    raw
                 }
-                if sort_node_id > 0u64 {
-                    let _ = op_perf_add_into(s_snap, mut sort_delta, true)
-                    sort_delta.rows_in += crows
-                    sort_delta.blocks_in += 1u64
-                    sort_delta.input_bytes += bbytes
+                if out.rows == 0u64 && out.columns.len() == 0u64 {
+                    continue
+                }
+                let chunk_layout = eval_chunk_for_sort_and_limit_by_prof(
+                    out, spec, mut stats, mut trace, mut proj_delta, true
+                )?
+                if layout_opt is .None {
+                    key_idxs = chunk_layout.sort_key_idxs.clone()
+                    descs = chunk_layout.descs.clone()
+                    nfs = chunk_layout.nulls_firsts.clone()
+                    layout_opt = .Some(SortChunkLayout {
+                        block: bh_types.Block.slice_rows(chunk_layout.block, 0u64, 0u64)
+                        num_out_cols: chunk_layout.num_out_cols
+                        sort_key_idxs: chunk_layout.sort_key_idxs.clone()
+                        descs: chunk_layout.descs.clone()
+                        nulls_firsts: chunk_layout.nulls_firsts.clone()
+                        lb_by_idxs: chunk_layout.lb_by_idxs.clone()
+                        lb_by_dtypes: chunk_layout.lb_by_dtypes.clone()
+                    })
+                }
+                let chunk_block = chunk_layout.block
+                if chunk_block.rows > 0u64 {
+                    let s_snap = op_perf_begin(sort_node_id)
+                    let bbytes = bh_types.Block.approx_bytes(chunk_block)
+                    let crows = chunk_block.rows
+                    lane_mem.add(bbytes, budget.enabled)?
+                    pending.push(chunk_block)
+                    let should = budget.enabled && (
+                        lane_mem.held_bytes >= lane_soft_bytes
+                        || lane_sort_should_spill(budget, lane_mem.held_bytes)
+                    )
+                    if should {
+                        lane_sort_spill_pending(
+                            mut pending, mut lane_mem, mut arena, mut runs,
+                            key_idxs.view_of(), descs.view_of(), nfs.view_of(),
+                            "sort_run", mut spill_disk_bytes, mut spill_ns,
+                            mut spill_count, trace_on
+                        )?
+                    }
+                    if sort_node_id > 0u64 {
+                        let _ = op_perf_add_into(s_snap, mut sort_delta, true)
+                        sort_delta.rows_in += crows
+                        sort_delta.blocks_in += 1u64
+                        sort_delta.input_bytes += bbytes
+                    }
                 }
             }
         }
@@ -3161,10 +3200,11 @@ pub fn exec_parallel_scan_to_sort(
     fails { Error } {
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
+    let stripes = bsn_effective_scan_stripes(prepared.scan_plan, total)
     let threads = effective_threads()
     let bs = effective_block_size()
-    let workers = if total >= 2u64 && threads >= 2u64 {
-        min_u64(threads, total)
+    let workers = if stripes.len() >= 2u64 && threads >= 2u64 {
+        min_u64(threads, stripes.len())
     } else {
         1u64
     }
@@ -3183,7 +3223,7 @@ pub fn exec_parallel_scan_to_sort(
                 try {
                     .Ok(lane_sort_worker(
                         0u64, prepared, lane_sort_empty_number_plan(),
-                        lane_sort_empty_parquet_plan(), chunks, total, bs, ops,
+                        lane_sort_empty_parquet_plan(), chunks, stripes, total, bs, ops,
                         spec.clone(), next_chunk, wi, workers, sort_budget,
                         spill_base.clone(), leaf_node_id, sort_node_id
                     )?)
@@ -3248,7 +3288,7 @@ pub fn exec_parallel_numbers_to_sort(
                 try {
                     .Ok(lane_sort_worker(
                         1u64, lane_sort_empty_prepared(), num_plan,
-                        lane_sort_empty_parquet_plan(), [], n_morsels, bs, ops,
+                        lane_sort_empty_parquet_plan(), [], [], n_morsels, bs, ops,
                         spec.clone(), next_chunk, wi, workers, sort_budget,
                         spill_base.clone(), leaf_node_id, sort_node_id
                     )?)
@@ -3306,7 +3346,7 @@ pub fn exec_parallel_parquet_to_sort(
                 try {
                     .Ok(lane_sort_worker(
                         2u64, lane_sort_empty_prepared(),
-                        lane_sort_empty_number_plan(), pq_plan, [], total, bs,
+                        lane_sort_empty_number_plan(), pq_plan, [], [], total, bs,
                         ops, spec.clone(), next_chunk, wi, workers,
                         sort_budget, spill_base.clone(), leaf_node_id, sort_node_id
                     )?)

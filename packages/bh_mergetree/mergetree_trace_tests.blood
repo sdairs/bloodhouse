@@ -258,6 +258,7 @@ test "trace_enabled=true captures timings, cache hits, and BlockCache hits on Co
 }
 
 test "Wide multi-mark read within a single compressed block hits fetch_mark_span BlockCache fast-path" {
+    provide { std.sys.SystemFs } {
     let raw = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < 16u64 {
@@ -313,6 +314,7 @@ test "Wide multi-mark read within a single compressed block hits fetch_mark_span
     assert stats.events.block_cache_hits == 3u64
     assert stats.decompress_ns > 0u64
     assert stats.decode_ns > 0u64
+    }
 }
 
 test "pooled plan_scan records minmax_cache misses/hits and parts_selected across 4 partitioned parts" {
@@ -450,6 +452,189 @@ test "Memory engine plan_scan and read_chunk propagate trace_enabled and record 
             assert r_on.decode_ns > 0u64
             assert r_on.io_read_ns == 0u64
             assert r_on.decompress_ns == 0u64
+        }
+    }
+}
+
+test "WorkerReadCtx reuses decompressed blocks across consecutive chunks at 1.0x decompression" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_trace_worker_ctx")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config { data_dir: base.clone() }
+        let wide_spec = trace_test_spec("default", "tw_ctx", 4u64, 0u64)
+
+        // 1. Multi-granule-per-compressed-block stream (ClickHouse 1 MiB block layout):
+        //    16 granules packed into 2 compressed blocks, scanned across 8 consecutive 2-mark
+        //    chunks with ONE persistent WorkerReadCtx -> exact 1.0x decompression (2 blocks total).
+        let blk0 = std.bytes.Bytes.new()
+        let blk1 = std.bytes.Bytes.new()
+        let r: u64 = 0u64
+        while r < 32u64 {
+            blk0.push_u64_le(r + 1u64)
+            r += 1u64
+        }
+        while r < 64u64 {
+            blk1.push_u64_le(r + 1u64)
+            r += 1u64
+        }
+        let cscratch = bh_codec.CodecScratch.new()
+        let comp_stream = std.bytes.Bytes.new()
+        bh_codec.compress_block_reusing(blk0.view_of(), .Lz4, mut cscratch, mut comp_stream)?
+        let off1 = comp_stream.len()
+        bh_codec.compress_block_reusing(blk1.view_of(), .Lz4, mut cscratch, mut comp_stream)?
+        let stream_path = "$base/packed_16_marks.bin"
+        fs_write(stream_path, comp_stream.view_of())?
+
+        let packed_marks: Vec<bh_part_format.Mark> = []
+        let g: u64 = 0u64
+        while g < 16u64 {
+            let co = if g < 8u64 { 0u64 } else { off1 }
+            let doff = (g % 8u64) * 32u64
+            packed_marks.push(bh_part_format.Mark {
+                offsets: [bh_part_format.MarkOffset { offset_in_compressed_file: co, offset_in_decompressed_block: doff }]
+                rows_in_granule: 4u64
+            })
+            g += 1u64
+        }
+        let shared_pm = std.sync.Shared.new<Vec<bh_part_format.Mark>>(packed_marks)
+        defer std.sync.Shared.release(move shared_pm)
+
+        let rm_cache = std.sync.Shared.new_mutex<ReadMapCache>(ReadMapCache.new())
+        defer release_read_map_cache(move rm_cache)
+        let fd_cache = std.sync.Shared.new_mutex<FdCache>(FdCache.new())
+        defer release_fd_cache(move fd_cache)
+
+        let worker_ctx = bh_storage.WorkerReadCtx.new()
+        let packed_decompressed: u64 = 0u64
+        let packed_hits: u64 = 0u64
+        let packed_misses: u64 = 0u64
+        let packed_rows: u64 = 0u64
+        let chunk_i: u64 = 0u64
+        while chunk_i < 8u64 {
+            let ms_start = chunk_i * 2u64
+            let ms_end = ms_start + 2u64
+            let ev_open = bh_trace.ProfileCounters.zero()
+            let src = open_bin_source_cached_with_threshold_traced(
+                rm_cache, fd_cache, stream_path, 0u64, true, mut ev_open
+            )?
+            let srcs = Vec.new_linear<BinSource>()
+            srcs.push_linear(move src)
+            let keys: Vec<str> = [stream_path.clone()]
+            let mhs = Vec.new_linear<std.sync.Shared<Vec<bh_part_format.Mark>>>()
+            mhs.push_linear(std.sync.Shared.share(shared_pm))
+            let st = GranuleReadStats.zero_traced(true)
+            let (cd, tr, _mr) = {
+                defer { release_wide_marks_handles(move mhs) }
+                defer return_bin_sources(rm_cache, fd_cache, move srcs)
+                read_wide_column_decoded_ctx(
+                    .UInt64,
+                    srcs.view_linear(),
+                    keys.view_of(),
+                    mhs.view_linear(),
+                    ms_start,
+                    ms_end,
+                    false,
+                    mut worker_ctx,
+                    mut st,
+                )?
+            }
+            assert tr == 8u64
+            assert cd.get_field(0u64).to_u64() == chunk_i * 8u64 + 1u64
+            assert cd.get_field(7u64).to_u64() == chunk_i * 8u64 + 8u64
+            packed_rows += tr
+            packed_decompressed += st.events.decompressed_blocks
+            packed_hits += st.events.block_cache_hits
+            packed_misses += st.events.block_cache_misses
+            // Chunks 1, 2, 3 share block 0 with chunk 0; chunks 5, 6, 7 share block 1 with chunk 4.
+            if chunk_i != 0u64 && chunk_i != 4u64 {
+                assert st.events.decompressed_blocks == 0u64
+                assert st.events.block_cache_hits == 2u64
+            }
+            chunk_i += 1u64
+        }
+        assert packed_rows == 64u64
+        assert packed_decompressed == 2u64
+        assert packed_misses == 2u64
+        assert packed_hits == 14u64
+
+        // 2. TableStore.read_chunk_with_ctx threads mut WorkerReadCtx across MergeTreeLayer
+        //    service calls and keeps TraceLevel.Off completely zero-overhead.
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_table(wide_spec)?
+            bh_storage.TableStore.insert("default", "tw_ctx", trace_test_block(1u64, 64u64))?
+
+            let req_on = bh_storage.ScanRequest {
+                projected_columns: ["id", "val", "s"]
+                key_bounds: []
+                limit: .None
+                trace_enabled: true
+            }
+            let plan_on = bh_storage.TableStore.plan_scan("default", "tw_ctx", req_on)?
+            assert plan_on.chunks.len() == 16u64
+
+            let ctx_on = bh_storage.WorkerReadCtx.new()
+            // Each chunk reads 4 distinct streams (id, val, s.size, s). Re-reading the
+            // same chunk immediately hits the 1-slot-per-stream WorkerReadCtx with ZERO
+            // decompression, while advancing across 4 chunks keeps only 4 live slots
+            // (1 per stream, preventing stale-block RSS growth).
+            let ci: u64 = 0u64
+            while ci < 4u64 {
+                let r1 = bh_storage.TableStore.read_chunk_with_ctx(
+                    "default",
+                    "tw_ctx",
+                    plan_on.chunks[ci],
+                    ["id", "val", "s"],
+                    mut ctx_on,
+                )?
+                assert r1.stats.rows_read == 4u64
+                assert r1.cache_events.decompressed_blocks == 4u64
+                let r2 = bh_storage.TableStore.read_chunk_with_ctx(
+                    "default",
+                    "tw_ctx",
+                    plan_on.chunks[ci],
+                    ["id", "val", "s"],
+                    mut ctx_on,
+                )?
+                assert r2.stats.rows_read == 4u64
+                assert r2.cache_events.decompressed_blocks == 0u64
+                assert r2.cache_events.block_cache_misses == 0u64
+                assert r2.cache_events.block_cache_hits == 4u64
+                assert r2.cache_events.read_map_cache_hits == 4u64
+                assert r2.cache_events.read_map_cache_misses == 0u64
+                ci += 1u64
+            }
+            assert ctx_on.blocks.len() == 4u64
+            bh_storage.TableStore.release_scan("default", "tw_ctx", plan_on.snapshot_id)?
+
+            // TraceLevel.Off must still report zero timers and zero profile counters.
+            let req_off = bh_storage.ScanRequest {
+                projected_columns: ["id", "val", "s"]
+                key_bounds: []
+                limit: .None
+                trace_enabled: false
+            }
+            let plan_off = bh_storage.TableStore.plan_scan("default", "tw_ctx", req_off)?
+            let ctx_off = bh_storage.WorkerReadCtx.new()
+            let off_rows: u64 = 0u64
+            let ci2: u64 = 0u64
+            while ci2 < plan_off.chunks.len() {
+                let r_off = bh_storage.TableStore.read_chunk_with_ctx(
+                    "default",
+                    "tw_ctx",
+                    plan_off.chunks[ci2],
+                    ["id", "val", "s"],
+                    mut ctx_off,
+                )?
+                off_rows += r_off.stats.rows_read
+                assert r_off.io_read_ns == 0u64
+                assert r_off.decompress_ns == 0u64
+                assert r_off.decode_ns == 0u64
+                assert r_off.cache_events == bh_trace.ProfileCounters.zero()
+                ci2 += 1u64
+            }
+            assert off_rows == 64u64
+            bh_storage.TableStore.release_scan("default", "tw_ctx", plan_off.snapshot_id)?
         }
     }
 }

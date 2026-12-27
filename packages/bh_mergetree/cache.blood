@@ -181,17 +181,75 @@ pub fn release_marks_cache(move s: std.sync.Shared<std.sync.Mutex<MarksCache>>) 
 
 /// Maximum number of cached read-only file mappings retained in a `ReadMapCache`.
 pub const MAX_CACHED_READ_MAPS: u64 = 256u64
-/// Single mappings larger than 16 MiB (e.g. 60-100 MiB `URL.bin`) are never pooled so
-/// file-backed `mmap` pages are unmapped immediately after each chunk instead of inflating
-/// `ru_maxrss`.
+/// Single mappings larger than 16 MiB (e.g. 60-100 MiB `URL.bin`) are served via
+/// `FdCache` + `pread` into reusable worker buffers instead of `mmap`/`munmap` thrash.
 pub const MAX_CACHED_READ_MAP_SINGLE_BYTES: u64 = 16_777_216u64
 /// Maximum aggregate mapped bytes retained in a `ReadMapCache` (128 MiB).
 pub const MAX_CACHED_READ_MAP_BYTES: u64 = 134_217_728u64
+/// Maximum number of open large-file descriptors retained in an `FdCache`.
+pub const MAX_CACHED_FDS: u64 = 256u64
 
-/// Lock-free checkout/return pool of uniquely-owned read-only file mappings keyed by full
-/// file path. Callers briefly lock to check out a `std.ReadMap`, perform all mmap reads and
-/// decompression completely lock-free, and return the mapping afterward. A monotonic
-/// `generation` ensures mappings checked out before an invalidation/eviction are closed
+/// Open read-only `.bin` file descriptor plus its byte size for pooled `pread`.
+pub linear struct OpenBinFile {
+    pub fd: std.os.Fd
+    pub size: u64
+}
+
+/// Unified stream source for `.bin` reading:
+/// - `Mapped` for files `<= 16 MiB` (pooled `std.ReadMap`)
+/// - `FdPread` for files `> 16 MiB` (pooled `OpenBinFile` + `pread` into worker `io_buf`)
+/// - `InMem` for in-memory test byte vectors
+pub linear enum BinSource {
+    Mapped { map: std.ReadMap, path: str, gen: u64, pooled: bool }
+    FdPread { file: OpenBinFile, path: str, gen: u64, pooled: bool }
+    InMem(Vec<u8>)
+}
+
+pub fn close_open_bin_file_quiet(move f: OpenBinFile) needs { std.sys.Fs } {
+    let OpenBinFile { fd, size } = f
+    let _ = size
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn close_bin_source_quiet(move src: BinSource) needs { std.sys.Fs } {
+    match move src {
+        .Mapped { map, path, gen, pooled } => {
+            let _ = path
+            let _ = gen
+            let _ = pooled
+            close_read_map_quiet(move map)
+        },
+        .FdPread { file, path, gen, pooled } => {
+            let _ = path
+            let _ = gen
+            let _ = pooled
+            close_open_bin_file_quiet(move file)
+        },
+        .InMem(v) => {
+            let _ = v
+            ()
+        },
+    }
+}
+
+pub fn close_bin_sources_quiet(move srcs: Vec<BinSource>) needs { std.sys.Fs } {
+    Vec.drain_with<BinSource>(move srcs, |move s: BinSource| {
+        close_bin_source_quiet(move s)
+    })
+}
+
+pub fn bin_source_len(src: BinSource) -> u64 {
+    match src {
+        .Mapped { map, .. } => map.len(),
+        .FdPread { file, .. } => file.size,
+        .InMem(v) => v.len(),
+    }
+}
+
+/// Lock-free checkout/return pool of uniquely-owned read-only file mappings (`<= 16 MiB`)
+/// keyed by full file path. Callers briefly lock to check out a `std.ReadMap`, perform all
+/// mmap reads and decompression completely lock-free, and return the mapping afterward. A
+/// monotonic `generation` ensures mappings checked out before an invalidation are closed
 /// rather than returned to the pool.
 pub struct ReadMapCache {
     pub slots: Vec<std.ReadMap>
@@ -238,16 +296,11 @@ priv fn ReadMapCache.subtract_bytes(mut rc: ReadMapCache, n: u64) {
     }
 }
 
-/// Checks out a pooled sequential read-only mapping for `path` along with the pool's
-/// current `generation`. On a miss, maps the file outside the pool mutex so concurrent
-/// readers never block on `open`/`mmap`/`madvise`.
-priv fn checkout_read_map_ro_seq_traced(
+priv fn try_checkout_read_map(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
     path: str,
-    trace_on: bool,
-    mut events: bh_trace.ProfileCounters,
-) -> (std.ReadMap, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (hit, gen) = std.sync.Shared.with_mutex<ReadMapCache, (Option<std.ReadMap>, u64)>(
+) -> (Option<std.ReadMap>, u64) {
+    std.sync.Shared.with_mutex<ReadMapCache, (Option<std.ReadMap>, u64)>(
         read_map_cache,
         |mut rc: ReadMapCache| -> (Option<std.ReadMap>, u64) {
             let g = rc.generation
@@ -269,35 +322,11 @@ priv fn checkout_read_map_ro_seq_traced(
             (.None, g)
         },
     )
-    match move hit {
-        .Some(m) => {
-            if trace_on {
-                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
-            }
-            (move m, gen)
-        },
-        .None => {
-            if trace_on {
-                events.add(bh_trace.PE_READ_MAP_CACHE_MISSES, 1u64)
-            }
-            let mapped = fs_map_ro(path)?
-            (move mapped, gen)
-        },
-    }
-}
-
-pub fn checkout_read_map_ro_seq(
-    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
-    path: str,
-) -> (std.ReadMap, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let ignored = bh_trace.ProfileCounters.zero()
-    checkout_read_map_ro_seq_traced(read_map_cache, path, false, mut ignored)?
 }
 
 /// Returns a checked-out mapping to the pool if `gen` still matches the pool generation
 /// and its size fits within `MAX_CACHED_READ_MAP_SINGLE_BYTES`; otherwise closes it
-/// outside the mutex. Evicts oldest pooled mappings outside the mutex when slot or byte
-/// limits are reached.
+/// outside the mutex.
 pub fn return_read_map(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
     path: str,
@@ -425,38 +454,354 @@ priv fn drain_part_dir_read_maps(
     close_read_map_vec(move dropped)
 }
 
-pub fn ReadMapCache.retain_prefix(move rc: ReadMapCache, prefix: str) -> ReadMapCache {
-    let ReadMapCache { slots, keys, generation, total_bytes } = rc
-    let _ = total_bytes
-    let kept_slots = Vec.new_linear<std.ReadMap>()
-    let kept_keys: Vec<str> = []
-    let kept_bytes: u64 = 0u64
-    let idx: u64 = 0
-    Vec.drain_with<std.ReadMap>(
-        move slots,
-        |move m: std.ReadMap| {
-            if idx < keys.len() && !std.text.starts_with(keys[idx], prefix.clone()) {
-                kept_keys.push(keys[idx].clone())
-                kept_bytes += m.len()
-                kept_slots.push_linear(move m)
-            } else {
-                close_read_map_quiet(move m)
-            }
-            idx += 1u64
-        },
-    )
-    ReadMapCache {
-        slots: kept_slots
-        keys: kept_keys
-        generation: generation + 1u64
-        total_bytes: kept_bytes
-    }
-}
-
 pub fn release_read_map_cache(move s: std.sync.Shared<std.sync.Mutex<ReadMapCache>>) {
     std.sync.Shared.release_mutex_with(move s, |move rc: ReadMapCache| {
         ReadMapCache.release(move rc)
     })
+}
+
+/// Bounded checkout/return pool of open read-only file descriptors (`> 16 MiB` `.bin` files).
+/// Workers check out an `OpenBinFile` briefly under the mutex, perform all `pread` calls
+/// completely lock-free into their reusable `WorkerReadCtx.io_buf`, and return the descriptor
+/// afterward without `open`/`close`/`mmap`/`munmap` churn.
+pub struct FdCache {
+    pub slots: Vec<OpenBinFile>
+    pub keys: Vec<str>
+    pub stamps: Vec<u64>
+    pub clock: u64
+    pub generation: u64
+    pub max_fds: u64
+}
+
+pub fn FdCache.new() -> FdCache {
+    FdCache {
+        slots: Vec.new_linear<OpenBinFile>()
+        keys: []
+        stamps: []
+        clock: 0u64
+        generation: 0u64
+        max_fds: MAX_CACHED_FDS
+    }
+}
+
+pub fn FdCache.with_capacity_limit(max_fds: u64) -> FdCache {
+    let lim = if max_fds == 0u64 { 1u64 } else { max_fds }
+    FdCache {
+        slots: Vec.new_linear<OpenBinFile>()
+        keys: []
+        stamps: []
+        clock: 0u64
+        generation: 0u64
+        max_fds: lim
+    }
+}
+
+priv fn close_open_bin_file_vec(move files: Vec<OpenBinFile>) needs { std.sys.Fs } {
+    Vec.drain_with<OpenBinFile>(
+        move files,
+        |move f: OpenBinFile| {
+            close_open_bin_file_quiet(move f)
+        },
+    )
+}
+
+pub fn FdCache.release(move fc: FdCache) needs { std.sys.Fs } {
+    let FdCache { slots, keys, stamps, clock, generation, max_fds } = fc
+    let _ = keys
+    let _ = stamps
+    let _ = clock
+    let _ = generation
+    let _ = max_fds
+    close_open_bin_file_vec(move slots)
+}
+
+pub fn FdCache.len(fc: FdCache) -> u64 {
+    fc.slots.len_linear()
+}
+
+priv fn FdCache.find_lru_idx(fc: FdCache) -> u64 {
+    let best: u64 = 0u64
+    let best_stamp: u64 = fc.stamps[0u64]
+    let i: u64 = 1u64
+    while i < fc.stamps.len() {
+        if fc.stamps[i] < best_stamp {
+            best_stamp = fc.stamps[i]
+            best = i
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn try_checkout_open_fd(
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    path: str,
+) -> (Option<OpenBinFile>, u64) {
+    std.sync.Shared.with_mutex<FdCache, (Option<OpenBinFile>, u64)>(
+        fd_cache,
+        |mut fc: FdCache| -> (Option<OpenBinFile>, u64) {
+            let g = fc.generation
+            let i = fc.keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if fc.keys[i] == path {
+                    let opt_f: Option<OpenBinFile> = try {
+                        let _ = std.Vec.swap_remove<str>(mut fc.keys, i)?
+                        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, i)?
+                        let f = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, i)?
+                        .Some(move f)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    return (move opt_f, g)
+                }
+            }
+            (.None, g)
+        },
+    )
+}
+
+pub fn return_open_fd(
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    path: str,
+    move obf: OpenBinFile,
+    gen: u64,
+) needs { std.sys.Fs } {
+    let evicted = std.sync.Shared.with_mutex<FdCache, Vec<OpenBinFile>>(
+        fd_cache,
+        |mut fc: FdCache| -> Vec<OpenBinFile> {
+            let out = Vec.new_linear<OpenBinFile>()
+            if fc.generation != gen {
+                out.push_linear(move obf)
+                return move out
+            }
+            while fc.slots.len_linear() >= fc.max_fds && fc.slots.len_linear() > 0u64 {
+                let victim = fc.find_lru_idx()
+                let old_opt: Option<OpenBinFile> = try {
+                    let _ = std.Vec.swap_remove<str>(mut fc.keys, victim)?
+                    let _ = std.Vec.swap_remove<u64>(mut fc.stamps, victim)?
+                    let old = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, victim)?
+                    .Some(move old)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move old_opt {
+                    .Some(old) => out.push_linear(move old),
+                    .None => break,
+                }
+            }
+            fc.clock += 1u64
+            fc.slots.push_linear(move obf)
+            fc.keys.push(path.clone())
+            fc.stamps.push(fc.clock)
+            move out
+        },
+    )
+    close_open_bin_file_vec(move evicted)
+}
+
+priv fn drain_prefix_fds(
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    prefix: str,
+) needs { std.sys.Fs } {
+    let dropped = std.sync.Shared.with_mutex<FdCache, Vec<OpenBinFile>>(
+        fd_cache,
+        |mut fc: FdCache| -> Vec<OpenBinFile> {
+            fc.generation += 1u64
+            let evicted = Vec.new_linear<OpenBinFile>()
+            let i = fc.keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if std.text.starts_with(fc.keys[i], prefix.clone()) {
+                    let opt_f: Option<OpenBinFile> = try {
+                        let _ = std.Vec.swap_remove<str>(mut fc.keys, i)?
+                        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, i)?
+                        let f = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, i)?
+                        .Some(move f)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    match move opt_f {
+                        .Some(f) => evicted.push_linear(move f),
+                        .None => (),
+                    }
+                }
+            }
+            move evicted
+        },
+    )
+    close_open_bin_file_vec(move dropped)
+}
+
+priv fn drain_part_dir_fds(
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    part_dirs: Vec<str>,
+) needs { std.sys.Fs } {
+    let exact: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for pd in part_dirs {
+        exact.push(pd.clone())
+        prefixes.push("${pd}/")
+    }
+    let dropped = std.sync.Shared.with_mutex<FdCache, Vec<OpenBinFile>>(
+        fd_cache,
+        |mut fc: FdCache| -> Vec<OpenBinFile> {
+            fc.generation += 1u64
+            let evicted = Vec.new_linear<OpenBinFile>()
+            let i = fc.keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                let should_drop = false
+                for e in exact {
+                    if fc.keys[i] == e {
+                        should_drop = true
+                    }
+                }
+                for p in prefixes {
+                    if std.text.starts_with(fc.keys[i], p.clone()) {
+                        should_drop = true
+                    }
+                }
+                if should_drop {
+                    let opt_f: Option<OpenBinFile> = try {
+                        let _ = std.Vec.swap_remove<str>(mut fc.keys, i)?
+                        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, i)?
+                        let f = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, i)?
+                        .Some(move f)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    match move opt_f {
+                        .Some(f) => evicted.push_linear(move f),
+                        .None => (),
+                    }
+                }
+            }
+            move evicted
+        },
+    )
+    close_open_bin_file_vec(move dropped)
+}
+
+pub fn release_fd_cache(move s: std.sync.Shared<std.sync.Mutex<FdCache>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move s, |move fc: FdCache| {
+        FdCache.release(move fc)
+    })
+}
+
+/// Checks out a pooled `BinSource` for `path`:
+/// - files `<= mmap_threshold_bytes` use `ReadMapCache` (`std.ReadMap`)
+/// - files `> mmap_threshold_bytes` use `FdCache` (`OpenBinFile` + `pread`)
+pub fn open_bin_source_cached_with_threshold_traced(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    path: str,
+    mmap_threshold_bytes: u64,
+    trace_on: bool,
+    mut events: bh_trace.ProfileCounters,
+) -> BinSource needs { std.sys.Fs } fails { bh_storage.Error } {
+    let (map_hit, map_gen) = try_checkout_read_map(read_map_cache, path)
+    match move map_hit {
+        .Some(m) => {
+            if trace_on {
+                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
+            }
+            return .Mapped { map: move m, path: path.clone(), gen: map_gen, pooled: true }
+        },
+        .None => (),
+    }
+    let (fd_hit, fd_gen) = try_checkout_open_fd(fd_cache, path)
+    match move fd_hit {
+        .Some(f) => {
+            if trace_on {
+                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
+            }
+            return .FdPread { file: move f, path: path.clone(), gen: fd_gen, pooled: true }
+        },
+        .None => (),
+    }
+    if trace_on {
+        events.add(bh_trace.PE_READ_MAP_CACHE_MISSES, 1u64)
+    }
+    let fd = fs_open(path, .Read)?
+    let size = try {
+        fs_size(fd)?
+    } catch {
+        bh_storage.Error { code, msg } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail bh_storage.Error { code, msg }
+        },
+    }
+    if size <= mmap_threshold_bytes {
+        let mapped = try {
+            std.sys.Fs.mmap_ro_fd(fd)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                fail mkerr(ERR_IO, "mmap failed: $path")
+            },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        fs_advise_seq(mapped)
+        .Mapped { map: move mapped, path: path.clone(), gen: map_gen, pooled: true }
+    } else {
+        let obf = OpenBinFile { fd: move fd, size }
+        .FdPread { file: move obf, path: path.clone(), gen: fd_gen, pooled: true }
+    }
+}
+
+pub fn return_bin_source(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    move src: BinSource,
+) needs { std.sys.Fs } {
+    match move src {
+        .Mapped { map, path, gen, pooled } => {
+            if pooled {
+                return_read_map(read_map_cache, path, move map, gen)
+            } else {
+                close_read_map_quiet(move map)
+            }
+        },
+        .FdPread { file, path, gen, pooled } => {
+            if pooled {
+                return_open_fd(fd_cache, path, move file, gen)
+            } else {
+                close_open_bin_file_quiet(move file)
+            }
+        },
+        .InMem(v) => {
+            let _ = v
+            ()
+        },
+    }
+}
+
+pub fn return_bin_sources(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    move srcs: Vec<BinSource>,
+) needs { std.sys.Fs } {
+    Vec.drain_with<BinSource>(move srcs, |move s: BinSource| {
+        return_bin_source(read_map_cache, fd_cache, move s)
+    })
+}
+
+pub fn open_bin_source_cached_traced(
+    read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
+    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    path: str,
+    trace_on: bool,
+    mut events: bh_trace.ProfileCounters,
+) -> BinSource needs { std.sys.Fs } fails { bh_storage.Error } {
+    open_bin_source_cached_with_threshold_traced(
+        read_map_cache,
+        fd_cache,
+        path,
+        MAX_CACHED_READ_MAP_SINGLE_BYTES,
+        trace_on,
+        mut events,
+    )?
 }
 
 /// Mutable state protected by the primary `PartCache` mutex.
@@ -467,6 +812,7 @@ pub struct PartCacheData {
     pub plan_marks: Map<str, CachedPlanMarks>
     pub part_minmax: Map<str, Vec<CachedMinMax>>
     pub part_entries: Map<str, CachedPartEntry>
+    pub part_col_stats: Map<str, Vec<bh_storage.ColumnPartStats>>
     pub schemas: Vec<CachedPartSchema>
     pub schema_key_to_id: Map<str, u64>
 }
@@ -476,6 +822,7 @@ pub struct PartCache {
     pub data: std.sync.Shared<std.sync.Mutex<PartCacheData>>
     pub marks_cache: std.sync.Shared<std.sync.Mutex<MarksCache>>
     pub read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>
+    pub fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>
 }
 
 pub fn PartCache.new() -> PartCache {
@@ -487,19 +834,22 @@ pub fn PartCache.new() -> PartCache {
             plan_marks: Map.new<str, CachedPlanMarks>()
             part_minmax: Map.new<str, Vec<CachedMinMax>>()
             part_entries: Map.new<str, CachedPartEntry>()
+            part_col_stats: Map.new<str, Vec<bh_storage.ColumnPartStats>>()
             schemas: []
             schema_key_to_id: Map.new<str, u64>()
         })
         marks_cache: std.sync.Shared.new_mutex<MarksCache>(MarksCache.new())
         read_map_cache: std.sync.Shared.new_mutex<ReadMapCache>(ReadMapCache.new())
+        fd_cache: std.sync.Shared.new_mutex<FdCache>(FdCache.new())
     }
 }
 
-pub fn PartCache.release(move cache: PartCache) {
-    let PartCache { data, marks_cache, read_map_cache } = cache
+pub fn PartCache.release(move cache: PartCache) needs { std.sys.Fs } {
+    let PartCache { data, marks_cache, read_map_cache, fd_cache } = cache
     std.sync.Shared.release_mutex(move data)
     release_marks_cache(move marks_cache)
     release_read_map_cache(move read_map_cache)
+    release_fd_cache(move fd_cache)
 }
 
 /// Returns the cached `TableSpec` for `db.table`, loading and caching it on a miss.
@@ -1444,8 +1794,172 @@ pub fn cached_part_minmax(
     cached_part_minmax_traced(cache, part_dir, spec, false, mut ignored)?
 }
 
+priv struct PartStatsSchemaSnap {
+    pub is_wide: bool
+    pub rows: u64
+    pub columns: Vec<bh_part_format.ColumnEntry>
+    pub substreams: Vec<bh_part_format.ColumnSubstreams>
+    pub serialization: bh_part_format.SerializationInfo
+    pub sub_index: Map<str, u64>
+}
+
+/// Returns cached per-column storage stats for one part, lazily parsing `checksums.txt`
+/// (for Wide parts) and combining it with `CachedPartSchema` (`serialization.json`,
+/// `columns_substreams.txt`). Invalidated cleanly with `PartCacheData`.
+pub fn cached_part_col_stats(
+    cache: PartCache,
+    part_dir: str,
+) -> Vec<bh_storage.ColumnPartStats> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let hit = std.sync.Shared.with_mutex<PartCacheData, Option<Vec<bh_storage.ColumnPartStats>>>(
+        cache.data,
+        |mut d: PartCacheData| -> Option<Vec<bh_storage.ColumnPartStats>> {
+            d.part_col_stats.get_cloned(part_dir.clone())
+        },
+    )
+    match hit {
+        .Some(st) => return st,
+        .None => (),
+    }
+    let _ = load_and_cache_part_entry_traced(cache, part_dir)?
+    let snap_opt = std.sync.Shared.with_mutex<PartCacheData, Option<PartStatsSchemaSnap>>(
+        cache.data,
+        |mut d: PartCacheData| -> Option<PartStatsSchemaSnap> {
+            let entry = match d.part_entries.get_view_str(part_dir) {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            let schema = match d.schemas.get_view(entry.schema_id) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            .Some(PartStatsSchemaSnap {
+                is_wide: entry.is_wide
+                rows: entry.rows
+                columns: schema.columns.clone()
+                substreams: schema.substreams.clone()
+                serialization: schema.serialization.clone()
+                sub_index: schema.sub_index.clone()
+            })
+        },
+    )
+    let snap = match snap_opt {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let cs_opt: Option<bh_part_format.Checksums> = if snap.is_wide && fs_exists("$part_dir/checksums.txt")? {
+        let raw = fs_read("$part_dir/checksums.txt")?
+        let parsed = try {
+            bh_part_format.parse_checksums_v4(raw.view_of())?
+        } catch {
+            bh_part_format.Error { msg } => fail format_err(msg),
+        }
+        .Some(parsed)
+    } else {
+        .None
+    }
+    let out: Vec<bh_storage.ColumnPartStats> = Vec.with_capacity(snap.columns.len())
+    let ci: u64 = 0u64
+    while ci < snap.columns.len() {
+        let cname = snap.columns[ci].name.clone()
+        let escaped = bh_part_format.escape_stream_name(cname)
+        let subs: Vec<str> = match snap.sub_index.get_view_str(cname) {
+            .Some(v) => {
+                let si = v.to_owned()
+                if si < snap.substreams.len() {
+                    snap.substreams[si].substreams.clone()
+                } else {
+                    [escaped.clone()]
+                }
+            },
+            .None => if ci < snap.substreams.len() && snap.substreams[ci].name == cname {
+                snap.substreams[ci].substreams.clone()
+            } else {
+                [escaped.clone()]
+            },
+        }
+        let is_sparse = subs.len() > 0u64 && subs[0u64].ends_with(".sparse.idx")
+        let num_defaults: u64 = 0u64
+        let sci: u64 = 0u64
+        while sci < snap.serialization.columns.len() {
+            if snap.serialization.columns[sci].name == cname {
+                if snap.serialization.columns[sci].kind == "Sparse" {
+                    is_sparse = true
+                }
+                num_defaults = snap.serialization.columns[sci].num_defaults
+                break
+            }
+            sci += 1u64
+        }
+        let compressed_bytes: u64 = 0u64
+        let uncompressed_bytes: u64 = 0u64
+        let has_size_stream = false
+        let size_stream_compressed_bytes: u64 = 0u64
+        for s in subs.clone() {
+            if s.ends_with(".size") {
+                has_size_stream = true
+            }
+        }
+        match cs_opt {
+            .Some(cs) => {
+                let fnames: Vec<str> = []
+                for s in subs {
+                    let fnm = "${s}.bin"
+                    if !fnames.contains(fnm.clone()) {
+                        fnames.push(fnm)
+                    }
+                }
+                let extras: Vec<str> = [
+                    "${escaped}.bin",
+                    "${escaped}.sparse.idx.bin",
+                    "${escaped}.null.bin",
+                    "${escaped}.size.bin",
+                ]
+                for ef in extras {
+                    if !fnames.contains(ef.clone()) {
+                        fnames.push(ef.clone())
+                    }
+                }
+                for fname in fnames {
+                    match cs.get(fname) {
+                        .Some(fcs) => {
+                            compressed_bytes += fcs.file_size
+                            uncompressed_bytes += if fcs.is_compressed {
+                                fcs.uncompressed_size
+                            } else {
+                                fcs.file_size
+                            }
+                            if fname.ends_with(".size.bin") {
+                                has_size_stream = true
+                                size_stream_compressed_bytes += fcs.file_size
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        out.push(bh_storage.ColumnPartStats {
+            name: cname
+            compressed_bytes
+            uncompressed_bytes
+            rows: snap.rows
+            num_defaults
+            sparse_parts: if is_sparse { 1u64 } else { 0u64 }
+            total_parts: 1u64
+            has_size_stream
+            size_stream_compressed_bytes
+        })
+        ci += 1u64
+    }
+    std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
+        d.part_col_stats.insert(part_dir.clone(), out.clone())
+    })
+    out
+}
+
 /// Drops every cached entry belonging to `db.table` (spec, active parts, part metadata, marks).
-pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) {
+pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) needs { std.sys.Fs } {
     let tkey = "$db/$table"
     let prefix = "$data_dir/data/$db/$table/"
     std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
@@ -1455,12 +1969,14 @@ pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) {
         d.plan_marks.retain(|k: str, _v: CachedPlanMarks| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_minmax.retain(|k: str, _v: Vec<CachedMinMax>| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_entries.retain(|k: str, _v: CachedPartEntry| -> bool { !std.text.starts_with(k, prefix.clone()) })
+        d.part_col_stats.retain(|k: str, _v: Vec<bh_storage.ColumnPartStats>| -> bool { !std.text.starts_with(k, prefix.clone()) })
     })
     std.sync.Shared.with_mutex<MarksCache, ()>(cache.marks_cache, |mut mc: MarksCache| {
         let next = mc.retain_prefix(prefix.clone())
         mc = next
     })
     drain_prefix_read_maps(cache.read_map_cache, prefix)
+    drain_prefix_fds(cache.fd_cache, prefix)
 }
 
 /// Evicts mark-cache entries whose key is a removed part directory or lies under it.
@@ -1518,7 +2034,7 @@ pub fn invalidate_parts_surgical(
     table: str,
     data_dir: str,
     removed_parts: Vec<str>,
-) {
+) needs { std.sys.Fs } {
     let tkey = "$db/$table"
     let base = "$data_dir/data/$db/$table"
     let part_dirs: Vec<str> = []
@@ -1532,6 +2048,7 @@ pub fn invalidate_parts_surgical(
             let _ = d.plan_marks.remove(pd.clone())
             let _ = d.part_minmax.remove(pd.clone())
             let _ = d.part_entries.remove(pd.clone())
+            let _ = d.part_col_stats.remove(pd.clone())
         }
     })
     std.sync.Shared.with_mutex<MarksCache, ()>(cache.marks_cache, |mut mc: MarksCache| {
@@ -1539,4 +2056,5 @@ pub fn invalidate_parts_surgical(
         mc = next
     })
     drain_part_dir_read_maps(cache.read_map_cache, part_dirs)
+    drain_part_dir_fds(cache.fd_cache, part_dirs)
 }

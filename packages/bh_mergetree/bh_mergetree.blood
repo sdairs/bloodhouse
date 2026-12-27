@@ -787,7 +787,37 @@ priv struct PartPlanResult {
     pub marks_selected: u64
     pub runs: Vec<(u64, u64)>
     pub mark_rows: Vec<u64>
+    pub mark_block_offsets: Vec<u64> = []
     pub cache_events: bh_trace.ProfileCounters = bh_trace.ProfileCounters.zero()
+}
+
+priv fn lead_projected_stream_name(projected_columns: Vec<str>) -> str {
+    if projected_columns.len() == 0u64 {
+        return ""
+    }
+    let raw = projected_columns[0u64]
+    let base: view str = if raw.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
+        let bp = bh_storage.SIZE_SUBCOL_PREFIX.len()
+        raw[bp..raw.len()]
+    } else {
+        raw
+    }
+    bh_part_format.escape_stream_name(base.to_owned())
+}
+
+priv fn extract_mark_block_offsets_from_vec(marks: Vec<bh_part_format.Mark>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(marks.len())
+    let i: u64 = 0u64
+    while i < marks.len() {
+        let off = if marks[i].offsets.len() > 0u64 {
+            marks[i].offsets[0u64].offset_in_compressed_file
+        } else {
+            0u64
+        }
+        out.push(off)
+        i += 1u64
+    }
+    out
 }
 
 priv fn plan_one_part(
@@ -795,6 +825,7 @@ priv fn plan_one_part(
     part_dir: str,
     name: str,
     spec: bh_storage.TableSpec,
+    lead_stream: str,
     bounds: Vec<bh_storage.KeyBound>,
     in_sets: Vec<bh_storage.KeyInSet>,
     key_or_branches: Vec<bh_storage.KeyBranch>,
@@ -965,12 +996,31 @@ priv fn plan_one_part(
     if open {
         runs.push((r_start, r_end))
     }
+    let mark_block_offsets: Vec<u64> = if plan.is_wide && lead_stream.len() > 0u64 {
+        let lead_key = "$part_dir/${lead_stream}.cmrk2"
+        match lookup_cached_marks(cache.marks_cache, lead_key) {
+            .Some(ms) => {
+                let offs = std.sync.Shared.with<Vec<bh_part_format.Mark>, Vec<u64>>(
+                    ms,
+                    |m: Vec<bh_part_format.Mark>| -> Vec<u64> {
+                        extract_mark_block_offsets_from_vec(m)
+                    },
+                )
+                std.sync.Shared.release(move ms)
+                offs
+            },
+            .None => extract_mark_block_offsets_from_vec(plan.marks),
+        }
+    } else {
+        extract_mark_block_offsets_from_vec(plan.marks)
+    }
     PartPlanResult {
         name: name.clone()
         num_g
         marks_selected: marks_sel
         runs
         mark_rows: all_mark_rows
+        mark_block_offsets
         cache_events: events
     }
 }
@@ -1003,10 +1053,113 @@ priv fn chunk_granule_layout(all_mark_rows: Vec<u64>, cur: u64, next: u64) -> (u
     (0u64, slice)
 }
 
+/// Builds contiguous compressed-block-aligned worker stripes over `chunks`, staying
+/// strictly within each part's `[p_start, p_end)` range and tapering stripe width in
+/// the final ~15% tail to avoid straggler skew.
+priv fn build_chunk_stripes(
+    total_chunks: u64,
+    part_ranges: Vec<(u64, u64)>,
+    chunk_block_offs: Vec<u64>,
+    pool_workers: u64,
+) -> Vec<bh_storage.ChunkStripe> {
+    let stripes: Vec<bh_storage.ChunkStripe> = []
+    if total_chunks == 0u64 {
+        return stripes
+    }
+    if total_chunks <= 32u64 {
+        let i: u64 = 0u64
+        while i < total_chunks {
+            stripes.push(bh_storage.ChunkStripe { start: i, end: i + 1u64 })
+            i += 1u64
+        }
+        return stripes
+    }
+    let w = if pool_workers == 0u64 { 16u64 } else { pool_workers }
+    let target_stripes = w * 12u64
+    let raw_base = total_chunks / target_stripes
+    let base_stripe_unclamped = if raw_base < 2u64 { 2u64 } else { raw_base }
+    let base_stripe = if base_stripe_unclamped > 16u64 { 16u64 } else { base_stripe_unclamped }
+    let per_worker = total_chunks / w
+    let max_stripe_chunks = if per_worker > 16u64 { per_worker } else { 16u64 }
+    let tail_chunks = (total_chunks * 25u64) / 100u64
+    let tail_start = if total_chunks > tail_chunks { total_chunks - tail_chunks } else { 0u64 }
+    let tail_step = if base_stripe / 3u64 >= 2u64 { base_stripe / 3u64 } else { 2u64 }
+    let last_10pct = (total_chunks * 10u64) / 100u64
+    let fine_tail_start = if total_chunks > last_10pct { total_chunks - last_10pct } else { tail_start }
+
+    let pri: u64 = 0u64
+    while pri < part_ranges.len() {
+        let p_start = part_ranges[pri].0
+        let p_end = part_ranges[pri].1
+        let cur = p_start
+        while cur < p_end {
+            let desired: u64 = if cur >= fine_tail_start {
+                1u64
+            } else if cur >= tail_start {
+                tail_step
+            } else {
+                base_stripe
+            }
+            let tent = if p_end - cur > desired { cur + desired } else { p_end }
+            let end = tent
+            if tent < p_end && tent < chunk_block_offs.len() && tent > 0u64 {
+                // Only search for a compressed-block boundary if `tent` splits a block.
+                if chunk_block_offs[tent] == chunk_block_offs[tent - 1u64] {
+                    let cap_end = if p_end - cur > max_stripe_chunks { cur + max_stripe_chunks } else { p_end }
+                    let fwd_found = false
+                    let fwd_k = tent
+                    let fk = tent + 1u64
+                    while fk < cap_end && fk < chunk_block_offs.len() {
+                        if chunk_block_offs[fk] != chunk_block_offs[fk - 1u64] {
+                            fwd_found = true
+                            fwd_k = fk
+                            break
+                        }
+                        fk += 1u64
+                    }
+                    let half_desired = if desired / 2u64 >= 1u64 { desired / 2u64 } else { 1u64 }
+                    let bwd_min = cur + half_desired
+                    let bwd_found = false
+                    let bwd_k = tent
+                    let bk = tent - 1u64
+                    while bk >= bwd_min && bk > cur {
+                        if chunk_block_offs[bk] != chunk_block_offs[bk - 1u64] {
+                            bwd_found = true
+                            bwd_k = bk
+                            break
+                        }
+                        bk -= 1u64
+                    }
+                    if fwd_found && bwd_found {
+                        let d_fwd = fwd_k - tent
+                        let d_bwd = tent - bwd_k
+                        end = if d_fwd <= d_bwd { fwd_k } else { bwd_k }
+                    } else if fwd_found {
+                        end = fwd_k
+                    } else if bwd_found {
+                        end = bwd_k
+                    }
+                }
+            }
+            if end <= cur {
+                end = cur + 1u64
+            }
+            if end > p_end {
+                end = p_end
+            }
+            stripes.push(bh_storage.ChunkStripe { start: cur, end })
+            cur = end
+        }
+        pri += 1u64
+    }
+    stripes
+}
+
 priv fn finish_plan(
     results: Vec<PartPlanResult>,
     projected_dtypes: Vec<bh_types.DataType>,
     trace_on: bool,
+    pool_workers: u64,
 ) -> bh_storage.ScanPlan {
     let parts_total = results.len()
     let marks_selected: u64 = 0
@@ -1028,6 +1181,8 @@ priv fn finish_plan(
     let tail_limit = if quarter < 256u64 { quarter } else { 256u64 }
     let remaining_selected = marks_selected
     let chunks: Vec<bh_storage.ScanChunkRef> = []
+    let chunk_block_offs: Vec<u64> = []
+    let part_ranges: Vec<(u64, u64)> = []
     let marks_total: u64 = 0
     let parts_selected: u64 = 0
     let cache_events = bh_trace.ProfileCounters.zero()
@@ -1059,6 +1214,12 @@ priv fn finish_plan(
                     remaining_selected = 0u64
                 }
                 let (uniform_granule_rows, chunk_mark_rows) = chunk_granule_layout(r.mark_rows, cur, next)
+                let blk_off = if cur < r.mark_block_offsets.len() {
+                    r.mark_block_offsets[cur]
+                } else {
+                    0u64
+                }
+                chunk_block_offs.push(blk_off)
                 chunks.push(bh_storage.ScanChunkRef {
                     part_name: part_name.clone()
                     mark_start: cur
@@ -1073,9 +1234,11 @@ priv fn finish_plan(
         }
         if chunks.len() > chunks_before {
             parts_selected += 1u64
+            part_ranges.push((chunks_before, chunks.len()))
         }
         ri2 += 1u64
     }
+    let stripes = build_chunk_stripes(chunks.len(), part_ranges, chunk_block_offs, pool_workers)
     bh_storage.ScanPlan {
         chunks
         parts_total
@@ -1083,6 +1246,7 @@ priv fn finish_plan(
         marks_selected
         parts_selected
         cache_events
+        stripes
     }
 }
 
@@ -1166,6 +1330,7 @@ priv fn plan_scan_impl(
         || in_sets.len() > 0u64
         || key_or_branches.len() > 0u64
     let partition_ids = req.partition_ids.clone()
+    let lead_stream = lead_projected_stream_name(req.projected_columns)
     let plan_res: std.Result<bh_storage.ScanPlan, bh_storage.Error> = try {
         let results: Vec<PartPlanResult> = []
         for name in names {
@@ -1174,6 +1339,7 @@ priv fn plan_scan_impl(
                 "$dir/$name",
                 name,
                 spec,
+                lead_stream,
                 bounds,
                 in_sets,
                 key_or_branches,
@@ -1182,7 +1348,7 @@ priv fn plan_scan_impl(
                 trace_on,
             )?)
         }
-        .Ok(finish_plan(results, projected_dtypes, trace_on))
+        .Ok(finish_plan(results, projected_dtypes, trace_on, 16u64))
     } catch {
         bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
@@ -1281,10 +1447,12 @@ priv fn plan_scan_pooled_impl(
         || in_sets.len() > 0u64
         || key_or_branches.len() > 0u64
     let partition_ids = req.partition_ids.clone()
+    let lead_stream = lead_projected_stream_name(req.projected_columns)
+    let raw_pool_w = std.tasks.Tasks.width()
+    let stripe_workers = if raw_pool_w == 0u64 { 16u64 } else { raw_pool_w }
     let plan_res: std.Result<bh_storage.ScanPlan, bh_storage.Error> = try {
         let results: Vec<PartPlanResult> = if names.len() >= 4u64 {
-            let raw_width = std.tasks.Tasks.width()
-            let pool_width = if raw_width == 0u64 { 1u64 } else { raw_width }
+            let pool_width = if raw_pool_w == 0u64 { 1u64 } else { raw_pool_w }
             let workers = if pool_width < names.len() { pool_width } else { names.len() }
             let raw = std.tasks.for_n_bounded<std.Result<Vec<PartPlanResult>, bh_storage.Error>>(
                 workers,
@@ -1303,6 +1471,7 @@ priv fn plan_scan_pooled_impl(
                                 part_dir,
                                 name,
                                 spec,
+                                lead_stream,
                                 bounds,
                                 in_sets,
                                 key_or_branches,
@@ -1350,6 +1519,7 @@ priv fn plan_scan_pooled_impl(
                     "$dir/$name",
                     name,
                     spec,
+                    lead_stream,
                     bounds,
                     in_sets,
                     key_or_branches,
@@ -1360,7 +1530,7 @@ priv fn plan_scan_pooled_impl(
             }
             out
         }
-        .Ok(finish_plan(results, projected_dtypes, trace_on))
+        .Ok(finish_plan(results, projected_dtypes, trace_on, stripe_workers))
     } catch {
         bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
@@ -1379,7 +1549,7 @@ priv fn plan_scan_pooled_impl(
     }
 }
 
-priv fn read_chunk_impl(
+priv fn read_chunk_impl_with_ctx(
     cfg: Config,
     mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
     cache: PartCache,
@@ -1387,6 +1557,7 @@ priv fn read_chunk_impl(
     table: str,
     chunk: bh_storage.ScanChunkRef,
     projected_columns: Vec<str>,
+    mut ctx: bh_storage.WorkerReadCtx,
 ) -> bh_storage.ScanResult needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
     let engine = cached_table_engine(cache, cfg.data_dir, db, table)?
     let out_blocks: Vec<bh_types.Block> = []
@@ -1436,13 +1607,15 @@ priv fn read_chunk_impl(
     let t_part0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
     let part = cached_part_for_chunk_traced(cache, part_dir, projected_columns, trace_on, mut pre_events)?
     let part_io_ns = if trace_on { bh_trace.elapsed_since(t_part0) } else { 0u64 }
-    let (block, rstats) = read_part_range_cached_with_maps_traced(
+    let (block, rstats) = read_part_range_cached_with_ctx_traced(
         part,
         chunk.mark_start,
         chunk.mark_end,
         projected_columns,
         cache.marks_cache,
         cache.read_map_cache,
+        cache.fd_cache,
+        mut ctx,
         trace_on,
     )?
     if block.rows > 0u64 {
@@ -1451,6 +1624,161 @@ priv fn read_chunk_impl(
     let stats = bh_storage.ScanStats {
         parts_read: 1u64
         marks_total: rstats.marks_read
+        marks_read: rstats.marks_read
+        rows_read: rstats.rows_read
+        compressed_bytes: rstats.compressed_bytes
+        uncompressed_bytes: rstats.uncompressed_bytes
+        chunks_read: 1u64
+    }
+    if !trace_on {
+        return bh_storage.ScanResult { blocks: out_blocks, stats }
+    }
+    let cache_events = rstats.events
+    cache_events.merge(pre_events)
+    bh_storage.ScanResult {
+        blocks: out_blocks
+        stats
+        io_read_ns: trace_add_sat(part_io_ns, rstats.io_read_ns)
+        decompress_ns: rstats.decompress_ns
+        decode_ns: rstats.decode_ns
+        cache_events
+    }
+}
+
+priv fn read_chunk_impl(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    cache: PartCache,
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    projected_columns: Vec<str>,
+) -> bh_storage.ScanResult needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let ctx = bh_storage.WorkerReadCtx.new()
+    read_chunk_impl_with_ctx(cfg, mem_state, cache, db, table, chunk, projected_columns, mut ctx)?
+}
+
+priv fn empty_typed_block_for_spec(
+    spec: bh_storage.TableSpec,
+    projected_columns: Vec<str>,
+) -> bh_types.Block {
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(projected_columns.len())
+    let pi: u64 = 0u64
+    while pi < projected_columns.len() {
+        let name = projected_columns[pi]
+        let dt: bh_types.DataType = if name.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
+            .UInt64
+        } else {
+            let found: bh_types.DataType = .UInt64
+            let ci: u64 = 0u64
+            while ci < spec.columns.len() {
+                if spec.columns[ci].name == name {
+                    found = spec.columns[ci].dtype.clone()
+                    break
+                }
+                ci += 1u64
+            }
+            found
+        }
+        out_cols.push(bh_types.Column {
+            name: name.clone()
+            dtype: dt.clone()
+            data: bh_types.ColumnData.new_empty(dt)
+        })
+        pi += 1u64
+    }
+    bh_types.Block { columns: out_cols, rows: 0u64 }
+}
+
+priv fn read_chunk_selected_impl_with_ctx(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    cache: PartCache,
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    projected_columns: Vec<str>,
+    row_sel: [u32],
+    mut ctx: bh_storage.WorkerReadCtx,
+) -> bh_storage.ScanResult needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let engine = cached_table_engine(cache, cfg.data_dir, db, table)?
+    if engine is .Null {
+        return bh_storage.ScanResult { blocks: [], stats: bh_storage.ScanStats.zero() }
+    }
+    if row_sel.len() == 0u64 {
+        let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
+        let empty_blk = empty_typed_block_for_spec(spec, projected_columns)
+        return bh_storage.ScanResult {
+            blocks: [empty_blk]
+            stats: bh_storage.ScanStats.zero()
+        }
+    }
+    let trace_on = chunk.trace_enabled
+    if engine is .Memory {
+        let full = read_chunk_impl_with_ctx(
+            cfg, mem_state, cache, db, table, chunk, projected_columns, mut ctx
+        )?
+        if full.blocks.len() == 0u64 {
+            return full
+        }
+        let idxs: Vec<u64> = Vec.with_capacity(row_sel.len())
+        let i: u64 = 0u64
+        while i < row_sel.len() {
+            idxs.push(row_sel[i].to_u64())
+            i += 1u64
+        }
+        let blk = full.blocks[0u64]
+        let out_cols: Vec<bh_types.Column> = Vec.with_capacity(blk.columns.len())
+        let ci: u64 = 0u64
+        while ci < blk.columns.len() {
+            out_cols.push(bh_types.Column {
+                name: blk.columns[ci].name.clone()
+                dtype: blk.columns[ci].dtype.clone()
+                data: bh_types.take_indices_view(blk.columns[ci].data, idxs.view_of())
+            })
+            ci += 1u64
+        }
+        let out_stats = full.stats
+        out_stats.rows_read = idxs.len()
+        return bh_storage.ScanResult {
+            blocks: [bh_types.Block { columns: out_cols, rows: idxs.len() }]
+            stats: out_stats
+            io_read_ns: full.io_read_ns
+            decompress_ns: full.decompress_ns
+            decode_ns: full.decode_ns
+            cache_events: full.cache_events
+        }
+    }
+    let dir = table_dir(cfg.data_dir, db, table)
+    let part_dir = "$dir/${chunk.part_name}"
+    let pre_events = bh_trace.ProfileCounters.zero()
+    let t_part0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let part = cached_part_for_chunk_traced(cache, part_dir, projected_columns, trace_on, mut pre_events)?
+    let part_io_ns = if trace_on { bh_trace.elapsed_since(t_part0) } else { 0u64 }
+    let (block, rstats) = read_part_range_selected_cached_with_ctx_traced(
+        part,
+        chunk.mark_start,
+        chunk.mark_end,
+        projected_columns,
+        row_sel,
+        cache.marks_cache,
+        cache.read_map_cache,
+        cache.fd_cache,
+        mut ctx,
+        trace_on,
+    )?
+    let out_blocks: Vec<bh_types.Block> = []
+    if block.rows > 0u64 || block.columns.len() > 0u64 {
+        out_blocks.push(block)
+    }
+    let marks_total = if chunk.mark_end >= chunk.mark_start {
+        chunk.mark_end - chunk.mark_start
+    } else {
+        rstats.marks_read
+    }
+    let stats = bh_storage.ScanStats {
+        parts_read: 1u64
+        marks_total
         marks_read: rstats.marks_read
         rows_read: rstats.rows_read
         compressed_bytes: rstats.compressed_bytes
@@ -1775,6 +2103,95 @@ priv fn list_tables_impl(cfg: Config, db: str) -> Vec<bh_storage.TableSpec> need
     } catch {
         bh_catalog.Error { msg } => fail format_err(msg),
     }
+}
+
+priv fn column_stats_impl(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    db: str,
+    table: str,
+) -> Vec<bh_storage.ColumnPartStats> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
+    let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
+    if spec.engine != .MergeTree {
+        return []
+    }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let lk = TableLocks.lock_for(table_locks, db, table)
+    defer std.sync.Shared.release_mutex(move lk)
+    std.sync.Shared.with_mutex<u8, Vec<bh_storage.ColumnPartStats>>(
+        lk,
+        |mut _guard: u8| -> Vec<bh_storage.ColumnPartStats> {
+            let dir = table_dir(cfg.data_dir, db, table)
+            let key = "$db/$table"
+            let disk = cached_active_parts(cache, cfg.data_dir, db, table)?
+            let active_names = sync_active_union(registry, key, disk, clock_ms())
+            if active_names.len() == 0u64 {
+                return []
+            }
+            let agg: Vec<bh_storage.ColumnPartStats> = []
+            let size_parts: Vec<u64> = []
+            let name_to_idx: Map<str, u64> = Map.new()
+            for col in spec.columns {
+                name_to_idx.insert(col.name.clone(), agg.len())
+                agg.push(bh_storage.ColumnPartStats {
+                    name: col.name.clone()
+                    compressed_bytes: 0u64
+                    uncompressed_bytes: 0u64
+                    rows: 0u64
+                    num_defaults: 0u64
+                    sparse_parts: 0u64
+                    total_parts: 0u64
+                    has_size_stream: false
+                    size_stream_compressed_bytes: 0u64
+                })
+                size_parts.push(0u64)
+            }
+            for name in active_names {
+                let pstats = cached_part_col_stats(cache, "$dir/$name")?
+                for ps in pstats {
+                    let idx: u64 = match name_to_idx.get_view_str(ps.name) {
+                        .Some(v) => v.to_owned(),
+                        .None => {
+                            let ni = agg.len()
+                            name_to_idx.insert(ps.name.clone(), ni)
+                            agg.push(bh_storage.ColumnPartStats {
+                                name: ps.name.clone()
+                                compressed_bytes: 0u64
+                                uncompressed_bytes: 0u64
+                                rows: 0u64
+                                num_defaults: 0u64
+                                sparse_parts: 0u64
+                                total_parts: 0u64
+                                has_size_stream: false
+                                size_stream_compressed_bytes: 0u64
+                            })
+                            size_parts.push(0u64)
+                            ni
+                        },
+                    }
+                    agg[idx].compressed_bytes += ps.compressed_bytes
+                    agg[idx].uncompressed_bytes += ps.uncompressed_bytes
+                    agg[idx].rows += ps.rows
+                    agg[idx].num_defaults += ps.num_defaults
+                    agg[idx].sparse_parts += ps.sparse_parts
+                    agg[idx].total_parts += ps.total_parts
+                    agg[idx].size_stream_compressed_bytes += ps.size_stream_compressed_bytes
+                    if ps.has_size_stream {
+                        size_parts[idx] += 1u64
+                    }
+                }
+            }
+            let i: u64 = 0u64
+            while i < agg.len() {
+                agg[i].has_size_stream = (agg[i].total_parts > 0u64 && size_parts[i] == agg[i].total_parts)
+                    || agg[i].size_stream_compressed_bytes > 0u64
+                i += 1u64
+            }
+            agg
+        },
+    )
 }
 
 priv fn list_parts_impl(
@@ -2287,6 +2704,7 @@ priv fn scan_impl(
         let decompress_ns: u64 = 0
         let decode_ns: u64 = 0
         let cache_events = if trace_on { plan.cache_events } else { bh_trace.ProfileCounters.zero() }
+        let scan_ctx = bh_storage.WorkerReadCtx.new()
         let ci: u64 = 0
         while ci < plan.chunks.len() {
             let ck = bh_storage.ScanChunkRef {
@@ -2295,7 +2713,7 @@ priv fn scan_impl(
                 mark_end: plan.chunks[ci].mark_end
                 trace_enabled: trace_on
             }
-            let res = read_chunk_impl(cfg, mem_state, cache, db, table, ck, all_schema)?
+            let res = read_chunk_impl_with_ctx(cfg, mem_state, cache, db, table, ck, all_schema, mut scan_ctx)?
             input_rows += res.stats.rows_read
             input_bytes += res.stats.uncompressed_bytes
             chunks_read += res.stats.chunks_read
@@ -2386,6 +2804,7 @@ priv fn scan_impl(
     let remaining: Option<u64> = req.limit
     let last_part = ""
     let have_part = false
+    let scan_ctx = bh_storage.WorkerReadCtx.new()
     let ci: u64 = 0
     while ci < plan.chunks.len() {
         match remaining {
@@ -2401,7 +2820,7 @@ priv fn scan_impl(
             mark_end: cend
             trace_enabled: trace_on
         }
-        let res = read_chunk_impl(cfg, mem_state, cache, db, table, chunk, read_cols)?
+        let res = read_chunk_impl_with_ctx(cfg, mem_state, cache, db, table, chunk, read_cols, mut scan_ctx)?
         if !have_part || last_part != cname {
             stats.parts_read += 1u64
             last_part = cname.clone()
@@ -3829,6 +4248,10 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
         list_parts_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
+    fn column_stats(db: str, table: str) -> Vec<bh_storage.ColumnPartStats> fails { bh_storage.Error } {
+        column_stats_impl(cfg, cache, registry, table_locks, db, table)?
+    }
+
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
         insert_impl(cfg, mem_state, cache, registry, table_locks, db, table, block)?
     }
@@ -3843,6 +4266,29 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
 
     fn read_chunk(db: str, table: str, chunk: bh_storage.ScanChunkRef, projected_columns: Vec<str>) -> bh_storage.ScanResult fails { bh_storage.Error } {
         read_chunk_impl(cfg, mem_state, cache, db, table, chunk, projected_columns)?
+    }
+
+    fn read_chunk_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        projected_columns: Vec<str>,
+        mut ctx: bh_storage.WorkerReadCtx,
+    ) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        read_chunk_impl_with_ctx(cfg, mem_state, cache, db, table, chunk, projected_columns, mut ctx)?
+    }
+
+    fn read_chunk_selected_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        projected_columns: Vec<str>,
+        row_sel: [u32],
+        mut ctx: bh_storage.WorkerReadCtx,
+    ) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        read_chunk_selected_impl_with_ctx(
+            cfg, mem_state, cache, db, table, chunk, projected_columns, row_sel, mut ctx
+        )?
     }
 
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
@@ -3998,6 +4444,10 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
         list_parts_impl(cfg, cache, registry, table_locks, db, table)?
     }
 
+    fn column_stats(db: str, table: str) -> Vec<bh_storage.ColumnPartStats> fails { bh_storage.Error } {
+        column_stats_impl(cfg, cache, registry, table_locks, db, table)?
+    }
+
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
         insert_impl(cfg, mem_state, cache, registry, table_locks, db, table, block)?
     }
@@ -4012,6 +4462,29 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
 
     fn read_chunk(db: str, table: str, chunk: bh_storage.ScanChunkRef, projected_columns: Vec<str>) -> bh_storage.ScanResult fails { bh_storage.Error } {
         read_chunk_impl(cfg, mem_state, cache, db, table, chunk, projected_columns)?
+    }
+
+    fn read_chunk_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        projected_columns: Vec<str>,
+        mut ctx: bh_storage.WorkerReadCtx,
+    ) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        read_chunk_impl_with_ctx(cfg, mem_state, cache, db, table, chunk, projected_columns, mut ctx)?
+    }
+
+    fn read_chunk_selected_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        projected_columns: Vec<str>,
+        row_sel: [u32],
+        mut ctx: bh_storage.WorkerReadCtx,
+    ) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        read_chunk_selected_impl_with_ctx(
+            cfg, mem_state, cache, db, table, chunk, projected_columns, row_sel, mut ctx
+        )?
     }
 
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {

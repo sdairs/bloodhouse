@@ -612,3 +612,402 @@ test "cached_part_minmax short-circuits on unpartitioned tables" {
         assert map_len == 0u64
     }
 }
+
+test "FdCache + pread reads Wide and Compact parts, cross-block spans, verifies checksums, and enforces LRU eviction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_fdcache_pread")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config { data_dir: base.clone() }
+
+        // 1. Multi-block + cross-block span + final-block pread + checksum check on raw compressed stream
+        let b0 = std.bytes.Bytes.new()
+        let b1 = std.bytes.Bytes.new()
+        let b2 = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 10u64 {
+            b0.push_u64_le(100u64 + i)
+            i += 1u64
+        }
+        while i < 20u64 {
+            b1.push_u64_le(100u64 + i)
+            i += 1u64
+        }
+        while i < 26u64 {
+            b2.push_u64_le(100u64 + i)
+            i += 1u64
+        }
+        let cscratch = bh_codec.CodecScratch.new()
+        let stream_bytes = std.bytes.Bytes.new()
+        let off0: u64 = 0u64
+        bh_codec.compress_block_reusing(b0.view_of(), .Lz4, mut cscratch, mut stream_bytes)?
+        let off1: u64 = stream_bytes.len()
+        bh_codec.compress_block_reusing(b1.view_of(), .Lz4, mut cscratch, mut stream_bytes)?
+        let off2: u64 = stream_bytes.len()
+        bh_codec.compress_block_reusing(b2.view_of(), .Lz4, mut cscratch, mut stream_bytes)?
+
+        let bin_path = "$base/multi_block.bin"
+        fs_write(bin_path, stream_bytes.view_of())?
+
+        // Marks: mark 0 in block 0 (rows 0..6), mark 1 crosses block 0 -> block 1 (rows 6..14),
+        // mark 2 in block 1 -> block 2 (rows 14..22), mark 3 in final block 2 (rows 22..26).
+        let marks: Vec<bh_part_format.Mark> = [
+            bh_part_format.Mark {
+                offsets: [bh_part_format.MarkOffset { offset_in_compressed_file: off0, offset_in_decompressed_block: 0u64 }]
+                rows_in_granule: 6u64
+            },
+            bh_part_format.Mark {
+                offsets: [bh_part_format.MarkOffset { offset_in_compressed_file: off0, offset_in_decompressed_block: 48u64 }]
+                rows_in_granule: 8u64
+            },
+            bh_part_format.Mark {
+                offsets: [bh_part_format.MarkOffset { offset_in_compressed_file: off1, offset_in_decompressed_block: 32u64 }]
+                rows_in_granule: 8u64
+            },
+            bh_part_format.Mark {
+                offsets: [bh_part_format.MarkOffset { offset_in_compressed_file: off2, offset_in_decompressed_block: 16u64 }]
+                rows_in_granule: 4u64
+            },
+        ]
+        let shared_marks = std.sync.Shared.new<Vec<bh_part_format.Mark>>(marks)
+        defer std.sync.Shared.release(move shared_marks)
+
+        let rm_cache = std.sync.Shared.new_mutex<ReadMapCache>(ReadMapCache.new())
+        defer release_read_map_cache(move rm_cache)
+        let fd_cache = std.sync.Shared.new_mutex<FdCache>(FdCache.with_capacity_limit(2u64))
+        defer release_fd_cache(move fd_cache)
+
+        let ev = bh_trace.ProfileCounters.zero()
+        let src = open_bin_source_cached_with_threshold_traced(
+            rm_cache, fd_cache, bin_path, 0u64, true, mut ev
+        )?
+        assert src is .FdPread { .. }
+        assert ev.read_map_cache_misses == 1u64
+        assert ev.read_map_cache_hits == 0u64
+
+        let srcs = Vec.new_linear<BinSource>()
+        srcs.push_linear(move src)
+        let keys: Vec<str> = [bin_path.clone()]
+        let mark_handles = Vec.new_linear<std.sync.Shared<Vec<bh_part_format.Mark>>>()
+        mark_handles.push_linear(std.sync.Shared.share(shared_marks))
+        defer { release_wide_marks_handles(move mark_handles) }
+
+        let ctx = bh_storage.WorkerReadCtx.new()
+        let stats = GranuleReadStats.zero_traced(true)
+        let (cd, tr, mr) = {
+            defer return_bin_sources(rm_cache, fd_cache, move srcs)
+            read_wide_column_decoded_ctx(
+                .UInt64,
+                srcs.view_linear(),
+                keys.view_of(),
+                mark_handles.view_linear(),
+                0u64,
+                4u64,
+                false,
+                mut ctx,
+                mut stats,
+            )?
+        }
+        assert tr == 26u64
+        assert mr == 4u64
+        assert stats.events.decompressed_blocks == 3u64
+        assert stats.io_read_ns > 0u64
+        assert stats.decompress_ns > 0u64
+        let ri: u64 = 0u64
+        while ri < 26u64 {
+            assert cd.get_field(ri).to_u64() == 100u64 + ri
+            ri += 1u64
+        }
+
+        // Second checkout hits FdCache (zero new opens).
+        let ev2 = bh_trace.ProfileCounters.zero()
+        let src2 = open_bin_source_cached_with_threshold_traced(
+            rm_cache, fd_cache, bin_path, 0u64, true, mut ev2
+        )?
+        assert src2 is .FdPread { .. }
+        assert ev2.read_map_cache_hits == 1u64
+        assert ev2.read_map_cache_misses == 0u64
+        return_bin_source(rm_cache, fd_cache, move src2)
+
+        // Checksum failure on corrupted compressed block via FdPread.
+        let corrupt = stream_bytes.view_of().to_vec()
+        corrupt[off1 + 26u64] = corrupt[off1 + 26u64] ^ 0xFFu8
+        let bad_path = "$base/corrupt_block.bin"
+        fs_write(bad_path, corrupt.view_of())?
+        let ev_bad = bh_trace.ProfileCounters.zero()
+        let src_bad = open_bin_source_cached_with_threshold_traced(
+            rm_cache, fd_cache, bad_path, 0u64, false, mut ev_bad
+        )?
+        let bad_ctx = bh_storage.WorkerReadCtx.new()
+        let bad_stats = GranuleReadStats.zero()
+        let bad_failed = try {
+            let _ = ensure_decoded_block_ctx(src_bad, bad_path, off1, off2, mut bad_ctx, mut bad_stats)?
+            false
+        } catch {
+            bh_storage.Error { code, .. } => code == ERR_CODEC,
+        }
+        return_bin_source(rm_cache, fd_cache, move src_bad)
+        assert bad_failed
+
+        // LRU eviction keeps FdCache bounded to max_fds = 2.
+        let p3 = "$base/f3.bin"
+        let p4 = "$base/f4.bin"
+        fs_write(p3, stream_bytes.view_of())?
+        fs_write(p4, stream_bytes.view_of())?
+        let s3 = open_bin_source_cached_with_threshold_traced(rm_cache, fd_cache, p3, 0u64, false, mut ev_bad)?
+        return_bin_source(rm_cache, fd_cache, move s3)
+        let s4 = open_bin_source_cached_with_threshold_traced(rm_cache, fd_cache, p4, 0u64, false, mut ev_bad)?
+        return_bin_source(rm_cache, fd_cache, move s4)
+        let cached_n = std.sync.Shared.with_mutex<FdCache, u64>(fd_cache, |mut fc: FdCache| -> u64 { fc.len() })
+        assert cached_n == 2u64
+
+        // 2. End-to-end Wide and Compact part reads through FdCache (threshold = 0) match Mapped reads.
+        let wide_spec = bh_storage.TableSpec {
+            database: "default"
+            name: "t_wide_fd"
+            columns: [
+                bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "s", dtype: .String, codec: "LZ4" },
+            ]
+            order_by: ["id"]
+            engine: .MergeTree
+            index_granularity: 4u64
+            default_codec: "LZ4"
+            create_sql: ""
+            min_bytes_for_wide_part: 0u64
+        }
+        let compact_spec = bh_storage.TableSpec {
+            database: "default"
+            name: "t_compact_fd"
+            columns: [
+                bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "s", dtype: .String, codec: "LZ4" },
+            ]
+            order_by: ["id"]
+            engine: .MergeTree
+            index_granularity: 4u64
+            default_codec: "LZ4"
+            create_sql: ""
+            min_bytes_for_wide_part: 10_485_760u64
+        }
+        let rows: Vec<(u64, str)> = []
+        let r: u64 = 0u64
+        while r < 40u64 {
+            rows.push((r + 1u64, "row_payload_${r}_abcdefghij"))
+            r += 1u64
+        }
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_table(wide_spec)?
+            bh_storage.TableStore.insert("default", "t_wide_fd", cache_block(rows))?
+            bh_storage.TableStore.create_table(compact_spec)?
+            bh_storage.TableStore.insert("default", "t_compact_fd", cache_block(rows))?
+            assert bh_storage.TableStore.check_table("default", "t_wide_fd")?
+            assert bh_storage.TableStore.check_table("default", "t_compact_fd")?
+        }
+
+        let pcache = PartCache.new()
+        defer PartCache.release(move pcache)
+        let wpart = cached_part_for_chunk(pcache, "$base/data/default/t_wide_fd/all_1_1_0", ["id", "s"])?
+        let cpart = cached_part_for_chunk(pcache, "$base/data/default/t_compact_fd/all_1_1_0", ["id", "s"])?
+        let wctx = bh_storage.WorkerReadCtx.new()
+        let (wblk, wstats) = read_part_range_cached_with_threshold_traced(
+            wpart, 0u64, 10u64, ["id", "s"], pcache.marks_cache, pcache.read_map_cache, pcache.fd_cache,
+            0u64, mut wctx, true,
+        )?
+        assert wblk.rows == 40u64
+        assert wstats.rows_read == 40u64
+        assert wblk.columns[0].data.get_field(0u64).to_u64() == 1u64
+        assert wblk.columns[0].data.get_field(39u64).to_u64() == 40u64
+
+        let cctx = bh_storage.WorkerReadCtx.new()
+        let (cblk, cstats) = read_part_range_cached_with_threshold_traced(
+            cpart, 0u64, 10u64, ["id", "s"], pcache.marks_cache, pcache.read_map_cache, pcache.fd_cache,
+            0u64, mut cctx, true,
+        )?
+        assert cblk.rows == 40u64
+        assert cstats.rows_read == 40u64
+        assert cblk.columns[0].data.get_field(0u64).to_u64() == 1u64
+        assert cblk.columns[0].data.get_field(39u64).to_u64() == 40u64
+    }
+}
+
+test "ScanPlan.stripes covers every chunk contiguously with zero gaps, zero overlaps, and block alignment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_stripes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config { data_dir: base.clone() }
+        let spec = bh_storage.TableSpec {
+            database: "default"
+            name: "t_stripes"
+            columns: [
+                bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "s", dtype: .String, codec: "LZ4" },
+            ]
+            order_by: ["id"]
+            engine: .MergeTree
+            index_granularity: 1u64
+            default_codec: "LZ4"
+            create_sql: ""
+            min_bytes_for_wide_part: 0u64
+        }
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_table(spec)?
+            // Insert 3 parts with 160 rows each (480 granules total -> >100 chunks across 3 parts).
+            let p: u64 = 0u64
+            while p < 3u64 {
+                let rows: Vec<(u64, str)> = []
+                let j: u64 = 0u64
+                while j < 160u64 {
+                    rows.push((p * 1000u64 + j, "v_${j}"))
+                    j += 1u64
+                }
+                bh_storage.TableStore.insert("default", "t_stripes", cache_block(rows))?
+                p += 1u64
+            }
+            let plan = bh_storage.TableStore.plan_scan("default", "t_stripes", cache_req([]))?
+            assert plan.chunks.len() > 32u64
+            assert plan.stripes.len() > 0u64
+            assert plan.stripes.len() < plan.chunks.len()
+            assert plan.stripes[0u64].start == 0u64
+            let expected: u64 = 0u64
+            let si: u64 = 0u64
+            while si < plan.stripes.len() {
+                let st = plan.stripes[si]
+                assert st.start == expected
+                assert st.end > st.start
+                assert st.end <= plan.chunks.len()
+                let pname = plan.chunks[st.start].part_name
+                let ci = st.start
+                while ci < st.end {
+                    assert plan.chunks[ci].part_name == pname
+                    ci += 1u64
+                }
+                expected = st.end
+                si += 1u64
+            }
+            assert expected == plan.chunks.len()
+            bh_storage.TableStore.release_scan("default", "t_stripes", plan.snapshot_id)?
+        }
+
+        // Direct unit check on build_chunk_stripes: snaps to compressed-block boundaries.
+        let total_chunks: u64 = 120u64
+        let block_offs: Vec<u64> = Vec.with_capacity(total_chunks)
+        let k: u64 = 0u64
+        while k < total_chunks {
+            // 10 chunks per compressed block -> transitions at 10, 20, 30, ..., 110.
+            block_offs.push((k / 10u64) * 4096u64)
+            k += 1u64
+        }
+        let stripes = build_chunk_stripes(total_chunks, [(0u64, total_chunks)], block_offs, 4u64)
+        assert stripes.len() >= 4u64
+        assert stripes[0u64].start == 0u64
+        let cur: u64 = 0u64
+        for st in stripes {
+            assert st.start == cur
+            assert st.end > st.start
+            cur = st.end
+        }
+        assert cur == total_chunks
+        // Early body stripes align on compressed-block multiples of 10.
+        assert stripes[0u64].end % 10u64 == 0u64
+    }
+}
+
+test "TableStore.column_stats returns cached compressed sizes, size_stream, sparse metadata, and invalidates on write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_col_stats")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config { data_dir: base.clone() }
+        let spec = bh_storage.TableSpec {
+            database: "default"
+            name: "t_stats"
+            columns: [
+                bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "sp", dtype: .UInt64, codec: "LZ4" },
+                bh_storage.ColumnDef { name: "s", dtype: .String, codec: "LZ4" },
+            ]
+            order_by: ["id"]
+            engine: .MergeTree
+            index_granularity: 32u64
+            default_codec: "LZ4"
+            create_sql: ""
+            min_bytes_for_wide_part: 0u64
+        }
+        provide { MergeTreeLayer(cfg) } {
+            bh_storage.TableStore.create_table(spec)?
+            // Empty table -> empty stats
+            let empty_st = bh_storage.TableStore.column_stats("default", "t_stats")?
+            assert empty_st.len() == 0u64
+
+            // Insert Wide part 1: 128 rows where `sp` is 98% zeros (triggers Sparse!) and `s` has payload
+            let ids: Vec<u64> = []
+            let sps: Vec<u64> = []
+            let ss = bh_types.StringColumn.new()
+            let i: u64 = 0u64
+            while i < 128u64 {
+                ids.push(i)
+                sps.push(if i % 64u64 == 0u64 { 99u64 } else { 0u64 })
+                ss.push_str("payload_text_item_${i}_abcdefghij")
+                i += 1u64
+            }
+            let blk1 = bh_types.Block {
+                columns: [
+                    bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64(ids) },
+                    bh_types.Column { name: "sp", dtype: .UInt64, data: .UInt64(sps) },
+                    bh_types.Column { name: "s", dtype: .String, data: .String(ss) },
+                ]
+                rows: 128u64
+            }
+            bh_storage.TableStore.insert("default", "t_stats", blk1.clone_block())?
+            let st1 = bh_storage.TableStore.column_stats("default", "t_stats")?
+            assert st1.len() == 3u64
+            assert st1[0u64].name == "id"
+            assert st1[0u64].rows == 128u64
+            assert st1[0u64].total_parts == 1u64
+            assert st1[0u64].compressed_bytes > 0u64
+            assert st1[0u64].uncompressed_bytes >= 128u64 * 8u64
+            assert !st1[0u64].has_size_stream
+            assert st1[1u64].name == "sp"
+            assert st1[1u64].rows == 128u64
+            assert st1[1u64].compressed_bytes > 0u64
+            assert st1[2u64].name == "s"
+            assert st1[2u64].has_size_stream
+            assert st1[2u64].size_stream_compressed_bytes > 0u64
+            assert st1[2u64].compressed_bytes > st1[2u64].size_stream_compressed_bytes
+
+            // Second call hits cache with identical values
+            let st1_cached = bh_storage.TableStore.column_stats("default", "t_stats")?
+            assert st1_cached == st1
+
+            // Insert Wide part 2 -> invalidates active_parts & aggregates across both parts
+            bh_storage.TableStore.insert("default", "t_stats", blk1)?
+            let st2 = bh_storage.TableStore.column_stats("default", "t_stats")?
+            assert st2.len() == 3u64
+            assert st2[0u64].rows == 256u64
+            assert st2[0u64].total_parts == 2u64
+            assert st2[2u64].compressed_bytes == st1[2u64].compressed_bytes * 2u64
+            assert st2[2u64].size_stream_compressed_bytes == st1[2u64].size_stream_compressed_bytes * 2u64
+        }
+
+        // Verify sparse metadata (`sparse_parts`, `num_defaults`, `has_size_stream`) on real ClickHouse 27.1 Wide Sparse part!
+        let sp_cache = PartCache.new()
+        defer PartCache.release(move sp_cache)
+        let sp_dir = mtr_fixture_dir("wide_sparse_clickhouse")
+        let sp_stats = cached_part_col_stats(sp_cache, sp_dir)?
+        assert sp_stats.len() == 3u64
+        assert sp_stats[0u64].name == "id"
+        assert sp_stats[0u64].sparse_parts == 0u64
+        assert sp_stats[1u64].name == "n"
+        assert sp_stats[1u64].sparse_parts == 1u64
+        assert sp_stats[1u64].num_defaults == 98u64
+        assert sp_stats[1u64].compressed_bytes > 0u64
+        assert sp_stats[2u64].name == "s"
+        assert sp_stats[2u64].sparse_parts == 1u64
+        assert sp_stats[2u64].num_defaults == 99u64
+        assert sp_stats[2u64].has_size_stream
+        assert sp_stats[2u64].size_stream_compressed_bytes > 0u64
+        assert sp_stats[2u64].compressed_bytes > sp_stats[2u64].size_stream_compressed_bytes
+    }
+}
