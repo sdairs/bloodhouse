@@ -1846,7 +1846,7 @@ def scenario_14(ctx: TestContext) -> None:
 
 
 # ==============================================================================
-# Scenario 15: All 13 system.* Tables & Structured Stderr Logging
+# Scenario 15: All 14 system.* Tables, EXPLAIN ANALYZE, Truthful Summary & Logging
 # ==============================================================================
 
 
@@ -2035,6 +2035,148 @@ def scenario_15(ctx: TestContext) -> None:
             )
 
     checks.append(("system.query_log", check_query_log))
+
+    def check_explain_analyze_and_observability() -> None:
+        # 1. Truthful X-ClickHouse-Summary on INSERT (written_rows > 0, written_bytes > 0)
+        ins_res = http_request(
+            port,
+            "POST",
+            "/?query_id=p11_obs_ins",
+            body=b"INSERT INTO p11_sys_seed VALUES (10), (20), (30)",
+        )
+        expect_ok(ins_res, "INSERT INTO p11_sys_seed for summary/query_log")
+        ins_sum = json.loads(ins_res.headers["x-clickhouse-summary"])
+        if int(ins_sum["written_rows"]) != 3:
+            raise AssertionError(
+                f"INSERT X-ClickHouse-Summary written_rows expected 3, got {ins_sum!r}"
+            )
+        if int(ins_sum["written_bytes"]) <= 0:
+            raise AssertionError(
+                f"INSERT X-ClickHouse-Summary written_bytes expected > 0, got {ins_sum!r}"
+            )
+
+        # 2. Truthful X-ClickHouse-Summary on SELECT (read_rows > 0, read_bytes > 0)
+        sel_res = query_request(
+            port,
+            "SELECT count(), sum(number) FROM numbers(1000)",
+            query_id="p11_obs_sel",
+        )
+        expect_ok(sel_res, "SELECT numbers(1000) for summary/query_log")
+        sel_sum = json.loads(sel_res.headers["x-clickhouse-summary"])
+        if int(sel_sum["read_rows"]) != 1000:
+            raise AssertionError(
+                f"SELECT X-ClickHouse-Summary read_rows expected 1000, got {sel_sum!r}"
+            )
+        if int(sel_sum["read_bytes"]) <= 0:
+            raise AssertionError(
+                f"SELECT X-ClickHouse-Summary read_bytes expected > 0, got {sel_sum!r}"
+            )
+
+        # 3. EXPLAIN ANALYZE (text) & EXPLAIN ANALYZE json = 1
+        ea_txt = query_request(
+            port,
+            "EXPLAIN ANALYZE SELECT count(), sum(id) FROM p11_sys_seed",
+            query_id="p11_obs_ea_txt",
+        )
+        expect_ok(ea_txt, "EXPLAIN ANALYZE text")
+        ea_body = ea_txt.body.decode("utf-8", errors="replace")
+        for needle in ("Query Profile Summary:", "Operator Tree:", "ReadFromMergeTree"):
+            if needle not in ea_body:
+                raise AssertionError(
+                    f"EXPLAIN ANALYZE text missing {needle!r}: {ea_body[:400]!r}"
+                )
+
+        ea_json = query_request(
+            port,
+            "EXPLAIN ANALYZE json = 1 SELECT count(), sum(id) FROM p11_sys_seed",
+            query_id="p11_obs_ea_json",
+        )
+        expect_ok(ea_json, "EXPLAIN ANALYZE json = 1")
+        parsed_ea = json.loads(ea_json.body.decode("utf-8", errors="replace").strip())
+        if "summary" not in parsed_ea or "plan" not in parsed_ea or "stages" not in parsed_ea:
+            raise AssertionError(
+                f"EXPLAIN ANALYZE json missing expected top-level keys: {list(parsed_ea.keys())!r}"
+            )
+        if int(parsed_ea["summary"]["wall_ns"]) <= 0:
+            raise AssertionError(
+                f"EXPLAIN ANALYZE json summary.wall_ns expected > 0: {parsed_ea['summary']!r}"
+            )
+
+        # 4. ?log_processors_profiles=0 suppresses operator profile logging
+        no_prof = query_request(
+            port,
+            "SELECT count() FROM p11_sys_seed",
+            query_id="p11_obs_no_prof",
+            log_processors_profiles=0,
+        )
+        expect_ok(no_prof, "SELECT with log_processors_profiles=0")
+
+        # 5. system.processors_profile_log has rows for EXPLAIN ANALYZE and default SELECT, but 0 for log_processors_profiles=0
+        ppl_ea = query_request(
+            port,
+            "SELECT count() FROM system.processors_profile_log WHERE query_id = 'p11_obs_ea_json'",
+        )
+        expect_ok(ppl_ea, "system.processors_profile_log for EXPLAIN ANALYZE")
+        if int(ppl_ea.body.strip()) <= 0:
+            raise AssertionError(
+                f"system.processors_profile_log missing rows for p11_obs_ea_json: {ppl_ea.body!r}"
+            )
+
+        ppl_sel = query_request(
+            port,
+            "SELECT count() FROM system.processors_profile_log WHERE query_id = 'p11_obs_sel'",
+        )
+        expect_ok(ppl_sel, "system.processors_profile_log for default SELECT")
+        if int(ppl_sel.body.strip()) <= 0:
+            raise AssertionError(
+                f"system.processors_profile_log missing rows for p11_obs_sel: {ppl_sel.body!r}"
+            )
+
+        ppl_off = query_request(
+            port,
+            "SELECT count() FROM system.processors_profile_log WHERE query_id = 'p11_obs_no_prof'",
+        )
+        expect_ok(ppl_off, "system.processors_profile_log for log_processors_profiles=0")
+        if int(ppl_off.body.strip()) != 0:
+            raise AssertionError(
+                f"system.processors_profile_log should have 0 rows for p11_obs_no_prof, got {ppl_off.body!r}"
+            )
+
+        # 6. Enriched system.query_log columns on INSERT and streaming SELECT
+        ql_ins = query_request(
+            port,
+            "SELECT written_rows, written_bytes, peak_rss_bytes, wall_ns, profile_events "
+            "FROM system.query_log WHERE query_id = 'p11_obs_ins'",
+        )
+        expect_ok(ql_ins, "enriched system.query_log for INSERT")
+        ql_ins_parts = ql_ins.body.decode("utf-8", errors="replace").strip().split("\t")
+        if len(ql_ins_parts) != 5:
+            raise AssertionError(f"enriched query_log INSERT expected 5 cols, got {ql_ins_parts!r}")
+        if int(ql_ins_parts[0]) != 3 or int(ql_ins_parts[1]) <= 0 or int(ql_ins_parts[2]) <= 0:
+            raise AssertionError(f"enriched query_log INSERT metrics unexpected: {ql_ins_parts!r}")
+        json.loads(ql_ins_parts[4])
+
+        ql_sel = query_request(
+            port,
+            "SELECT read_rows, read_bytes, result_rows, result_bytes, peak_rss_bytes, wall_ns, profile_events "
+            "FROM system.query_log WHERE query_id = 'p11_obs_sel'",
+        )
+        expect_ok(ql_sel, "enriched system.query_log for SELECT")
+        ql_sel_parts = ql_sel.body.decode("utf-8", errors="replace").strip().split("\t")
+        if len(ql_sel_parts) != 7:
+            raise AssertionError(f"enriched query_log SELECT expected 7 cols, got {ql_sel_parts!r}")
+        if (
+            int(ql_sel_parts[0]) != 1000
+            or int(ql_sel_parts[1]) <= 0
+            or int(ql_sel_parts[2]) != 1
+            or int(ql_sel_parts[3]) <= 0
+            or int(ql_sel_parts[4]) <= 0
+            or int(ql_sel_parts[5]) <= 0
+        ):
+            raise AssertionError(f"enriched query_log SELECT metrics unexpected: {ql_sel_parts!r}")
+        json.loads(ql_sel_parts[6])
+
+    checks.append(("EXPLAIN ANALYZE + processors_profile_log + enriched query_log + truthful summary", check_explain_analyze_and_observability))
 
     def check_build_options(r: HttpResult) -> None:
         rows = [
@@ -2350,7 +2492,7 @@ SCENARIOS: list[tuple[int, str, Callable[[TestContext], None]]] = [
     (12, "max_memory_usage & --max-server-memory-usage -> Code 241", scenario_12),
     (13, "readonly=1 -> 164, unknown setting -> 115, diagnostic headers", scenario_13),
     (14, "Security: ServerExternalFiles default denial & --user-files-path sandbox", scenario_14),
-    (15, "All 13 system.* tables & structured stderr JSON logging", scenario_15),
+    (15, "All 14 system.* tables, EXPLAIN ANALYZE, truthful summary & stderr logging", scenario_15),
     (16, "SIGTERM clean drain & clickhouse-connect full interop", scenario_16),
 ]
 

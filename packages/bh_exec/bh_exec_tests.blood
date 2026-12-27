@@ -1548,6 +1548,7 @@ test "zero Passthrough SELECT bypasses for runtime funcs, nan/inf, dummy, and ta
         ExecRuntimeLayer(ExecOptions { threads: 0u64 })
         NoopExecGuard
         NoopQueryRegistry
+        bh_trace.NoopTracer
         std.tasks.Tasks = std.tasks.Tasks.Deterministic
     } {
         provide { std.sys.MemFs } {
@@ -2105,8 +2106,10 @@ test "parallel multi-file Parquet ingestion inserts all rows" {
         assert one.rows == 0u64 && four.rows == 0u64
         assert one.stats.rows_read == 120u64
         assert four.stats.rows_read == 120u64
-        assert one.stats.parts_read == 5u64
-        assert four.stats.parts_read == 5u64
+        assert one.stats.parts_read == 2u64
+        assert four.stats.parts_read == 2u64
+        assert one.stats.chunks_read == 5u64
+        assert four.stats.chunks_read == 5u64
         assert one.stats == four.stats
     }
 
@@ -2188,6 +2191,7 @@ test "forced external spill aggregation matches unspilled output and records tra
                 threads: 4u64
                 max_bytes_before_external_group_by: 65_536u64
                 spill_dir: .Some("/agg_spill_exec")
+                trace_level: .Stages
             }
         )?
         assert top.trace.spill_bytes > 0u64
@@ -2389,6 +2393,7 @@ priv fn require_plan_for_sql(
             ExecRuntimeLayer(ExecOptions { threads: 0u64 })
             NoopExecGuard
             NoopQueryRegistry
+        bh_trace.NoopTracer
         } {
             provide {
                 MockStore(sh)
@@ -2908,4 +2913,133 @@ test "Phase 12D global alias scoping, WITH scalar subqueries, and SHOW DATABASES
     run_query(state, "CREATE DATABASE analytics")?
     let dbs = run_query(state, "SHOW DATABASES LIKE 'ana%' LIMIT 1")?
     assert dbs.body == std.bytes.of_str("analytics\n")
+}
+
+test "Phase 16.6 Wave 2B exclusive stage timers, distinct parts_read vs chunks_read, and worker accounting" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+
+    run_query(
+        state,
+        "CREATE TABLE w2b_t (k UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY k"
+    )?
+    run_query(
+        state,
+        "INSERT INTO w2b_t SELECT number % 16, number, concat('row_', toString(number)) FROM numbers(64)"
+    )?
+    run_query(
+        state,
+        "CREATE TABLE w2b_r (k UInt64, rval UInt64) ENGINE = MergeTree ORDER BY k"
+    )?
+    run_query(
+        state,
+        "INSERT INTO w2b_r SELECT number, number * 10 FROM numbers(16)"
+    )?
+    set_num_chunks(state, 8u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. TraceLevel.Off has zero timing overhead across every stage and worker field.
+        let off_out = run_query_opts(
+            state,
+            "SELECT k, sum(v) FROM w2b_t WHERE v >= 4 GROUP BY k ORDER BY k",
+            .TabSeparated,
+            ExecOptions { threads: 4u64, trace_level: .Off }
+        )?
+        assert off_out.trace.parse_ns == 0u64
+        assert off_out.trace.plan_ns == 0u64
+        assert off_out.trace.key_prune_ns == 0u64
+        assert off_out.trace.prewhere_ns == 0u64
+        assert off_out.trace.filter_ns == 0u64
+        assert off_out.trace.project_ns == 0u64
+        assert off_out.trace.aggregate_ns == 0u64
+        assert off_out.trace.topk_sort_ns == 0u64
+        assert off_out.trace.join_ns == 0u64
+        assert off_out.trace.window_ns == 0u64
+        assert off_out.trace.format_ns == 0u64
+        assert off_out.trace.total_ns == 0u64
+        assert off_out.trace.worker_cpu_ns == 0u64
+        assert off_out.trace.worker_count == 0u64
+        // Distinct parts_read == 1 while chunks_read == 8!
+        assert off_out.stats.parts_read == 1u64
+        assert off_out.trace.parts_read == 1u64
+        assert off_out.stats.chunks_read == 8u64
+        assert off_out.trace.chunks_read == 8u64
+
+        // 2. Non-PREWHERE WHERE query bills filter_ns (and NEVER prewhere_ns)!
+        let where_only = run_query_opts(
+            state,
+            "SELECT k, v FROM w2b_t WHERE k + v >= 10",
+            .TabSeparated,
+            ExecOptions { threads: 4u64, trace_level: .Stages }
+        )?
+        assert where_only.stats.parts_read == 1u64
+        assert where_only.stats.chunks_read == 8u64
+        assert where_only.trace.prewhere_ns == 0u64
+        assert where_only.trace.filter_ns > 0u64
+
+        // 3. Parallel GROUP BY + HAVING + ORDER BY LIMIT bills exclusive stages + worker CPU/skew!
+        let where_out = run_query_opts(
+            state,
+            "SELECT k, sum(v) AS sv FROM w2b_t WHERE v >= 4 GROUP BY k HAVING sv > 0 ORDER BY sv DESC LIMIT 5",
+            .TabSeparated,
+            ExecOptions { threads: 4u64, trace_level: .Stages }
+        )?
+        assert where_out.stats.parts_read == 1u64
+        assert where_out.stats.chunks_read == 8u64
+        assert where_out.trace.parse_ns > 0u64
+        assert where_out.trace.plan_ns > 0u64
+        assert where_out.trace.key_prune_ns > 0u64
+        assert where_out.trace.filter_ns > 0u64
+        assert where_out.trace.aggregate_ns > 0u64
+        assert where_out.trace.topk_sort_ns > 0u64
+        assert where_out.trace.format_ns > 0u64
+        assert where_out.trace.wall_ns == where_out.trace.total_ns
+        assert where_out.trace.worker_count > 0u64
+        assert where_out.trace.worker_cpu_ns > 0u64
+        assert where_out.trace.max_worker_ns >= where_out.trace.min_worker_ns
+        assert where_out.trace.effective_parallelism > 0.0f64
+        assert where_out.trace.worker_skew_ratio >= 1.0f64
+        assert where_out.trace.heap_allocs > 0u64
+        assert where_out.trace.heap_bytes > 0u64
+
+        // 4. Explicit PREWHERE + WHERE with deferred column bills BOTH prewhere_ns and filter_ns!
+        let pre_out = run_query_opts(
+            state,
+            "SELECT k, s FROM w2b_t PREWHERE v >= 32 WHERE length(s) > 4",
+            .TabSeparated,
+            ExecOptions { threads: 4u64, trace_level: .Stages }
+        )?
+        assert pre_out.trace.prewhere_ns > 0u64
+        assert pre_out.trace.filter_ns > 0u64
+        assert pre_out.stats.parts_read == 1u64
+        assert pre_out.stats.chunks_read == 8u64
+
+        // 4. FORMAT Null does not report spurious format_ns.
+        let null_out = run_query_opts(
+            state,
+            "SELECT k FROM w2b_t FORMAT Null",
+            .TabSeparated,
+            ExecOptions { threads: 1u64, trace_level: .Stages }
+        )?
+        assert null_out.trace.format_ns == 0u64
+
+        // 5. JOIN bills join_ns!
+        let join_out = run_query_opts(
+            state,
+            "SELECT t.k, t.v, r.rval FROM w2b_t AS t INNER JOIN w2b_r AS r ON t.k = r.k ORDER BY t.v LIMIT 10",
+            .TabSeparated,
+            ExecOptions { threads: 2u64, trace_level: .Stages }
+        )?
+        assert join_out.trace.join_ns > 0u64
+
+        // 6. Window query bills window_ns!
+        let win_out = run_query_opts(
+            state,
+            "SELECT k, v, sum(v) OVER (PARTITION BY k ORDER BY v) FROM w2b_t ORDER BY k, v LIMIT 10",
+            .TabSeparated,
+            ExecOptions { threads: 2u64, trace_level: .Stages }
+        )?
+        assert win_out.trace.window_ns > 0u64
+        assert win_out.trace.window_partitions > 0u64
+    }
 }
