@@ -7130,3 +7130,3064 @@ priv fn aos_ingest_scatter_ref(
         .DirectGid(_) => fail Error { msg: "cannot ref-ingest into DirectGid" },
     }
 }
+
+// ===========================================================================
+// Tier A: Direct Pre-Materialization Top-K Finalization for all 9 AosTables
+// ===========================================================================
+
+@inline
+@overflow(wrap)
+priv fn direct_key_i64(kind: DirectKeyKind, idx: u16) -> i64 {
+    match kind {
+        .I8 => idx.to_u8().to_i8().to_i64(),
+        .I16 => idx.to_i16().to_i64(),
+        _ => idx.to_u64().to_i64(),
+    }
+}
+
+@derive(Copy)
+priv struct AosSlotRef {
+    slot_idx: u64
+    row_ord: u64
+    pri_u64: u64
+}
+
+@derive(Copy)
+priv struct AosSubSlotRef {
+    submap: u8
+    slot_idx: u64
+    row_ord: u64
+    pri_u64: u64
+}
+
+@derive(Copy)
+priv struct AosKeyColLayout {
+    bitoff: u64
+    width: u64
+    signed: bool
+    is_str: bool
+}
+
+priv fn aos_build_packed_layout(key_types: Vec<bh_types.DataType>) -> Vec<AosKeyColLayout> {
+    let out: Vec<AosKeyColLayout> = Vec.with_capacity(key_types.len())
+    let bitoff = 0u64
+    let c = 0u64
+    while c < key_types.len() {
+        let dt = key_types[c]
+        if dt is .String {
+            out.push(AosKeyColLayout {
+                bitoff: 0u64
+                width: 0u64
+                signed: false
+                is_str: true
+            })
+        } else {
+            let w = key_scalar_width(dt)
+            out.push(AosKeyColLayout {
+                bitoff: bitoff
+                width: w
+                signed: pm_dt_is_signed_scalar(dt)
+                is_str: false
+            })
+            bitoff += w * 8u64
+        }
+        c += 1u64
+    }
+    out
+}
+
+priv fn aos_finish_count_col(
+    move counts: Vec<u64>,
+    agg_spec: AggSpec,
+    agg_name: str
+) -> bh_types.Column {
+    let rt = agg_spec.return_type.clone()
+    let data = agg_state_finish(.Count { counts: counts, skip_null: false }, rt)
+    bh_types.Column {
+        name: agg_name.clone()
+        dtype: rt
+        data: data
+    }
+}
+
+priv fn aos_topk_empty_out(
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    total_groups: u64
+) -> TopKFinalizeOut {
+    TopKFinalizeOut {
+        block: empty_finalize_block(key_types, aggs, key_names, agg_names)
+        orig_row_ords: []
+        total_groups: total_groups
+    }
+}
+
+// --- 1. DirectCount Top-K --------------------------------------------------
+
+priv fn aos_direct_count_cmp_full(
+    td: DirectCountTable,
+    signed: bool,
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSlotRef,
+    b: AosSlotRef
+) -> Ordering {
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => {
+                let ca = td.counts[td.order[a.slot_idx].to_u64()]
+                let cb = td.counts[td.order[b.slot_idx].to_u64()]
+                pm_cmp_u64(ca, cb, item.desc)
+            }
+            .Key(_) => {
+                let ka = td.order[a.slot_idx]
+                let kb = td.order[b.slot_idx]
+                if signed {
+                    pm_cmp_i64(direct_key_i64(td.kind, ka), direct_key_i64(td.kind, kb), item.desc)
+                } else {
+                    pm_cmp_u64(ka.to_u64(), kb.to_u64(), item.desc)
+                }
+            }
+        }
+        if o != .Equal {
+            return o
+        }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_direct_count_sift_up(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    td: DirectCountTable,
+    signed: bool,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_direct_count_cmp_full(td, signed, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn aos_direct_count_sift_down(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    limit: u64,
+    td: DirectCountTable,
+    signed: bool,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_direct_count_cmp_full(td, signed, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_direct_count_cmp_full(td, signed, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn aos_direct_count_finalize_topk(
+    td: DirectCountTable,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = td.order.len()
+    if n == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let cap = spec.cap
+    let signed = direct_kind_is_signed(td.kind)
+    let winners: Vec<AosSlotRef> = Vec.with_capacity(if n < cap { n } else { cap })
+    if spec.order_by.len() == 0u64 {
+        let take = if n < cap { n } else { cap }
+        let i = 0u64
+        while i < take {
+            winners.push(AosSlotRef { slot_idx: i, row_ord: i, pri_u64: 0u64 })
+            i += 1u64
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        let ord_v = td.order.view_of()
+        let cnt_v = td.counts.view_of()
+        match item0.target {
+            .Agg(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let i = 0u64
+                while i < n {
+                    let c = cnt_v[ord_v[i].to_u64()]
+                    if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                        i += 1u64
+                        continue
+                    }
+                    let cand = AosSlotRef { slot_idx: i, row_ord: i, pri_u64: c }
+                    if winners.len() < cap {
+                        winners.push(cand)
+                        aos_direct_count_sift_up(mut winners, winners.len() - 1u64, td, signed, spec.order_by)
+                        if winners.len() == cap {
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    } else if aos_direct_count_cmp_full(td, signed, spec.order_by, cand, winners[0u64]) == .Less {
+                        winners[0u64] = cand
+                        aos_direct_count_sift_down(mut winners, 0u64, cap, td, signed, spec.order_by)
+                        let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                        eff_has = true
+                        eff_v = tv
+                        eff_rt = trt
+                    }
+                    i += 1u64
+                }
+            }
+            .Key(_) => {
+                if signed {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                    let ext_v = spec.ext_bound.i64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let i = 0u64
+                    while i < n {
+                        let kv = direct_key_i64(td.kind, ord_v[i])
+                        if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                            i += 1u64
+                            continue
+                        }
+                        let cand = AosSlotRef { slot_idx: i, row_ord: i, pri_u64: kv.to_u64() }
+                        if winners.len() < cap {
+                            winners.push(cand)
+                            aos_direct_count_sift_up(mut winners, winners.len() - 1u64, td, signed, spec.order_by)
+                            if winners.len() == cap {
+                                let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        } else if aos_direct_count_cmp_full(td, signed, spec.order_by, cand, winners[0u64]) == .Less {
+                            winners[0u64] = cand
+                            aos_direct_count_sift_down(mut winners, 0u64, cap, td, signed, spec.order_by)
+                            let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                    let ext_v = spec.ext_bound.u64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let i = 0u64
+                    while i < n {
+                        let kv = ord_v[i].to_u64()
+                        if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                            i += 1u64
+                            continue
+                        }
+                        let cand = AosSlotRef { slot_idx: i, row_ord: i, pri_u64: kv }
+                        if winners.len() < cap {
+                            winners.push(cand)
+                            aos_direct_count_sift_up(mut winners, winners.len() - 1u64, td, signed, spec.order_by)
+                            if winners.len() == cap {
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        } else if aos_direct_count_cmp_full(td, signed, spec.order_by, cand, winners[0u64]) == .Less {
+                            winners[0u64] = cand
+                            aos_direct_count_sift_down(mut winners, 0u64, cap, td, signed, spec.order_by)
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+        }
+        // Sort winners best-first via in-place heapsort.
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_direct_count_sift_down(mut winners, 0u64, end, td, signed, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+    let m = winners.len()
+    if m == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let counts: Vec<u64> = Vec.with_capacity(m)
+    let ords: Vec<u64> = Vec.with_capacity(m)
+    let key_data: bh_types.ColumnData = if signed {
+        let vals: Vec<i64> = Vec.with_capacity(m)
+        let wi = 0u64
+        while wi < m {
+            let w = winners[wi]
+            let idx = td.order[w.slot_idx]
+            vals.push(direct_key_i64(td.kind, idx))
+            counts.push(td.counts[idx.to_u64()])
+            ords.push(w.row_ord)
+            wi += 1u64
+        }
+        column_i64_values(key_types[0u64].clone(), vals.view_of())
+    } else {
+        let vals: Vec<u64> = Vec.with_capacity(m)
+        let wi = 0u64
+        while wi < m {
+            let w = winners[wi]
+            let idx = td.order[w.slot_idx]
+            vals.push(idx.to_u64())
+            counts.push(td.counts[idx.to_u64()])
+            ords.push(w.row_ord)
+            wi += 1u64
+        }
+        column_u64_values(key_types[0u64].clone(), vals.view_of())
+    }
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(2u64)
+    columns.push(bh_types.Column {
+        name: key_names[0u64].clone()
+        dtype: key_types[0u64].clone()
+        data: key_data
+    })
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: m }
+        orig_row_ords: ords
+        total_groups: n
+    }
+}
+
+// --- 2. SlotU64Count Top-K -------------------------------------------------
+
+priv fn aos_slot_u64_cmp_full(
+    slots: [SlotU64Count],
+    dt0: bh_types.DataType,
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSlotRef,
+    b: AosSlotRef
+) -> Ordering {
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => pm_cmp_u64(slots[a.slot_idx].count, slots[b.slot_idx].count, item.desc),
+            .Key(_) => pm_cmp_u64(
+                pm_zero_extend_raw(slots[a.slot_idx].key, dt0),
+                pm_zero_extend_raw(slots[b.slot_idx].key, dt0),
+                item.desc
+            ),
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_slot_u64_sift_up(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    slots: [SlotU64Count],
+    dt0: bh_types.DataType,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_slot_u64_cmp_full(slots, dt0, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_slot_u64_sift_down(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    limit: u64,
+    slots: [SlotU64Count],
+    dt0: bh_types.DataType,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_slot_u64_cmp_full(slots, dt0, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_slot_u64_cmp_full(slots, dt0, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_slot_u64_finalize_topk(
+    t: SlotU64CountTable,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = t.groups
+    if n == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let cap = spec.cap
+    let ss = t.slots.view_of()
+    let dt0 = key_types[0u64].clone()
+    let winners: Vec<AosSlotRef> = Vec.with_capacity(if n < cap { n } else { cap })
+    let row_ord = 0u64
+    if spec.order_by.len() == 0u64 {
+        let g = 0u64
+        while g < ss.len() && winners.len() < cap {
+            if ss[g].count != 0u64 {
+                winners.push(AosSlotRef { slot_idx: g, row_ord: row_ord, pri_u64: 0u64 })
+                row_ord += 1u64
+            }
+            g += 1u64
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        let is_agg0 = item0.target is .Agg(_)
+        let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+        let ext_v = spec.ext_bound.u64_val
+        let ext_rt = spec.ext_bound.reject_ties
+        let eff_has = has_ext
+        let eff_v = ext_v
+        let eff_rt = ext_rt
+        let g = 0u64
+        while g < ss.len() {
+            let s = ss[g]
+            if s.count != 0u64 {
+                let ord = row_ord
+                row_ord += 1u64
+                let pv = if is_agg0 { s.count } else { pm_zero_extend_raw(s.key, dt0) }
+                if eff_has && pm_u64_rejected(pv, eff_v, desc, eff_rt) {
+                    g += 1u64
+                    continue
+                }
+                let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: pv }
+                if winners.len() < cap {
+                    winners.push(cand)
+                    aos_slot_u64_sift_up(mut winners, winners.len() - 1u64, ss, dt0, spec.order_by)
+                    if winners.len() == cap {
+                        let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                        eff_has = true
+                        eff_v = tv
+                        eff_rt = trt
+                    }
+                } else if aos_slot_u64_cmp_full(ss, dt0, spec.order_by, cand, winners[0u64]) == .Less {
+                    winners[0u64] = cand
+                    aos_slot_u64_sift_down(mut winners, 0u64, cap, ss, dt0, spec.order_by)
+                    let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                    eff_has = true
+                    eff_v = tv
+                    eff_rt = trt
+                }
+            }
+            g += 1u64
+        }
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_slot_u64_sift_down(mut winners, 0u64, end, ss, dt0, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+    let m = winners.len()
+    if m == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let keys_out: Vec<u64> = Vec.with_capacity(m)
+    let counts: Vec<u64> = Vec.with_capacity(m)
+    let ords: Vec<u64> = Vec.with_capacity(m)
+    let wi = 0u64
+    while wi < m {
+        let w = winners[wi]
+        let s = ss[w.slot_idx]
+        keys_out.push(s.key)
+        counts.push(s.count)
+        ords.push(w.row_ord)
+        wi += 1u64
+    }
+    let key_data: bh_types.ColumnData = if dt0 is .UInt64 {
+        .UInt64(keys_out)
+    } else {
+        column_u64_values(dt0, keys_out.view_of())
+    }
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(2u64)
+    columns.push(bh_types.Column {
+        name: key_names[0u64].clone()
+        dtype: dt0
+        data: key_data
+    })
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: m }
+        orig_row_ords: ords
+        total_groups: n
+    }
+}
+
+// --- 3. SlotI64Count Top-K -------------------------------------------------
+
+priv fn aos_slot_i64_cmp_full(
+    slots: [SlotI64Count],
+    dt0: bh_types.DataType,
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSlotRef,
+    b: AosSlotRef
+) -> Ordering {
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => pm_cmp_u64(slots[a.slot_idx].count, slots[b.slot_idx].count, item.desc),
+            .Key(_) => pm_cmp_i64(
+                pm_sign_extend_raw(slots[a.slot_idx].key.to_u64(), dt0),
+                pm_sign_extend_raw(slots[b.slot_idx].key.to_u64(), dt0),
+                item.desc
+            ),
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_slot_i64_sift_up(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    slots: [SlotI64Count],
+    dt0: bh_types.DataType,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_slot_i64_cmp_full(slots, dt0, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_slot_i64_sift_down(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    limit: u64,
+    slots: [SlotI64Count],
+    dt0: bh_types.DataType,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_slot_i64_cmp_full(slots, dt0, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_slot_i64_cmp_full(slots, dt0, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_slot_i64_finalize_topk(
+    t: SlotI64CountTable,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = t.groups
+    if n == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let cap = spec.cap
+    let ss = t.slots.view_of()
+    let dt0 = key_types[0u64].clone()
+    let winners: Vec<AosSlotRef> = Vec.with_capacity(if n < cap { n } else { cap })
+    let row_ord = 0u64
+    if spec.order_by.len() == 0u64 {
+        let g = 0u64
+        while g < ss.len() && winners.len() < cap {
+            if ss[g].count != 0u64 {
+                winners.push(AosSlotRef { slot_idx: g, row_ord: row_ord, pri_u64: 0u64 })
+                row_ord += 1u64
+            }
+            g += 1u64
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        match item0.target {
+            .Agg(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let g = 0u64
+                while g < ss.len() {
+                    let s = ss[g]
+                    if s.count != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let c = s.count
+                        if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                            g += 1u64
+                            continue
+                        }
+                        let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: c }
+                        if winners.len() < cap {
+                            winners.push(cand)
+                            aos_slot_i64_sift_up(mut winners, winners.len() - 1u64, ss, dt0, spec.order_by)
+                            if winners.len() == cap {
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        } else if aos_slot_i64_cmp_full(ss, dt0, spec.order_by, cand, winners[0u64]) == .Less {
+                            winners[0u64] = cand
+                            aos_slot_i64_sift_down(mut winners, 0u64, cap, ss, dt0, spec.order_by)
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    }
+                    g += 1u64
+                }
+            }
+            .Key(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                let ext_v = spec.ext_bound.i64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let g = 0u64
+                while g < ss.len() {
+                    let s = ss[g]
+                    if s.count != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let kv = pm_sign_extend_raw(s.key.to_u64(), dt0)
+                        if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                            g += 1u64
+                            continue
+                        }
+                        let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: kv.to_u64() }
+                        if winners.len() < cap {
+                            winners.push(cand)
+                            aos_slot_i64_sift_up(mut winners, winners.len() - 1u64, ss, dt0, spec.order_by)
+                            if winners.len() == cap {
+                                let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        } else if aos_slot_i64_cmp_full(ss, dt0, spec.order_by, cand, winners[0u64]) == .Less {
+                            winners[0u64] = cand
+                            aos_slot_i64_sift_down(mut winners, 0u64, cap, ss, dt0, spec.order_by)
+                            let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    }
+                    g += 1u64
+                }
+            }
+        }
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_slot_i64_sift_down(mut winners, 0u64, end, ss, dt0, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+    let m = winners.len()
+    if m == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let keys_out: Vec<i64> = Vec.with_capacity(m)
+    let counts: Vec<u64> = Vec.with_capacity(m)
+    let ords: Vec<u64> = Vec.with_capacity(m)
+    let wi = 0u64
+    while wi < m {
+        let w = winners[wi]
+        let s = ss[w.slot_idx]
+        keys_out.push(s.key)
+        counts.push(s.count)
+        ords.push(w.row_ord)
+        wi += 1u64
+    }
+    let key_data: bh_types.ColumnData = if dt0 is .Int64 {
+        .Int64(keys_out)
+    } else {
+        column_i64_values(dt0, keys_out.view_of())
+    }
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(2u64)
+    columns.push(bh_types.Column {
+        name: key_names[0u64].clone()
+        dtype: dt0
+        data: key_data
+    })
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: m }
+        orig_row_ords: ords
+        total_groups: n
+    }
+}
+
+// --- 4. SlotPairCount (Pair + Fixed128) Top-K ------------------------------
+
+@inline
+priv fn aos_pair_raw_key(
+    k0: u64,
+    k1: u64,
+    fixed128: bool,
+    lay: AosKeyColLayout,
+    col_idx: u64
+) -> u64 {
+    if fixed128 {
+        fixed128_read_bits(k0, k1, lay.bitoff, lay.width)
+    } else if col_idx == 0u64 {
+        k0
+    } else {
+        k1
+    }
+}
+
+priv fn aos_slot_pair_cmp_full(
+    slots: [SlotPairCount],
+    fixed128: bool,
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSlotRef,
+    b: AosSlotRef
+) -> Ordering {
+    let sa = slots[a.slot_idx]
+    let sb = slots[b.slot_idx]
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => pm_cmp_u64(sa.count, sb.count, item.desc),
+            .Key(k) => {
+                let lay = layouts[k]
+                let dt = key_types[k]
+                let ra = aos_pair_raw_key(sa.k0, sa.k1, fixed128, lay, k)
+                let rb = aos_pair_raw_key(sb.k0, sb.k1, fixed128, lay, k)
+                if lay.signed {
+                    pm_cmp_i64(pm_sign_extend_raw(ra, dt), pm_sign_extend_raw(rb, dt), item.desc)
+                } else {
+                    pm_cmp_u64(pm_zero_extend_raw(ra, dt), pm_zero_extend_raw(rb, dt), item.desc)
+                }
+            }
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_slot_pair_sift_up(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    slots: [SlotPairCount],
+    fixed128: bool,
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_slot_pair_cmp_full(slots, fixed128, key_types, layouts, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_slot_pair_sift_down(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    limit: u64,
+    slots: [SlotPairCount],
+    fixed128: bool,
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_slot_pair_cmp_full(slots, fixed128, key_types, layouts, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_slot_pair_cmp_full(slots, fixed128, key_types, layouts, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_slot_pair_finalize_topk(
+    t: SlotPairCountTable,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = t.groups
+    if n == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let cap = spec.cap
+    let ss = t.slots.view_of()
+    let fixed128 = t.fixed128
+    let layouts = aos_build_packed_layout(key_types)
+    let winners: Vec<AosSlotRef> = Vec.with_capacity(if n < cap { n } else { cap })
+    let row_ord = 0u64
+    if spec.order_by.len() == 0u64 {
+        let g = 0u64
+        while g < ss.len() && winners.len() < cap {
+            if ss[g].count != 0u64 {
+                winners.push(AosSlotRef { slot_idx: g, row_ord: row_ord, pri_u64: 0u64 })
+                row_ord += 1u64
+            }
+            g += 1u64
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        match item0.target {
+            .Agg(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let g = 0u64
+                while g < ss.len() {
+                    let s = ss[g]
+                    if s.count != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let c = s.count
+                        if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                            g += 1u64
+                            continue
+                        }
+                        let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: c }
+                        if winners.len() < cap {
+                            winners.push(cand)
+                            aos_slot_pair_sift_up(mut winners, winners.len() - 1u64, ss, fixed128, key_types, layouts, spec.order_by)
+                            if winners.len() == cap {
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        } else if aos_slot_pair_cmp_full(ss, fixed128, key_types, layouts, spec.order_by, cand, winners[0u64]) == .Less {
+                            winners[0u64] = cand
+                            aos_slot_pair_sift_down(mut winners, 0u64, cap, ss, fixed128, key_types, layouts, spec.order_by)
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    }
+                    g += 1u64
+                }
+            }
+            .Key(k0_idx) => {
+                let lay0 = layouts[k0_idx]
+                let dt0 = key_types[k0_idx]
+                if lay0.signed {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                    let ext_v = spec.ext_bound.i64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let g = 0u64
+                    while g < ss.len() {
+                        let s = ss[g]
+                        if s.count != 0u64 {
+                            let ord = row_ord
+                            row_ord += 1u64
+                            let raw = aos_pair_raw_key(s.k0, s.k1, fixed128, lay0, k0_idx)
+                            let kv = pm_sign_extend_raw(raw, dt0)
+                            if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                                g += 1u64
+                                continue
+                            }
+                            let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: kv.to_u64() }
+                            if winners.len() < cap {
+                                winners.push(cand)
+                                aos_slot_pair_sift_up(mut winners, winners.len() - 1u64, ss, fixed128, key_types, layouts, spec.order_by)
+                                if winners.len() == cap {
+                                    let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            } else if aos_slot_pair_cmp_full(ss, fixed128, key_types, layouts, spec.order_by, cand, winners[0u64]) == .Less {
+                                winners[0u64] = cand
+                                aos_slot_pair_sift_down(mut winners, 0u64, cap, ss, fixed128, key_types, layouts, spec.order_by)
+                                let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        }
+                        g += 1u64
+                    }
+                } else {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                    let ext_v = spec.ext_bound.u64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let g = 0u64
+                    while g < ss.len() {
+                        let s = ss[g]
+                        if s.count != 0u64 {
+                            let ord = row_ord
+                            row_ord += 1u64
+                            let raw = aos_pair_raw_key(s.k0, s.k1, fixed128, lay0, k0_idx)
+                            let kv = pm_zero_extend_raw(raw, dt0)
+                            if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                                g += 1u64
+                                continue
+                            }
+                            let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: kv }
+                            if winners.len() < cap {
+                                winners.push(cand)
+                                aos_slot_pair_sift_up(mut winners, winners.len() - 1u64, ss, fixed128, key_types, layouts, spec.order_by)
+                                if winners.len() == cap {
+                                    let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            } else if aos_slot_pair_cmp_full(ss, fixed128, key_types, layouts, spec.order_by, cand, winners[0u64]) == .Less {
+                                winners[0u64] = cand
+                                aos_slot_pair_sift_down(mut winners, 0u64, cap, ss, fixed128, key_types, layouts, spec.order_by)
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        }
+                        g += 1u64
+                    }
+                }
+            }
+        }
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_slot_pair_sift_down(mut winners, 0u64, end, ss, fixed128, key_types, layouts, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+    let m = winners.len()
+    if m == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let k0s: Vec<u64> = Vec.with_capacity(m)
+    let k1s: Vec<u64> = Vec.with_capacity(m)
+    let counts: Vec<u64> = Vec.with_capacity(m)
+    let ords: Vec<u64> = Vec.with_capacity(m)
+    let wi = 0u64
+    while wi < m {
+        let w = winners[wi]
+        let s = ss[w.slot_idx]
+        k0s.push(s.k0)
+        k1s.push(s.k1)
+        counts.push(s.count)
+        ords.push(w.row_ord)
+        wi += 1u64
+    }
+    let kt: KeyTable = if fixed128 {
+        .Fixed128 { keys_lo: k0s, keys_hi: k1s, ctrl: [], slots: [] }
+    } else {
+        .PairI64 { keys0: k0s, keys1: k1s, ctrl: [], slots: [] }
+    }
+    let kcols = key_table_finish_keys(kt, key_types)
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + 1u64)
+    let ki = 0u64
+    for data in move kcols {
+        columns.push(bh_types.Column {
+            name: key_names[ki].clone()
+            dtype: key_types[ki].clone()
+            data: data
+        })
+        ki += 1u64
+    }
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: m }
+        orig_row_ords: ords
+        total_groups: n
+    }
+}
+
+// --- 5. SlotFixed256Count Top-K --------------------------------------------
+
+priv fn aos_slot_f256_cmp_full(
+    slots: [SlotFixed256Count],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSlotRef,
+    b: AosSlotRef
+) -> Ordering {
+    let sa = slots[a.slot_idx]
+    let sb = slots[b.slot_idx]
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => pm_cmp_u64(sa.count, sb.count, item.desc),
+            .Key(k) => {
+                let lay = layouts[k]
+                let dt = key_types[k]
+                let ra = fixed256_read_bits(sa.k0, sa.k1, sa.k2, sa.k3, lay.bitoff, lay.width)
+                let rb = fixed256_read_bits(sb.k0, sb.k1, sb.k2, sb.k3, lay.bitoff, lay.width)
+                if lay.signed {
+                    pm_cmp_i64(pm_sign_extend_raw(ra, dt), pm_sign_extend_raw(rb, dt), item.desc)
+                } else {
+                    pm_cmp_u64(pm_zero_extend_raw(ra, dt), pm_zero_extend_raw(rb, dt), item.desc)
+                }
+            }
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_slot_f256_sift_up(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    slots: [SlotFixed256Count],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_slot_f256_cmp_full(slots, key_types, layouts, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_slot_f256_sift_down(
+    mut heap: Vec<AosSlotRef>,
+    idx0: u64,
+    limit: u64,
+    slots: [SlotFixed256Count],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_slot_f256_cmp_full(slots, key_types, layouts, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_slot_f256_cmp_full(slots, key_types, layouts, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_slot_f256_finalize_topk(
+    t: SlotFixed256CountTable,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = t.groups
+    if n == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let cap = spec.cap
+    let ss = t.slots.view_of()
+    let layouts = aos_build_packed_layout(key_types)
+    let winners: Vec<AosSlotRef> = Vec.with_capacity(if n < cap { n } else { cap })
+    let row_ord = 0u64
+    if spec.order_by.len() == 0u64 {
+        let g = 0u64
+        while g < ss.len() && winners.len() < cap {
+            if ss[g].count != 0u64 {
+                winners.push(AosSlotRef { slot_idx: g, row_ord: row_ord, pri_u64: 0u64 })
+                row_ord += 1u64
+            }
+            g += 1u64
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        match item0.target {
+            .Agg(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let g = 0u64
+                while g < ss.len() {
+                    let s = ss[g]
+                    if s.count != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let c = s.count
+                        if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                            g += 1u64
+                            continue
+                        }
+                        let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: c }
+                        if winners.len() < cap {
+                            winners.push(cand)
+                            aos_slot_f256_sift_up(mut winners, winners.len() - 1u64, ss, key_types, layouts, spec.order_by)
+                            if winners.len() == cap {
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        } else if aos_slot_f256_cmp_full(ss, key_types, layouts, spec.order_by, cand, winners[0u64]) == .Less {
+                            winners[0u64] = cand
+                            aos_slot_f256_sift_down(mut winners, 0u64, cap, ss, key_types, layouts, spec.order_by)
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    }
+                    g += 1u64
+                }
+            }
+            .Key(k0_idx) => {
+                let lay0 = layouts[k0_idx]
+                let dt0 = key_types[k0_idx]
+                if lay0.signed {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                    let ext_v = spec.ext_bound.i64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let g = 0u64
+                    while g < ss.len() {
+                        let s = ss[g]
+                        if s.count != 0u64 {
+                            let ord = row_ord
+                            row_ord += 1u64
+                            let raw = fixed256_read_bits(s.k0, s.k1, s.k2, s.k3, lay0.bitoff, lay0.width)
+                            let kv = pm_sign_extend_raw(raw, dt0)
+                            if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                                g += 1u64
+                                continue
+                            }
+                            let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: kv.to_u64() }
+                            if winners.len() < cap {
+                                winners.push(cand)
+                                aos_slot_f256_sift_up(mut winners, winners.len() - 1u64, ss, key_types, layouts, spec.order_by)
+                                if winners.len() == cap {
+                                    let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            } else if aos_slot_f256_cmp_full(ss, key_types, layouts, spec.order_by, cand, winners[0u64]) == .Less {
+                                winners[0u64] = cand
+                                aos_slot_f256_sift_down(mut winners, 0u64, cap, ss, key_types, layouts, spec.order_by)
+                                let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        }
+                        g += 1u64
+                    }
+                } else {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                    let ext_v = spec.ext_bound.u64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let g = 0u64
+                    while g < ss.len() {
+                        let s = ss[g]
+                        if s.count != 0u64 {
+                            let ord = row_ord
+                            row_ord += 1u64
+                            let raw = fixed256_read_bits(s.k0, s.k1, s.k2, s.k3, lay0.bitoff, lay0.width)
+                            let kv = pm_zero_extend_raw(raw, dt0)
+                            if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                                g += 1u64
+                                continue
+                            }
+                            let cand = AosSlotRef { slot_idx: g, row_ord: ord, pri_u64: kv }
+                            if winners.len() < cap {
+                                winners.push(cand)
+                                aos_slot_f256_sift_up(mut winners, winners.len() - 1u64, ss, key_types, layouts, spec.order_by)
+                                if winners.len() == cap {
+                                    let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            } else if aos_slot_f256_cmp_full(ss, key_types, layouts, spec.order_by, cand, winners[0u64]) == .Less {
+                                winners[0u64] = cand
+                                aos_slot_f256_sift_down(mut winners, 0u64, cap, ss, key_types, layouts, spec.order_by)
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        }
+                        g += 1u64
+                    }
+                }
+            }
+        }
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_slot_f256_sift_down(mut winners, 0u64, end, ss, key_types, layouts, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+    let m = winners.len()
+    if m == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let k0: Vec<u64> = Vec.with_capacity(m)
+    let k1: Vec<u64> = Vec.with_capacity(m)
+    let k2: Vec<u64> = Vec.with_capacity(m)
+    let k3: Vec<u64> = Vec.with_capacity(m)
+    let counts: Vec<u64> = Vec.with_capacity(m)
+    let ords: Vec<u64> = Vec.with_capacity(m)
+    let wi = 0u64
+    while wi < m {
+        let w = winners[wi]
+        let s = ss[w.slot_idx]
+        k0.push(s.k0)
+        k1.push(s.k1)
+        k2.push(s.k2)
+        k3.push(s.k3)
+        counts.push(s.count)
+        ords.push(w.row_ord)
+        wi += 1u64
+    }
+    let kt: KeyTable = .Fixed256 { k0: k0, k1: k1, k2: k2, k3: k3, ctrl: [], slots: [] }
+    let kcols = key_table_finish_keys(kt, key_types)
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + 1u64)
+    let ki = 0u64
+    for data in move kcols {
+        columns.push(bh_types.Column {
+            name: key_names[ki].clone()
+            dtype: key_types[ki].clone()
+            data: data
+        })
+        ki += 1u64
+    }
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: m }
+        orig_row_ords: ords
+        total_groups: n
+    }
+}
+
+// --- 6. StrCount Top-K (Q33, Q34) ------------------------------------------
+
+@inline
+priv fn aos_str_count_get_count(m: StrCountMap, r: AosSubSlotRef) -> u64 {
+    match r.submap {
+        0u8 => m.m1[r.slot_idx].meta & ST_LOW56,
+        1u8 => m.m2[r.slot_idx].meta & ST_LOW56,
+        2u8 => m.ms_entries[r.slot_idx].val,
+        _ => m.empty_count,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn aos_str_count_prefix_len(
+    m: StrCountMap,
+    ar: [u8],
+    r: AosSubSlotRef
+) -> (u64, u64) {
+    match r.submap {
+        0u8 => {
+            let s = m.m1[r.slot_idx]
+            (std.u64.swap_bytes(s.w0), s.meta >> 56u64)
+        }
+        1u8 => {
+            let s = m.m2[r.slot_idx]
+            (std.u64.swap_bytes(s.w0), s.meta >> 56u64)
+        }
+        2u8 => {
+            let e = m.ms_entries[r.slot_idx]
+            let elen = e.len.to_u64()
+            (pm_str_prefix_be8_at(ar, e.arena_off, elen), elen)
+        }
+        _ => (0u64, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn aos_str_count_cmp_str_raw(
+    m: StrCountMap,
+    ar: [u8],
+    a: AosSubSlotRef,
+    b: AosSubSlotRef
+) -> Ordering {
+    let (p0a, la) = aos_str_count_prefix_len(m, ar, a)
+    let (p0b, lb) = aos_str_count_prefix_len(m, ar, b)
+    if p0a != p0b {
+        return p0a.cmp(p0b)
+    }
+    if la <= 8u64 || lb <= 8u64 {
+        return la.cmp(lb)
+    }
+    let p1a: u64 = if a.submap == 1u8 {
+        std.u64.swap_bytes(m.m2[a.slot_idx].w1)
+    } else {
+        let e = m.ms_entries[a.slot_idx]
+        pm_str_prefix_be8_at(ar, e.arena_off + 8u64, la - 8u64)
+    }
+    let p1b: u64 = if b.submap == 1u8 {
+        std.u64.swap_bytes(m.m2[b.slot_idx].w1)
+    } else {
+        let e = m.ms_entries[b.slot_idx]
+        pm_str_prefix_be8_at(ar, e.arena_off + 8u64, lb - 8u64)
+    }
+    if p1a != p1b {
+        return p1a.cmp(p1b)
+    }
+    if la <= 16u64 || lb <= 16u64 {
+        return la.cmp(lb)
+    }
+    let ea = m.ms_entries[a.slot_idx]
+    let eb = m.ms_entries[b.slot_idx]
+    std.bytes.cmp(
+        ar[ea.arena_off + 16u64 .. ea.arena_off + la],
+        ar[eb.arena_off + 16u64 .. eb.arena_off + lb]
+    )
+}
+
+priv fn aos_str_count_cmp_full(
+    m: StrCountMap,
+    ar: [u8],
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSubSlotRef,
+    b: AosSubSlotRef
+) -> Ordering {
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => pm_cmp_u64(aos_str_count_get_count(m, a), aos_str_count_get_count(m, b), item.desc),
+            .Key(_) => pm_apply_desc(aos_str_count_cmp_str_raw(m, ar, a, b), item.desc),
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_str_count_sift_up(
+    mut heap: Vec<AosSubSlotRef>,
+    idx0: u64,
+    m: StrCountMap,
+    ar: [u8],
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_str_count_cmp_full(m, ar, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_str_count_sift_down(
+    mut heap: Vec<AosSubSlotRef>,
+    idx0: u64,
+    limit: u64,
+    m: StrCountMap,
+    ar: [u8],
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_str_count_cmp_full(m, ar, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_str_count_cmp_full(m, ar, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_str_count_push_cand(
+    mut heap: Vec<AosSubSlotRef>,
+    cand: AosSubSlotRef,
+    cap: u64,
+    m: StrCountMap,
+    ar: [u8],
+    order_by: Vec<PreMatOrderItem>
+) -> bool {
+    if heap.len() < cap {
+        heap.push(cand)
+        aos_str_count_sift_up(mut heap, heap.len() - 1u64, m, ar, order_by)
+        return heap.len() == cap
+    }
+    if aos_str_count_cmp_full(m, ar, order_by, cand, heap[0u64]) == .Less {
+        heap[0u64] = cand
+        aos_str_count_sift_down(mut heap, 0u64, cap, m, ar, order_by)
+        return true
+    }
+    false
+}
+
+priv fn aos_str_count_finalize_topk(
+    m: StrCountMap,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let total = m.groups
+    if total == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, total)
+    }
+    let cap = spec.cap
+    let m1 = m.m1.view_of()
+    let m2 = m.m2.view_of()
+    let ms = m.ms_entries.view_of()
+    let ar = m.ms_arena.view_of()
+    let winners: Vec<AosSubSlotRef> = Vec.with_capacity(if total < cap { total } else { cap })
+    let row_ord = 0u64
+
+    if spec.order_by.len() == 0u64 {
+        let i = 0u64
+        while i < m1.len() && winners.len() < cap {
+            if m1[i].meta != 0u64 {
+                winners.push(AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: row_ord, pri_u64: 0u64 })
+                row_ord += 1u64
+            }
+            i += 1u64
+        }
+        let j = 0u64
+        while j < m2.len() && winners.len() < cap {
+            if m2[j].meta != 0u64 {
+                winners.push(AosSubSlotRef { submap: 1u8, slot_idx: j, row_ord: row_ord, pri_u64: 0u64 })
+                row_ord += 1u64
+            }
+            j += 1u64
+        }
+        let k = 0u64
+        while k < ms.len() && winners.len() < cap {
+            winners.push(AosSubSlotRef { submap: 2u8, slot_idx: k, row_ord: row_ord, pri_u64: 0u64 })
+            row_ord += 1u64
+            k += 1u64
+        }
+        if m.has_empty && winners.len() < cap {
+            winners.push(AosSubSlotRef { submap: 3u8, slot_idx: 0u64, row_ord: row_ord, pri_u64: 0u64 })
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        match item0.target {
+            .Agg(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let i = 0u64
+                while i < m1.len() {
+                    let meta = m1[i].meta
+                    if meta != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let c = meta & ST_LOW56
+                        if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                            i += 1u64
+                            continue
+                        }
+                        if aos_str_count_push_cand(
+                            mut winners, AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: ord, pri_u64: c },
+                            cap, m, ar, spec.order_by
+                        ) {
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    }
+                    i += 1u64
+                }
+                let j = 0u64
+                while j < m2.len() {
+                    let meta = m2[j].meta
+                    if meta != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let c = meta & ST_LOW56
+                        if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                            j += 1u64
+                            continue
+                        }
+                        if aos_str_count_push_cand(
+                            mut winners, AosSubSlotRef { submap: 1u8, slot_idx: j, row_ord: ord, pri_u64: c },
+                            cap, m, ar, spec.order_by
+                        ) {
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                    }
+                    j += 1u64
+                }
+                let k = 0u64
+                while k < ms.len() {
+                    let ord = row_ord
+                    row_ord += 1u64
+                    let c = ms[k].val
+                    if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                        k += 1u64
+                        continue
+                    }
+                    if aos_str_count_push_cand(
+                        mut winners, AosSubSlotRef { submap: 2u8, slot_idx: k, row_ord: ord, pri_u64: c },
+                        cap, m, ar, spec.order_by
+                    ) {
+                        let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                        eff_has = true
+                        eff_v = tv
+                        eff_rt = trt
+                    }
+                    k += 1u64
+                }
+                if m.has_empty {
+                    let ord = row_ord
+                    let c = m.empty_count
+                    if !(eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt)) {
+                        let _ = aos_str_count_push_cand(
+                            mut winners, AosSubSlotRef { submap: 3u8, slot_idx: 0u64, row_ord: ord, pri_u64: c },
+                            cap, m, ar, spec.order_by
+                        )
+                    }
+                }
+            }
+            .Key(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 4u8, item0)
+                let ext_p = spec.ext_bound.str_prefix_be8
+                let eff_has = has_ext
+                let eff_p = ext_p
+                let i = 0u64
+                while i < m1.len() {
+                    let s = m1[i]
+                    if s.meta != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let p = std.u64.swap_bytes(s.w0)
+                        if eff_has && pm_str_prefix_rejected(p, eff_p, desc) {
+                            i += 1u64
+                            continue
+                        }
+                        if aos_str_count_push_cand(
+                            mut winners, AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: ord, pri_u64: p },
+                            cap, m, ar, spec.order_by
+                        ) {
+                            eff_p = pm_tighten_str_prefix(has_ext, ext_p, winners[0u64].pri_u64, desc)
+                            eff_has = true
+                        }
+                    }
+                    i += 1u64
+                }
+                let j = 0u64
+                while j < m2.len() {
+                    let s = m2[j]
+                    if s.meta != 0u64 {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let p = std.u64.swap_bytes(s.w0)
+                        if eff_has && pm_str_prefix_rejected(p, eff_p, desc) {
+                            j += 1u64
+                            continue
+                        }
+                        if aos_str_count_push_cand(
+                            mut winners, AosSubSlotRef { submap: 1u8, slot_idx: j, row_ord: ord, pri_u64: p },
+                            cap, m, ar, spec.order_by
+                        ) {
+                            eff_p = pm_tighten_str_prefix(has_ext, ext_p, winners[0u64].pri_u64, desc)
+                            eff_has = true
+                        }
+                    }
+                    j += 1u64
+                }
+                let k = 0u64
+                while k < ms.len() {
+                    let ord = row_ord
+                    row_ord += 1u64
+                    let e = ms[k]
+                    let p = pm_str_prefix_be8_at(ar, e.arena_off, e.len.to_u64())
+                    if eff_has && pm_str_prefix_rejected(p, eff_p, desc) {
+                        k += 1u64
+                        continue
+                    }
+                    if aos_str_count_push_cand(
+                        mut winners, AosSubSlotRef { submap: 2u8, slot_idx: k, row_ord: ord, pri_u64: p },
+                        cap, m, ar, spec.order_by
+                    ) {
+                        eff_p = pm_tighten_str_prefix(has_ext, ext_p, winners[0u64].pri_u64, desc)
+                        eff_has = true
+                    }
+                    k += 1u64
+                }
+                if m.has_empty {
+                    let ord = row_ord
+                    let p = 0u64
+                    if !(eff_has && pm_str_prefix_rejected(p, eff_p, desc)) {
+                        let _ = aos_str_count_push_cand(
+                            mut winners, AosSubSlotRef { submap: 3u8, slot_idx: 0u64, row_ord: ord, pri_u64: p },
+                            cap, m, ar, spec.order_by
+                        )
+                    }
+                }
+            }
+        }
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_str_count_sift_down(mut winners, 0u64, end, m, ar, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+
+    let nw = winners.len()
+    if nw == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, total)
+    }
+    let sc = bh_types.StringColumn.with_capacity(nw, nw * 16u64)
+    let counts: Vec<u64> = Vec.with_capacity(nw)
+    let ords: Vec<u64> = Vec.with_capacity(nw)
+    let wi = 0u64
+    while wi < nw {
+        let w = winners[wi]
+        match w.submap {
+            0u8 => {
+                let s = m1[w.slot_idx]
+                strtbl_sc_push_packed(mut sc, s.w0, 0u64, s.meta >> 56u64)
+                counts.push(s.meta & ST_LOW56)
+            }
+            1u8 => {
+                let s = m2[w.slot_idx]
+                strtbl_sc_push_packed(mut sc, s.w0, s.w1, s.meta >> 56u64)
+                counts.push(s.meta & ST_LOW56)
+            }
+            2u8 => {
+                let e = ms[w.slot_idx]
+                let off = e.arena_off
+                sc.push_bytes(ar[off..off + e.len.to_u64()])
+                counts.push(e.val)
+            }
+            _ => {
+                sc.push_bytes([])
+                counts.push(m.empty_count)
+            }
+        }
+        ords.push(w.row_ord)
+        wi += 1u64
+    }
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(2u64)
+    columns.push(bh_types.Column {
+        name: key_names[0u64].clone()
+        dtype: key_types[0u64].clone()
+        data: .String(sc)
+    })
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: nw }
+        orig_row_ords: ords
+        total_groups: total
+    }
+}
+
+// --- 7. IntStrCount Top-K (Q16, Q18) ---------------------------------------
+
+@inline
+priv fn aos_intstr_get_count(m: IntStrCountMap, r: AosSubSlotRef) -> u64 {
+    if r.submap == 0u8 {
+        if m.has_hi { m.m0_16[r.slot_idx].val } else { m.m0_8[r.slot_idx].val }
+    } else {
+        m.entries[r.slot_idx].val
+    }
+}
+
+@inline
+priv fn aos_intstr_get_lohi(m: IntStrCountMap, r: AosSubSlotRef) -> (u64, u64) {
+    if r.submap == 0u8 {
+        if m.has_hi {
+            let s = m.m0_16[r.slot_idx]
+            (s.int_lo, s.int_hi)
+        } else {
+            (m.m0_8[r.slot_idx].int_lo, 0u64)
+        }
+    } else {
+        let e = m.entries[r.slot_idx]
+        (e.int_lo, if m.has_hi { e.int_hi } else { 0u64 })
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn aos_intstr_str_prefix_len(
+    m: IntStrCountMap,
+    ar: [u8],
+    r: AosSubSlotRef
+) -> (u64, u64) {
+    if r.submap == 0u8 {
+        return (0u64, 0u64)
+    }
+    let e = m.entries[r.slot_idx]
+    let klen = e.len.to_u64()
+    if klen <= 8u64 {
+        (std.u64.swap_bytes(e.arena_off), klen)
+    } else {
+        (pm_str_prefix_be8_at(ar, e.arena_off, klen), klen)
+    }
+}
+
+@overflow(wrap)
+priv fn aos_intstr_cmp_str_raw(
+    m: IntStrCountMap,
+    ar: [u8],
+    a: AosSubSlotRef,
+    b: AosSubSlotRef
+) -> Ordering {
+    let (p0a, la) = aos_intstr_str_prefix_len(m, ar, a)
+    let (p0b, lb) = aos_intstr_str_prefix_len(m, ar, b)
+    if p0a != p0b {
+        return p0a.cmp(p0b)
+    }
+    if la <= 8u64 || lb <= 8u64 {
+        return la.cmp(lb)
+    }
+    let ea = m.entries[a.slot_idx]
+    let eb = m.entries[b.slot_idx]
+    std.bytes.cmp(
+        ar[ea.arena_off + 8u64 .. ea.arena_off + la],
+        ar[eb.arena_off + 8u64 .. eb.arena_off + lb]
+    )
+}
+
+priv fn aos_intstr_cmp_full(
+    m: IntStrCountMap,
+    ar: [u8],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>,
+    a: AosSubSlotRef,
+    b: AosSubSlotRef
+) -> Ordering {
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Agg(_) => pm_cmp_u64(aos_intstr_get_count(m, a), aos_intstr_get_count(m, b), item.desc),
+            .Key(k) => {
+                let lay = layouts[k]
+                if lay.is_str {
+                    pm_apply_desc(aos_intstr_cmp_str_raw(m, ar, a, b), item.desc)
+                } else {
+                    let dt = key_types[k]
+                    let (loa, hia) = aos_intstr_get_lohi(m, a)
+                    let (lob, hib) = aos_intstr_get_lohi(m, b)
+                    let ra = fixed128_read_bits(loa, hia, lay.bitoff, lay.width)
+                    let rb = fixed128_read_bits(lob, hib, lay.bitoff, lay.width)
+                    if lay.signed {
+                        pm_cmp_i64(pm_sign_extend_raw(ra, dt), pm_sign_extend_raw(rb, dt), item.desc)
+                    } else {
+                        pm_cmp_u64(pm_zero_extend_raw(ra, dt), pm_zero_extend_raw(rb, dt), item.desc)
+                    }
+                }
+            }
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    a.row_ord.cmp(b.row_ord)
+}
+
+priv fn aos_intstr_sift_up(
+    mut heap: Vec<AosSubSlotRef>,
+    idx0: u64,
+    m: IntStrCountMap,
+    ar: [u8],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_intstr_cmp_full(m, ar, key_types, layouts, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_intstr_sift_down(
+    mut heap: Vec<AosSubSlotRef>,
+    idx0: u64,
+    limit: u64,
+    m: IntStrCountMap,
+    ar: [u8],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_intstr_cmp_full(m, ar, key_types, layouts, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_intstr_cmp_full(m, ar, key_types, layouts, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_intstr_push_cand(
+    mut heap: Vec<AosSubSlotRef>,
+    cand: AosSubSlotRef,
+    cap: u64,
+    m: IntStrCountMap,
+    ar: [u8],
+    key_types: Vec<bh_types.DataType>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) -> bool {
+    if heap.len() < cap {
+        heap.push(cand)
+        aos_intstr_sift_up(mut heap, heap.len() - 1u64, m, ar, key_types, layouts, order_by)
+        return heap.len() == cap
+    }
+    if aos_intstr_cmp_full(m, ar, key_types, layouts, order_by, cand, heap[0u64]) == .Less {
+        heap[0u64] = cand
+        aos_intstr_sift_down(mut heap, 0u64, cap, m, ar, key_types, layouts, order_by)
+        return true
+    }
+    false
+}
+
+priv fn aos_intstr_finalize_topk(
+    m: IntStrCountMap,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let total = m.groups
+    if total == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, total)
+    }
+    let cap = spec.cap
+    let hh = m.has_hi
+    let s16 = m.m0_16.view_of()
+    let s8 = m.m0_8.view_of()
+    let entries = m.entries.view_of()
+    let ar = m.arena.view_of()
+    let layouts = aos_build_packed_layout(key_types)
+    let winners: Vec<AosSubSlotRef> = Vec.with_capacity(if total < cap { total } else { cap })
+    let row_ord = 0u64
+
+    if spec.order_by.len() == 0u64 {
+        if hh {
+            let i = 0u64
+            while i < s16.len() && winners.len() < cap {
+                if s16[i].val != 0u64 {
+                    winners.push(AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: row_ord, pri_u64: 0u64 })
+                    row_ord += 1u64
+                }
+                i += 1u64
+            }
+        } else {
+            let j = 0u64
+            while j < s8.len() && winners.len() < cap {
+                if s8[j].val != 0u64 {
+                    winners.push(AosSubSlotRef { submap: 0u8, slot_idx: j, row_ord: row_ord, pri_u64: 0u64 })
+                    row_ord += 1u64
+                }
+                j += 1u64
+            }
+        }
+        let k = 0u64
+        while k < entries.len() && winners.len() < cap {
+            winners.push(AosSubSlotRef { submap: 1u8, slot_idx: k, row_ord: row_ord, pri_u64: 0u64 })
+            row_ord += 1u64
+            k += 1u64
+        }
+    } else {
+        let item0 = spec.order_by[0u64]
+        let desc = item0.desc
+        let only_one = spec.order_by.len() == 1u64
+        match item0.target {
+            .Agg(_) => {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                if hh {
+                    let i = 0u64
+                    while i < s16.len() {
+                        let c = s16[i].val
+                        if c != 0u64 {
+                            let ord = row_ord
+                            row_ord += 1u64
+                            if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                                i += 1u64
+                                continue
+                            }
+                            if aos_intstr_push_cand(
+                                mut winners, AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: ord, pri_u64: c },
+                                cap, m, ar, key_types, layouts, spec.order_by
+                            ) {
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    let j = 0u64
+                    while j < s8.len() {
+                        let c = s8[j].val
+                        if c != 0u64 {
+                            let ord = row_ord
+                            row_ord += 1u64
+                            if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                                j += 1u64
+                                continue
+                            }
+                            if aos_intstr_push_cand(
+                                mut winners, AosSubSlotRef { submap: 0u8, slot_idx: j, row_ord: ord, pri_u64: c },
+                                cap, m, ar, key_types, layouts, spec.order_by
+                            ) {
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                let k = 0u64
+                while k < entries.len() {
+                    let ord = row_ord
+                    row_ord += 1u64
+                    let c = entries[k].val
+                    if eff_has && pm_u64_rejected(c, eff_v, desc, eff_rt) {
+                        k += 1u64
+                        continue
+                    }
+                    if aos_intstr_push_cand(
+                        mut winners, AosSubSlotRef { submap: 1u8, slot_idx: k, row_ord: ord, pri_u64: c },
+                        cap, m, ar, key_types, layouts, spec.order_by
+                    ) {
+                        let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                        eff_has = true
+                        eff_v = tv
+                        eff_rt = trt
+                    }
+                    k += 1u64
+                }
+            }
+            .Key(k0_idx) => {
+                let lay0 = layouts[k0_idx]
+                let dt0 = key_types[k0_idx]
+                if lay0.is_str {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 4u8, item0)
+                    let ext_p = spec.ext_bound.str_prefix_be8
+                    let eff_has = has_ext
+                    let eff_p = ext_p
+                    if hh {
+                        let i = 0u64
+                        while i < s16.len() {
+                            if s16[i].val != 0u64 {
+                                let ord = row_ord
+                                row_ord += 1u64
+                                if !(eff_has && pm_str_prefix_rejected(0u64, eff_p, desc)) {
+                                    if aos_intstr_push_cand(
+                                        mut winners, AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: ord, pri_u64: 0u64 },
+                                        cap, m, ar, key_types, layouts, spec.order_by
+                                    ) {
+                                        eff_p = pm_tighten_str_prefix(has_ext, ext_p, winners[0u64].pri_u64, desc)
+                                        eff_has = true
+                                    }
+                                }
+                            }
+                            i += 1u64
+                        }
+                    } else {
+                        let j = 0u64
+                        while j < s8.len() {
+                            if s8[j].val != 0u64 {
+                                let ord = row_ord
+                                row_ord += 1u64
+                                if !(eff_has && pm_str_prefix_rejected(0u64, eff_p, desc)) {
+                                    if aos_intstr_push_cand(
+                                        mut winners, AosSubSlotRef { submap: 0u8, slot_idx: j, row_ord: ord, pri_u64: 0u64 },
+                                        cap, m, ar, key_types, layouts, spec.order_by
+                                    ) {
+                                        eff_p = pm_tighten_str_prefix(has_ext, ext_p, winners[0u64].pri_u64, desc)
+                                        eff_has = true
+                                    }
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                    let k = 0u64
+                    while k < entries.len() {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let e = entries[k]
+                        let klen = e.len.to_u64()
+                        let p = if klen <= 8u64 {
+                            std.u64.swap_bytes(e.arena_off)
+                        } else {
+                            pm_str_prefix_be8_at(ar, e.arena_off, klen)
+                        }
+                        if eff_has && pm_str_prefix_rejected(p, eff_p, desc) {
+                            k += 1u64
+                            continue
+                        }
+                        if aos_intstr_push_cand(
+                            mut winners, AosSubSlotRef { submap: 1u8, slot_idx: k, row_ord: ord, pri_u64: p },
+                            cap, m, ar, key_types, layouts, spec.order_by
+                        ) {
+                            eff_p = pm_tighten_str_prefix(has_ext, ext_p, winners[0u64].pri_u64, desc)
+                            eff_has = true
+                        }
+                        k += 1u64
+                    }
+                } else if lay0.signed {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                    let ext_v = spec.ext_bound.i64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    if hh {
+                        let i = 0u64
+                        while i < s16.len() {
+                            let s = s16[i]
+                            if s.val != 0u64 {
+                                let ord = row_ord
+                                row_ord += 1u64
+                                let kv = pm_sign_extend_raw(fixed128_read_bits(s.int_lo, s.int_hi, lay0.bitoff, lay0.width), dt0)
+                                if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                                    i += 1u64
+                                    continue
+                                }
+                                if aos_intstr_push_cand(
+                                    mut winners, AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: ord, pri_u64: kv.to_u64() },
+                                    cap, m, ar, key_types, layouts, spec.order_by
+                                ) {
+                                    let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            }
+                            i += 1u64
+                        }
+                    } else {
+                        let j = 0u64
+                        while j < s8.len() {
+                            let s = s8[j]
+                            if s.val != 0u64 {
+                                let ord = row_ord
+                                row_ord += 1u64
+                                let kv = pm_sign_extend_raw(fixed128_read_bits(s.int_lo, 0u64, lay0.bitoff, lay0.width), dt0)
+                                if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                                    j += 1u64
+                                    continue
+                                }
+                                if aos_intstr_push_cand(
+                                    mut winners, AosSubSlotRef { submap: 0u8, slot_idx: j, row_ord: ord, pri_u64: kv.to_u64() },
+                                    cap, m, ar, key_types, layouts, spec.order_by
+                                ) {
+                                    let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                    let k = 0u64
+                    while k < entries.len() {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let e = entries[k]
+                        let ehi = if hh { e.int_hi } else { 0u64 }
+                        let kv = pm_sign_extend_raw(fixed128_read_bits(e.int_lo, ehi, lay0.bitoff, lay0.width), dt0)
+                        if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                            k += 1u64
+                            continue
+                        }
+                        if aos_intstr_push_cand(
+                            mut winners, AosSubSlotRef { submap: 1u8, slot_idx: k, row_ord: ord, pri_u64: kv.to_u64() },
+                            cap, m, ar, key_types, layouts, spec.order_by
+                        ) {
+                            let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64.to_i64(), only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                        k += 1u64
+                    }
+                } else {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                    let ext_v = spec.ext_bound.u64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    if hh {
+                        let i = 0u64
+                        while i < s16.len() {
+                            let s = s16[i]
+                            if s.val != 0u64 {
+                                let ord = row_ord
+                                row_ord += 1u64
+                                let kv = pm_zero_extend_raw(fixed128_read_bits(s.int_lo, s.int_hi, lay0.bitoff, lay0.width), dt0)
+                                if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                                    i += 1u64
+                                    continue
+                                }
+                                if aos_intstr_push_cand(
+                                    mut winners, AosSubSlotRef { submap: 0u8, slot_idx: i, row_ord: ord, pri_u64: kv },
+                                    cap, m, ar, key_types, layouts, spec.order_by
+                                ) {
+                                    let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            }
+                            i += 1u64
+                        }
+                    } else {
+                        let j = 0u64
+                        while j < s8.len() {
+                            let s = s8[j]
+                            if s.val != 0u64 {
+                                let ord = row_ord
+                                row_ord += 1u64
+                                let kv = pm_zero_extend_raw(fixed128_read_bits(s.int_lo, 0u64, lay0.bitoff, lay0.width), dt0)
+                                if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                                    j += 1u64
+                                    continue
+                                }
+                                if aos_intstr_push_cand(
+                                    mut winners, AosSubSlotRef { submap: 0u8, slot_idx: j, row_ord: ord, pri_u64: kv },
+                                    cap, m, ar, key_types, layouts, spec.order_by
+                                ) {
+                                    let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                                    eff_has = true
+                                    eff_v = tv
+                                    eff_rt = trt
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                    let k = 0u64
+                    while k < entries.len() {
+                        let ord = row_ord
+                        row_ord += 1u64
+                        let e = entries[k]
+                        let ehi = if hh { e.int_hi } else { 0u64 }
+                        let kv = pm_zero_extend_raw(fixed128_read_bits(e.int_lo, ehi, lay0.bitoff, lay0.width), dt0)
+                        if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                            k += 1u64
+                            continue
+                        }
+                        if aos_intstr_push_cand(
+                            mut winners, AosSubSlotRef { submap: 1u8, slot_idx: k, row_ord: ord, pri_u64: kv },
+                            cap, m, ar, key_types, layouts, spec.order_by
+                        ) {
+                            let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, winners[0u64].pri_u64, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        }
+        if winners.len() > 1u64 {
+            let end = winners.len() - 1u64
+            while end > 0u64 {
+                let tmp = winners[0u64]
+                winners[0u64] = winners[end]
+                winners[end] = tmp
+                aos_intstr_sift_down(mut winners, 0u64, end, m, ar, key_types, layouts, spec.order_by)
+                end -= 1u64
+            }
+        }
+    }
+
+    let nw = winners.len()
+    if nw == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, total)
+    }
+    let los: Vec<u64> = Vec.with_capacity(nw)
+    let his: Vec<u64> = if hh { Vec.with_capacity(nw) } else { [] }
+    let sc = bh_types.StringColumn.with_capacity(nw, nw * 16u64)
+    let counts: Vec<u64> = Vec.with_capacity(nw)
+    let ords: Vec<u64> = Vec.with_capacity(nw)
+    let wi = 0u64
+    while wi < nw {
+        let w = winners[wi]
+        if w.submap == 0u8 {
+            if hh {
+                let s = s16[w.slot_idx]
+                los.push(s.int_lo)
+                his.push(s.int_hi)
+                sc.push_bytes([])
+                counts.push(s.val)
+            } else {
+                let s = s8[w.slot_idx]
+                los.push(s.int_lo)
+                sc.push_bytes([])
+                counts.push(s.val)
+            }
+        } else {
+            let e = entries[w.slot_idx]
+            los.push(e.int_lo)
+            if hh {
+                his.push(e.int_hi)
+            }
+            let klen = e.len.to_u64()
+            if klen <= 8u64 {
+                strtbl_sc_push_packed(mut sc, e.arena_off, 0u64, klen)
+            } else {
+                sc.push_bytes(ar[e.arena_off .. e.arena_off + klen])
+            }
+            counts.push(e.val)
+        }
+        ords.push(w.row_ord)
+        wi += 1u64
+    }
+    let str_col: Option<bh_types.ColumnData> = .Some(.String(sc))
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + 1u64)
+    let c = 0u64
+    let bitoff = 0u64
+    while c < key_types.len() {
+        let dt = key_types[c].clone()
+        let data = match dt.clone() {
+            .String => {
+                let picked = std.mem.replace(mut str_col, .None)
+                match picked {
+                    .Some(cd) => cd,
+                    .None => bh_types.ColumnData.new_empty(.String),
+                }
+            }
+            _ => {
+                let cd = finish_fixed_column(dt, los, his, bitoff, nw, hh)
+                bitoff += key_scalar_width(dt) * 8u64
+                cd
+            }
+        }
+        columns.push(bh_types.Column {
+            name: key_names[c].clone()
+            dtype: dt
+            data: data
+        })
+        c += 1u64
+    }
+    columns.push(aos_finish_count_col(counts, aggs[0u64], agg_names[0u64]))
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: nw }
+        orig_row_ords: ords
+        total_groups: total
+    }
+}
+
+// --- 8. FixedRows Top-K (Q32!) ---------------------------------------------
+
+@inline
+priv fn aos_fixed_row_key_raw(
+    r: FixedAggRow,
+    kk: FixedRowKeyKind,
+    lay: AosKeyColLayout,
+    col_idx: u64
+) -> u64 {
+    match kk {
+        .U64 => r.k0,
+        .I64 => r.k0,
+        .Pair => if col_idx == 0u64 { r.k0 } else { r.k1 },
+        .Fixed128 => fixed128_read_bits(r.k0, r.k1, lay.bitoff, lay.width),
+    }
+}
+
+@inline
+priv fn aos_fixed_row_agg_f64_nk(
+    r: FixedAggRow,
+    p: FixedAggPlan,
+    rt: bh_types.DataType
+) -> (f64, u8) {
+    let rt_u = finish_unwrap_lc(rt)
+    let nullable = dt_nullable(rt_u)
+    let is_f32 = dt_base(rt_u) is .Float32
+    match p.kind {
+        .SumF => {
+            let raw = std.f64.from_bits(fixed_row_get_slot(r, p.s0))
+            let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+            if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+        }
+        .AvgI => {
+            let c = fixed_row_get_slot(r, p.s1)
+            if c == 0u64 {
+                if nullable { (0.0f64, 1u8) } else { (0.0f64, 2u8) }
+            } else {
+                let raw = fixed_row_get_slot(r, p.s0).to_i64().to_f64() / c.to_f64()
+                let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+                if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+            }
+        }
+        .AvgU => {
+            let c = fixed_row_get_slot(r, p.s1)
+            if c == 0u64 {
+                if nullable { (0.0f64, 1u8) } else { (0.0f64, 2u8) }
+            } else {
+                let raw = fixed_row_get_slot(r, p.s0).to_f64() / c.to_f64()
+                let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+                if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+            }
+        }
+        .AvgF => {
+            let c = fixed_row_get_slot(r, p.s1)
+            if c == 0u64 {
+                if nullable { (0.0f64, 1u8) } else { (0.0f64, 2u8) }
+            } else {
+                let raw = std.f64.from_bits(fixed_row_get_slot(r, p.s0)) / c.to_f64()
+                let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+                if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+            }
+        }
+        _ => (0.0f64, 0u8),
+    }
+}
+
+priv fn aos_fixed_row_cmp_full(
+    rows: [FixedAggRow],
+    kk: FixedRowKeyKind,
+    plans: Vec<FixedAggPlan>,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>,
+    ra: u64,
+    rb: u64
+) -> Ordering {
+    let row_a = rows[ra]
+    let row_b = rows[rb]
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let o = match item.target {
+            .Key(k) => {
+                let lay = layouts[k]
+                let dt = key_types[k]
+                let raw_a = aos_fixed_row_key_raw(row_a, kk, lay, k)
+                let raw_b = aos_fixed_row_key_raw(row_b, kk, lay, k)
+                if lay.signed {
+                    pm_cmp_i64(pm_sign_extend_raw(raw_a, dt), pm_sign_extend_raw(raw_b, dt), item.desc)
+                } else {
+                    pm_cmp_u64(pm_zero_extend_raw(raw_a, dt), pm_zero_extend_raw(raw_b, dt), item.desc)
+                }
+            }
+            .Agg(a) => {
+                let p = plans[a]
+                let rt = aggs[a].return_type
+                let base = dt_base(finish_unwrap_lc(rt))
+                match p.kind {
+                    .Count | .SumU => pm_cmp_u64(
+                        pm_zero_extend_raw(fixed_row_get_slot(row_a, p.s0), base),
+                        pm_zero_extend_raw(fixed_row_get_slot(row_b, p.s0), base),
+                        item.desc
+                    ),
+                    .SumI => pm_cmp_i64(
+                        pm_sign_extend_raw(fixed_row_get_slot(row_a, p.s0), base),
+                        pm_sign_extend_raw(fixed_row_get_slot(row_b, p.s0), base),
+                        item.desc
+                    ),
+                    .SumF | .AvgI | .AvgU | .AvgF => {
+                        let (va, ka) = aos_fixed_row_agg_f64_nk(row_a, p, rt)
+                        let (vb, kb) = aos_fixed_row_agg_f64_nk(row_b, p, rt)
+                        pm_cmp_f64_nk(va, ka, vb, kb, item.desc, item.nulls_first)
+                    }
+                }
+            }
+        }
+        if o != .Equal { return o }
+        oi += 1u64
+    }
+    ra.cmp(rb)
+}
+
+priv fn aos_fixed_row_sift_up(
+    mut heap: Vec<u64>,
+    idx0: u64,
+    rows: [FixedAggRow],
+    kk: FixedRowKeyKind,
+    plans: Vec<FixedAggPlan>,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if aos_fixed_row_cmp_full(rows, kk, plans, key_types, aggs, layouts, order_by, heap[idx], heap[parent]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else { break }
+    }
+}
+
+priv fn aos_fixed_row_sift_down(
+    mut heap: Vec<u64>,
+    idx0: u64,
+    limit: u64,
+    rows: [FixedAggRow],
+    kk: FixedRowKeyKind,
+    plans: Vec<FixedAggPlan>,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit { break }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && aos_fixed_row_cmp_full(rows, kk, plans, key_types, aggs, layouts, order_by, heap[right], heap[left]) == .Greater
+        {
+            worst = right
+        }
+        if aos_fixed_row_cmp_full(rows, kk, plans, key_types, aggs, layouts, order_by, heap[worst], heap[idx]) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else { break }
+    }
+}
+
+priv fn aos_fixed_row_push_cand(
+    mut heap: Vec<u64>,
+    r: u64,
+    cap: u64,
+    rows: [FixedAggRow],
+    kk: FixedRowKeyKind,
+    plans: Vec<FixedAggPlan>,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    layouts: Vec<AosKeyColLayout>,
+    order_by: Vec<PreMatOrderItem>
+) -> bool {
+    if heap.len() < cap {
+        heap.push(r)
+        aos_fixed_row_sift_up(mut heap, heap.len() - 1u64, rows, kk, plans, key_types, aggs, layouts, order_by)
+        return heap.len() == cap
+    }
+    if aos_fixed_row_cmp_full(rows, kk, plans, key_types, aggs, layouts, order_by, r, heap[0u64]) == .Less {
+        heap[0u64] = r
+        aos_fixed_row_sift_down(mut heap, 0u64, cap, rows, kk, plans, key_types, aggs, layouts, order_by)
+        return true
+    }
+    false
+}
+
+priv fn aos_fixed_row_materialize_winners(
+    t: FixedRowTable,
+    move winner_rows: Vec<u64>,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = t.rows.len()
+    let m = winner_rows.len()
+    if m == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let rows = t.rows.view_of()
+    let kt: KeyTable = match t.key_kind {
+        .U64 => {
+            let ks: Vec<u64> = Vec.with_capacity(m)
+            for r in winner_rows { ks.push(rows[r].k0) }
+            .U64 { keys: ks, slots: [] }
+        }
+        .I64 => {
+            let ks: Vec<i64> = Vec.with_capacity(m)
+            for r in winner_rows { ks.push(rows[r].k0.to_i64()) }
+            .I64 { keys: ks, slots: [] }
+        }
+        .Pair => {
+            let k0s: Vec<u64> = Vec.with_capacity(m)
+            let k1s: Vec<u64> = Vec.with_capacity(m)
+            for r in winner_rows {
+                k0s.push(rows[r].k0)
+                k1s.push(rows[r].k1)
+            }
+            .PairI64 { keys0: k0s, keys1: k1s, ctrl: [], slots: [] }
+        }
+        .Fixed128 => {
+            let lo: Vec<u64> = Vec.with_capacity(m)
+            let hi: Vec<u64> = Vec.with_capacity(m)
+            for r in winner_rows {
+                lo.push(rows[r].k0)
+                hi.push(rows[r].k1)
+            }
+            .Fixed128 { keys_lo: lo, keys_hi: hi, ctrl: [], slots: [] }
+        }
+    }
+    let kcols = key_table_finish_keys(kt, key_types)
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + agg_names.len())
+    let ki = 0u64
+    for data in move kcols {
+        columns.push(bh_types.Column {
+            name: key_names[ki].clone()
+            dtype: key_types[ki].clone()
+            data: data
+        })
+        ki += 1u64
+    }
+    let ai = 0u64
+    while ai < t.plans.len() {
+        let p = t.plans[ai]
+        let rt = aggs[ai].return_type.clone()
+        let st: AggState = match p.kind {
+            .Count => {
+                let cs: Vec<u64> = Vec.with_capacity(m)
+                for r in winner_rows { cs.push(fixed_row_get_slot(rows[r], p.s0)) }
+                .Count { counts: cs, skip_null: false }
+            }
+            .SumI => {
+                let ss: Vec<i64> = Vec.with_capacity(m)
+                for r in winner_rows { ss.push(fixed_row_get_slot(rows[r], p.s0).to_i64()) }
+                .SumI { sums: ss, seen: Vec.filled<u8>(m, 1u8) }
+            }
+            .SumU => {
+                let ss: Vec<u64> = Vec.with_capacity(m)
+                for r in winner_rows { ss.push(fixed_row_get_slot(rows[r], p.s0)) }
+                .SumU { sums: ss, seen: Vec.filled<u8>(m, 1u8) }
+            }
+            .SumF => {
+                let ss: Vec<f64> = Vec.with_capacity(m)
+                for r in winner_rows { ss.push(std.f64.from_bits(fixed_row_get_slot(rows[r], p.s0))) }
+                .SumF { sums: ss, seen: Vec.filled<u8>(m, 1u8) }
+            }
+            .AvgI => {
+                let ss: Vec<i64> = Vec.with_capacity(m)
+                let cs: Vec<u64> = Vec.with_capacity(m)
+                for r in winner_rows {
+                    ss.push(fixed_row_get_slot(rows[r], p.s0).to_i64())
+                    cs.push(fixed_row_get_slot(rows[r], p.s1))
+                }
+                .AvgI { sums: ss, cnt: cs }
+            }
+            .AvgU => {
+                let ss: Vec<u64> = Vec.with_capacity(m)
+                let cs: Vec<u64> = Vec.with_capacity(m)
+                for r in winner_rows {
+                    ss.push(fixed_row_get_slot(rows[r], p.s0))
+                    cs.push(fixed_row_get_slot(rows[r], p.s1))
+                }
+                .AvgU { sums: ss, cnt: cs }
+            }
+            .AvgF => {
+                let ss: Vec<f64> = Vec.with_capacity(m)
+                let cs: Vec<u64> = Vec.with_capacity(m)
+                for r in winner_rows {
+                    ss.push(std.f64.from_bits(fixed_row_get_slot(rows[r], p.s0)))
+                    cs.push(fixed_row_get_slot(rows[r], p.s1))
+                }
+                .AvgF { sums: ss, cnt: cs }
+            }
+        }
+        columns.push(bh_types.Column {
+            name: agg_names[ai].clone()
+            dtype: rt.clone()
+            data: agg_state_finish(st, rt)
+        })
+        ai += 1u64
+    }
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: m }
+        orig_row_ords: winner_rows
+        total_groups: n
+    }
+}
+
+priv fn aos_fixed_row_finalize_topk(
+    t: FixedRowTable,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let n = t.rows.len()
+    if n == 0u64 || spec.cap == 0u64 {
+        return aos_topk_empty_out(key_types, aggs, key_names, agg_names, n)
+    }
+    let cap = spec.cap
+    let rows = t.rows.view_of()
+    let winners: Vec<u64> = Vec.with_capacity(if n < cap { n } else { cap })
+    if spec.order_by.len() == 0u64 {
+        let take = if n < cap { n } else { cap }
+        let r = 0u64
+        while r < take {
+            winners.push(r)
+            r += 1u64
+        }
+        return aos_fixed_row_materialize_winners(t, move winners, key_types, aggs, key_names, agg_names)
+    }
+
+    let kk = t.key_kind
+    let plans = t.plans
+    let layouts = aos_build_packed_layout(key_types)
+    let item0 = spec.order_by[0u64]
+    let desc = item0.desc
+    let nf = item0.nulls_first
+    let only_one = spec.order_by.len() == 1u64
+
+    match item0.target {
+        .Agg(a0) => {
+            let p0 = plans[a0]
+            let rt0 = aggs[a0].return_type
+            let base0 = dt_base(finish_unwrap_lc(rt0))
+            match p0.kind {
+                .Count | .SumU => {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                    let ext_v = spec.ext_bound.u64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let slot0 = p0.s0
+                    let is_u64 = base0 is .UInt64
+                    if is_u64 && slot0 == 0u8 && desc {
+                        // Ultra-hot Q32 path: ORDER BY c DESC LIMIT K on slot 0.
+                        let r = 0u64
+                        while r < n {
+                            let v = rows[r].s0
+                            if eff_has {
+                                if eff_rt {
+                                    if v <= eff_v { r += 1u64; continue }
+                                } else {
+                                    if v < eff_v { r += 1u64; continue }
+                                }
+                            }
+                            if aos_fixed_row_push_cand(mut winners, r, cap, rows, kk, plans, key_types, aggs, layouts, spec.order_by) {
+                                let rv = rows[winners[0u64]].s0
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, rv, only_one, true)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                            r += 1u64
+                        }
+                    } else {
+                        let r = 0u64
+                        while r < n {
+                            let raw = fixed_row_get_slot(rows[r], slot0)
+                            let v = if is_u64 { raw } else { pm_zero_extend_raw(raw, base0) }
+                            if eff_has && pm_u64_rejected(v, eff_v, desc, eff_rt) {
+                                r += 1u64
+                                continue
+                            }
+                            if aos_fixed_row_push_cand(mut winners, r, cap, rows, kk, plans, key_types, aggs, layouts, spec.order_by) {
+                                let rraw = fixed_row_get_slot(rows[winners[0u64]], slot0)
+                                let rv = if is_u64 { rraw } else { pm_zero_extend_raw(rraw, base0) }
+                                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                            }
+                            r += 1u64
+                        }
+                    }
+                }
+                .SumI => {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                    let ext_v = spec.ext_bound.i64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let slot0 = p0.s0
+                    let is_i64 = base0 is .Int64
+                    let r = 0u64
+                    while r < n {
+                        let raw = fixed_row_get_slot(rows[r], slot0)
+                        let v = if is_i64 { raw.to_i64() } else { pm_sign_extend_raw(raw, base0) }
+                        if eff_has && pm_i64_rejected(v, eff_v, desc, eff_rt) {
+                            r += 1u64
+                            continue
+                        }
+                        if aos_fixed_row_push_cand(mut winners, r, cap, rows, kk, plans, key_types, aggs, layouts, spec.order_by) {
+                            let rraw = fixed_row_get_slot(rows[winners[0u64]], slot0)
+                            let rv = if is_i64 { rraw.to_i64() } else { pm_sign_extend_raw(rraw, base0) }
+                            let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                            eff_has = true
+                            eff_v = tv
+                            eff_rt = trt
+                        }
+                        r += 1u64
+                    }
+                }
+                .SumF | .AvgI | .AvgU | .AvgF => {
+                    let has_ext = pm_ext_matches(spec.ext_bound, 3u8, item0)
+                    let ext_v = spec.ext_bound.f64_val
+                    let ext_rt = spec.ext_bound.reject_ties
+                    let eff_has = has_ext
+                    let eff_v = ext_v
+                    let eff_rt = ext_rt
+                    let eff_reject_finite = false
+                    let r = 0u64
+                    while r < n {
+                        let (v, nk) = aos_fixed_row_agg_f64_nk(rows[r], p0, rt0)
+                        if nk != 0u8 {
+                            if !nf && eff_has {
+                                r += 1u64
+                                continue
+                            }
+                        } else {
+                            if eff_reject_finite {
+                                r += 1u64
+                                continue
+                            }
+                            if eff_has && pm_f64_rejected(v, eff_v, desc, eff_rt) {
+                                r += 1u64
+                                continue
+                            }
+                        }
+                        if aos_fixed_row_push_cand(mut winners, r, cap, rows, kk, plans, key_types, aggs, layouts, spec.order_by) {
+                            let (rv, rnk) = aos_fixed_row_agg_f64_nk(rows[winners[0u64]], p0, rt0)
+                            if rnk != 0u8 {
+                                if nf { eff_reject_finite = true }
+                            } else {
+                                let (tv, trt) = pm_tighten_f64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                                eff_has = true
+                                eff_v = tv
+                                eff_rt = trt
+                                eff_reject_finite = false
+                            }
+                        }
+                        r += 1u64
+                    }
+                }
+            }
+        }
+        .Key(k0_idx) => {
+            let lay0 = layouts[k0_idx]
+            let dt0 = key_types[k0_idx]
+            if lay0.signed {
+                let has_ext = pm_ext_matches(spec.ext_bound, 2u8, item0)
+                let ext_v = spec.ext_bound.i64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let r = 0u64
+                while r < n {
+                    let kv = pm_sign_extend_raw(aos_fixed_row_key_raw(rows[r], kk, lay0, k0_idx), dt0)
+                    if eff_has && pm_i64_rejected(kv, eff_v, desc, eff_rt) {
+                        r += 1u64
+                        continue
+                    }
+                    if aos_fixed_row_push_cand(mut winners, r, cap, rows, kk, plans, key_types, aggs, layouts, spec.order_by) {
+                        let rv = pm_sign_extend_raw(aos_fixed_row_key_raw(rows[winners[0u64]], kk, lay0, k0_idx), dt0)
+                        let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                        eff_has = true
+                        eff_v = tv
+                        eff_rt = trt
+                    }
+                    r += 1u64
+                }
+            } else {
+                let has_ext = pm_ext_matches(spec.ext_bound, 1u8, item0)
+                let ext_v = spec.ext_bound.u64_val
+                let ext_rt = spec.ext_bound.reject_ties
+                let eff_has = has_ext
+                let eff_v = ext_v
+                let eff_rt = ext_rt
+                let r = 0u64
+                while r < n {
+                    let kv = pm_zero_extend_raw(aos_fixed_row_key_raw(rows[r], kk, lay0, k0_idx), dt0)
+                    if eff_has && pm_u64_rejected(kv, eff_v, desc, eff_rt) {
+                        r += 1u64
+                        continue
+                    }
+                    if aos_fixed_row_push_cand(mut winners, r, cap, rows, kk, plans, key_types, aggs, layouts, spec.order_by) {
+                        let rv = pm_zero_extend_raw(aos_fixed_row_key_raw(rows[winners[0u64]], kk, lay0, k0_idx), dt0)
+                        let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                        eff_has = true
+                        eff_v = tv
+                        eff_rt = trt
+                    }
+                    r += 1u64
+                }
+            }
+        }
+    }
+
+    if winners.len() > 1u64 {
+        let end = winners.len() - 1u64
+        while end > 0u64 {
+            let tmp = winners[0u64]
+            winners[0u64] = winners[end]
+            winners[end] = tmp
+            aos_fixed_row_sift_down(mut winners, 0u64, end, rows, kk, plans, key_types, aggs, layouts, spec.order_by)
+            end -= 1u64
+        }
+    }
+    aos_fixed_row_materialize_winners(t, move winners, key_types, aggs, key_names, agg_names)
+}
+
+// --- Unified Tier A dispatch across all 9 AosTable variants ----------------
+
+priv fn aos_finalize_topk(
+    move table: AosTable,
+    key_mode: KeyMode,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    match move table {
+        .DirectCount(td) => aos_direct_count_finalize_topk(
+            td, key_types, aggs, spec, key_names, agg_names
+        ),
+        .DirectGid(tg) => bucket_finalize_topk_direct(
+            tg.kind, tg.keys, tg.states, key_mode,
+            key_types, aggs, spec, key_names, agg_names
+        ),
+        .SlotU64Count(t) => aos_slot_u64_finalize_topk(
+            t, key_types, aggs, spec, key_names, agg_names
+        ),
+        .SlotI64Count(t) => aos_slot_i64_finalize_topk(
+            t, key_types, aggs, spec, key_names, agg_names
+        ),
+        .SlotPairCount(t) => aos_slot_pair_finalize_topk(
+            t, key_types, aggs, spec, key_names, agg_names
+        ),
+        .SlotFixed256Count(t) => aos_slot_f256_finalize_topk(
+            t, key_types, aggs, spec, key_names, agg_names
+        ),
+        .StrCount(m) => aos_str_count_finalize_topk(
+            m, key_types, aggs, spec, key_names, agg_names
+        ),
+        .IntStrCount(m) => aos_intstr_finalize_topk(
+            m, key_types, aggs, spec, key_names, agg_names
+        ),
+        .FixedRows(t) => aos_fixed_row_finalize_topk(
+            t, key_types, aggs, spec, key_names, agg_names
+        ),
+    }
+}

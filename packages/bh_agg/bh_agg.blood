@@ -4118,3 +4118,2469 @@ priv fn merge_bucket_into_opt(
         }
     }
 }
+
+// ===========================================================================
+// Pre-Materialization Top-K Finalization (Phase 16.8 Wave 2B)
+// ===========================================================================
+
+/// Target column of a pre-materialization ORDER BY item.
+@derive(Copy, Eq, Show)
+pub enum PreMatTarget {
+    Key(u64)
+    Agg(u64)
+}
+
+/// One ORDER BY key specification for pre-materialization Top-K finalization.
+@derive(Copy, Eq, Show)
+pub struct PreMatOrderItem {
+    pub target: PreMatTarget
+    pub desc: bool
+    pub nulls_first: bool
+}
+
+/// Primary-key threshold bound passed from `bh_exec` (combining local heap + SharedTopKBound).
+/// `kind`: 0 = none/inactive, 1 = u64, 2 = i64, 3 = f64 (finite), 4 = string BE 8-byte prefix.
+@derive(Copy, Eq, Show)
+pub struct PreMatBound {
+    pub kind: u8
+    pub desc: bool
+    pub reject_ties: bool
+    pub nulls_first: bool
+    pub u64_val: u64
+    pub i64_val: i64
+    pub f64_val: f64
+    pub str_prefix_be8: u64
+}
+
+pub fn PreMatBound.none() -> PreMatBound {
+    PreMatBound {
+        kind: 0u8
+        desc: false
+        reject_ties: false
+        nulls_first: false
+        u64_val: 0u64
+        i64_val: 0i64
+        f64_val: 0.0f64
+        str_prefix_be8: 0u64
+    }
+}
+
+/// Specification for selecting `<= cap` winning groups before materializing full blocks.
+pub struct PreMatTopKSpec {
+    pub cap: u64
+    pub order_by: Vec<PreMatOrderItem>
+    pub ext_bound: PreMatBound
+}
+
+/// Result of pre-materialization Top-K finalization.
+pub struct TopKFinalizeOut {
+    pub block: bh_types.Block
+    pub orig_row_ords: Vec<u64>
+    pub total_groups: u64
+}
+
+// ---------------------------------------------------------------------------
+// Shared ClickHouse ordering, sign-extension, and threshold helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn pm_rev(o: Ordering) -> Ordering {
+    if o == .Less {
+        .Greater
+    } else if o == .Greater {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+@inline
+priv fn pm_apply_desc(o: Ordering, desc: bool) -> Ordering {
+    if desc { pm_rev(o) } else { o }
+}
+
+@inline
+priv fn pm_cmp_u64(a: u64, b: u64, desc: bool) -> Ordering {
+    let o: Ordering = if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    pm_apply_desc(o, desc)
+}
+
+@inline
+priv fn pm_cmp_i64(a: i64, b: i64, desc: bool) -> Ordering {
+    let o: Ordering = if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    pm_apply_desc(o, desc)
+}
+
+// Null group comparison: 0 = finite, 1 = explicit NULL, 2 = float NaN.
+// ClickHouse rules: `desc` never flips null placement;
+// NULLS LAST: finite < NaN < NULL; NULLS FIRST: NULL < NaN < finite.
+@inline
+priv fn pm_cmp_null_kinds(ka: u8, kb: u8, nulls_first: bool) -> Ordering {
+    if ka != 0u8 && kb != 0u8 {
+        if ka == kb {
+            return .Equal
+        }
+        let a_is_null = ka == 1u8
+        if nulls_first {
+            return if a_is_null { .Less } else { .Greater }
+        }
+        return if a_is_null { .Greater } else { .Less }
+    }
+    if ka != 0u8 {
+        return if nulls_first { .Less } else { .Greater }
+    }
+    if nulls_first { .Greater } else { .Less }
+}
+
+@inline
+priv fn pm_cmp_f64_nk(
+    a: f64, ka: u8,
+    b: f64, kb: u8,
+    desc: bool, nulls_first: bool
+) -> Ordering {
+    if ka != 0u8 || kb != 0u8 {
+        return pm_cmp_null_kinds(ka, kb, nulls_first)
+    }
+    let o: Ordering = if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    pm_apply_desc(o, desc)
+}
+
+@inline
+priv fn pm_cmp_bytes(a: [u8], b: [u8], desc: bool) -> Ordering {
+    pm_apply_desc(std.bytes.cmp(a, b), desc)
+}
+
+@inline
+priv fn pm_u64_rejected(v: u64, bound: u64, desc: bool, reject_ties: bool) -> bool {
+    if desc {
+        if reject_ties { v <= bound } else { v < bound }
+    } else {
+        if reject_ties { v >= bound } else { v > bound }
+    }
+}
+
+@inline
+priv fn pm_i64_rejected(v: i64, bound: i64, desc: bool, reject_ties: bool) -> bool {
+    if desc {
+        if reject_ties { v <= bound } else { v < bound }
+    } else {
+        if reject_ties { v >= bound } else { v > bound }
+    }
+}
+
+@inline
+priv fn pm_f64_rejected(v: f64, bound: f64, desc: bool, reject_ties: bool) -> bool {
+    if desc {
+        if reject_ties { v <= bound } else { v < bound }
+    } else {
+        if reject_ties { v >= bound } else { v > bound }
+    }
+}
+
+@inline
+priv fn pm_str_prefix_rejected(p: u64, bound: u64, desc: bool) -> bool {
+    if desc { p < bound } else { p > bound }
+}
+
+@inline
+priv fn pm_tighten_u64(
+    has_ext: bool, ext_v: u64, ext_rt: bool,
+    loc_v: u64, loc_rt: bool,
+    desc: bool
+) -> (u64, bool) {
+    if !has_ext {
+        return (loc_v, loc_rt)
+    }
+    if desc {
+        if loc_v > ext_v {
+            (loc_v, loc_rt)
+        } else if ext_v > loc_v {
+            (ext_v, ext_rt)
+        } else {
+            (loc_v, loc_rt || ext_rt)
+        }
+    } else {
+        if loc_v < ext_v {
+            (loc_v, loc_rt)
+        } else if ext_v < loc_v {
+            (ext_v, ext_rt)
+        } else {
+            (loc_v, loc_rt || ext_rt)
+        }
+    }
+}
+
+@inline
+priv fn pm_tighten_i64(
+    has_ext: bool, ext_v: i64, ext_rt: bool,
+    loc_v: i64, loc_rt: bool,
+    desc: bool
+) -> (i64, bool) {
+    if !has_ext {
+        return (loc_v, loc_rt)
+    }
+    if desc {
+        if loc_v > ext_v {
+            (loc_v, loc_rt)
+        } else if ext_v > loc_v {
+            (ext_v, ext_rt)
+        } else {
+            (loc_v, loc_rt || ext_rt)
+        }
+    } else {
+        if loc_v < ext_v {
+            (loc_v, loc_rt)
+        } else if ext_v < loc_v {
+            (ext_v, ext_rt)
+        } else {
+            (loc_v, loc_rt || ext_rt)
+        }
+    }
+}
+
+@inline
+priv fn pm_tighten_f64(
+    has_ext: bool, ext_v: f64, ext_rt: bool,
+    loc_v: f64, loc_rt: bool,
+    desc: bool
+) -> (f64, bool) {
+    if !has_ext {
+        return (loc_v, loc_rt)
+    }
+    if desc {
+        if loc_v > ext_v {
+            (loc_v, loc_rt)
+        } else if ext_v > loc_v {
+            (ext_v, ext_rt)
+        } else {
+            (loc_v, loc_rt || ext_rt)
+        }
+    } else {
+        if loc_v < ext_v {
+            (loc_v, loc_rt)
+        } else if ext_v < loc_v {
+            (ext_v, ext_rt)
+        } else {
+            (loc_v, loc_rt || ext_rt)
+        }
+    }
+}
+
+@inline
+priv fn pm_tighten_str_prefix(
+    has_ext: bool, ext_p: u64, loc_p: u64, desc: bool
+) -> u64 {
+    if !has_ext {
+        return loc_p
+    }
+    if desc {
+        if loc_p > ext_p { loc_p } else { ext_p }
+    } else {
+        if loc_p < ext_p { loc_p } else { ext_p }
+    }
+}
+
+@inline
+priv fn pm_ext_matches(b: PreMatBound, want_kind: u8, item: PreMatOrderItem) -> bool {
+    if b.kind != want_kind {
+        return false
+    }
+    if b.desc != item.desc || b.nulls_first != item.nulls_first {
+        return false
+    }
+    if want_kind == 3u8 && std.f64.is_nan(b.f64_val) {
+        return false
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn pm_sign_extend_raw(raw: u64, dt: bh_types.DataType) -> i64 {
+    match dt {
+        .Int8 | .Enum8(_) => raw.to_u8().to_i8().to_i64(),
+        .Int16 | .Enum16(_) => raw.to_u16().to_i16().to_i64(),
+        .Int32 | .Date32 | .Decimal32 => raw.to_u32().to_i32().to_i64(),
+        _ => raw.to_i64(),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pm_zero_extend_raw(raw: u64, dt: bh_types.DataType) -> u64 {
+    match dt {
+        .UInt8 => raw & 0xffu64,
+        .Bool => if raw != 0u64 { 1u64 } else { 0u64 },
+        .UInt16 | .Date => raw & 0xffffu64,
+        .UInt32 | .DateTime | .IPv4 => raw & 0xffff_ffffu64,
+        _ => raw,
+    }
+}
+
+@inline
+priv fn pm_dt_is_signed_scalar(dt: bh_types.DataType) -> bool {
+    match dt {
+        .Int8 | .Int16 | .Int32 | .Int64
+        | .Date32 | .DateTime64
+        | .Decimal32 | .Decimal64
+        | .Enum8(_) | .Enum16(_) | .Interval(_) => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn pm_dt_is_unsigned_scalar(dt: bh_types.DataType) -> bool {
+    match dt {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Date | .DateTime | .Bool | .IPv4 => true,
+        _ => false,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pm_str_prefix_be8_at(bytes: [u8], off: u64, len: u64) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    let take = if len < 8u64 { len } else { 8u64 }
+    std.u64.swap_bytes(strtbl_pack_str_u64(bytes, off, take))
+}
+
+priv fn pm_col_null_kind(col: bh_types.ColumnData, row: u64) -> u8 {
+    match col {
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                1u8
+            } else {
+                pm_col_null_kind(std.Box.view(inner), row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 {
+                1u8
+            } else {
+                pm_col_null_kind(std.Box.view(lc.dict), di.to_u64())
+            }
+        }
+        .Float32(v) => if std.f32.is_nan(v[row]) { 2u8 } else { 0u8 },
+        .Float64(v) => if std.f64.is_nan(v[row]) { 2u8 } else { 0u8 },
+        .Nothing(_) => 1u8,
+        .Sparse(sp) => {
+            match bh_types.sparse_find(sp.indices.view_of(), row) {
+                .Some(j) => pm_col_null_kind(std.Box.view(sp.values), j),
+                .None => 0u8,
+            }
+        }
+        _ => 0u8,
+    }
+}
+
+priv fn pm_cmp_base_col_rows(
+    col_a: bh_types.ColumnData,
+    ra: u64,
+    col_b: bh_types.ColumnData,
+    rb: u64,
+    desc: bool
+) -> Ordering {
+    match (col_a, col_b) {
+        (.UInt8(xs), .UInt8(ys)) => pm_cmp_u64(xs[ra].to_u64(), ys[rb].to_u64(), desc),
+        (.UInt16(xs), .UInt16(ys)) => pm_cmp_u64(xs[ra].to_u64(), ys[rb].to_u64(), desc),
+        (.UInt32(xs), .UInt32(ys)) => pm_cmp_u64(xs[ra].to_u64(), ys[rb].to_u64(), desc),
+        (.UInt64(xs), .UInt64(ys)) => pm_cmp_u64(xs[ra], ys[rb], desc),
+        (.Int8(xs), .Int8(ys)) => pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc),
+        (.Int16(xs), .Int16(ys)) => pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc),
+        (.Int32(xs), .Int32(ys)) => pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc),
+        (.Int64(xs), .Int64(ys)) => pm_cmp_i64(xs[ra], ys[rb], desc),
+        (.Float32(xs), .Float32(ys)) => {
+            pm_cmp_f64_nk(xs[ra].to_f64(), 0u8, ys[rb].to_f64(), 0u8, desc, false)
+        }
+        (.Float64(xs), .Float64(ys)) => {
+            pm_cmp_f64_nk(xs[ra], 0u8, ys[rb], 0u8, desc, false)
+        }
+        (.String(xs), .String(ys)) => pm_cmp_bytes(xs.get_view(ra), ys.get_view(rb), desc),
+        (.Date(xs), .Date(ys)) => pm_cmp_u64(xs[ra].to_u64(), ys[rb].to_u64(), desc),
+        (.DateTime(xs), .DateTime(ys)) => pm_cmp_u64(xs[ra].to_u64(), ys[rb].to_u64(), desc),
+        (.Bool(xs), .Bool(ys)) => {
+            let a: u64 = if xs[ra] != 0u8 { 1u64 } else { 0u64 }
+            let b: u64 = if ys[rb] != 0u8 { 1u64 } else { 0u64 }
+            pm_cmp_u64(a, b, desc)
+        }
+        (.Date32(xs), .Date32(ys)) => pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc),
+        (.DateTime64 { values: xs, .. }, .DateTime64 { values: ys, .. }) => {
+            pm_cmp_i64(xs[ra], ys[rb], desc)
+        }
+        (.Decimal32 { values: xs, .. }, .Decimal32 { values: ys, .. }) => {
+            pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc)
+        }
+        (.Decimal64 { values: xs, .. }, .Decimal64 { values: ys, .. }) => {
+            pm_cmp_i64(xs[ra], ys[rb], desc)
+        }
+        (.Decimal128 { values: xs, .. }, .Decimal128 { values: ys, .. }) => {
+            pm_apply_desc(xs[ra].cmp(ys[rb]), desc)
+        }
+        (.Int128(xs), .Int128(ys)) => pm_apply_desc(xs[ra].cmp(ys[rb]), desc),
+        (.UInt128(xs), .UInt128(ys)) => pm_apply_desc(uint.U128.cmp(xs[ra], ys[rb]), desc),
+        (.UUID(xs), .UUID(ys)) => pm_apply_desc(uint.U128.cmp(xs[ra], ys[rb]), desc),
+        (.IPv4(xs), .IPv4(ys)) => pm_cmp_u64(xs[ra].to_u64(), ys[rb].to_u64(), desc),
+        (.IPv6(xs), .IPv6(ys)) => pm_apply_desc(uint.U128.cmp(xs[ra], ys[rb]), desc),
+        (.Enum8 { values: xs, .. }, .Enum8 { values: ys, .. }) => {
+            pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc)
+        }
+        (.Enum16 { values: xs, .. }, .Enum16 { values: ys, .. }) => {
+            pm_cmp_i64(xs[ra].to_i64(), ys[rb].to_i64(), desc)
+        }
+        (.FixedString(xs), .FixedString(ys)) => {
+            pm_cmp_bytes(xs.get_view(ra), ys.get_view(rb), desc)
+        }
+        (.Interval { values: xs, .. }, .Interval { values: ys, .. }) => {
+            pm_cmp_i64(xs[ra], ys[rb], desc)
+        }
+        _ => {
+            let fa = col_a.get_field_view(ra)
+            let fb = col_b.get_field_view(rb)
+            pm_apply_desc(topk_gate_cmp_nonnull_raw(fa, fb), desc)
+        }
+    }
+}
+
+priv fn pm_cmp_col_rows(
+    col_a: bh_types.ColumnData,
+    ra: u64,
+    col_b: bh_types.ColumnData,
+    rb: u64,
+    desc: bool,
+    nulls_first: bool
+) -> Ordering {
+    let ka = pm_col_null_kind(col_a, ra)
+    let kb = pm_col_null_kind(col_b, rb)
+    if ka != 0u8 || kb != 0u8 {
+        return pm_cmp_null_kinds(ka, kb, nulls_first)
+    }
+    match col_a {
+        .Nullable { inner, .. } => {
+            return pm_cmp_col_rows(std.Box.view(inner), ra, col_b, rb, desc, nulls_first)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[ra].to_u64()
+            return pm_cmp_col_rows(std.Box.view(lc.dict), di, col_b, rb, desc, nulls_first)
+        }
+        _ => {}
+    }
+    match col_b {
+        .Nullable { inner, .. } => {
+            return pm_cmp_col_rows(col_a, ra, std.Box.view(inner), rb, desc, nulls_first)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[rb].to_u64()
+            return pm_cmp_col_rows(col_a, ra, std.Box.view(lc.dict), di, desc, nulls_first)
+        }
+        _ => {}
+    }
+    pm_cmp_base_col_rows(col_a, ra, col_b, rb, desc)
+}
+
+priv fn pm_ext_bound_rejects_base_col(
+    col: bh_types.ColumnData,
+    row: u64,
+    bound: PreMatBound
+) -> bool {
+    match bound.kind {
+        1u8 => match col {
+            .UInt8(xs) => pm_u64_rejected(xs[row].to_u64(), bound.u64_val, bound.desc, bound.reject_ties),
+            .UInt16(xs) => pm_u64_rejected(xs[row].to_u64(), bound.u64_val, bound.desc, bound.reject_ties),
+            .UInt32(xs) => pm_u64_rejected(xs[row].to_u64(), bound.u64_val, bound.desc, bound.reject_ties),
+            .UInt64(xs) => pm_u64_rejected(xs[row], bound.u64_val, bound.desc, bound.reject_ties),
+            .Date(xs) => pm_u64_rejected(xs[row].to_u64(), bound.u64_val, bound.desc, bound.reject_ties),
+            .DateTime(xs) => pm_u64_rejected(xs[row].to_u64(), bound.u64_val, bound.desc, bound.reject_ties),
+            .Bool(xs) => pm_u64_rejected(if xs[row] != 0u8 { 1u64 } else { 0u64 }, bound.u64_val, bound.desc, bound.reject_ties),
+            .IPv4(xs) => pm_u64_rejected(xs[row].to_u64(), bound.u64_val, bound.desc, bound.reject_ties),
+            _ => false,
+        },
+        2u8 => match col {
+            .Int8(xs) => pm_i64_rejected(xs[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .Int16(xs) => pm_i64_rejected(xs[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .Int32(xs) => pm_i64_rejected(xs[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .Int64(xs) => pm_i64_rejected(xs[row], bound.i64_val, bound.desc, bound.reject_ties),
+            .Date32(xs) => pm_i64_rejected(xs[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .DateTime64 { values, .. } => pm_i64_rejected(values[row], bound.i64_val, bound.desc, bound.reject_ties),
+            .Decimal32 { values, .. } => pm_i64_rejected(values[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .Decimal64 { values, .. } => pm_i64_rejected(values[row], bound.i64_val, bound.desc, bound.reject_ties),
+            .Enum8 { values, .. } => pm_i64_rejected(values[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .Enum16 { values, .. } => pm_i64_rejected(values[row].to_i64(), bound.i64_val, bound.desc, bound.reject_ties),
+            .Interval { values, .. } => pm_i64_rejected(values[row], bound.i64_val, bound.desc, bound.reject_ties),
+            _ => false,
+        },
+        3u8 => {
+            if std.f64.is_nan(bound.f64_val) {
+                return false
+            }
+            match col {
+                .Float32(xs) => pm_f64_rejected(xs[row].to_f64(), bound.f64_val, bound.desc, bound.reject_ties),
+                .Float64(xs) => pm_f64_rejected(xs[row], bound.f64_val, bound.desc, bound.reject_ties),
+                _ => false,
+            }
+        }
+        4u8 => match col {
+            .String(sc) => pm_str_prefix_rejected(str_prefix_be8(sc.get_view(row)), bound.str_prefix_be8, bound.desc),
+            .FixedString(fc) => pm_str_prefix_rejected(str_prefix_be8(fc.get_view(row)), bound.str_prefix_be8, bound.desc),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn pm_ext_bound_rejects_col_row(
+    col: bh_types.ColumnData,
+    row: u64,
+    bound: PreMatBound,
+    item: PreMatOrderItem
+) -> bool {
+    if bound.kind == 0u8 || bound.desc != item.desc || bound.nulls_first != item.nulls_first {
+        return false
+    }
+    if bound.kind == 3u8 && std.f64.is_nan(bound.f64_val) {
+        return false
+    }
+    let nk = pm_col_null_kind(col, row)
+    if nk != 0u8 {
+        return !bound.nulls_first
+    }
+    match col {
+        .Nullable { inner, .. } => {
+            return pm_ext_bound_rejects_col_row(std.Box.view(inner), row, bound, item)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row].to_u64()
+            return pm_ext_bound_rejects_col_row(std.Box.view(lc.dict), di, bound, item)
+        }
+        _ => pm_ext_bound_rejects_base_col(col, row, bound),
+    }
+}
+
+priv fn empty_finalize_block(
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> bh_types.Block {
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + agg_names.len())
+    let ki = 0u64
+    while ki < key_names.len() {
+        let dt = key_types[ki].clone()
+        columns.push(bh_types.Column {
+            name: key_names[ki].clone()
+            dtype: dt.clone()
+            data: bh_types.ColumnData.new_empty(dt)
+        })
+        ki += 1u64
+    }
+    let ai = 0u64
+    while ai < agg_names.len() {
+        let rt = aggs[ai].return_type.clone()
+        columns.push(bh_types.Column {
+            name: agg_names[ai].clone()
+            dtype: rt.clone()
+            data: bh_types.ColumnData.new_empty(rt)
+        })
+        ai += 1u64
+    }
+    bh_types.Block { columns: columns, rows: 0u64 }
+}
+
+priv fn pm_validate_spec(
+    spec: PreMatTopKSpec,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> () fails { Error } {
+    if key_names.len() != key_types.len() {
+        fail Error { msg: "key name count does not match key types" }
+    }
+    if agg_names.len() != aggs.len() {
+        fail Error { msg: "aggregate name count does not match aggregates" }
+    }
+    let oi = 0u64
+    while oi < spec.order_by.len() {
+        match spec.order_by[oi].target {
+            .Key(k) => {
+                if k >= key_types.len() {
+                    fail Error { msg: "PreMatTopKSpec key index out of bounds" }
+                }
+            }
+            .Agg(a) => {
+                if a >= aggs.len() {
+                    fail Error { msg: "PreMatTopKSpec agg index out of bounds" }
+                }
+            }
+        }
+        oi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier B: Selective Materialization for KeyTable + Vec<AggState> / DirectGid
+// ---------------------------------------------------------------------------
+
+priv enum TopKColKind {
+    KeyI64 { dt: bh_types.DataType }
+    KeyU64 { dt: bh_types.DataType }
+    KeyDirectI64 { kind: DirectKeyKind }
+    KeyDirectU64
+    KeyPairI64 { col_idx: u64, dt: bh_types.DataType }
+    KeyPairU64 { col_idx: u64, dt: bh_types.DataType }
+    KeyFixed128I64 { bitoff: u64, width: u64, dt: bh_types.DataType }
+    KeyFixed128U64 { bitoff: u64, width: u64, dt: bh_types.DataType }
+    KeyFixed256I64 { bitoff: u64, width: u64, dt: bh_types.DataType }
+    KeyFixed256U64 { bitoff: u64, width: u64, dt: bh_types.DataType }
+    KeyIntStrI64 { bitoff: u64, width: u64, dt: bh_types.DataType }
+    KeyIntStrU64 { bitoff: u64, width: u64, dt: bh_types.DataType }
+    KeyStr
+    KeyIntStrStr
+    AggCount { agg_idx: u64 }
+    AggSumI { agg_idx: u64, nullable: bool, dt: bh_types.DataType }
+    AggSumU { agg_idx: u64, nullable: bool, dt: bh_types.DataType }
+    AggSumF { agg_idx: u64, nullable: bool, is_f32: bool }
+    AggAvgI { agg_idx: u64, nullable: bool, is_f32: bool }
+    AggAvgU { agg_idx: u64, nullable: bool, is_f32: bool }
+    AggAvgF { agg_idx: u64, nullable: bool, is_f32: bool }
+    AggMinMaxI { agg_idx: u64, nullable: bool, dt: bh_types.DataType }
+    AggMinMaxU { agg_idx: u64, nullable: bool, dt: bh_types.DataType }
+    AggMinMaxF { agg_idx: u64, nullable: bool, is_f32: bool }
+    AggMinMaxS { agg_idx: u64, nullable: bool }
+    AggAnyI { agg_idx: u64, nullable: bool, dt: bh_types.DataType }
+    AggAnyU { agg_idx: u64, nullable: bool, dt: bh_types.DataType }
+    AggAnyF { agg_idx: u64, nullable: bool, is_f32: bool }
+    AggAnyS { agg_idx: u64, nullable: bool }
+    AggUniqU64 { agg_idx: u64 }
+    AggUniqStr { agg_idx: u64 }
+    PreMatKey { col_idx: u64 }
+    PreMatAgg { agg_idx: u64 }
+}
+
+priv fn pm_fixed_col_bitoff(key_types: Vec<bh_types.DataType>, col_idx: u64) -> (u64, u64) {
+    let bitoff = 0u64
+    let c = 0u64
+    while c < col_idx {
+        bitoff += key_scalar_width(key_types[c]) * 8u64
+        c += 1u64
+    }
+    (bitoff, key_scalar_width(key_types[col_idx]))
+}
+
+priv fn pm_intstr_col_bitoff(key_types: Vec<bh_types.DataType>, col_idx: u64) -> (u64, u64) {
+    let bitoff = 0u64
+    let c = 0u64
+    while c < col_idx {
+        match key_types[c] {
+            .String => {}
+            _ => { bitoff += key_scalar_width(key_types[c]) * 8u64 }
+        }
+        c += 1u64
+    }
+    (bitoff, key_scalar_width(key_types[col_idx]))
+}
+
+@inline
+priv fn pm_uniq_u64_count_at(sets: Vec<U64UniqSet>, gid: u64) -> u64 {
+    if sets.len() == 1u64 {
+        match sets[0u64] {
+            .Keyed { table } => {
+                return if gid < table.counts.len() { table.counts[gid] } else { 0u64 }
+            }
+            .Counts { counts } => {
+                return if gid < counts.len() { counts[gid] } else { 0u64 }
+            }
+            _ => {}
+        }
+    }
+    U64UniqSet.len(sets[gid])
+}
+
+@inline
+priv fn pm_uniq_str_count_at(sets: Vec<StringUniqSet>, gid: u64) -> u64 {
+    if sets.len() == 1u64 {
+        match sets[0u64] {
+            .Counts { counts } => {
+                return if gid < counts.len() { counts[gid] } else { 0u64 }
+            }
+            _ => {}
+        }
+    }
+    StringUniqSet.len(sets[gid])
+}
+
+@inline
+priv fn pm_read_u64_nk(
+    kind: TopKColKind,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    gid: u64
+) -> (u64, u8) {
+    match kind {
+        .KeyU64 { dt } => match keys {
+            .U64 { keys: ks, .. } => (pm_zero_extend_raw(ks[gid], dt), 0u8),
+            _ => (0u64, 0u8),
+        },
+        .KeyDirectU64 => (dkeys[gid].to_u64(), 0u8),
+        .KeyPairU64 { col_idx, dt } => match keys {
+            .PairI64 { keys0, keys1, .. } => {
+                let raw = if col_idx == 0u64 { keys0[gid] } else { keys1[gid] }
+                (pm_zero_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0u64, 0u8),
+        },
+        .KeyFixed128U64 { bitoff, width, dt } => match keys {
+            .Fixed128 { keys_lo, keys_hi, .. } => {
+                let raw = fixed128_read_bits(keys_lo[gid], keys_hi[gid], bitoff, width)
+                (pm_zero_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0u64, 0u8),
+        },
+        .KeyFixed256U64 { bitoff, width, dt } => match keys {
+            .Fixed256 { k0, k1, k2, k3, .. } => {
+                let raw = fixed256_read_bits(k0[gid], k1[gid], k2[gid], k3[gid], bitoff, width)
+                (pm_zero_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0u64, 0u8),
+        },
+        .KeyIntStrU64 { bitoff, width, dt } => match keys {
+            .IntString { int_lo, int_hi, .. } => {
+                let hi = if int_hi.len() > 0u64 { int_hi[gid] } else { 0u64 }
+                let raw = fixed128_read_bits(int_lo[gid], hi, bitoff, width)
+                (pm_zero_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0u64, 0u8),
+        },
+        .AggCount { agg_idx } => match states[agg_idx] {
+            .Count { counts, .. } => (counts[gid], 0u8),
+            _ => (0u64, 0u8),
+        },
+        .AggSumU { agg_idx, nullable, dt } => match states[agg_idx] {
+            .SumU { sums, seen } => {
+                if nullable && seen[gid] == 0u8 {
+                    (0u64, 1u8)
+                } else {
+                    (pm_zero_extend_raw(sums[gid], dt), 0u8)
+                }
+            }
+            _ => (0u64, 0u8),
+        },
+        .AggMinMaxU { agg_idx, nullable, dt } => match states[agg_idx] {
+            .MinMaxU { vals, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0u64, 1u8)
+                } else {
+                    (pm_zero_extend_raw(vals[gid], dt), 0u8)
+                }
+            }
+            _ => (0u64, 0u8),
+        },
+        .AggAnyU { agg_idx, nullable, dt } => match states[agg_idx] {
+            .AnyU { vals, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0u64, 1u8)
+                } else {
+                    (pm_zero_extend_raw(vals[gid], dt), 0u8)
+                }
+            }
+            _ => (0u64, 0u8),
+        },
+        .AggUniqU64 { agg_idx } => match states[agg_idx] {
+            .UniqI { sets } => (pm_uniq_u64_count_at(sets, gid), 0u8),
+            .UniqU { sets } => (pm_uniq_u64_count_at(sets, gid), 0u8),
+            .UniqF { sets } => (pm_uniq_u64_count_at(sets, gid), 0u8),
+            _ => (0u64, 0u8),
+        },
+        .AggUniqStr { agg_idx } => match states[agg_idx] {
+            .UniqS { sets } => (pm_uniq_str_count_at(sets, gid), 0u8),
+            _ => (0u64, 0u8),
+        },
+        _ => (0u64, 0u8),
+    }
+}
+
+@inline
+priv fn pm_read_i64_nk(
+    kind: TopKColKind,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    gid: u64
+) -> (i64, u8) {
+    match kind {
+        .KeyI64 { dt } => match keys {
+            .I64 { keys: ks, .. } => (pm_sign_extend_raw(ks[gid].to_u64(), dt), 0u8),
+            _ => (0i64, 0u8),
+        },
+        .KeyDirectI64 { kind: dk } => (direct_key_i64(dk, dkeys[gid]), 0u8),
+        .KeyPairI64 { col_idx, dt } => match keys {
+            .PairI64 { keys0, keys1, .. } => {
+                let raw = if col_idx == 0u64 { keys0[gid] } else { keys1[gid] }
+                (pm_sign_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0i64, 0u8),
+        },
+        .KeyFixed128I64 { bitoff, width, dt } => match keys {
+            .Fixed128 { keys_lo, keys_hi, .. } => {
+                let raw = fixed128_read_bits(keys_lo[gid], keys_hi[gid], bitoff, width)
+                (pm_sign_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0i64, 0u8),
+        },
+        .KeyFixed256I64 { bitoff, width, dt } => match keys {
+            .Fixed256 { k0, k1, k2, k3, .. } => {
+                let raw = fixed256_read_bits(k0[gid], k1[gid], k2[gid], k3[gid], bitoff, width)
+                (pm_sign_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0i64, 0u8),
+        },
+        .KeyIntStrI64 { bitoff, width, dt } => match keys {
+            .IntString { int_lo, int_hi, .. } => {
+                let hi = if int_hi.len() > 0u64 { int_hi[gid] } else { 0u64 }
+                let raw = fixed128_read_bits(int_lo[gid], hi, bitoff, width)
+                (pm_sign_extend_raw(raw, dt), 0u8)
+            }
+            _ => (0i64, 0u8),
+        },
+        .AggSumI { agg_idx, nullable, dt } => match states[agg_idx] {
+            .SumI { sums, seen } => {
+                if nullable && seen[gid] == 0u8 {
+                    (0i64, 1u8)
+                } else {
+                    (pm_sign_extend_raw(sums[gid].to_u64(), dt), 0u8)
+                }
+            }
+            _ => (0i64, 0u8),
+        },
+        .AggMinMaxI { agg_idx, nullable, dt } => match states[agg_idx] {
+            .MinMaxI { vals, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0i64, 1u8)
+                } else {
+                    (pm_sign_extend_raw(vals[gid].to_u64(), dt), 0u8)
+                }
+            }
+            _ => (0i64, 0u8),
+        },
+        .AggAnyI { agg_idx, nullable, dt } => match states[agg_idx] {
+            .AnyI { vals, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0i64, 1u8)
+                } else {
+                    (pm_sign_extend_raw(vals[gid].to_u64(), dt), 0u8)
+                }
+            }
+            _ => (0i64, 0u8),
+        },
+        _ => (0i64, 0u8),
+    }
+}
+
+@inline
+priv fn pm_read_f64_nk(
+    kind: TopKColKind,
+    states: Vec<AggState>,
+    gid: u64
+) -> (f64, u8) {
+    match kind {
+        .AggSumF { agg_idx, nullable, is_f32 } => match states[agg_idx] {
+            .SumF { sums, seen } => {
+                if nullable && seen[gid] == 0u8 {
+                    (0.0f64, 1u8)
+                } else {
+                    let v = if is_f32 { sums[gid].to_f32().to_f64() } else { sums[gid] }
+                    if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+                }
+            }
+            _ => (0.0f64, 0u8),
+        },
+        .AggAvgI { agg_idx, nullable, is_f32 } => match states[agg_idx] {
+            .AvgI { sums, cnt } => {
+                let c = cnt[gid]
+                if c == 0u64 {
+                    if nullable { (0.0f64, 1u8) } else { (0.0f64, 2u8) }
+                } else {
+                    let raw = sums[gid].to_f64() / c.to_f64()
+                    let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+                    if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+                }
+            }
+            _ => (0.0f64, 0u8),
+        },
+        .AggAvgU { agg_idx, nullable, is_f32 } => match states[agg_idx] {
+            .AvgU { sums, cnt } => {
+                let c = cnt[gid]
+                if c == 0u64 {
+                    if nullable { (0.0f64, 1u8) } else { (0.0f64, 2u8) }
+                } else {
+                    let raw = sums[gid].to_f64() / c.to_f64()
+                    let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+                    if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+                }
+            }
+            _ => (0.0f64, 0u8),
+        },
+        .AggAvgF { agg_idx, nullable, is_f32 } => match states[agg_idx] {
+            .AvgF { sums, cnt } => {
+                let c = cnt[gid]
+                if c == 0u64 {
+                    if nullable { (0.0f64, 1u8) } else { (0.0f64, 2u8) }
+                } else {
+                    let raw = sums[gid] / c.to_f64()
+                    let v = if is_f32 { raw.to_f32().to_f64() } else { raw }
+                    if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+                }
+            }
+            _ => (0.0f64, 0u8),
+        },
+        .AggMinMaxF { agg_idx, nullable, is_f32 } => match states[agg_idx] {
+            .MinMaxF { vals, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0.0f64, 1u8)
+                } else {
+                    let v = if is_f32 { vals[gid].to_f32().to_f64() } else { vals[gid] }
+                    if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+                }
+            }
+            _ => (0.0f64, 0u8),
+        },
+        .AggAnyF { agg_idx, nullable, is_f32 } => match states[agg_idx] {
+            .AnyF { vals, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0.0f64, 1u8)
+                } else {
+                    let v = if is_f32 { vals[gid].to_f32().to_f64() } else { vals[gid] }
+                    if std.f64.is_nan(v) { (0.0f64, 2u8) } else { (v, 0u8) }
+                }
+            }
+            _ => (0.0f64, 0u8),
+        },
+        _ => (0.0f64, 0u8),
+    }
+}
+
+@inline
+priv fn pm_read_str_prefix_nk(
+    kind: TopKColKind,
+    keys: KeyTable,
+    states: Vec<AggState>,
+    gid: u64
+) -> (u64, u8) {
+    match kind {
+        .KeyStr => match keys {
+            .String { arena, offsets, lens, .. } => {
+                (pm_str_prefix_be8_at(arena.view_of(), offsets[gid], lens[gid]), 0u8)
+            }
+            _ => (0u64, 0u8),
+        },
+        .KeyIntStrStr => match keys {
+            .IntString { arena, offsets, lens, .. } => {
+                (pm_str_prefix_be8_at(arena.view_of(), offsets[gid], lens[gid]), 0u8)
+            }
+            _ => (0u64, 0u8),
+        },
+        .AggMinMaxS { agg_idx, nullable } => match states[agg_idx] {
+            .MinMaxS { prefix_be, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0u64, 1u8)
+                } else if has[gid] == 0u8 {
+                    (0u64, 0u8)
+                } else {
+                    (prefix_be[gid], 0u8)
+                }
+            }
+            _ => (0u64, 0u8),
+        },
+        .AggAnyS { agg_idx, nullable } => match states[agg_idx] {
+            .AnyS { arena, offsets, lens, has, .. } => {
+                if nullable && has[gid] == 0u8 {
+                    (0u64, 1u8)
+                } else if has[gid] == 0u8 {
+                    (0u64, 0u8)
+                } else {
+                    (pm_str_prefix_be8_at(arena.view_of(), offsets[gid], lens[gid]), 0u8)
+                }
+            }
+            _ => (0u64, 0u8),
+        },
+        _ => (0u64, 0u8),
+    }
+}
+
+priv fn pm_cmp_str_kind(
+    kind: TopKColKind,
+    keys: KeyTable,
+    states: Vec<AggState>,
+    ga: u64,
+    gb: u64,
+    desc: bool,
+    nulls_first: bool
+) -> Ordering {
+    match kind {
+        .KeyStr => match keys {
+            .String { arena, offsets, lens, .. } => {
+                let av = arena.view_of()
+                let sa = offsets[ga]
+                let sb = offsets[gb]
+                pm_cmp_bytes(av[sa..sa + lens[ga]], av[sb..sb + lens[gb]], desc)
+            }
+            _ => .Equal,
+        },
+        .KeyIntStrStr => match keys {
+            .IntString { arena, offsets, lens, .. } => {
+                let av = arena.view_of()
+                let sa = offsets[ga]
+                let sb = offsets[gb]
+                pm_cmp_bytes(av[sa..sa + lens[ga]], av[sb..sb + lens[gb]], desc)
+            }
+            _ => .Equal,
+        },
+        .AggMinMaxS { agg_idx, nullable } => match states[agg_idx] {
+            .MinMaxS { arena, offsets, lens, prefix_be, has, .. } => {
+                let ka: u8 = if nullable && has[ga] == 0u8 { 1u8 } else { 0u8 }
+                let kb: u8 = if nullable && has[gb] == 0u8 { 1u8 } else { 0u8 }
+                if ka != 0u8 || kb != 0u8 {
+                    return pm_cmp_null_kinds(ka, kb, nulls_first)
+                }
+                let pa = if has[ga] == 0u8 { 0u64 } else { prefix_be[ga] }
+                let pb = if has[gb] == 0u8 { 0u64 } else { prefix_be[gb] }
+                if pa != pb {
+                    return pm_cmp_u64(pa, pb, desc)
+                }
+                let av = arena.view_of()
+                let la = if has[ga] == 0u8 { 0u64 } else { lens[ga] }
+                let lb = if has[gb] == 0u8 { 0u64 } else { lens[gb] }
+                let sa = offsets[ga]
+                let sb = offsets[gb]
+                pm_cmp_bytes(av[sa..sa + la], av[sb..sb + lb], desc)
+            }
+            _ => .Equal,
+        },
+        .AggAnyS { agg_idx, nullable } => match states[agg_idx] {
+            .AnyS { arena, offsets, lens, has, .. } => {
+                let ka: u8 = if nullable && has[ga] == 0u8 { 1u8 } else { 0u8 }
+                let kb: u8 = if nullable && has[gb] == 0u8 { 1u8 } else { 0u8 }
+                if ka != 0u8 || kb != 0u8 {
+                    return pm_cmp_null_kinds(ka, kb, nulls_first)
+                }
+                let av = arena.view_of()
+                let la = if has[ga] == 0u8 { 0u64 } else { lens[ga] }
+                let lb = if has[gb] == 0u8 { 0u64 } else { lens[gb] }
+                let sa = offsets[ga]
+                let sb = offsets[gb]
+                pm_cmp_bytes(av[sa..sa + la], av[sb..sb + lb], desc)
+            }
+            _ => .Equal,
+        },
+        _ => .Equal,
+    }
+}
+
+priv fn pm_tier_b_cmp_one(
+    kind: TopKColKind,
+    item: PreMatOrderItem,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>,
+    ga: u64,
+    gb: u64
+) -> Ordering {
+    match kind {
+        .KeyU64 | .KeyDirectU64 | .KeyPairU64 | .KeyFixed128U64 | .KeyFixed256U64
+        | .KeyIntStrU64 | .AggCount | .AggSumU | .AggMinMaxU | .AggAnyU
+        | .AggUniqU64 | .AggUniqStr => {
+            let (va, ka) = pm_read_u64_nk(kind, keys, dkeys, states, ga)
+            let (vb, kb) = pm_read_u64_nk(kind, keys, dkeys, states, gb)
+            if ka != 0u8 || kb != 0u8 {
+                pm_cmp_null_kinds(ka, kb, item.nulls_first)
+            } else {
+                pm_cmp_u64(va, vb, item.desc)
+            }
+        }
+        .KeyI64 | .KeyDirectI64 | .KeyPairI64 | .KeyFixed128I64 | .KeyFixed256I64
+        | .KeyIntStrI64 | .AggSumI | .AggMinMaxI | .AggAnyI => {
+            let (va, ka) = pm_read_i64_nk(kind, keys, dkeys, states, ga)
+            let (vb, kb) = pm_read_i64_nk(kind, keys, dkeys, states, gb)
+            if ka != 0u8 || kb != 0u8 {
+                pm_cmp_null_kinds(ka, kb, item.nulls_first)
+            } else {
+                pm_cmp_i64(va, vb, item.desc)
+            }
+        }
+        .AggSumF | .AggAvgI | .AggAvgU | .AggAvgF | .AggMinMaxF | .AggAnyF => {
+            let (va, ka) = pm_read_f64_nk(kind, states, ga)
+            let (vb, kb) = pm_read_f64_nk(kind, states, gb)
+            pm_cmp_f64_nk(va, ka, vb, kb, item.desc, item.nulls_first)
+        }
+        .KeyStr | .KeyIntStrStr | .AggMinMaxS | .AggAnyS => {
+            pm_cmp_str_kind(kind, keys, states, ga, gb, item.desc, item.nulls_first)
+        }
+        .PreMatKey { col_idx } => match premat_keys[col_idx] {
+            .Some(col) => pm_cmp_col_rows(col, ga, col, gb, item.desc, item.nulls_first),
+            .None => .Equal,
+        },
+        .PreMatAgg { agg_idx } => match premat_aggs[agg_idx] {
+            .Some(col) => pm_cmp_col_rows(col, ga, col, gb, item.desc, item.nulls_first),
+            .None => .Equal,
+        },
+    }
+}
+
+priv fn pm_tier_b_cmp_full(
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>,
+    ga: u64,
+    gb: u64
+) -> Ordering {
+    let oi = 0u64
+    let n = order_kinds.len()
+    while oi < n {
+        let o = pm_tier_b_cmp_one(
+            order_kinds[oi], order_by[oi],
+            keys, dkeys, states, premat_keys, premat_aggs,
+            ga, gb
+        )
+        if o != .Equal {
+            return o
+        }
+        oi += 1u64
+    }
+    ga.cmp(gb)
+}
+
+priv fn pm_tier_b_sift_up(
+    mut heap: Vec<u64>,
+    idx0: u64,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) {
+    let idx = idx0
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            heap[idx], heap[parent]
+        ) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pm_tier_b_sift_down(
+    mut heap: Vec<u64>,
+    idx0: u64,
+    limit: u64,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) {
+    let idx = idx0
+    loop {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit {
+            break
+        }
+        let worst = left
+        let right = left + 1u64
+        if right < limit
+            && pm_tier_b_cmp_full(
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+                heap[right], heap[left]
+            ) == .Greater
+        {
+            worst = right
+        }
+        if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            heap[worst], heap[idx]
+        ) == .Greater {
+            let tmp = heap[idx]
+            heap[idx] = heap[worst]
+            heap[worst] = tmp
+            idx = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pm_tier_b_sort_heap(
+    mut heap: Vec<u64>,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) {
+    let n = heap.len()
+    if n <= 1u64 {
+        return
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        let tmp = heap[0u64]
+        heap[0u64] = heap[end]
+        heap[end] = tmp
+        pm_tier_b_sift_down(
+            mut heap, 0u64, end,
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+        )
+        end -= 1u64
+    }
+}
+
+priv fn pm_tier_b_scan_u64(
+    groups: u64,
+    cap: u64,
+    ext_bound: PreMatBound,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) -> Vec<u64> {
+    let k0 = order_kinds[0u64]
+    let item0 = order_by[0u64]
+    let desc = item0.desc
+    let nf = item0.nulls_first
+    let only_one = order_by.len() == 1u64
+    let has_ext = pm_ext_matches(ext_bound, 1u8, item0)
+    let ext_v = ext_bound.u64_val
+    let ext_rt = ext_bound.reject_ties
+
+    let eff_has = has_ext
+    let eff_v = ext_v
+    let eff_rt = ext_rt
+    let eff_reject_finite = false
+
+    let heap: Vec<u64> = Vec.with_capacity(if groups < cap { groups } else { cap })
+    let gid = 0u64
+    while gid < groups {
+        let (v, nk) = pm_read_u64_nk(k0, keys, dkeys, states, gid)
+        if nk != 0u8 {
+            if !nf && eff_has {
+                gid += 1u64
+                continue
+            }
+        } else {
+            if eff_reject_finite {
+                gid += 1u64
+                continue
+            }
+            if eff_has && pm_u64_rejected(v, eff_v, desc, eff_rt) {
+                gid += 1u64
+                continue
+            }
+        }
+        if heap.len() < cap {
+            heap.push(gid)
+            pm_tier_b_sift_up(
+                mut heap, heap.len() - 1u64,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            if heap.len() == cap {
+                let (rv, rnk) = pm_read_u64_nk(k0, keys, dkeys, states, heap[0u64])
+                if rnk != 0u8 {
+                    if nf {
+                        eff_reject_finite = true
+                    }
+                } else {
+                    let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                    eff_has = true
+                    eff_v = tv
+                    eff_rt = trt
+                    eff_reject_finite = false
+                }
+            }
+        } else if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            gid, heap[0u64]
+        ) == .Less {
+            heap[0u64] = gid
+            pm_tier_b_sift_down(
+                mut heap, 0u64, cap,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            let (rv, rnk) = pm_read_u64_nk(k0, keys, dkeys, states, heap[0u64])
+            if rnk != 0u8 {
+                if nf {
+                    eff_reject_finite = true
+                }
+            } else {
+                let (tv, trt) = pm_tighten_u64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                eff_has = true
+                eff_v = tv
+                eff_rt = trt
+                eff_reject_finite = false
+            }
+        }
+        gid += 1u64
+    }
+    pm_tier_b_sort_heap(
+        mut heap, order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+    )
+    heap
+}
+
+priv fn pm_tier_b_scan_i64(
+    groups: u64,
+    cap: u64,
+    ext_bound: PreMatBound,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) -> Vec<u64> {
+    let k0 = order_kinds[0u64]
+    let item0 = order_by[0u64]
+    let desc = item0.desc
+    let nf = item0.nulls_first
+    let only_one = order_by.len() == 1u64
+    let has_ext = pm_ext_matches(ext_bound, 2u8, item0)
+    let ext_v = ext_bound.i64_val
+    let ext_rt = ext_bound.reject_ties
+
+    let eff_has = has_ext
+    let eff_v = ext_v
+    let eff_rt = ext_rt
+    let eff_reject_finite = false
+
+    let heap: Vec<u64> = Vec.with_capacity(if groups < cap { groups } else { cap })
+    let gid = 0u64
+    while gid < groups {
+        let (v, nk) = pm_read_i64_nk(k0, keys, dkeys, states, gid)
+        if nk != 0u8 {
+            if !nf && eff_has {
+                gid += 1u64
+                continue
+            }
+        } else {
+            if eff_reject_finite {
+                gid += 1u64
+                continue
+            }
+            if eff_has && pm_i64_rejected(v, eff_v, desc, eff_rt) {
+                gid += 1u64
+                continue
+            }
+        }
+        if heap.len() < cap {
+            heap.push(gid)
+            pm_tier_b_sift_up(
+                mut heap, heap.len() - 1u64,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            if heap.len() == cap {
+                let (rv, rnk) = pm_read_i64_nk(k0, keys, dkeys, states, heap[0u64])
+                if rnk != 0u8 {
+                    if nf {
+                        eff_reject_finite = true
+                    }
+                } else {
+                    let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                    eff_has = true
+                    eff_v = tv
+                    eff_rt = trt
+                    eff_reject_finite = false
+                }
+            }
+        } else if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            gid, heap[0u64]
+        ) == .Less {
+            heap[0u64] = gid
+            pm_tier_b_sift_down(
+                mut heap, 0u64, cap,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            let (rv, rnk) = pm_read_i64_nk(k0, keys, dkeys, states, heap[0u64])
+            if rnk != 0u8 {
+                if nf {
+                    eff_reject_finite = true
+                }
+            } else {
+                let (tv, trt) = pm_tighten_i64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                eff_has = true
+                eff_v = tv
+                eff_rt = trt
+                eff_reject_finite = false
+            }
+        }
+        gid += 1u64
+    }
+    pm_tier_b_sort_heap(
+        mut heap, order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+    )
+    heap
+}
+
+priv fn pm_tier_b_scan_f64(
+    groups: u64,
+    cap: u64,
+    ext_bound: PreMatBound,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) -> Vec<u64> {
+    let k0 = order_kinds[0u64]
+    let item0 = order_by[0u64]
+    let desc = item0.desc
+    let nf = item0.nulls_first
+    let only_one = order_by.len() == 1u64
+    let has_ext = pm_ext_matches(ext_bound, 3u8, item0)
+    let ext_v = ext_bound.f64_val
+    let ext_rt = ext_bound.reject_ties
+
+    let eff_has = has_ext
+    let eff_v = ext_v
+    let eff_rt = ext_rt
+    let eff_reject_finite = false
+
+    let heap: Vec<u64> = Vec.with_capacity(if groups < cap { groups } else { cap })
+    let gid = 0u64
+    while gid < groups {
+        let (v, nk) = pm_read_f64_nk(k0, states, gid)
+        if nk != 0u8 {
+            if !nf && eff_has {
+                gid += 1u64
+                continue
+            }
+        } else {
+            if eff_reject_finite {
+                gid += 1u64
+                continue
+            }
+            if eff_has && pm_f64_rejected(v, eff_v, desc, eff_rt) {
+                gid += 1u64
+                continue
+            }
+        }
+        if heap.len() < cap {
+            heap.push(gid)
+            pm_tier_b_sift_up(
+                mut heap, heap.len() - 1u64,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            if heap.len() == cap {
+                let (rv, rnk) = pm_read_f64_nk(k0, states, heap[0u64])
+                if rnk != 0u8 {
+                    if nf {
+                        eff_reject_finite = true
+                    }
+                } else {
+                    let (tv, trt) = pm_tighten_f64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                    eff_has = true
+                    eff_v = tv
+                    eff_rt = trt
+                    eff_reject_finite = false
+                }
+            }
+        } else if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            gid, heap[0u64]
+        ) == .Less {
+            heap[0u64] = gid
+            pm_tier_b_sift_down(
+                mut heap, 0u64, cap,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            let (rv, rnk) = pm_read_f64_nk(k0, states, heap[0u64])
+            if rnk != 0u8 {
+                if nf {
+                    eff_reject_finite = true
+                }
+            } else {
+                let (tv, trt) = pm_tighten_f64(has_ext, ext_v, ext_rt, rv, only_one, desc)
+                eff_has = true
+                eff_v = tv
+                eff_rt = trt
+                eff_reject_finite = false
+            }
+        }
+        gid += 1u64
+    }
+    pm_tier_b_sort_heap(
+        mut heap, order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+    )
+    heap
+}
+
+priv fn pm_tier_b_scan_str(
+    groups: u64,
+    cap: u64,
+    ext_bound: PreMatBound,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) -> Vec<u64> {
+    let k0 = order_kinds[0u64]
+    let item0 = order_by[0u64]
+    let desc = item0.desc
+    let nf = item0.nulls_first
+    let has_ext = pm_ext_matches(ext_bound, 4u8, item0)
+    let ext_p = ext_bound.str_prefix_be8
+
+    let eff_has = has_ext
+    let eff_p = ext_p
+    let eff_reject_finite = false
+
+    let heap: Vec<u64> = Vec.with_capacity(if groups < cap { groups } else { cap })
+    let gid = 0u64
+    while gid < groups {
+        let (p, nk) = pm_read_str_prefix_nk(k0, keys, states, gid)
+        if nk != 0u8 {
+            if !nf && eff_has {
+                gid += 1u64
+                continue
+            }
+        } else {
+            if eff_reject_finite {
+                gid += 1u64
+                continue
+            }
+            if eff_has && pm_str_prefix_rejected(p, eff_p, desc) {
+                gid += 1u64
+                continue
+            }
+        }
+        if heap.len() < cap {
+            heap.push(gid)
+            pm_tier_b_sift_up(
+                mut heap, heap.len() - 1u64,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            if heap.len() == cap {
+                let (rp, rnk) = pm_read_str_prefix_nk(k0, keys, states, heap[0u64])
+                if rnk != 0u8 {
+                    if nf {
+                        eff_reject_finite = true
+                    }
+                } else {
+                    eff_p = pm_tighten_str_prefix(has_ext, ext_p, rp, desc)
+                    eff_has = true
+                    eff_reject_finite = false
+                }
+            }
+        } else if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            gid, heap[0u64]
+        ) == .Less {
+            heap[0u64] = gid
+            pm_tier_b_sift_down(
+                mut heap, 0u64, cap,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+            let (rp, rnk) = pm_read_str_prefix_nk(k0, keys, states, heap[0u64])
+            if rnk != 0u8 {
+                if nf {
+                    eff_reject_finite = true
+                }
+            } else {
+                eff_p = pm_tighten_str_prefix(has_ext, ext_p, rp, desc)
+                eff_has = true
+                eff_reject_finite = false
+            }
+        }
+        gid += 1u64
+    }
+    pm_tier_b_sort_heap(
+        mut heap, order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+    )
+    heap
+}
+
+priv fn pm_tier_b_scan_general(
+    groups: u64,
+    cap: u64,
+    ext_bound: PreMatBound,
+    order_kinds: Vec<TopKColKind>,
+    order_by: Vec<PreMatOrderItem>,
+    keys: KeyTable,
+    dkeys: [u16],
+    states: Vec<AggState>,
+    premat_keys: Vec<Option<bh_types.ColumnData>>,
+    premat_aggs: Vec<Option<bh_types.ColumnData>>
+) -> Vec<u64> {
+    let k0 = order_kinds[0u64]
+    let item0 = order_by[0u64]
+    let has_ext = ext_bound.kind != 0u8
+        && ext_bound.desc == item0.desc
+        && ext_bound.nulls_first == item0.nulls_first
+    let heap: Vec<u64> = Vec.with_capacity(if groups < cap { groups } else { cap })
+    let gid = 0u64
+    while gid < groups {
+        if has_ext {
+            let rejected = match k0 {
+                .PreMatKey { col_idx } => match premat_keys[col_idx] {
+                    .Some(col) => pm_ext_bound_rejects_col_row(col, gid, ext_bound, item0),
+                    .None => false,
+                },
+                .PreMatAgg { agg_idx } => match premat_aggs[agg_idx] {
+                    .Some(col) => pm_ext_bound_rejects_col_row(col, gid, ext_bound, item0),
+                    .None => false,
+                },
+                _ => false,
+            }
+            if rejected {
+                gid += 1u64
+                continue
+            }
+        }
+        if heap.len() < cap {
+            heap.push(gid)
+            pm_tier_b_sift_up(
+                mut heap, heap.len() - 1u64,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+        } else if pm_tier_b_cmp_full(
+            order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs,
+            gid, heap[0u64]
+        ) == .Less {
+            heap[0u64] = gid
+            pm_tier_b_sift_down(
+                mut heap, 0u64, cap,
+                order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+            )
+        }
+        gid += 1u64
+    }
+    pm_tier_b_sort_heap(
+        mut heap, order_kinds, order_by, keys, dkeys, states, premat_keys, premat_aggs
+    )
+    heap
+}
+
+priv fn pm_finish_selected_agg(
+    st: AggState,
+    rt: bh_types.DataType,
+    gids: [u64]
+) -> bh_types.ColumnData {
+    match st {
+        .UniqI { sets } => {
+            let cs: Vec<u64> = Vec.with_capacity(gids.len())
+            for g in gids { cs.push(pm_uniq_u64_count_at(sets, g)) }
+            column_u64_values(dt_base(rt), cs.view_of())
+        }
+        .UniqU { sets } => {
+            let cs: Vec<u64> = Vec.with_capacity(gids.len())
+            for g in gids { cs.push(pm_uniq_u64_count_at(sets, g)) }
+            column_u64_values(dt_base(rt), cs.view_of())
+        }
+        .UniqF { sets } => {
+            let cs: Vec<u64> = Vec.with_capacity(gids.len())
+            for g in gids { cs.push(pm_uniq_u64_count_at(sets, g)) }
+            column_u64_values(dt_base(rt), cs.view_of())
+        }
+        .UniqS { sets } => {
+            let cs: Vec<u64> = Vec.with_capacity(gids.len())
+            for g in gids { cs.push(pm_uniq_str_count_at(sets, g)) }
+            column_u64_values(dt_base(rt), cs.view_of())
+        }
+        other => agg_state_finish(agg_state_gather(other, gids), rt),
+    }
+}
+
+priv fn pm_direct_finish_selected_key(
+    dk: DirectKeyKind,
+    dkeys: [u16],
+    dt: bh_types.DataType,
+    gids: [u64]
+) -> bh_types.ColumnData {
+    let n = gids.len()
+    if direct_kind_is_signed(dk) {
+        let vals: Vec<i64> = Vec.with_capacity(n)
+        for g in gids {
+            vals.push(direct_key_i64(dk, dkeys[g]))
+        }
+        column_i64_values(dt, vals.view_of())
+    } else {
+        let vals: Vec<u64> = Vec.with_capacity(n)
+        for g in gids {
+            vals.push(dkeys[g].to_u64())
+        }
+        column_u64_values(dt, vals.view_of())
+    }
+}
+
+priv fn bucket_finalize_topk_core(
+    move keys_in: KeyTable,
+    move direct_opt: Option<(DirectKeyKind, Vec<u16>)>,
+    move states_in: Vec<AggState>,
+    groups_in: u64,
+    key_mode: KeyMode,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let is_without = key_mode == .WithoutKey
+    let groups = if is_without { 1u64 } else { groups_in }
+    if groups == 0u64 || spec.cap == 0u64 {
+        return TopKFinalizeOut {
+            block: empty_finalize_block(key_types, aggs, key_names, agg_names)
+            orig_row_ords: []
+            total_groups: groups
+        }
+    }
+    let states = if is_without && groups_in == 0u64 {
+        let ns: Vec<AggState> = Vec.with_capacity(states_in.len())
+        for st in move states_in {
+            ns.push(agg_state_append_defaults(st, 1u64))
+        }
+        ns
+    } else {
+        states_in
+    }
+
+    let empty_dkeys: Vec<u16> = []
+    let (has_direct, dk, dkeys_vec) = match move direct_opt {
+        .Some((k, v)) => (true, k, v),
+        .None => (false, DirectKeyKind.U8, empty_dkeys),
+    }
+
+    if spec.order_by.len() == 0u64 {
+        let take = if groups < spec.cap { groups } else { spec.cap }
+        let gids: Vec<u64> = Vec.with_capacity(take)
+        let i = 0u64
+        while i < take {
+            gids.push(i)
+            i += 1u64
+        }
+        let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + agg_names.len())
+        if has_direct {
+            columns.push(bh_types.Column {
+                name: key_names[0u64].clone()
+                dtype: key_types[0u64].clone()
+                data: pm_direct_finish_selected_key(dk, dkeys_vec.view_of(), key_types[0u64], gids.view_of())
+            })
+        } else {
+            let kcols = key_table_finish_selected_keys(keys_in, key_types.view_of(), gids.view_of())
+            let ki = 0u64
+            for data in move kcols {
+                columns.push(bh_types.Column {
+                    name: key_names[ki].clone()
+                    dtype: key_types[ki].clone()
+                    data: data
+                })
+                ki += 1u64
+            }
+        }
+        let ai = 0u64
+        while ai < states.len() {
+            let rt = aggs[ai].return_type.clone()
+            let data = pm_finish_selected_agg(states[ai], rt, gids.view_of())
+            columns.push(bh_types.Column {
+                name: agg_names[ai].clone()
+                dtype: rt
+                data: data
+            })
+            ai += 1u64
+        }
+        return TopKFinalizeOut {
+            block: bh_types.Block { columns: columns, rows: take }
+            orig_row_ords: gids
+            total_groups: groups
+        }
+    }
+
+    let premat_keys: Vec<Option<bh_types.ColumnData>> = Vec.with_capacity(key_types.len())
+    let pk_i = 0u64
+    while pk_i < key_types.len() {
+        premat_keys.push(.None)
+        pk_i += 1u64
+    }
+    let premat_aggs: Vec<Option<bh_types.ColumnData>> = Vec.with_capacity(aggs.len())
+    let pa_i = 0u64
+    while pa_i < aggs.len() {
+        premat_aggs.push(.None)
+        pa_i += 1u64
+    }
+    let composite_decoded = false
+    let order_kinds: Vec<TopKColKind> = Vec.with_capacity(spec.order_by.len())
+    let oi = 0u64
+    while oi < spec.order_by.len() {
+        match spec.order_by[oi].target {
+            .Key(k) => {
+                let dt = key_types[k].clone()
+                if has_direct {
+                    if direct_kind_is_signed(dk) {
+                        order_kinds.push(.KeyDirectI64 { kind: dk })
+                    } else {
+                        order_kinds.push(.KeyDirectU64)
+                    }
+                } else {
+                    match keys_in {
+                        .I64 => order_kinds.push(.KeyI64 { dt: dt }),
+                        .U64 => order_kinds.push(.KeyU64 { dt: dt }),
+                        .PairI64 => {
+                            if pm_dt_is_signed_scalar(dt) {
+                                order_kinds.push(.KeyPairI64 { col_idx: k, dt: dt })
+                            } else {
+                                order_kinds.push(.KeyPairU64 { col_idx: k, dt: dt })
+                            }
+                        }
+                        .Fixed128 => {
+                            let (bitoff, width) = pm_fixed_col_bitoff(key_types, k)
+                            if pm_dt_is_signed_scalar(dt) {
+                                order_kinds.push(.KeyFixed128I64 { bitoff: bitoff, width: width, dt: dt })
+                            } else {
+                                order_kinds.push(.KeyFixed128U64 { bitoff: bitoff, width: width, dt: dt })
+                            }
+                        }
+                        .Fixed256 => {
+                            let (bitoff, width) = pm_fixed_col_bitoff(key_types, k)
+                            if pm_dt_is_signed_scalar(dt) {
+                                order_kinds.push(.KeyFixed256I64 { bitoff: bitoff, width: width, dt: dt })
+                            } else {
+                                order_kinds.push(.KeyFixed256U64 { bitoff: bitoff, width: width, dt: dt })
+                            }
+                        }
+                        .String => order_kinds.push(.KeyStr),
+                        .IntString => {
+                            if dt is .String {
+                                order_kinds.push(.KeyIntStrStr)
+                            } else {
+                                let (bitoff, width) = pm_intstr_col_bitoff(key_types, k)
+                                if pm_dt_is_signed_scalar(dt) {
+                                    order_kinds.push(.KeyIntStrI64 { bitoff: bitoff, width: width, dt: dt })
+                                } else {
+                                    order_kinds.push(.KeyIntStrU64 { bitoff: bitoff, width: width, dt: dt })
+                                }
+                            }
+                        }
+                        .Composite { arena, offsets, .. } => {
+                            if !composite_decoded {
+                                let cols = decode_composite_columns(key_types, arena, offsets)
+                                let ci = 0u64
+                                for col in move cols {
+                                    premat_keys[ci] = .Some(col)
+                                    ci += 1u64
+                                }
+                                composite_decoded = true
+                            }
+                            order_kinds.push(.PreMatKey { col_idx: k })
+                        }
+                        .WithoutKey => order_kinds.push(.PreMatKey { col_idx: k }),
+                    }
+                }
+            }
+            .Agg(a) => {
+                let rt = aggs[a].return_type.clone()
+                let rt_u = finish_unwrap_lc(rt)
+                let nullable = dt_nullable(rt_u)
+                let base = dt_base(rt_u)
+                if premat_aggs[a] is .Some(_) {
+                    order_kinds.push(.PreMatAgg { agg_idx: a })
+                } else {
+                    let kind_opt: Option<TopKColKind> = match states[a] {
+                        .Count => if base is .UInt64 { .Some(.AggCount { agg_idx: a }) } else { .None },
+                        .SumI => if pm_dt_is_signed_scalar(base) {
+                            .Some(.AggSumI { agg_idx: a, nullable: nullable, dt: base })
+                        } else { .None },
+                        .SumU => if pm_dt_is_unsigned_scalar(base) {
+                            .Some(.AggSumU { agg_idx: a, nullable: nullable, dt: base })
+                        } else { .None },
+                        .SumF => match base {
+                            .Float64 => .Some(.AggSumF { agg_idx: a, nullable: nullable, is_f32: false }),
+                            .Float32 => .Some(.AggSumF { agg_idx: a, nullable: nullable, is_f32: true }),
+                            _ => .None,
+                        },
+                        .AvgI => match base {
+                            .Float64 => .Some(.AggAvgI { agg_idx: a, nullable: nullable, is_f32: false }),
+                            .Float32 => .Some(.AggAvgI { agg_idx: a, nullable: nullable, is_f32: true }),
+                            _ => .None,
+                        },
+                        .AvgU => match base {
+                            .Float64 => .Some(.AggAvgU { agg_idx: a, nullable: nullable, is_f32: false }),
+                            .Float32 => .Some(.AggAvgU { agg_idx: a, nullable: nullable, is_f32: true }),
+                            _ => .None,
+                        },
+                        .AvgF => match base {
+                            .Float64 => .Some(.AggAvgF { agg_idx: a, nullable: nullable, is_f32: false }),
+                            .Float32 => .Some(.AggAvgF { agg_idx: a, nullable: nullable, is_f32: true }),
+                            _ => .None,
+                        },
+                        .MinMaxI => if pm_dt_is_signed_scalar(base) {
+                            .Some(.AggMinMaxI { agg_idx: a, nullable: nullable, dt: base })
+                        } else { .None },
+                        .MinMaxU => if pm_dt_is_unsigned_scalar(base) {
+                            .Some(.AggMinMaxU { agg_idx: a, nullable: nullable, dt: base })
+                        } else { .None },
+                        .MinMaxF => match base {
+                            .Float64 => .Some(.AggMinMaxF { agg_idx: a, nullable: nullable, is_f32: false }),
+                            .Float32 => .Some(.AggMinMaxF { agg_idx: a, nullable: nullable, is_f32: true }),
+                            _ => .None,
+                        },
+                        .MinMaxS => if base is .String {
+                            .Some(.AggMinMaxS { agg_idx: a, nullable: nullable })
+                        } else { .None },
+                        .AnyI => if pm_dt_is_signed_scalar(base) {
+                            .Some(.AggAnyI { agg_idx: a, nullable: nullable, dt: base })
+                        } else { .None },
+                        .AnyU => if pm_dt_is_unsigned_scalar(base) {
+                            .Some(.AggAnyU { agg_idx: a, nullable: nullable, dt: base })
+                        } else { .None },
+                        .AnyF => match base {
+                            .Float64 => .Some(.AggAnyF { agg_idx: a, nullable: nullable, is_f32: false }),
+                            .Float32 => .Some(.AggAnyF { agg_idx: a, nullable: nullable, is_f32: true }),
+                            _ => .None,
+                        },
+                        .AnyS => if base is .String {
+                            .Some(.AggAnyS { agg_idx: a, nullable: nullable })
+                        } else { .None },
+                        .UniqI | .UniqU | .UniqF => if base is .UInt64 && !nullable {
+                            .Some(.AggUniqU64 { agg_idx: a })
+                        } else { .None },
+                        .UniqS => if base is .UInt64 && !nullable {
+                            .Some(.AggUniqStr { agg_idx: a })
+                        } else { .None },
+                        _ => .None,
+                    }
+                    match kind_opt {
+                        .Some(ck) => order_kinds.push(ck),
+                        .None => {
+                            let st = std.mem.replace(
+                                mut states[a],
+                                .Count { counts: [], skip_null: false }
+                            )
+                            let col = agg_state_finish(st, rt)
+                            premat_aggs[a] = .Some(col)
+                            order_kinds.push(.PreMatAgg { agg_idx: a })
+                        }
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+
+    let dkeys_view = dkeys_vec.view_of()
+    let winner_gids = match order_kinds[0u64] {
+        .KeyU64 | .KeyDirectU64 | .KeyPairU64 | .KeyFixed128U64 | .KeyFixed256U64
+        | .KeyIntStrU64 | .AggCount | .AggSumU | .AggMinMaxU | .AggAnyU
+        | .AggUniqU64 | .AggUniqStr => pm_tier_b_scan_u64(
+            groups, spec.cap, spec.ext_bound, order_kinds, spec.order_by,
+            keys_in, dkeys_view, states, premat_keys, premat_aggs
+        ),
+        .KeyI64 | .KeyDirectI64 | .KeyPairI64 | .KeyFixed128I64 | .KeyFixed256I64
+        | .KeyIntStrI64 | .AggSumI | .AggMinMaxI | .AggAnyI => pm_tier_b_scan_i64(
+            groups, spec.cap, spec.ext_bound, order_kinds, spec.order_by,
+            keys_in, dkeys_view, states, premat_keys, premat_aggs
+        ),
+        .AggSumF | .AggAvgI | .AggAvgU | .AggAvgF | .AggMinMaxF | .AggAnyF => pm_tier_b_scan_f64(
+            groups, spec.cap, spec.ext_bound, order_kinds, spec.order_by,
+            keys_in, dkeys_view, states, premat_keys, premat_aggs
+        ),
+        .KeyStr | .KeyIntStrStr | .AggMinMaxS | .AggAnyS => pm_tier_b_scan_str(
+            groups, spec.cap, spec.ext_bound, order_kinds, spec.order_by,
+            keys_in, dkeys_view, states, premat_keys, premat_aggs
+        ),
+        .PreMatKey | .PreMatAgg => pm_tier_b_scan_general(
+            groups, spec.cap, spec.ext_bound, order_kinds, spec.order_by,
+            keys_in, dkeys_view, states, premat_keys, premat_aggs
+        ),
+    }
+
+    if winner_gids.len() == 0u64 {
+        return TopKFinalizeOut {
+            block: empty_finalize_block(key_types, aggs, key_names, agg_names)
+            orig_row_ords: []
+            total_groups: groups
+        }
+    }
+
+    let gids_v = winner_gids.view_of()
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(key_names.len() + agg_names.len())
+    if has_direct {
+        columns.push(bh_types.Column {
+            name: key_names[0u64].clone()
+            dtype: key_types[0u64].clone()
+            data: pm_direct_finish_selected_key(dk, dkeys_view, key_types[0u64], gids_v)
+        })
+    } else if composite_decoded {
+        let ki = 0u64
+        while ki < key_names.len() {
+            let dt = key_types[ki].clone()
+            let data = match premat_keys[ki] {
+                .Some(col) => bh_types.ColumnData.take_indices(col, gids_v),
+                .None => bh_types.ColumnData.new_empty(dt),
+            }
+            columns.push(bh_types.Column {
+                name: key_names[ki].clone()
+                dtype: dt
+                data: data
+            })
+            ki += 1u64
+        }
+    } else {
+        let kcols = key_table_finish_selected_keys(keys_in, key_types.view_of(), gids_v)
+        let ki = 0u64
+        for data in move kcols {
+            columns.push(bh_types.Column {
+                name: key_names[ki].clone()
+                dtype: key_types[ki].clone()
+                data: data
+            })
+            ki += 1u64
+        }
+    }
+
+    let ai = 0u64
+    while ai < aggs.len() {
+        let rt = aggs[ai].return_type.clone()
+        let data = match premat_aggs[ai] {
+            .Some(col) => bh_types.ColumnData.take_indices(col, gids_v),
+            .None => pm_finish_selected_agg(states[ai], rt, gids_v),
+        }
+        columns.push(bh_types.Column {
+            name: agg_names[ai].clone()
+            dtype: rt
+            data: data
+        })
+        ai += 1u64
+    }
+
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: columns, rows: winner_gids.len() }
+        orig_row_ords: winner_gids
+        total_groups: groups
+    }
+}
+
+priv fn bucket_finalize_topk(
+    move keys_in: KeyTable,
+    move states_in: Vec<AggState>,
+    groups: u64,
+    key_mode: KeyMode,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    bucket_finalize_topk_core(
+        keys_in, .None, states_in, groups, key_mode,
+        key_types, aggs, spec, key_names, agg_names
+    )
+}
+
+priv fn bucket_finalize_topk_direct(
+    dk: DirectKeyKind,
+    move dkeys: Vec<u16>,
+    move states_in: Vec<AggState>,
+    key_mode: KeyMode,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut {
+    let groups = dkeys.len()
+    bucket_finalize_topk_core(
+        .WithoutKey { has_rows: false },
+        .Some((dk, dkeys)),
+        states_in, groups, key_mode,
+        key_types, aggs, spec, key_names, agg_names
+    )
+}
+
+// Final small-block Top-K merge across 256 buckets for two-level Aggregator.finalize_topk.
+priv fn pm_block_cmp_rows(
+    cols: Vec<bh_types.Column>,
+    ords: [u64],
+    key_count: u64,
+    order_by: Vec<PreMatOrderItem>,
+    ra: u64,
+    rb: u64
+) -> Ordering {
+    let oi = 0u64
+    while oi < order_by.len() {
+        let item = order_by[oi]
+        let ci = match item.target {
+            .Key(k) => k,
+            .Agg(a) => key_count + a,
+        }
+        let o = pm_cmp_col_rows(
+            cols[ci].data, ra, cols[ci].data, rb,
+            item.desc, item.nulls_first
+        )
+        if o != .Equal {
+            return o
+        }
+        oi += 1u64
+    }
+    ords[ra].cmp(ords[rb])
+}
+
+priv fn pm_select_topk_from_block(
+    move blk: bh_types.Block,
+    ords: Vec<u64>,
+    key_count: u64,
+    spec: PreMatTopKSpec,
+    total_groups: u64
+) -> TopKFinalizeOut {
+    let n = blk.rows
+    if n == 0u64 || spec.cap == 0u64 {
+        let cols = blk.columns
+        let empty_cols: Vec<bh_types.Column> = Vec.with_capacity(cols.len())
+        for c in move cols {
+            empty_cols.push(bh_types.Column {
+                name: c.name
+                dtype: c.dtype.clone()
+                data: bh_types.ColumnData.new_empty(c.dtype)
+            })
+        }
+        return TopKFinalizeOut {
+            block: bh_types.Block { columns: empty_cols, rows: 0u64 }
+            orig_row_ords: []
+            total_groups: total_groups
+        }
+    }
+    let keep = if n < spec.cap { n } else { spec.cap }
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        idxs.push(i)
+        i += 1u64
+    }
+    let ords_v = ords.view_of()
+    let cols_ref = blk.columns
+    if spec.order_by.len() > 0u64 {
+        idxs.sort_by { a, b =>
+            pm_block_cmp_rows(cols_ref, ords_v, key_count, spec.order_by, a, b)
+        }
+    }
+    let win_idxs: Vec<u64> = Vec.with_capacity(keep)
+    let win_ords: Vec<u64> = Vec.with_capacity(keep)
+    let j = 0u64
+    while j < keep {
+        let r = idxs[j]
+        win_idxs.push(r)
+        win_ords.push(ords[r])
+        j += 1u64
+    }
+    let wv = win_idxs.view_of()
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(blk.columns.len())
+    for c in move blk.columns {
+        out_cols.push(bh_types.Column {
+            name: c.name
+            dtype: c.dtype
+            data: bh_types.ColumnData.take_indices(c.data, wv)
+        })
+    }
+    TopKFinalizeOut {
+        block: bh_types.Block { columns: out_cols, rows: keep }
+        orig_row_ords: win_ords
+        total_groups: total_groups
+    }
+}
+
+/// Selects the `<= spec.cap` winning groups directly from one bucket before
+/// materializing remaining output columns.
+pub fn BucketState.finalize_topk(
+    move state: BucketState,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut fails { Error } {
+    pm_validate_spec(spec, state.key_types, state.aggs, key_names, agg_names)?
+    if chain_has_spill(state.layers) {
+        fail Error { msg: "bucket has unloaded spill files" }
+    }
+    let s = state
+    let key_mode = s.key_mode
+    let layers = std.mem.take(mut s.layers)
+    let key_types = std.mem.take(mut s.key_types)
+    let aggs = std.mem.take(mut s.aggs)
+    if layers.len() == 0u64 {
+        if key_mode == .WithoutKey {
+            let b = empty_bucket(key_mode, key_types, aggs)
+            let keys = std.mem.replace(mut b.keys, .WithoutKey { has_rows: false })
+            let states = std.mem.take(mut b.states)
+            return bucket_finalize_topk(
+                keys, states, b.groups, key_mode, key_types, aggs,
+                spec, key_names, agg_names
+            )
+        }
+        return TopKFinalizeOut {
+            block: empty_finalize_block(key_types, aggs, key_names, agg_names)
+            orig_row_ords: []
+            total_groups: 0u64
+        }
+    }
+    if layers.len() > 1u64 && chain_has_scatter_layer(layers) {
+        let acc_opt = scatter_accumulate_in_memory(move layers)?
+        match std.mem.replace(mut acc_opt, Option<AosTable>.None) {
+            .Some(t) => {
+                return aos_finalize_topk(
+                    t, key_mode, key_types, aggs, spec, key_names, agg_names
+                )
+            }
+            .None => {
+                return TopKFinalizeOut {
+                    block: empty_finalize_block(key_types, aggs, key_names, agg_names)
+                    orig_row_ords: []
+                    total_groups: 0u64
+                }
+            }
+        }
+    }
+    if layers.len() == 1u64 {
+        let l0 = std.mem.replace(mut layers[0u64], .Spill(""))
+        return match l0 {
+            .Mem(bk) => {
+                let b = bk
+                let keys = std.mem.replace(mut b.keys, .WithoutKey { has_rows: false })
+                let states = std.mem.take(mut b.states)
+                bucket_finalize_topk(
+                    keys, states, b.groups, key_mode, key_types, aggs,
+                    spec, key_names, agg_names
+                )
+            }
+            .Aos(t) => {
+                aos_finalize_topk(
+                    t, key_mode, key_types, aggs, spec, key_names, agg_names
+                )
+            }
+            .Scatter(sb) => {
+                let t = aos_from_scatter(move sb)
+                aos_finalize_topk(
+                    t, key_mode, key_types, aggs, spec, key_names, agg_names
+                )
+            }
+            .Spill(_) => fail Error { msg: "bucket has unloaded spill files" }
+            .SpillSlice => fail Error { msg: "bucket has unloaded spill files" }
+            .ScatterSpillSlice => fail Error { msg: "bucket has unloaded spill files" }
+        }
+    }
+    // Defensive collapse for multi-layer in-memory chains.
+    let acc_std: Option<Bucket> = .None
+    let acc_aos: Option<AosTable> = .None
+    for layer in move layers {
+        match layer {
+            .Mem(bk) => {
+                if bk.groups > 0u64 {
+                    let r = acc_add_mem(mut acc_std, mut acc_aos, bk, key_types)?
+                    acc_std = r.0
+                    acc_aos = r.1
+                }
+            }
+            .Aos(at) => {
+                if aos_groups(at) > 0u64 {
+                    let r = acc_add_aos(mut acc_std, mut acc_aos, at, key_types)?
+                    acc_std = r.0
+                    acc_aos = r.1
+                }
+            }
+            .Scatter(sb) => {
+                if scatter_rows(sb) > 0u64 {
+                    let at = aos_from_scatter(move sb)
+                    let r = acc_add_aos(mut acc_std, mut acc_aos, at, key_types)?
+                    acc_std = r.0
+                    acc_aos = r.1
+                }
+            }
+            .Spill(_) => fail Error { msg: "bucket has unloaded spill files" }
+            .SpillSlice => fail Error { msg: "bucket has unloaded spill files" }
+            .ScatterSpillSlice => fail Error { msg: "bucket has unloaded spill files" }
+        }
+    }
+    if acc_aos is .Some(_) {
+        let a_opt = std.mem.replace(mut acc_aos, Option<AosTable>.None)
+        let at = match a_opt {
+            .Some(x) => x
+            .None => fail Error { msg: "AoS bucket missing in finalize_topk" }
+        }
+        return aos_finalize_topk(at, key_mode, key_types, aggs, spec, key_names, agg_names)
+    }
+    if acc_std is .Some(_) {
+        let b_opt = std.mem.replace(mut acc_std, Option<Bucket>.None)
+        let bk = match b_opt {
+            .Some(x) => x
+            .None => fail Error { msg: "bucket missing in finalize_topk" }
+        }
+        return bucket_finalize_topk(
+            bk.keys, bk.states, bk.groups, key_mode, key_types, aggs,
+            spec, key_names, agg_names
+        )
+    }
+    TopKFinalizeOut {
+        block: empty_finalize_block(key_types, aggs, key_names, agg_names)
+        orig_row_ords: []
+        total_groups: 0u64
+    }
+}
+
+/// Selects the `<= spec.cap` winning groups directly from an `Aggregator` before
+/// materializing remaining output columns.
+pub fn Aggregator.finalize_topk(
+    move agg: Aggregator,
+    spec: PreMatTopKSpec,
+    key_names: Vec<str>,
+    agg_names: Vec<str>
+) -> TopKFinalizeOut fails { Error } {
+    let a = agg
+    pm_validate_spec(spec, a.key_types, a.aggs, key_names, agg_names)?
+    if a.key_mode != .WithoutKey && a.two_level {
+        if chains_have_spill(a.buckets) {
+            fail Error { msg: "aggregator has spilled buckets; use finalize_bucket_with_spill or finalize_all_with_spill" }
+        }
+        let key_mode = a.key_mode
+        let key_types = a.key_types.clone()
+        let aggs = a.aggs.clone()
+        let key_count = key_types.len()
+        let tmpl = empty_finalize_block(key_types, aggs, key_names, agg_names)
+        let acc_cols = std.mem.take(mut tmpl.columns)
+        let acc_ords: Vec<u64> = []
+        let acc_rows = 0u64
+        let total_groups = 0u64
+        let buckets = std.mem.take(mut a.buckets)
+        let b = 0u64
+        while b < buckets.len() {
+            let chain = std.mem.replace(mut buckets[b], empty_chain())
+            let acc_std: Option<Bucket> = .None
+            let acc_aos: Option<AosTable> = .None
+            for layer in move chain {
+                match layer {
+                    .Mem(bk) => {
+                        if bk.groups > 0u64 {
+                            let r = acc_add_mem(mut acc_std, mut acc_aos, bk, key_types)?
+                            acc_std = r.0
+                            acc_aos = r.1
+                        }
+                    }
+                    .Aos(at) => {
+                        if aos_groups(at) > 0u64 {
+                            let r = acc_add_aos(mut acc_std, mut acc_aos, at, key_types)?
+                            acc_std = r.0
+                            acc_aos = r.1
+                        }
+                    }
+                    .Scatter(sb) => {
+                        if scatter_rows(sb) > 0u64 {
+                            let at = aos_from_scatter(move sb)
+                            let r = acc_add_aos(mut acc_std, mut acc_aos, at, key_types)?
+                            acc_std = r.0
+                            acc_aos = r.1
+                        }
+                    }
+                    .Spill(_) => {
+                        fail Error { msg: "aggregator has spilled buckets; use finalize_bucket_with_spill or finalize_all_with_spill" }
+                    }
+                    .SpillSlice => {
+                        fail Error { msg: "aggregator has spilled buckets; use finalize_bucket_with_spill or finalize_all_with_spill" }
+                    }
+                    .ScatterSpillSlice => {
+                        fail Error { msg: "aggregator has spilled buckets; use finalize_bucket_with_spill or finalize_all_with_spill" }
+                    }
+                }
+            }
+            if acc_aos is .Some(_) {
+                let a_opt = std.mem.replace(mut acc_aos, Option<AosTable>.None)
+                let at = match a_opt {
+                    .Some(x) => x
+                    .None => fail Error { msg: "AoS bucket missing in finalize_topk" }
+                }
+                if aos_groups(at) > 0u64 {
+                    let out = aos_finalize_topk(
+                        at, key_mode, key_types, aggs, spec, key_names, agg_names
+                    )
+                    let bro = out.block.rows
+                    for rel_ord in out.orig_row_ords {
+                        acc_ords.push(total_groups + rel_ord)
+                    }
+                    if bro > 0u64 {
+                        accumulate_block(mut acc_cols, out.block)
+                        acc_rows += bro
+                    }
+                    total_groups += out.total_groups
+                }
+            } else if acc_std is .Some(_) {
+                let b_opt = std.mem.replace(mut acc_std, Option<Bucket>.None)
+                let bk = match b_opt {
+                    .Some(x) => x
+                    .None => fail Error { msg: "bucket missing in finalize_topk" }
+                }
+                if bk.groups > 0u64 {
+                    let out = bucket_finalize_topk(
+                        bk.keys, bk.states, bk.groups, key_mode,
+                        key_types, aggs, spec, key_names, agg_names
+                    )
+                    let bro = out.block.rows
+                    for rel_ord in out.orig_row_ords {
+                        acc_ords.push(total_groups + rel_ord)
+                    }
+                    if bro > 0u64 {
+                        accumulate_block(mut acc_cols, out.block)
+                        acc_rows += bro
+                    }
+                    total_groups += out.total_groups
+                }
+            }
+            b += 1u64
+        }
+        return pm_select_topk_from_block(
+            bh_types.Block { columns: acc_cols, rows: acc_rows },
+            acc_ords, key_count, spec, total_groups
+        )
+    }
+    let key_types = std.mem.take(mut a.key_types)
+    let aggs = std.mem.take(mut a.aggs)
+    if a.aos is .Some(_) {
+        let t_opt = std.mem.replace(mut a.aos, Option<AosTable>.None)
+        let at = match t_opt {
+            .Some(x) => x
+            .None => fail Error { msg: "AoS table missing in finalize_topk" }
+        }
+        return aos_finalize_topk(
+            at, a.key_mode, key_types, aggs, spec, key_names, agg_names
+        )
+    }
+    let states = std.mem.take(mut a.states)
+    let table = std.mem.replace(mut a.keys, .WithoutKey { has_rows: false })
+    bucket_finalize_topk(
+        table, states, a.groups, a.key_mode, key_types, aggs,
+        spec, key_names, agg_names
+    )
+}

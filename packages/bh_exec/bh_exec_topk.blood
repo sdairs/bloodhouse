@@ -113,15 +113,18 @@ priv fn topk_key_float(key: i64) -> f64 {
 }
 
 /// Maps a ClickHouse data type to the numeric/string bound kind used by
-/// `SharedTopKBound`. Nullable types use their inner type; unsupported types
-/// map to `TOPK_BOUND_NONE`.
+/// `SharedTopKBound`. Nullable and LowCardinality types use their inner type;
+/// unsupported types map to `TOPK_BOUND_NONE`.
 pub fn topk_bound_kind(dt: bh_types.DataType) -> u8 {
     match dt {
-        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => TOPK_BOUND_UINT,
-        .Int8 | .Int16 | .Int32 | .Int64 => TOPK_BOUND_INT,
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime | .Bool | .IPv4 => TOPK_BOUND_UINT,
+        .Int8 | .Int16 | .Int32 | .Int64
+        | .Date32 | .DateTime64 | .Decimal32 | .Decimal64
+        | .Enum8(_) | .Enum16(_) | .Interval(_) => TOPK_BOUND_INT,
         .Float32 | .Float64 => TOPK_BOUND_FLOAT,
-        .String => TOPK_BOUND_STRING,
+        .String | .FixedString(_) => TOPK_BOUND_STRING,
         .Nullable(inner) => topk_bound_kind(inner.get()),
+        .LowCardinality(inner) => topk_bound_kind(inner.get()),
         _ => TOPK_BOUND_NONE,
     }
 }
@@ -261,8 +264,18 @@ pub fn SharedTopKBound.note_field(bound: SharedTopKBound, f: bh_types.Field) {
             let sb: [u8] = s
             bound.note_string(sb)
         }
+        .FixedString(bs) => bound.note_string(bs.view_of())
         .Date(d) => bound.note_u64(d.to_u64())
         .DateTime(t) => bound.note_u64(t.to_u64())
+        .Bool(b) => bound.note_u64(if b { 1u64 } else { 0u64 })
+        .IPv4(v) => bound.note_u64(v.to_u64())
+        .Date32(d) => bound.note_i64(d.to_i64())
+        .DateTime64 { ticks, .. } => bound.note_i64(ticks)
+        .Decimal32 { val, .. } => bound.note_i64(val.to_i64())
+        .Decimal64 { val, .. } => bound.note_i64(val)
+        .Enum8(v) => bound.note_i64(v.to_i64())
+        .Enum16(v) => bound.note_i64(v.to_i64())
+        .Interval { value, .. } => bound.note_i64(value)
         _ => ()
     }
 }
@@ -296,12 +309,32 @@ priv fn topk_note_column_view(bound: SharedTopKBound, col: view bh_types.ColumnD
             let s = c.get_view(row)
             bound.note_string(s)
         }
+        .FixedString(c) => {
+            let s = c.get_view(row)
+            bound.note_string(s)
+        }
         .Date(v) => bound.note_u64(v[row].to_u64())
         .DateTime(v) => bound.note_u64(v[row].to_u64())
+        .Bool(v) => bound.note_u64(if v[row] != 0u8 { 1u64 } else { 0u64 })
+        .IPv4(v) => bound.note_u64(v[row].to_u64())
+        .Date32(v) => bound.note_i64(v[row].to_i64())
+        .DateTime64 { values, .. } => bound.note_i64(values[row])
+        .Decimal32 { values, .. } => bound.note_i64(values[row].to_i64())
+        .Decimal64 { values, .. } => bound.note_i64(values[row])
+        .Enum8 { values, .. } => bound.note_i64(values[row].to_i64())
+        .Enum16 { values, .. } => bound.note_i64(values[row].to_i64())
+        .Interval { values, .. } => bound.note_i64(values[row])
         .Nullable { inner, nulls } => {
             if nulls[row] == 0u8 {
                 let iv = std.Box.view(inner)
                 topk_note_column_view(bound, iv, row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if !lc.is_nullable || di != 0u32 {
+                let dv = std.Box.view(lc.dict)
+                topk_note_column_view(bound, dv, di.to_u64())
             }
         }
         .Sparse(_) => bound.note_field(col.get_field_view(row))
@@ -437,6 +470,249 @@ pub fn topk_string_row_may_enter(
         return true
     }
     topk_string_prefix_may_enter(str_prefix_be8(sc.get_view(row)), bound, desc)
+}
+
+@derive(Copy)
+pub struct TopKPreMatBoundOptions {
+    pub desc: bool
+    pub nulls_first: bool
+    pub local_reject_ties: bool
+}
+
+/// Combines a worker's optional local heap root (`local_root`, valid when the
+/// local heap is full) with a cross-worker `SharedTopKBound` snapshot into a
+/// `bh_agg.PreMatBound`.
+///
+/// Soundness invariant:
+/// - `local_reject_ties` (`key_count == 1`) is sound ONLY for the worker's own
+///   local heap root (strictly increasing `(bucket_idx, row_ord)`).
+/// - Cross-worker `shared` bounds MUST ALWAYS use `reject_ties = false`
+///   (strictly worse only), because another worker may publish from a higher
+///   `bucket_idx` where ties lose to an earlier bucket.
+/// - Combining local `L` and shared `S`:
+///   - `L` strictly tighter than `S` -> `(L, local_reject_ties)`
+///   - `S` strictly tighter than `L` -> `(S, false)`
+///   - `L == S`                      -> `(L, local_reject_ties)`
+pub fn topk_combine_premat_bound(
+    local_root: Option<bh_types.Field>,
+    shared: TopKBoundSnapshot,
+    primary_dt: bh_types.DataType,
+    opts: TopKPreMatBoundOptions
+) -> bh_agg.PreMatBound {
+    let desc = opts.desc
+    let nulls_first = opts.nulls_first
+    let local_reject_ties = opts.local_reject_ties
+    let want_kind = topk_bound_kind(primary_dt)
+    if want_kind == TOPK_BOUND_NONE {
+        return bh_agg.PreMatBound.none()
+    }
+    let has_sh = shared.active && shared.kind == want_kind && shared.desc == desc
+    if want_kind == TOPK_BOUND_UINT {
+        let has_loc = false
+        let loc_v = 0u64
+        match local_root {
+            .Some(f) => match f {
+                .UInt64(v) => { has_loc = true; loc_v = v }
+                .Date(d) => { has_loc = true; loc_v = d.to_u64() }
+                .DateTime(t) => { has_loc = true; loc_v = t.to_u64() }
+                .Bool(b) => { has_loc = true; loc_v = if b { 1u64 } else { 0u64 } }
+                .IPv4(v) => { has_loc = true; loc_v = v.to_u64() }
+                _ => ()
+            },
+            .None => ()
+        }
+        if !has_loc && !has_sh {
+            return bh_agg.PreMatBound.none()
+        }
+        let (eff_v, eff_rt): (u64, bool) = if has_loc && has_sh {
+            let sv = shared.numeric_u64
+            if desc {
+                if loc_v > sv {
+                    (loc_v, local_reject_ties)
+                } else if sv > loc_v {
+                    (sv, false)
+                } else {
+                    (loc_v, local_reject_ties)
+                }
+            } else {
+                if loc_v < sv {
+                    (loc_v, local_reject_ties)
+                } else if sv < loc_v {
+                    (sv, false)
+                } else {
+                    (loc_v, local_reject_ties)
+                }
+            }
+        } else if has_loc {
+            (loc_v, local_reject_ties)
+        } else {
+            (shared.numeric_u64, false)
+        }
+        return bh_agg.PreMatBound {
+            kind: TOPK_BOUND_UINT
+            desc: desc
+            reject_ties: eff_rt
+            nulls_first: nulls_first
+            u64_val: eff_v
+            i64_val: 0i64
+            f64_val: 0.0f64
+            str_prefix_be8: 0u64
+        }
+    }
+    if want_kind == TOPK_BOUND_INT {
+        let has_loc = false
+        let loc_v = 0i64
+        match local_root {
+            .Some(f) => match f {
+                .Int64(v) => { has_loc = true; loc_v = v }
+                .Date32(d) => { has_loc = true; loc_v = d.to_i64() }
+                .DateTime64 { ticks, .. } => { has_loc = true; loc_v = ticks }
+                .Decimal32 { val, .. } => { has_loc = true; loc_v = val.to_i64() }
+                .Decimal64 { val, .. } => { has_loc = true; loc_v = val }
+                .Enum8(v) => { has_loc = true; loc_v = v.to_i64() }
+                .Enum16(v) => { has_loc = true; loc_v = v.to_i64() }
+                .Interval { value, .. } => { has_loc = true; loc_v = value }
+                _ => ()
+            },
+            .None => ()
+        }
+        if !has_loc && !has_sh {
+            return bh_agg.PreMatBound.none()
+        }
+        let (eff_v, eff_rt): (i64, bool) = if has_loc && has_sh {
+            let sv = shared.numeric_i64
+            if desc {
+                if loc_v > sv {
+                    (loc_v, local_reject_ties)
+                } else if sv > loc_v {
+                    (sv, false)
+                } else {
+                    (loc_v, local_reject_ties)
+                }
+            } else {
+                if loc_v < sv {
+                    (loc_v, local_reject_ties)
+                } else if sv < loc_v {
+                    (sv, false)
+                } else {
+                    (loc_v, local_reject_ties)
+                }
+            }
+        } else if has_loc {
+            (loc_v, local_reject_ties)
+        } else {
+            (shared.numeric_i64, false)
+        }
+        return bh_agg.PreMatBound {
+            kind: TOPK_BOUND_INT
+            desc: desc
+            reject_ties: eff_rt
+            nulls_first: nulls_first
+            u64_val: 0u64
+            i64_val: eff_v
+            f64_val: 0.0f64
+            str_prefix_be8: 0u64
+        }
+    }
+    if want_kind == TOPK_BOUND_FLOAT {
+        let has_sh_f = has_sh && !std.f64.is_nan(shared.numeric_f64)
+        let has_loc = false
+        let loc_v = 0.0f64
+        match local_root {
+            .Some(f) => match f {
+                .Float64(x) => {
+                    if !std.f64.is_nan(x) {
+                        has_loc = true
+                        loc_v = x
+                    }
+                }
+                _ => ()
+            },
+            .None => ()
+        }
+        if !has_loc && !has_sh_f {
+            return bh_agg.PreMatBound.none()
+        }
+        let (eff_v, eff_rt): (f64, bool) = if has_loc && has_sh_f {
+            let sv = shared.numeric_f64
+            if desc {
+                if loc_v > sv {
+                    (loc_v, local_reject_ties)
+                } else if sv > loc_v {
+                    (sv, false)
+                } else {
+                    (loc_v, local_reject_ties)
+                }
+            } else {
+                if loc_v < sv {
+                    (loc_v, local_reject_ties)
+                } else if sv < loc_v {
+                    (sv, false)
+                } else {
+                    (loc_v, local_reject_ties)
+                }
+            }
+        } else if has_loc {
+            (loc_v, local_reject_ties)
+        } else {
+            (shared.numeric_f64, false)
+        }
+        return bh_agg.PreMatBound {
+            kind: TOPK_BOUND_FLOAT
+            desc: desc
+            reject_ties: eff_rt
+            nulls_first: nulls_first
+            u64_val: 0u64
+            i64_val: 0i64
+            f64_val: eff_v
+            str_prefix_be8: 0u64
+        }
+    }
+    if want_kind == TOPK_BOUND_STRING {
+        let has_loc = false
+        let loc_p = 0u64
+        match local_root {
+            .Some(f) => match f {
+                .String(s) => {
+                    let sb: [u8] = s
+                    has_loc = true
+                    loc_p = str_prefix_be8(sb)
+                }
+                .FixedString(bs) => {
+                    has_loc = true
+                    loc_p = str_prefix_be8(bs.view_of())
+                }
+                _ => ()
+            },
+            .None => ()
+        }
+        if !has_loc && !has_sh {
+            return bh_agg.PreMatBound.none()
+        }
+        let eff_p: u64 = if has_loc && has_sh {
+            let sp = shared.string_prefix
+            if desc {
+                if loc_p > sp { loc_p } else { sp }
+            } else {
+                if loc_p < sp { loc_p } else { sp }
+            }
+        } else if has_loc {
+            loc_p
+        } else {
+            shared.string_prefix
+        }
+        return bh_agg.PreMatBound {
+            kind: TOPK_BOUND_STRING
+            desc: desc
+            reject_ties: false
+            nulls_first: nulls_first
+            u64_val: 0u64
+            i64_val: 0i64
+            f64_val: 0.0f64
+            str_prefix_be8: eff_p
+        }
+    }
+    bh_agg.PreMatBound.none()
 }
 
 @inline
@@ -681,6 +957,48 @@ priv fn topk_filter_string_rows(
     kept
 }
 
+priv fn topk_filter_fixed_string_rows(
+    fc: bh_types.FixedStringColumn,
+    rows: u64,
+    bp: u64,
+    desc: bool,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let prefix = str_prefix_be8(fc.get_view(i))
+        let keep = if desc { prefix >= bp } else { prefix <= bp }
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn topk_filter_bool_rows(
+    xs: [u8], rows: u64, b: u64, desc: bool, reject_ties: bool, mut out_mask: Vec<u8>
+) -> u64 {
+    let i = 0u64
+    let kept = 0u64
+    while i < rows {
+        let v: u64 = if xs[i] != 0u8 { 1u64 } else { 0u64 }
+        let keep = topk_uint_keep(v, b, desc, reject_ties)
+        if keep {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        i += 1u64
+    }
+    kept
+}
+
 priv fn topk_filter_column_view(
     col: view bh_types.ColumnData,
     bound: TopKBoundSnapshot,
@@ -716,6 +1034,16 @@ priv fn topk_filter_column_view(
         } else {
             topk_append_keep_all(rows, mut out_mask)
         },
+        .Bool(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_bool_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .IPv4(xs) => if bound.kind == TOPK_BOUND_UINT {
+            topk_filter_u32_rows(xs.view_of(), rows, bound.numeric_u64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
         .Int8(xs) => if bound.kind == TOPK_BOUND_INT {
             topk_filter_i8_rows(xs.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
         } else {
@@ -736,6 +1064,41 @@ priv fn topk_filter_column_view(
         } else {
             topk_append_keep_all(rows, mut out_mask)
         },
+        .Date32(xs) => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i32_rows(xs.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .DateTime64 { values, .. } => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i64_rows(values.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Decimal32 { values, .. } => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i32_rows(values.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Decimal64 { values, .. } => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i64_rows(values.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Enum8 { values, .. } => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i8_rows(values.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Enum16 { values, .. } => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i16_rows(values.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .Interval { values, .. } => if bound.kind == TOPK_BOUND_INT {
+            topk_filter_i64_rows(values.view_of(), rows, bound.numeric_i64, desc, reject_ties, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
         .Float32(xs) => if bound.kind == TOPK_BOUND_FLOAT {
             topk_filter_f32_rows(xs.view_of(), rows, bound.numeric_f64, desc, reject_ties, mut out_mask)
         } else {
@@ -748,6 +1111,11 @@ priv fn topk_filter_column_view(
         },
         .String(sc) => if bound.kind == TOPK_BOUND_STRING {
             topk_filter_string_rows(sc, rows, bound.string_prefix, desc, mut out_mask)
+        } else {
+            topk_append_keep_all(rows, mut out_mask)
+        },
+        .FixedString(fc) => if bound.kind == TOPK_BOUND_STRING {
+            topk_filter_fixed_string_rows(fc, rows, bound.string_prefix, desc, mut out_mask)
         } else {
             topk_append_keep_all(rows, mut out_mask)
         },
