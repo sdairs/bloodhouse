@@ -1,7 +1,7 @@
 # BloodHouse Phase 24 — Secondary Data-Skipping Indices
 
 > **Outcome Charter** *(re-phased from old Phase 19; defines **what** Phase 24 must accomplish and set up — plan the detailed **how** grounded in the live repo right before kickoff)*
-> **Depends On:** Phase 12 (`bh_plan` predicate extraction & `EXPLAIN indexes = 1`), Phase 18 (`ALTER TABLE` & catalog plumbing), Phase 22 (delete-aware and patch-aware merge hooks)
+> **Depends On:** Phase 12 (`bh_plan` predicate extraction & `EXPLAIN indexes = 1`), Phase 16.7 (unrestricted dead-mark skipping & worker-local `BlockCache`), Phase 18 (`ALTER TABLE` & catalog plumbing), Phase 22 (delete-aware and patch-aware merge hooks)
 > **Sets Up:** 10×–100× faster selective non-PK point, range, set-membership, and log-search queries — and reusable secondary-index plumbing for **Phase 28** (`JSON` subcolumn skip indices).
 > **Frontier Note (ClickHouse 26.x / 27.1):** Include ClickHouse 26.x's built-in **`text` inverted index** (compact posting lists with lazy evaluation) alongside `minmax`, `set`, `bloom_filter`, and `tokenbf_v1`.
 

@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# STATUS: PARKED — Do not maintain, extend, or run during normal feature or
+# performance phases. Stock ClickHouse 27.1 ships without PGO (`-O3 -flto=thin`),
+# and small synthetic training regressed 100M ClickBench (`12.54 s -> 13.59 s`)
+# due to unprofiled hot paths. Standard `--release --opt 3 --lto thin` is the
+# canonical build and benchmark configuration. Revisit only at post-Arc-4
+# release stabilization with a multi-million-row general training workload.
+#
 # Build `bloodhouse-local` with a 2-stage Profile-Guided Optimization pipeline.
 #
 # Stage 1 compiles an instrumented binary with `blood build --pgo generate`.

@@ -1,7 +1,7 @@
 # BloodHouse Phase 20 — `AggregateFunction`, `-State`/`-Merge`, Implicit Merge & `AggregatingMergeTree`
 
 > **Outcome Charter** *(split cleanly from old Phase 17; defines **what** Phase 20 must accomplish and set up — plan the detailed **how** grounded in the live repo right before kickoff)*
-> **Depends On:** Phase 12 (`bh_plan`), Phase 13 (unified `bh_agg` & parallel pipeline), Phase 18 (persisted engine args), Phase 19 (specialized vertical merge & streaming `FINAL` framework)
+> **Depends On:** Phase 12 (`bh_plan`), Phase 13 & 16.9 (unified `bh_agg`, decoupled `(KeyMap, StateBuffer)` + `ChunkedArena` row-state foundation & parallel pipeline), Phase 18 (persisted engine args), Phase 19 (specialized vertical merge & streaming `FINAL` framework)
 > **Sets Up:** Phase 21 (enables ClickHouse's killer `raw INSERT → MATERIALIZED VIEW → AggregatingMergeTree` rollup workflow) and Phase 27 (extensible aggregate-state registry so probabilistic/statistical aggregates automatically inherit `-State`/`-Merge`/implicit merge).
 > **Frontier Note (ClickHouse 26.12 / 27.1):** ClickHouse 26.12 enabled **implicit `-Merge` of aggregate function states** by default (`sum(state)` acts as `sumMerge(state)`, alongside generic `merge(state)`). Build directly on this frontier.
 

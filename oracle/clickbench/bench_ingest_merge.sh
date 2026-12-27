@@ -13,6 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 REMOTE="rust-worker"
+LOCAL_MODE=0
 REMOTE_DIR_OVERRIDE=""
 SCALE="100m"
 SKIP_BUILD=0
@@ -28,8 +29,9 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --remote HOST       SSH host (default: ${REMOTE})
-  --remote-dir PATH   Remote work/build dir (default: \$HOME/builds/bloodhouse/p5_w5a)
+  --remote HOST       SSH host (default: ${REMOTE}; auto-local when already on HOST)
+  --local             Run directly on this host without SSH/rsync
+  --remote-dir PATH   Work/build dir (default: \$HOME/builds/bloodhouse/p5_w5a)
   --scale SCALE       10m or 100m Parquet dataset (default: 100m)
   --skip-build        Reuse the existing remote bloodhouse-local binary
   --skip-ch           Never run ClickHouse 27.1 live (use cached baseline if present)
@@ -49,6 +51,8 @@ while [[ $# -gt 0 ]]; do
             REMOTE="$2"; shift 2 ;;
         --remote=*)
             REMOTE="${1#*=}"; shift ;;
+        --local)
+            LOCAL_MODE=1; shift ;;
         --remote-dir)
             [[ $# -ge 2 ]] || { echo "error: --remote-dir requires a value" >&2; exit 2; }
             REMOTE_DIR_OVERRIDE="$2"; shift 2 ;;
@@ -111,7 +115,15 @@ if [[ "$REFRESH_CH" -eq 1 && "$SKIP_CH" -eq 1 ]]; then
     exit 2
 fi
 
-REMOTE_HOME="$(ssh "$REMOTE" 'printf %s "$HOME"')"
+if [[ "$LOCAL_MODE" -eq 0 && ( "$REMOTE" == "local" || "$(hostname -s 2>/dev/null || true)" == "$REMOTE" ) ]]; then
+    LOCAL_MODE=1
+fi
+
+if [[ "$LOCAL_MODE" -eq 1 ]]; then
+    REMOTE_HOME="$HOME"
+else
+    REMOTE_HOME="$(ssh "$REMOTE" 'printf %s "$HOME"')"
+fi
 if [[ -z "$REMOTE_HOME" ]]; then
     echo "error: could not determine remote HOME on ${REMOTE}" >&2
     exit 1
@@ -143,67 +155,101 @@ if [[ "$REMOTE_ROOT" == "$SRC_CH_DB" || "$REMOTE_ROOT" == "$SRC_CH_DB/"* ||
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    echo "==> Syncing ${REPO_ROOT} -> ${REMOTE}:${REMOTE_ROOT}/"
-    ssh "$REMOTE" "mkdir -p '${REMOTE_ROOT}'"
-    if command -v rsync >/dev/null 2>&1; then
-        rsync -az --delete \
-            --exclude='.git/' \
-            --exclude='.blood/' \
-            --exclude='dist/' \
-            --exclude='target/' \
-            --exclude='oracle/bin/' \
-            --exclude='oracle/clickbench/data/' \
-            --exclude='oracle/clickbench/*.json' \
-            --exclude='__pycache__/' \
-            --exclude='bloodhouse-local' \
-            --exclude='sut_state_*/' \
-            --exclude='traces_*/' \
-            --exclude='reports/' \
-            --exclude='bh_identical_*/' \
-            --exclude='ch_identical_*/' \
-            --exclude='src_parts_*/' \
-            --exclude='ingest_bh_*/' \
-            --exclude='ingest_ch_*/' \
-            --exclude='report_*.json' \
-            --exclude='ingest_merge_report_*.json' \
-            "${REPO_ROOT}/" "${REMOTE}:${REMOTE_ROOT}/"
+    if [[ "$LOCAL_MODE" -eq 1 ]]; then
+        echo "==> Preparing local work dir ${REMOTE_ROOT} (building from ${REPO_ROOT})"
+        mkdir -p "${REMOTE_ROOT}/oracle"
+        if command -v rsync >/dev/null 2>&1; then
+            rsync -az --delete \
+                --exclude='bin/' \
+                --exclude='clickbench/data/' \
+                --exclude='clickbench/*.json' \
+                --exclude='__pycache__/' \
+                "${REPO_ROOT}/oracle/" "${REMOTE_ROOT}/oracle/"
+        else
+            tar -cf - -C "${REPO_ROOT}/oracle" \
+                --exclude='./bin' \
+                --exclude='./clickbench/data' \
+                --exclude='./clickbench/*.json' \
+                --exclude='__pycache__' \
+                . | tar -xf - -C "${REMOTE_ROOT}/oracle"
+        fi
+        echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} locally"
+        (
+            cd "${REPO_ROOT}"
+            "${REMOTE_HOME}/.blood/bin/blood" pkg fetch
+            "${REMOTE_HOME}/.blood/bin/blood" build apps/bloodhouse_local --release --opt "${OPT_LEVEL}" --lto "${LTO_MODE}" -o "${SUT_BIN}"
+        )
     else
-        tar -czf - -C "${REPO_ROOT}" \
-            --exclude='./.git' \
-            --exclude='./.blood' \
-            --exclude='./dist' \
-            --exclude='./target' \
-            --exclude='./oracle/bin' \
-            --exclude='./oracle/clickbench/data' \
-            --exclude='./oracle/clickbench/*.json' \
-            --exclude='__pycache__' \
-            --exclude='./bloodhouse-local' \
-            --exclude='./sut_state_*' \
-            --exclude='./traces_*' \
-            --exclude='./reports' \
-            --exclude='./bh_identical_*' \
-            --exclude='./ch_identical_*' \
-            --exclude='./src_parts_*' \
-            --exclude='./ingest_bh_*' \
-            --exclude='./ingest_ch_*' \
-            --exclude='./report_*.json' \
-            --exclude='./ingest_merge_report_*.json' \
-            . | ssh "$REMOTE" "tar -xzf - -C '${REMOTE_ROOT}'"
-    fi
+        echo "==> Syncing ${REPO_ROOT} -> ${REMOTE}:${REMOTE_ROOT}/"
+        ssh "$REMOTE" "mkdir -p '${REMOTE_ROOT}'"
+        if command -v rsync >/dev/null 2>&1; then
+            rsync -az --delete \
+                --exclude='.git/' \
+                --exclude='.blood/' \
+                --exclude='dist/' \
+                --exclude='target/' \
+                --exclude='oracle/bin/' \
+                --exclude='oracle/clickbench/data/' \
+                --exclude='oracle/clickbench/*.json' \
+                --exclude='__pycache__/' \
+                --exclude='bloodhouse-local' \
+                --exclude='sut_state_*/' \
+                --exclude='traces_*/' \
+                --exclude='reports/' \
+                --exclude='bh_identical_*/' \
+                --exclude='ch_identical_*/' \
+                --exclude='src_parts_*/' \
+                --exclude='ingest_bh_*/' \
+                --exclude='ingest_ch_*/' \
+                --exclude='report_*.json' \
+                --exclude='ingest_merge_report_*.json' \
+                "${REPO_ROOT}/" "${REMOTE}:${REMOTE_ROOT}/"
+        else
+            tar -czf - -C "${REPO_ROOT}" \
+                --exclude='./.git' \
+                --exclude='./.blood' \
+                --exclude='./dist' \
+                --exclude='./target' \
+                --exclude='./oracle/bin' \
+                --exclude='./oracle/clickbench/data' \
+                --exclude='./oracle/clickbench/*.json' \
+                --exclude='__pycache__' \
+                --exclude='./bloodhouse-local' \
+                --exclude='./sut_state_*' \
+                --exclude='./traces_*' \
+                --exclude='./reports' \
+                --exclude='./bh_identical_*' \
+                --exclude='./ch_identical_*' \
+                --exclude='./src_parts_*' \
+                --exclude='./ingest_bh_*' \
+                --exclude='./ingest_ch_*' \
+                --exclude='./report_*.json' \
+                --exclude='./ingest_merge_report_*.json' \
+                . | ssh "$REMOTE" "tar -xzf - -C '${REMOTE_ROOT}'"
+        fi
 
-    echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
-    ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+        echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
+        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+    fi
 fi
 
-quoted_args=""
-for arg in \
-    "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$SCALE" "$SKIP_CH" \
-    "$REFRESH_CH" "$BH_ARGS" "$REPORT_REMOTE" "$SHARED_BASELINES_DIR"; do
-    quoted_args+="$(printf '%q' "$arg") "
-done
+run_target_bash() {
+    if [[ "$LOCAL_MODE" -eq 1 ]]; then
+        bash -s -- "$@"
+    else
+        local q=""
+        local a
+        for a in "$@"; do
+            q+="$(printf '%q' "$a") "
+        done
+        ssh "$REMOTE" "bash -s -- ${q}"
+    fi
+}
 
 set +e
-ssh "$REMOTE" "bash -s -- ${quoted_args}" <<'REMOTE_SCRIPT'
+run_target_bash \
+    "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$SCALE" "$SKIP_CH" \
+    "$REFRESH_CH" "$BH_ARGS" "$REPORT_REMOTE" "$SHARED_BASELINES_DIR" <<'REMOTE_SCRIPT'
 set -euo pipefail
 export TZ=UTC
 
@@ -699,14 +745,24 @@ if [[ "$REMOTE_RC" -ne 0 ]]; then
     exit "$REMOTE_RC"
 fi
 
-echo "==> Remote report: ${REMOTE}:${REPORT_REMOTE}"
-if [[ -n "$OUT_LOCAL" ]]; then
-    out_parent="$(dirname "$OUT_LOCAL")"
-    mkdir -p "$out_parent"
-    if command -v rsync >/dev/null 2>&1; then
-        rsync -az "${REMOTE}:${REPORT_REMOTE}" "$OUT_LOCAL"
-    else
-        scp "${REMOTE}:${REPORT_REMOTE}" "$OUT_LOCAL"
+if [[ "$LOCAL_MODE" -eq 1 ]]; then
+    echo "==> Report: ${REPORT_REMOTE}"
+    if [[ -n "$OUT_LOCAL" ]]; then
+        out_parent="$(dirname "$OUT_LOCAL")"
+        mkdir -p "$out_parent"
+        cp -f "${REPORT_REMOTE}" "$OUT_LOCAL"
+        echo "==> Report copied to ${OUT_LOCAL}"
     fi
-    echo "==> Report copied to ${OUT_LOCAL}"
+else
+    echo "==> Remote report: ${REMOTE}:${REPORT_REMOTE}"
+    if [[ -n "$OUT_LOCAL" ]]; then
+        out_parent="$(dirname "$OUT_LOCAL")"
+        mkdir -p "$out_parent"
+        if command -v rsync >/dev/null 2>&1; then
+            rsync -az "${REMOTE}:${REPORT_REMOTE}" "$OUT_LOCAL"
+        else
+            scp "${REMOTE}:${REPORT_REMOTE}" "$OUT_LOCAL"
+        fi
+        echo "==> Report copied to ${OUT_LOCAL}"
+    fi
 fi

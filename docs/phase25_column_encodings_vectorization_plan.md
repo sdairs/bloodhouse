@@ -1,7 +1,7 @@
 # BloodHouse Phase 25 — Column Encodings & Vectorization (`ColumnConst` & Dictionary-Native `LowCardinality`)
 
 > **Outcome Charter** *(spun out from old Phase 13 and paired with `ColumnConst`; defines **what** Phase 25 must accomplish and set up — plan the detailed **how** grounded in the live repo right before kickoff)*
-> **Depends On:** Arc 2 complete (Phases 13–16 unified parallel pipeline, direct `BoundExpr` eval, universal hash/spill, `JOIN`, `WINDOW`), Arc 3 complete (Phases 18–24 core MergeTree engines, `ALTER`/defaults, MVs, mutations, `TTL`, skip indices)
+> **Depends On:** Arc 2 complete (Phases 13–16.10 unified parallel pipeline, `ColumnSparse`, `EvalCol` constant-arg kernel boundary, direct `BoundExpr` eval, universal hash/spill, `JOIN`, `WINDOW`), Arc 3 complete (Phases 18–24 core MergeTree engines, `ALTER`/defaults, MVs, mutations, `TTL`, skip indices)
 > **Sets Up:** Zero-waste vectorized column execution across the entire completed engine surface before Phase 26 (lambdas), Phase 27 (OLAP rollups & probabilistic aggregates), and Phase 28 (`JSON`/`Dynamic`/`Variant`).
 
 ---
@@ -15,8 +15,8 @@ Eliminate unnecessary column materialization across the finished execution engin
 ## 2. Focus & What We Want to Achieve
 
 - **First-Class `ColumnConst`:**
-  - Represent constant expressions (`1`, `'US'`, folded subexpressions) as $O(1)$ constant columns throughout expression evaluation, filtering, projection, aggregation, and joins instead of allocating $N$-row dense copies per chunk.
-  - Specialize hot binary kernels (`Column op Const`, `Const op Column`) to execute without broadcasting constants into temporary vectors.
+  - Promote Phase 16.8's expression-boundary `EvalCol` constant fast paths into first-class end-to-end `ColumnConst` propagation ($O(1)$ constant columns across storage, projections, filters, aggregation, sorting, joins, and formats) so constants never allocate $N$-row dense copies anywhere in the pipeline.
+  - Extend specialized `Column op Const` / `Const op Column` kernels across the full function surface without broadcasting constants into temporary vectors.
 - **Dictionary-Native `LowCardinality` Hot Paths:**
   - Evaluate scalar predicates and common transforms (`=`, `!=`, `<`/`>`, `LIKE`, `startsWith`, string/date ops, `IN`) once over the compact dictionary ($D$ entries) and map via integer indices instead of eagerly materializing $N$ strings.
   - Keep `LowCardinality` dictionary-encoded across `GROUP BY` key mapping, aggregate state updates, `ORDER BY` sorting (via compact dictionary ranks), and hash `JOIN` probes.

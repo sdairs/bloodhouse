@@ -1,7 +1,7 @@
 # BloodHouse Phase 22 — Lightweight `DELETE`, Patch-Part `UPDATE` & `system.mutations`
 
 > **Outcome Charter** *(split cleanly from `TTL` so row mutations and patch-part concurrency get undivided focus; defines **what** Phase 22 must accomplish and set up — plan the detailed **how** grounded in the live repo right before kickoff)*
-> **Depends On:** Phase 9 (5-component mutated part names, durable catalog, safe merges), Phase 18 (catalog column expressions & read-time part reconciliation)
+> **Depends On:** Phase 9 (5-component mutated part names, durable catalog, safe merges), Phase 16.7 (multi-step granule `PREWHERE` & filtered decode), Phase 18 (catalog column expressions & read-time part reconciliation)
 > **Sets Up:** Fast GDPR/operational row deletes and point updates without full-part rewrites, plus **delete-aware and patch-aware merge hooks** consumed by Phase 23 (`TTL`) and Phase 24 (secondary skip indices).
 > **Frontier Note (ClickHouse 26.x / 27.1):** Skip heavy rewrite-everything `ALTER TABLE ... DELETE/UPDATE` as the primary path. Adopt ClickHouse 26.x's modern architecture: **Lightweight `DELETE` (`_row_exists`)** + **Patch-Part Lightweight `UPDATE` (`_block_number`, `_block_offset`)** materialized lazily on read and compacted on merge.
 
