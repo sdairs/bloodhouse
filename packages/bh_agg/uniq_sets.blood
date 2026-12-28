@@ -2,7 +2,7 @@
 //   * 50%-load flat U64 open addressing with fast_hash_u64 (wymix)
 //   * 256-bucket two-level promotion (flat per-bucket slots, no control bytes)
 //   * Worker-local keyed (gid, val) AoS table (KeyedU64Flat) with optional
-//     256 radix buckets and per-group linked entry lists
+//     256 pair-hash radix buckets
 //   * 128-bit hash-deduplicated strings (U128Key via fast_hash128_bytes),
 //     matching ClickHouse 27.1 uniqExact(String) with zero string storage.
 namespace bh_agg
@@ -24,23 +24,20 @@ pub struct SlotGidVal {
     pub pad: u32
 }
 
-/// Load-factor policy: 50% for small tables, 70% once capacity reaches 512.
+/// Load-factor policy: 50% across all capacities for short linear-probe chains.
 @inline
 @overflow(wrap)
 priv fn uniq_load_too_high(count: u64, cap: u64) -> bool {
-    if cap >= 512u64 {
-        count * 10u64 > cap * 7u64
-    } else {
-        count * 2u64 > cap
-    }
+    count * 2u64 > cap
 }
 
 /// Smallest power-of-two slot array (at least 32) that keeps `needed` live
-/// entries at or below the 50%/70% load-factor policy.
+/// entries at or below a 50% load factor.
+@overflow(wrap)
 priv fn uniq_slot_cap(cur: u64, needed: u64) -> u64 {
     let cap = if cur > 32u64 { cur } else { 32u64 }
     let c = cap
-    while uniq_load_too_high(needed, c) {
+    while c < needed * 2u64 {
         c = c * 2u64
     }
     c
@@ -94,6 +91,7 @@ priv fn uniq_u64_rehash_slots(old: [u64], cap: u64) -> Vec<u64> {
     slots
 }
 
+@overflow(wrap)
 priv fn uniq_u64_bucket_contains(bk: U64FlatBucket, x: u64, h: u64) -> bool {
     if bk.slots.len() == 0u64 {
         return false
@@ -114,6 +112,7 @@ priv fn uniq_u64_bucket_contains(bk: U64FlatBucket, x: u64, h: u64) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn uniq_u64_bucket_insert_slot(mut bk: U64FlatBucket, x: u64, h: u64) -> bool {
     let cap = bk.slots.len()
     let mask = cap - 1u64
@@ -167,6 +166,7 @@ priv fn uniq_u64_bucket_collect(bk: U64FlatBucket, mut out: Vec<u64>) {
     }
 }
 
+@overflow(wrap)
 pub fn U64FlatBucket.merge_from(mut dst: U64FlatBucket, src: U64FlatBucket) {
     if src.count == 0u64 {
         return
@@ -190,13 +190,13 @@ pub fn U64FlatBucket.merge_from(mut dst: U64FlatBucket, src: U64FlatBucket) {
 }
 
 /// Worker-local keyed (gid, val) distinct table. Stores a 16-byte AoS entry
-/// per live pair (gid_plus1 == 0 is empty), plus per-group distinct counts and
-/// per-group linked slot lists for O(group entries) gather/expand.
+/// per live pair (gid_plus1 == 0 is empty), plus per-group distinct counts.
+/// Above `KEYED_U64_PROMOTE_THRESHOLD` live pairs, promotes to 256 buckets
+/// partitioned by `bucket_of_hash(fast_hash_u64_pair(gid, val))`.
 pub struct KeyedU64Flat {
     priv slots: Vec<SlotGidVal>
     priv buckets: Vec<Vec<SlotGidVal>>
     priv bucket_counts: Vec<u32>
-    priv heads: Vec<u32>
     priv counts: Vec<u64>
     priv count: u64
 }
@@ -206,7 +206,6 @@ pub fn KeyedU64Flat.new() -> KeyedU64Flat {
         slots: []
         buckets: []
         bucket_counts: []
-        heads: []
         counts: []
         count: 0u64
     }
@@ -217,7 +216,7 @@ pub fn KeyedU64Flat.len(t: KeyedU64Flat) -> u64 {
 }
 
 pub fn KeyedU64Flat.num_groups(t: KeyedU64Flat) -> u64 {
-    t.heads.len()
+    t.counts.len()
 }
 
 @overflow(wrap)
@@ -225,20 +224,149 @@ pub fn KeyedU64Flat.append_groups(mut t: KeyedU64Flat, n: u64) {
     if n == 0u64 {
         return
     }
-    t.heads.reserve(n)
     t.counts.reserve(n)
     let i = 0u64
     while i < n {
-        t.heads.push(0u32)
         t.counts.push(0u64)
         i += 1u64
     }
 }
 
 pub fn KeyedU64Flat.ensure_groups(mut t: KeyedU64Flat, total: u64) {
-    let cur = t.heads.len()
+    let cur = t.counts.len()
     if total > cur {
         KeyedU64Flat.append_groups(mut t, total - cur)
+    }
+}
+
+/// Pre-sizes `t` for approximately `total_expected` distinct entries.
+/// In flat mode, promotes immediately when `total_expected >= KEYED_U64_PROMOTE_THRESHOLD`
+/// and `t.count > 0`; otherwise grows `t.slots` once up to `KEYED_U64_PROMOTE_THRESHOLD`.
+/// In bucketed mode, ensures every bucket is allocated and sized for `total_expected / NUM_BUCKETS`.
+@overflow(wrap)
+pub fn KeyedU64Flat.reserve_entries(mut t: KeyedU64Flat, total_expected: u64) {
+    if total_expected == 0u64 {
+        return
+    }
+    if t.buckets.len() == 0u64 {
+        if total_expected >= KEYED_U64_PROMOTE_THRESHOLD && t.count > 0u64 {
+            keyed_promote(mut t)
+        } else {
+            let target = if total_expected > KEYED_U64_PROMOTE_THRESHOLD {
+                KEYED_U64_PROMOTE_THRESHOLD
+            } else {
+                total_expected
+            }
+            let cap = uniq_slot_cap(t.slots.len(), target)
+            if cap > t.slots.len() {
+                keyed_rehash_flat(mut t, cap)
+            }
+            return
+        }
+    }
+    let per_bucket = (total_expected + NUM_BUCKETS - 1u64) / NUM_BUCKETS
+    let b = 0u64
+    while b < t.buckets.len() {
+        let cur_len = t.buckets[b].len()
+        if cur_len == 0u64 {
+            let cap = uniq_slot_cap(0u64, per_bucket)
+            t.buckets[b] = Vec.filled(cap, uniq_zero_slot_gid_val())
+        } else {
+            let cap = uniq_slot_cap(cur_len, per_bucket)
+            if cap > cur_len {
+                keyed_rehash_bucket(mut t, b, cap)
+            }
+        }
+        b += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn keyed_merge_slice_remapped(
+    mut dst: KeyedU64Flat,
+    arr: [SlotGidVal],
+    remap: [u64],
+    n: u64,
+    dst_groups: u64,
+    est_total: u64
+) {
+    let alen = arr.len()
+    let i = 0u64
+    if dst.buckets.len() == 0u64 {
+        while i < alen && dst.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let sl = arr[i]
+            if sl.gid_plus1 != 0u32 {
+                let sg = (sl.gid_plus1 - 1u32).to_u64()
+                if sg < n {
+                    let g = remap[sg]
+                    if g < dst_groups {
+                        let _ = keyed_flat_insert_val(mut dst, g, sl.val)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if i < alen {
+            keyed_promote(mut dst)
+            let per_bucket = (est_total + NUM_BUCKETS - 1u64) / NUM_BUCKETS
+            let b0 = 0u64
+            while b0 < dst.buckets.len() {
+                let cur_len = dst.buckets[b0].len()
+                if cur_len == 0u64 {
+                    let cap = uniq_slot_cap(0u64, per_bucket)
+                    dst.buckets[b0] = Vec.filled(cap, uniq_zero_slot_gid_val())
+                } else {
+                    let cap = uniq_slot_cap(cur_len, per_bucket)
+                    if cap > cur_len {
+                        keyed_rehash_bucket(mut dst, b0, cap)
+                    }
+                }
+                b0 += 1u64
+            }
+        }
+    }
+    while i < alen {
+        let sl = arr[i]
+        if sl.gid_plus1 != 0u32 {
+            let sg = (sl.gid_plus1 - 1u32).to_u64()
+            if sg < n {
+                let g = remap[sg]
+                if g < dst_groups {
+                    let _ = keyed_bucket_insert_val(mut dst, g, sl.val)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Merges all entries from `src` into `dst`, remapping source group ids via `remap`.
+/// Callers must ensure `dst` already has groups covering the remapped ids in `remap`.
+@overflow(wrap)
+pub fn KeyedU64Flat.merge_from_remapped(
+    mut dst: KeyedU64Flat,
+    src: KeyedU64Flat,
+    remap: [u64]
+) {
+    let n = remap.len()
+    if src.count == 0u64 || n == 0u64 {
+        return
+    }
+    let dst_groups = dst.counts.len()
+    let est_total = dst.count + (src.count * 7u64) / 10u64
+    KeyedU64Flat.reserve_entries(mut dst, est_total)
+    if src.buckets.len() > 0u64 {
+        let b = 0u64
+        while b < src.buckets.len() {
+            keyed_merge_slice_remapped(
+                mut dst, src.buckets[b].view_of(), remap, n, dst_groups, est_total
+            )
+            b += 1u64
+        }
+    } else {
+        keyed_merge_slice_remapped(
+            mut dst, src.slots.view_of(), remap, n, dst_groups, est_total
+        )
     }
 }
 
@@ -256,12 +384,6 @@ priv fn keyed_rehash_flat(mut t: KeyedU64Flat, cap: u64) {
         mut t.slots,
         Vec.filled(cap, uniq_zero_slot_gid_val())
     )
-    let ng = t.heads.len()
-    let hi = 0u64
-    while hi < ng {
-        t.heads[hi] = 0u32
-        hi += 1u64
-    }
     let mask = cap - 1u64
     let i = 0u64
     while i < old.len() {
@@ -269,17 +391,14 @@ priv fn keyed_rehash_flat(mut t: KeyedU64Flat, cap: u64) {
         if sl.gid_plus1 != 0u32 {
             let gid = (sl.gid_plus1 - 1u32).to_u64()
             let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
-            let p0 = h & mask
-            let p = p0
+            let p = h & mask
             loop {
                 if t.slots[p].gid_plus1 == 0u32 {
-                    let head = t.heads[gid]
                     t.slots[p] = SlotGidVal {
                         val: sl.val
                         gid_plus1: sl.gid_plus1
-                        pad: head
+                        pad: 0u32
                     }
-                    t.heads[gid] = (p + 1u64).to_u32()
                     break
                 }
                 p = (p + 1u64) & mask
@@ -295,15 +414,6 @@ priv fn keyed_rehash_bucket(mut t: KeyedU64Flat, b: u64, cap: u64) {
         mut t.buckets[b],
         Vec.filled(cap, uniq_zero_slot_gid_val())
     )
-    let oi = 0u64
-    while oi < old.len() {
-        let sl = old[oi]
-        if sl.gid_plus1 != 0u32 {
-            let gid = (sl.gid_plus1 - 1u32).to_u64()
-            t.heads[gid] = 0u32
-        }
-        oi += 1u64
-    }
     let mask = cap - 1u64
     let i = 0u64
     while i < old.len() {
@@ -311,17 +421,14 @@ priv fn keyed_rehash_bucket(mut t: KeyedU64Flat, b: u64, cap: u64) {
         if sl.gid_plus1 != 0u32 {
             let gid = (sl.gid_plus1 - 1u32).to_u64()
             let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
-            let p0 = h & mask
-            let p = p0
+            let p = h & mask
             loop {
                 if t.buckets[b][p].gid_plus1 == 0u32 {
-                    let head = t.heads[gid]
                     t.buckets[b][p] = SlotGidVal {
                         val: sl.val
                         gid_plus1: sl.gid_plus1
-                        pad: head
+                        pad: 0u32
                     }
-                    t.heads[gid] = (p + 1u64).to_u32()
                     break
                 }
                 p = (p + 1u64) & mask
@@ -334,19 +441,15 @@ priv fn keyed_rehash_bucket(mut t: KeyedU64Flat, b: u64, cap: u64) {
 @overflow(wrap)
 priv fn keyed_promote(mut t: KeyedU64Flat) {
     let old = std.mem.take(mut t.slots)
-    let ng = t.heads.len()
-    let hi = 0u64
-    while hi < ng {
-        t.heads[hi] = 0u32
-        hi += 1u64
-    }
-    let need: Vec<u64> = Vec.filled(NUM_BUCKETS, 0u64)
+    let need: Vec<u32> = Vec.filled(NUM_BUCKETS, 0u32)
     let i = 0u64
     while i < old.len() {
         let sl = old[i]
         if sl.gid_plus1 != 0u32 {
             let gid = (sl.gid_plus1 - 1u32).to_u64()
-            need[gid & 255u64] = need[gid & 255u64] + 1u64
+            let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
+            let b = bucket_of_hash(h)
+            need[b] = need[b] + 1u32
         }
         i += 1u64
     }
@@ -354,9 +457,14 @@ priv fn keyed_promote(mut t: KeyedU64Flat) {
     let bc: Vec<u32> = Vec.with_capacity(NUM_BUCKETS)
     let b0 = 0u64
     while b0 < NUM_BUCKETS {
-        let cap = uniq_slot_cap(0u64, need[b0])
-        buckets.push(Vec.filled(cap, uniq_zero_slot_gid_val()))
-        bc.push(need[b0].to_u32())
+        let nb = need[b0]
+        if nb > 0u32 {
+            let cap = uniq_slot_cap(0u64, nb.to_u64())
+            buckets.push(Vec.filled(cap, uniq_zero_slot_gid_val()))
+        } else {
+            buckets.push([])
+        }
+        bc.push(nb)
         b0 += 1u64
     }
     let j = 0u64
@@ -364,20 +472,17 @@ priv fn keyed_promote(mut t: KeyedU64Flat) {
         let sl = old[j]
         if sl.gid_plus1 != 0u32 {
             let gid = (sl.gid_plus1 - 1u32).to_u64()
-            let b = gid & 255u64
             let h = bh_hash.fast_hash_u64_pair(gid, sl.val)
+            let b = bucket_of_hash(h)
             let mask = buckets[b].len() - 1u64
-            let p0 = h & mask
-            let p = p0
+            let p = h & mask
             loop {
                 if buckets[b][p].gid_plus1 == 0u32 {
-                    let head = t.heads[gid]
                     buckets[b][p] = SlotGidVal {
                         val: sl.val
                         gid_plus1: sl.gid_plus1
-                        pad: head
+                        pad: 0u32
                     }
-                    t.heads[gid] = (p + 1u64).to_u32()
                     break
                 }
                 p = (p + 1u64) & mask
@@ -398,8 +503,7 @@ priv fn keyed_flat_insert_val(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
         t.slots = Vec.filled(32u64, uniq_zero_slot_gid_val())
     }
     let mask = t.slots.len() - 1u64
-    let p0 = h & mask
-    let p = p0
+    let p = h & mask
     let dup = loop {
         let sl = t.slots[p]
         if sl.gid_plus1 == 0u32 {
@@ -417,29 +521,24 @@ priv fn keyed_flat_insert_val(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
         let cap = uniq_slot_cap(t.slots.len(), t.count + 1u64)
         keyed_rehash_flat(mut t, cap)
         let mask2 = t.slots.len() - 1u64
-        let p2 = h & mask2
-        let q = p2
+        let q = h & mask2
         loop {
             if t.slots[q].gid_plus1 == 0u32 {
                 break
             }
             q = (q + 1u64) & mask2
         }
-        let head = t.heads[gid]
         t.slots[q] = SlotGidVal {
             val: val
             gid_plus1: gidp1
-            pad: head
+            pad: 0u32
         }
-        t.heads[gid] = (q + 1u64).to_u32()
     } else {
-        let head = t.heads[gid]
         t.slots[p] = SlotGidVal {
             val: val
             gid_plus1: gidp1
-            pad: head
+            pad: 0u32
         }
-        t.heads[gid] = (p + 1u64).to_u32()
     }
     t.counts[gid] = t.counts[gid] + 1u64
     t.count = t.count + 1u64
@@ -451,10 +550,9 @@ priv fn keyed_flat_insert_val(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
 priv fn keyed_bucket_insert_val(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
     let gidp1 = (gid + 1u64).to_u32()
     let h = bh_hash.fast_hash_u64_pair(gid, val)
-    let b = gid & 255u64
+    let b = bucket_of_hash(h)
     let mask = t.buckets[b].len() - 1u64
-    let p0 = h & mask
-    let p = p0
+    let p = h & mask
     let dup = loop {
         let sl = t.buckets[b][p]
         if sl.gid_plus1 == 0u32 {
@@ -471,29 +569,24 @@ priv fn keyed_bucket_insert_val(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool
     if uniq_load_too_high(t.bucket_counts[b].to_u64() + 1u64, t.buckets[b].len()) {
         keyed_rehash_bucket(mut t, b, t.buckets[b].len() * 2u64)
         let mask2 = t.buckets[b].len() - 1u64
-        let p2 = h & mask2
-        let q = p2
+        let q = h & mask2
         loop {
             if t.buckets[b][q].gid_plus1 == 0u32 {
                 break
             }
             q = (q + 1u64) & mask2
         }
-        let head = t.heads[gid]
         t.buckets[b][q] = SlotGidVal {
             val: val
             gid_plus1: gidp1
-            pad: head
+            pad: 0u32
         }
-        t.heads[gid] = (q + 1u64).to_u32()
     } else {
-        let head = t.heads[gid]
         t.buckets[b][p] = SlotGidVal {
             val: val
             gid_plus1: gidp1
-            pad: head
+            pad: 0u32
         }
-        t.heads[gid] = (p + 1u64).to_u32()
     }
     t.counts[gid] = t.counts[gid] + 1u64
     t.bucket_counts[b] = t.bucket_counts[b] + 1u32
@@ -504,22 +597,21 @@ priv fn keyed_bucket_insert_val(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool
 @inline
 @overflow(wrap)
 pub fn KeyedU64Flat.insert(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
-    if gid >= t.heads.len() {
-        KeyedU64Flat.append_groups(mut t, gid + 1u64 - t.heads.len())
+    if gid >= t.counts.len() {
+        KeyedU64Flat.append_groups(mut t, gid + 1u64 - t.counts.len())
     }
     if t.buckets.len() == 0u64 && t.count >= KEYED_U64_PROMOTE_THRESHOLD {
         keyed_promote(mut t)
     }
-    let gidp1 = (gid + 1u64).to_u32()
-    let h = bh_hash.fast_hash_u64_pair(gid, val)
     if t.buckets.len() > 0u64 {
-        let b = gid & 255u64
+        let gidp1 = (gid + 1u64).to_u32()
+        let h = bh_hash.fast_hash_u64_pair(gid, val)
+        let b = bucket_of_hash(h)
         if t.buckets[b].len() == 0u64 {
             t.buckets[b] = Vec.filled(32u64, uniq_zero_slot_gid_val())
         }
         let mask = t.buckets[b].len() - 1u64
-        let p0 = h & mask
-        let p = p0
+        let p = h & mask
         let dup = loop {
             let sl = t.buckets[b][p]
             if sl.gid_plus1 == 0u32 {
@@ -536,85 +628,31 @@ pub fn KeyedU64Flat.insert(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
         if uniq_load_too_high(t.bucket_counts[b].to_u64() + 1u64, t.buckets[b].len()) {
             keyed_rehash_bucket(mut t, b, t.buckets[b].len() * 2u64)
             let mask2 = t.buckets[b].len() - 1u64
-            let p2 = h & mask2
-            let q = p2
+            let q = h & mask2
             loop {
                 if t.buckets[b][q].gid_plus1 == 0u32 {
                     break
                 }
                 q = (q + 1u64) & mask2
             }
-            let head = t.heads[gid]
             t.buckets[b][q] = SlotGidVal {
                 val: val
                 gid_plus1: gidp1
-                pad: head
+                pad: 0u32
             }
-            t.heads[gid] = (q + 1u64).to_u32()
         } else {
-            let head = t.heads[gid]
             t.buckets[b][p] = SlotGidVal {
                 val: val
                 gid_plus1: gidp1
-                pad: head
+                pad: 0u32
             }
-            t.heads[gid] = (p + 1u64).to_u32()
         }
         t.counts[gid] = t.counts[gid] + 1u64
         t.bucket_counts[b] = t.bucket_counts[b] + 1u32
         t.count = t.count + 1u64
         return true
     }
-    if t.slots.len() == 0u64 {
-        t.slots = Vec.filled(32u64, uniq_zero_slot_gid_val())
-    }
-    let mask = t.slots.len() - 1u64
-    let p0 = h & mask
-    let p = p0
-    let dup = loop {
-        let sl = t.slots[p]
-        if sl.gid_plus1 == 0u32 {
-            break false
-        }
-        if sl.gid_plus1 == gidp1 && sl.val == val {
-            break true
-        }
-        p = (p + 1u64) & mask
-    }
-    if dup {
-        return false
-    }
-    if uniq_load_too_high(t.count + 1u64, t.slots.len()) {
-        let cap = uniq_slot_cap(t.slots.len(), t.count + 1u64)
-        keyed_rehash_flat(mut t, cap)
-        let mask2 = t.slots.len() - 1u64
-        let p2 = h & mask2
-        let q = p2
-        loop {
-            if t.slots[q].gid_plus1 == 0u32 {
-                break
-            }
-            q = (q + 1u64) & mask2
-        }
-        let head = t.heads[gid]
-        t.slots[q] = SlotGidVal {
-            val: val
-            gid_plus1: gidp1
-            pad: head
-        }
-        t.heads[gid] = (q + 1u64).to_u32()
-    } else {
-        let head = t.heads[gid]
-        t.slots[p] = SlotGidVal {
-            val: val
-            gid_plus1: gidp1
-            pad: head
-        }
-        t.heads[gid] = (p + 1u64).to_u32()
-    }
-    t.counts[gid] = t.counts[gid] + 1u64
-    t.count = t.count + 1u64
-    true
+    keyed_flat_insert_val(mut t, gid, val)
 }
 
 @overflow(wrap)
@@ -625,13 +663,43 @@ pub fn KeyedU64Flat.insert_u64_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
             let g = gids[i]
             if g < sl {
-                let _ = keyed_flat_insert_val(mut t, g, xs[i])
+                let v = xs[i]
+                let cap = t.slots.len()
+                if cap > 0u64 {
+                    let h = bh_hash.fast_hash_u64_pair(g, v)
+                    let mask = cap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.slots[pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.count + 1u64, cap) {
+                                t.slots[pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_flat_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    let _ = keyed_flat_insert_val(mut t, g, v)
+                }
             }
             i += 1u64
         }
@@ -650,7 +718,40 @@ pub fn KeyedU64Flat.insert_u64_batch(
         while i < n {
             let g = gids[i]
             if g < sl {
-                let _ = keyed_bucket_insert_val(mut t, g, xs[i])
+                let v = xs[i]
+                let h = bh_hash.fast_hash_u64_pair(g, v)
+                let b = (h >> 56u64) & 255u64
+                let bcap = t.buckets[b].len()
+                if bcap > 0u64 {
+                    let mask = bcap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.buckets[b][pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.bucket_counts[b].to_u64() + 1u64, bcap) {
+                                t.buckets[b][pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.bucket_counts[b] += 1u32
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_bucket_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    t.buckets[b] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+                    let _ = keyed_bucket_insert_val(mut t, g, v)
+                }
             }
             i += 1u64
         }
@@ -665,13 +766,43 @@ pub fn KeyedU64Flat.insert_i64_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
             let g = gids[i]
             if g < sl {
-                let _ = keyed_flat_insert_val(mut t, g, xs[i].to_u64())
+                let v = xs[i].to_u64()
+                let cap = t.slots.len()
+                if cap > 0u64 {
+                    let h = bh_hash.fast_hash_u64_pair(g, v)
+                    let mask = cap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.slots[pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.count + 1u64, cap) {
+                                t.slots[pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_flat_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    let _ = keyed_flat_insert_val(mut t, g, v)
+                }
             }
             i += 1u64
         }
@@ -690,7 +821,40 @@ pub fn KeyedU64Flat.insert_i64_batch(
         while i < n {
             let g = gids[i]
             if g < sl {
-                let _ = keyed_bucket_insert_val(mut t, g, xs[i].to_u64())
+                let v = xs[i].to_u64()
+                let h = bh_hash.fast_hash_u64_pair(g, v)
+                let b = (h >> 56u64) & 255u64
+                let bcap = t.buckets[b].len()
+                if bcap > 0u64 {
+                    let mask = bcap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.buckets[b][pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.bucket_counts[b].to_u64() + 1u64, bcap) {
+                                t.buckets[b][pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.bucket_counts[b] += 1u32
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_bucket_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    t.buckets[b] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+                    let _ = keyed_bucket_insert_val(mut t, g, v)
+                }
             }
             i += 1u64
         }
@@ -705,7 +869,7 @@ pub fn KeyedU64Flat.insert_u32_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
@@ -745,7 +909,7 @@ pub fn KeyedU64Flat.insert_i32_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
@@ -785,7 +949,7 @@ pub fn KeyedU64Flat.insert_u16_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
@@ -825,7 +989,7 @@ pub fn KeyedU64Flat.insert_i16_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
@@ -865,7 +1029,7 @@ pub fn KeyedU64Flat.insert_u8_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
@@ -905,7 +1069,7 @@ pub fn KeyedU64Flat.insert_i8_batch(
     n: u64
 ) {
     if n > xs.len() || n > gids.len() { return }
-    let sl = t.heads.len()
+    let sl = t.counts.len()
     let i = 0u64
     if t.buckets.len() == 0u64 {
         while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
@@ -931,6 +1095,484 @@ pub fn KeyedU64Flat.insert_i8_batch(
             let g = gids[i]
             if g < sl {
                 let _ = keyed_bucket_insert_val(mut t, g, xs[i].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_u64_selected(
+    mut t: KeyedU64Flat,
+    xs: [u64],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let v = xs[r]
+                let cap = t.slots.len()
+                if cap > 0u64 {
+                    let h = bh_hash.fast_hash_u64_pair(g, v)
+                    let mask = cap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.slots[pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.count + 1u64, cap) {
+                                t.slots[pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_flat_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    let _ = keyed_flat_insert_val(mut t, g, v)
+                }
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let v = xs[r]
+                let h = bh_hash.fast_hash_u64_pair(g, v)
+                let b = (h >> 56u64) & 255u64
+                let bcap = t.buckets[b].len()
+                if bcap > 0u64 {
+                    let mask = bcap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.buckets[b][pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.bucket_counts[b].to_u64() + 1u64, bcap) {
+                                t.buckets[b][pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.bucket_counts[b] += 1u32
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_bucket_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    t.buckets[b] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+                    let _ = keyed_bucket_insert_val(mut t, g, v)
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_i64_selected(
+    mut t: KeyedU64Flat,
+    xs: [i64],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let v = xs[r].to_u64()
+                let cap = t.slots.len()
+                if cap > 0u64 {
+                    let h = bh_hash.fast_hash_u64_pair(g, v)
+                    let mask = cap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.slots[pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.count + 1u64, cap) {
+                                t.slots[pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_flat_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    let _ = keyed_flat_insert_val(mut t, g, v)
+                }
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let v = xs[r].to_u64()
+                let h = bh_hash.fast_hash_u64_pair(g, v)
+                let b = (h >> 56u64) & 255u64
+                let bcap = t.buckets[b].len()
+                if bcap > 0u64 {
+                    let mask = bcap - 1u64
+                    let pos = h & mask
+                    let g1 = (g + 1u64).to_u32()
+                    loop {
+                        let slot = t.buckets[b][pos]
+                        if slot.gid_plus1 == g1 && slot.val == v {
+                            break
+                        }
+                        if slot.gid_plus1 == 0u32 {
+                            if !uniq_load_too_high(t.bucket_counts[b].to_u64() + 1u64, bcap) {
+                                t.buckets[b][pos] = SlotGidVal {
+                                    val: v
+                                    gid_plus1: g1
+                                    pad: 0u32
+                                }
+                                t.bucket_counts[b] += 1u32
+                                t.counts[g] += 1u64
+                                t.count += 1u64
+                            } else {
+                                let _ = keyed_bucket_insert_val(mut t, g, v)
+                            }
+                            break
+                        }
+                        pos = (pos + 1u64) & mask
+                    }
+                } else {
+                    t.buckets[b] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+                    let _ = keyed_bucket_insert_val(mut t, g, v)
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_u32_selected(
+    mut t: KeyedU64Flat,
+    xs: [u32],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_flat_insert_val(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_bucket_insert_val(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_i32_selected(
+    mut t: KeyedU64Flat,
+    xs: [i32],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_flat_insert_val(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_bucket_insert_val(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_u16_selected(
+    mut t: KeyedU64Flat,
+    xs: [u16],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_flat_insert_val(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_bucket_insert_val(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_i16_selected(
+    mut t: KeyedU64Flat,
+    xs: [i16],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_flat_insert_val(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_bucket_insert_val(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_u8_selected(
+    mut t: KeyedU64Flat,
+    xs: [u8],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_flat_insert_val(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_bucket_insert_val(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn KeyedU64Flat.insert_i8_selected(
+    mut t: KeyedU64Flat,
+    xs: [i8],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    if n > idxs.len() || n > gids.len() { return }
+    let sl = t.counts.len()
+    let xl = xs.len()
+    let i = 0u64
+    if t.buckets.len() == 0u64 {
+        while i < n && t.count < KEYED_U64_PROMOTE_THRESHOLD {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_flat_insert_val(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        if i < n {
+            keyed_promote(mut t)
+        }
+    }
+    if i < n {
+        let b0 = 0u64
+        while b0 < t.buckets.len() {
+            if t.buckets[b0].len() == 0u64 {
+                t.buckets[b0] = Vec.filled(32u64, uniq_zero_slot_gid_val())
+            }
+            b0 += 1u64
+        }
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let _ = keyed_bucket_insert_val(mut t, g, xs[r].to_i64().to_u64())
             }
             i += 1u64
         }
@@ -967,57 +1609,132 @@ pub fn KeyedU64Flat.for_each_entry(t: KeyedU64Flat, f: (u64, u64) -> ()) {
 
 /// Gathers selected groups into a fresh keyed table with local group ids
 /// equal to their position in `idxs`.
+@overflow(wrap)
 pub fn KeyedU64Flat.gather_groups(t: KeyedU64Flat, idxs: [u64]) -> KeyedU64Flat {
     let out = KeyedU64Flat.new()
     let ng = idxs.len()
     KeyedU64Flat.append_groups(mut out, ng)
+    if ng == 0u64 || t.count == 0u64 {
+        return out
+    }
+    let old_ng = t.counts.len()
+    let remap: Vec<u32> = Vec.filled(old_ng, 0xffff_ffffu32)
     let k = 0u64
     while k < ng {
         let oldg = idxs[k]
-        let link0 = if oldg < t.heads.len() { t.heads[oldg] } else { 0u32 }
-        let link = link0
-        if t.buckets.len() > 0u64 {
-            let b = oldg & 255u64
-            let arr = t.buckets[b].view_of()
-            while link != 0u32 {
-                let sl = arr[(link - 1u32).to_u64()]
-                let _ = KeyedU64Flat.insert(mut out, k, sl.val)
-                link = sl.pad
-            }
-        } else {
-            let arr = t.slots.view_of()
-            while link != 0u32 {
-                let sl = arr[(link - 1u32).to_u64()]
-                let _ = KeyedU64Flat.insert(mut out, k, sl.val)
-                link = sl.pad
-            }
+        if oldg < old_ng {
+            remap[oldg] = k.to_u32()
         }
         k += 1u64
+    }
+    if t.buckets.len() > 0u64 {
+        let b = 0u64
+        while b < t.buckets.len() {
+            let arr = t.buckets[b].view_of()
+            let i = 0u64
+            while i < arr.len() {
+                let sl = arr[i]
+                if sl.gid_plus1 != 0u32 {
+                    let oldg = (sl.gid_plus1 - 1u32).to_u64()
+                    if oldg < old_ng {
+                        let newg = remap[oldg]
+                        if newg != 0xffff_ffffu32 {
+                            let _ = KeyedU64Flat.insert(mut out, newg.to_u64(), sl.val)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            b += 1u64
+        }
+    } else {
+        let arr = t.slots.view_of()
+        let i = 0u64
+        while i < arr.len() {
+            let sl = arr[i]
+            if sl.gid_plus1 != 0u32 {
+                let oldg = (sl.gid_plus1 - 1u32).to_u64()
+                if oldg < old_ng {
+                    let newg = remap[oldg]
+                    if newg != 0xffff_ffffu32 {
+                        let _ = KeyedU64Flat.insert(mut out, newg.to_u64(), sl.val)
+                    }
+                }
+            }
+            i += 1u64
+        }
     }
     out
 }
 
-priv fn keyed_single_group_set(t: KeyedU64Flat, gid: u64) -> U64UniqSet {
-    let s = U64UniqSet.new()
-    let link0 = if gid < t.heads.len() { t.heads[gid] } else { 0u32 }
-    let link = link0
+/// Distributes all `(old_gid, val)` entries into destination keyed tables
+/// in a single sequential pass, using per-group destination bucket
+/// (`gid_to_bucket`) and per-group local gid (`gid_to_local`) maps.
+@overflow(wrap)
+pub fn KeyedU64Flat.split_into_key_buckets(
+    t: KeyedU64Flat,
+    gid_to_bucket: [u8],
+    gid_to_local: [u32],
+    bucket_group_counts: [u64]
+) -> Vec<KeyedU64Flat> {
+    let nb = bucket_group_counts.len()
+    let out: Vec<KeyedU64Flat> = Vec.with_capacity(nb)
+    let b0 = 0u64
+    while b0 < nb {
+        let kt = KeyedU64Flat.new()
+        let ng = bucket_group_counts[b0]
+        if ng > 0u64 {
+            KeyedU64Flat.append_groups(mut kt, ng)
+        }
+        out.push(kt)
+        b0 += 1u64
+    }
+    if t.count == 0u64 {
+        return out
+    }
+    let map_len = gid_to_bucket.len()
+    let loc_len = gid_to_local.len()
+    let limit = if map_len < loc_len { map_len } else { loc_len }
     if t.buckets.len() > 0u64 {
-        let b = gid & 255u64
-        let arr = t.buckets[b].view_of()
-        while link != 0u32 {
-            let sl = arr[(link - 1u32).to_u64()]
-            let _ = s.insert(sl.val)
-            link = sl.pad
+        let sb = 0u64
+        while sb < t.buckets.len() {
+            let arr = t.buckets[sb].view_of()
+            let i = 0u64
+            while i < arr.len() {
+                let sl = arr[i]
+                if sl.gid_plus1 != 0u32 {
+                    let oldg = (sl.gid_plus1 - 1u32).to_u64()
+                    if oldg < limit {
+                        let dst_b = gid_to_bucket[oldg].to_u64()
+                        if dst_b < nb {
+                            let local_g = gid_to_local[oldg].to_u64()
+                            let _ = KeyedU64Flat.insert(mut out[dst_b], local_g, sl.val)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            sb += 1u64
         }
     } else {
         let arr = t.slots.view_of()
-        while link != 0u32 {
-            let sl = arr[(link - 1u32).to_u64()]
-            let _ = s.insert(sl.val)
-            link = sl.pad
+        let i = 0u64
+        while i < arr.len() {
+            let sl = arr[i]
+            if sl.gid_plus1 != 0u32 {
+                let oldg = (sl.gid_plus1 - 1u32).to_u64()
+                if oldg < limit {
+                    let dst_b = gid_to_bucket[oldg].to_u64()
+                    if dst_b < nb {
+                        let local_g = gid_to_local[oldg].to_u64()
+                        let _ = KeyedU64Flat.insert(mut out[dst_b], local_g, sl.val)
+                    }
+                }
+            }
+            i += 1u64
         }
     }
-    s
+    out
 }
 
 /// Scatters remapped `(dst_gid, val)` entries into 256 radix buckets keyed by
@@ -1150,7 +1867,6 @@ pub fn U64UniqSet.keyed_estimated_bytes(s: U64UniqSet) -> u64 {
             }
             total
                 + table.bucket_counts.cap() * 4u64
-                + table.heads.cap() * 4u64
                 + table.counts.cap() * 8u64
         }
         _ => 0u64,
@@ -1272,11 +1988,32 @@ priv fn uniq_u64_slots_from_inline(vals: [u64; 8], len: u64) -> Vec<u64> {
     slots
 }
 
+@overflow(wrap)
 priv fn uniq_u64_promote_buckets(slots: Vec<u64>, count: u64) -> (Vec<U64FlatBucket>, u64) {
+    let need: [u32; 256] = [0u32; 256]
+    let i0 = 0u64
+    while i0 < slots.len() {
+        let v = slots[i0]
+        if v != 0u64 {
+            let h = bh_hash.fast_hash_u64(v)
+            let b = bucket_of_hash(h)
+            need[b] += 1u32
+        }
+        i0 += 1u64
+    }
     let buckets: Vec<U64FlatBucket> = Vec.with_capacity(NUM_BUCKETS)
     let b = 0u64
     while b < NUM_BUCKETS {
-        buckets.push(U64FlatBucket.new())
+        let nb = need[b].to_u64()
+        if nb == 0u64 {
+            buckets.push(U64FlatBucket.new())
+        } else {
+            let cap = uniq_slot_cap(0u64, nb)
+            buckets.push(U64FlatBucket {
+                slots: Vec.filled(cap, 0u64)
+                count: 0u64
+            })
+        }
         b += 1u64
     }
     let i = 0u64
@@ -1285,13 +2022,14 @@ priv fn uniq_u64_promote_buckets(slots: Vec<u64>, count: u64) -> (Vec<U64FlatBuc
         if v != 0u64 {
             let h = bh_hash.fast_hash_u64(v)
             let idx = bucket_of_hash(h)
-            let _ = uniq_u64_bucket_insert_h(mut buckets[idx], v, h)
+            let _ = uniq_u64_bucket_insert_slot(mut buckets[idx], v, h)
         }
         i += 1u64
     }
     (buckets, count)
 }
 
+@overflow(wrap)
 priv fn uniq_u64_flat_insert_h(mut slots: Vec<u64>, x: u64, h: u64) -> bool {
     let mask = slots.len() - 1u64
     let p0 = h & mask
@@ -1309,6 +2047,7 @@ priv fn uniq_u64_flat_insert_h(mut slots: Vec<u64>, x: u64, h: u64) -> bool {
     }
 }
 
+@overflow(wrap)
 pub fn U64UniqSet.insert(mut s: U64UniqSet, x: u64) -> bool {
     match move s {
         .Inline { vals, len, has_zero } => {
@@ -1522,11 +2261,41 @@ pub fn U64UniqSet.insert_i64_slice(mut s: U64UniqSet, xs: [i64], n: u64) {
                 let c = count
                 let hz = has_zero
                 while i < lim {
-                    let (nc, nz) = uniq_u64_twolevel_insert_val(
-                        mut buckets, c, hz, xs[i].to_u64()
-                    )
-                    c = nc
-                    hz = nz
+                    let v = xs[i].to_u64()
+                    if v == 0u64 {
+                        hz = true
+                    } else {
+                        let h = bh_hash.fast_hash_u64(v)
+                        let b = (h >> 56u64) & 255u64
+                        let bcap = buckets[b].slots.len()
+                        if bcap > 0u64 {
+                            let mask = bcap - 1u64
+                            let pos = h & mask
+                            loop {
+                                let sl = buckets[b].slots[pos]
+                                if sl == v {
+                                    break
+                                }
+                                if sl == 0u64 {
+                                    if !uniq_load_too_high(buckets[b].count + 1u64, bcap) {
+                                        buckets[b].slots[pos] = v
+                                        buckets[b].count += 1u64
+                                        c += 1u64
+                                    } else {
+                                        if uniq_u64_bucket_insert_h(mut buckets[b], v, h) {
+                                            c += 1u64
+                                        }
+                                    }
+                                    break
+                                }
+                                pos = (pos + 1u64) & mask
+                            }
+                        } else {
+                            if uniq_u64_bucket_insert_h(mut buckets[b], v, h) {
+                                c += 1u64
+                            }
+                        }
+                    }
                     i += 1u64
                 }
                 s = .TwoLevel { buckets: buckets, count: c, has_zero: hz }
@@ -1824,6 +2593,7 @@ pub fn U64UniqSet.from_merged_buckets(
     .TwoLevel { buckets: bs, count: count, has_zero: has_zero }
 }
 
+@overflow(wrap)
 priv fn uniq_u64_absorb_slots(
     mut dslots: Vec<u64>,
     dcount: u64,
@@ -2303,6 +3073,37 @@ pub fn U64UniqSet.keyed_gather_groups(s: U64UniqSet, idxs: [u64]) -> KeyedU64Fla
     }
 }
 
+pub fn U64UniqSet.keyed_split_into_buckets(
+    s: U64UniqSet,
+    gid_to_bucket: [u8],
+    gid_to_local: [u32],
+    bucket_group_counts: [u64]
+) -> Vec<KeyedU64Flat> {
+    match s {
+        .Keyed { table } => KeyedU64Flat.split_into_key_buckets(
+            table,
+            gid_to_bucket,
+            gid_to_local,
+            bucket_group_counts
+        ),
+        _ => {
+            let nb = bucket_group_counts.len()
+            let out: Vec<KeyedU64Flat> = Vec.with_capacity(nb)
+            let b = 0u64
+            while b < nb {
+                let kt = KeyedU64Flat.new()
+                let ng = bucket_group_counts[b]
+                if ng > 0u64 {
+                    KeyedU64Flat.append_groups(mut kt, ng)
+                }
+                out.push(kt)
+                b += 1u64
+            }
+            out
+        }
+    }
+}
+
 /// Consumes a keyed/classic U64 uniq state's sets and returns per-group distinct
 /// counts (length = groups).
 pub fn u64_uniq_counts(move sets: Vec<U64UniqSet>) -> Vec<u64> {
@@ -2310,21 +3111,7 @@ pub fn u64_uniq_counts(move sets: Vec<U64UniqSet>) -> Vec<u64> {
         if U64UniqSet.is_keyed(sets[0u64]) || U64UniqSet.is_counts(sets[0u64]) {
             let only = std.mem.replace(mut sets[0u64], U64UniqSet.new())
             let out: Vec<u64> = match move only {
-                .Keyed { table } => {
-                    let cs = table.counts
-                    let res: Vec<u64> = Vec.with_capacity(cs.len())
-                    let ng = table.heads.len()
-                    let i = 0u64
-                    while i < ng {
-                        if i < cs.len() {
-                            res.push(cs[i])
-                        } else {
-                            res.push(0u64)
-                        }
-                        i += 1u64
-                    }
-                    res
-                }
+                .Keyed { table } => table.counts,
                 .Counts { counts } => counts,
                 other => {
                     let res: Vec<u64> = Vec.with_capacity(1u64)
@@ -2358,6 +3145,7 @@ pub fn str_uniq_counts(move sets: Vec<StringUniqSet>) -> Vec<u64> {
 }
 
 /// Expands a singleton keyed table into classic per-group U64UniqSet values.
+@overflow(wrap)
 pub fn keyed_sets_expand(mut sets: Vec<U64UniqSet>, groups: u64) -> Vec<U64UniqSet> {
     if sets.len() == 1u64 && U64UniqSet.is_keyed(sets[0u64]) {
         let only = std.mem.replace(mut sets[0u64], U64UniqSet.new())
@@ -2366,8 +3154,39 @@ pub fn keyed_sets_expand(mut sets: Vec<U64UniqSet>, groups: u64) -> Vec<U64UniqS
                 let out: Vec<U64UniqSet> = Vec.with_capacity(groups)
                 let g = 0u64
                 while g < groups {
-                    out.push(keyed_single_group_set(table, g))
+                    out.push(U64UniqSet.new())
                     g += 1u64
+                }
+                if table.buckets.len() > 0u64 {
+                    let b = 0u64
+                    while b < table.buckets.len() {
+                        let arr = table.buckets[b].view_of()
+                        let i = 0u64
+                        while i < arr.len() {
+                            let sl = arr[i]
+                            if sl.gid_plus1 != 0u32 {
+                                let gid = (sl.gid_plus1 - 1u32).to_u64()
+                                if gid < groups {
+                                    let _ = out[gid].insert(sl.val)
+                                }
+                            }
+                            i += 1u64
+                        }
+                        b += 1u64
+                    }
+                } else {
+                    let arr = table.slots.view_of()
+                    let i = 0u64
+                    while i < arr.len() {
+                        let sl = arr[i]
+                        if sl.gid_plus1 != 0u32 {
+                            let gid = (sl.gid_plus1 - 1u32).to_u64()
+                            if gid < groups {
+                                let _ = out[gid].insert(sl.val)
+                            }
+                        }
+                        i += 1u64
+                    }
                 }
                 out
             }
@@ -2412,6 +3231,7 @@ priv fn uniq_str_is_empty_slot(k: U128Key) -> bool {
     k.h0 == 0u64 && k.h1 == 0u64
 }
 
+@overflow(wrap)
 priv fn uniq_str_bucket_contains_key(bk: StrFlatBucket, key: U128Key) -> bool {
     if uniq_str_is_empty_slot(key) {
         return bk.has_zero
@@ -2434,6 +3254,7 @@ priv fn uniq_str_bucket_contains_key(bk: StrFlatBucket, key: U128Key) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn uniq_str_rehash_slots(old: [U128Key], cap: u64) -> Vec<U128Key> {
     let slots: Vec<U128Key> = Vec.filled(cap, uniq_zero_u128())
     let mask = cap - 1u64
@@ -2456,6 +3277,7 @@ priv fn uniq_str_rehash_slots(old: [U128Key], cap: u64) -> Vec<U128Key> {
     slots
 }
 
+@overflow(wrap)
 priv fn uniq_str_bucket_insert_slot_exact(mut bk: StrFlatBucket, key: U128Key) -> bool {
     let mask = bk.slots.len() - 1u64
     let p0 = key.h0 & mask
@@ -2531,6 +3353,7 @@ pub fn StrFlatBucket.insert_key(mut bk: StrFlatBucket, key: U128Key) -> bool {
     true
 }
 
+@overflow(wrap)
 pub fn StrFlatBucket.merge_from(mut dst: StrFlatBucket, src: StrFlatBucket) {
     if src.has_zero {
         dst.has_zero = true
@@ -2819,24 +3642,46 @@ pub fn StringUniqSet.insert_bytes_hashed(
 @overflow(wrap)
 priv fn uniq_str_promote_buckets(bk: StrFlatBucket) -> (Vec<StrFlatBucket>, u64) {
     let n = StrFlatBucket.len(bk)
+    let arr = bk.slots.view_of()
+    let need: [u32; 256] = [0u32; 256]
+    let i0 = 0u64
+    while i0 < arr.len() {
+        let k = arr[i0]
+        if !uniq_str_is_empty_slot(k) {
+            let idx = uniq_str_bucket_of(k)
+            need[idx] += 1u32
+        }
+        i0 += 1u64
+    }
     let buckets: Vec<StrFlatBucket> = Vec.with_capacity(NUM_BUCKETS)
     let b = 0u64
     while b < NUM_BUCKETS {
-        buckets.push(StrFlatBucket.new())
+        let nb = need[b].to_u64()
+        if nb == 0u64 {
+            buckets.push(StrFlatBucket.new())
+        } else {
+            let cap = uniq_slot_cap(0u64, nb)
+            buckets.push(StrFlatBucket {
+                slots: Vec.filled(cap, uniq_zero_u128())
+                count: 0u64
+                has_zero: false
+            })
+        }
         b += 1u64
     }
-    let arr = bk.slots.view_of()
     let i = 0u64
     while i < arr.len() {
         let k = arr[i]
         if !uniq_str_is_empty_slot(k) {
             let idx = uniq_str_bucket_of(k)
-            let _ = StrFlatBucket.insert_key(mut buckets[idx], k)
+            if uniq_str_bucket_insert_slot_exact(mut buckets[idx], k) {
+                buckets[idx].count = buckets[idx].count + 1u64
+            }
         }
         i += 1u64
     }
     if bk.has_zero {
-        let _ = StrFlatBucket.insert_key(mut buckets[0u64], uniq_zero_u128())
+        buckets[0u64].has_zero = true
     }
     (buckets, n)
 }

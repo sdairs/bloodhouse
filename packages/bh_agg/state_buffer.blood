@@ -1,0 +1,1097 @@
+// Decoupled paged row-oriented StateBuffer + aggregate function registry (Phase 20 Part 1).
+// Scalar states live inline in zero-realloc slabs; variable-length string payloads
+// live in `ChunkedArena`. Part 2 (`state_buffer_uniq.blood`) handles UniqExact*,
+// binary state serde, and KeyMap/RowStateEngine in the same `bh_agg` namespace.
+namespace bh_agg
+
+priv const SB_DEFAULT_ROWS_PER_SLAB_LOG2: u8 = 10u8
+
+/// Extensible aggregate function identifier for `StateBuffer` row layouts.
+@derive(Eq, Show)
+pub enum AggFuncId {
+    Count
+    SumI { arg_type: bh_types.DataType }
+    SumU { arg_type: bh_types.DataType }
+    SumF
+    AvgI
+    AvgU
+    AvgF
+    MinMaxI { want_max: bool, arg_type: bh_types.DataType }
+    MinMaxU { want_max: bool, arg_type: bh_types.DataType }
+    MinMaxF { want_max: bool, arg_type: bh_types.DataType }
+    MinMaxS { want_max: bool }
+    AnyI { want_last: bool, arg_type: bh_types.DataType }
+    AnyU { want_last: bool, arg_type: bh_types.DataType }
+    AnyF { want_last: bool, arg_type: bh_types.DataType }
+    AnyS { want_last: bool }
+    UniqExactInt { arg_type: bh_types.DataType }
+    UniqExactFloat { arg_type: bh_types.DataType }
+    UniqExactString
+}
+
+/// Inline byte footprint (8-byte aligned) of an aggregate state slot in a row slab.
+pub fn agg_func_inline_size(id: AggFuncId) -> u32 {
+    match id {
+        .Count => 8u32,
+        .SumI { .. } | .SumU { .. } | .SumF => 16u32,
+        .AvgI | .AvgU | .AvgF => 16u32,
+        .MinMaxI { .. } | .MinMaxU { .. } | .MinMaxF { .. } => 16u32,
+        .MinMaxS { .. } => 24u32,
+        .AnyI { .. } | .AnyU { .. } | .AnyF { .. } => 16u32,
+        .AnyS { .. } => 16u32,
+        .UniqExactInt { .. } | .UniqExactFloat { .. } | .UniqExactString => 24u32,
+    }
+}
+
+/// Maps an `AggSpec` to its `StateBuffer` `AggFuncId`, or `.None` if unsupported.
+pub fn agg_func_id_from_spec(spec: AggSpec) -> Option<AggFuncId> {
+    if spec.distinct {
+        return .None
+    }
+    match spec.kind {
+        .Count | .CountCol => {
+            return .Some(.Count)
+        }
+        _ => {}
+    }
+    if spec.arg_types.len() == 0u64 || agg_arg_is_nothing(spec) {
+        return .None
+    }
+    let base = agg_strip_type(spec.arg_types[0u64].clone())
+    match spec.kind {
+        .Sum => match base {
+            .Int8 | .Int16 | .Int32 | .Int64 => .Some(.SumI { arg_type: base }),
+            .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => {
+                .Some(.SumU { arg_type: base })
+            }
+            .Float32 | .Float64 => .Some(.SumF),
+            _ => .None,
+        },
+        .Avg => match base {
+            .Int8 | .Int16 | .Int32 | .Int64 => .Some(.AvgI),
+            .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => .Some(.AvgU),
+            .Float32 | .Float64 => .Some(.AvgF),
+            _ => .None,
+        },
+        .Min | .Max => {
+            let wm = spec.kind is .Max
+            match base {
+                .Int8 | .Int16 | .Int32 | .Int64 => {
+                    .Some(.MinMaxI { want_max: wm, arg_type: base })
+                }
+                .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => {
+                    .Some(.MinMaxU { want_max: wm, arg_type: base })
+                }
+                .Float32 | .Float64 => .Some(.MinMaxF { want_max: wm, arg_type: base }),
+                .String => .Some(.MinMaxS { want_max: wm }),
+                _ => .None,
+            }
+        }
+        .Any | .AnyIf | .AnyLast | .AnyLastIf => {
+            let wl = spec.kind is .AnyLast || spec.kind is .AnyLastIf
+            match base {
+                .Int8 | .Int16 | .Int32 | .Int64 => {
+                    .Some(.AnyI { want_last: wl, arg_type: base })
+                }
+                .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => {
+                    .Some(.AnyU { want_last: wl, arg_type: base })
+                }
+                .Float32 | .Float64 => .Some(.AnyF { want_last: wl, arg_type: base }),
+                .String => .Some(.AnyS { want_last: wl }),
+                _ => .None,
+            }
+        }
+        .UniqExact | .UniqExactIf => match base {
+            .Int8 | .Int16 | .Int32 | .Int64
+            | .UInt8 | .UInt16 | .UInt32 | .UInt64
+            | .Date | .DateTime => .Some(.UniqExactInt { arg_type: base }),
+            .Float32 | .Float64 => .Some(.UniqExactFloat { arg_type: base }),
+            .String => .Some(.UniqExactString),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Layout descriptor for one aggregate state column within a row.
+pub struct StateColLayout {
+    pub func_id: AggFuncId
+    pub offset: u32
+    pub size: u32
+    pub spec: AggSpec
+}
+
+/// Fixed row-stride layout shared by all slabs in a `StateBuffer`.
+pub struct StateLayout {
+    pub cols: Vec<StateColLayout>
+    pub row_stride: u32
+    pub rows_per_slab_log2: u8
+}
+
+@inline
+@overflow(wrap)
+priv fn sb_align8(n: u32) -> u32 {
+    (n + 7u32) & 0xffff_fff8u32
+}
+
+/// Computes an 8-byte aligned row layout with 1024 rows per slab (`log2 = 10`).
+pub fn StateLayout.from_specs(specs: Vec<AggSpec>) -> Option<StateLayout> {
+    let cols: Vec<StateColLayout> = Vec.with_capacity(specs.len())
+    let off = 0u32
+    let i = 0u64
+    while i < specs.len() {
+        let fid_opt = agg_func_id_from_spec(specs[i].clone())
+        let .Some(fid) = fid_opt else { return .None }
+        let sz = agg_func_inline_size(fid)
+        off = sb_align8(off)
+        cols.push(StateColLayout {
+            func_id: fid
+            offset: off
+            size: sz
+            spec: specs[i].clone()
+        })
+        off += sz
+        i += 1u64
+    }
+    .Some(StateLayout {
+        cols: cols
+        row_stride: sb_align8(off)
+        rows_per_slab_log2: SB_DEFAULT_ROWS_PER_SLAB_LOG2
+    })
+}
+
+/// Paged row-oriented aggregate state storage backed by zero-realloc slabs and `ChunkedArena`.
+pub struct StateBuffer {
+    pub layout: StateLayout
+    pub slabs: Vec<Vec<u8>>
+    pub groups: u64
+    pub arena: ChunkedArena
+    pub heavy_u64_uniq: Vec<U64UniqSet>
+    pub heavy_str_uniq: Vec<StringUniqSet>
+}
+
+/// Computes the slab index containing `gid`.
+@inline
+@overflow(wrap)
+pub fn sb_slab_idx(buf: StateBuffer, gid: u64) -> u64 {
+    gid >> buf.layout.rows_per_slab_log2.to_u64()
+}
+
+/// Computes the intra-slab byte offset of column `col_off` for group `gid`.
+@inline
+@overflow(wrap)
+pub fn sb_row_off(buf: StateBuffer, gid: u64, col_off: u64) -> u64 {
+    let mask = (1u64 << buf.layout.rows_per_slab_log2.to_u64()) - 1u64
+    (gid & mask) * buf.layout.row_stride.to_u64() + col_off
+}
+
+/// Reads a little-endian `u64` field from group `gid`'s inline state slot.
+@inline
+@overflow(wrap)
+pub fn sb_read_u64(buf: StateBuffer, gid: u64, col_off: u64, foff: u64) -> u64 {
+    let si = sb_slab_idx(buf, gid)
+    let off = sb_row_off(buf, gid, col_off) + foff
+    std.bytes.load_u64_le(buf.slabs[si].view_of(), off)
+}
+
+/// Writes a little-endian `u64` field into group `gid`'s inline state slot.
+@inline
+@overflow(wrap)
+pub fn sb_write_u64(mut buf: StateBuffer, gid: u64, col_off: u64, foff: u64, v: u64) {
+    let si = sb_slab_idx(buf, gid)
+    let off = sb_row_off(buf, gid, col_off) + foff
+    let dst = std.Vec.view_of_mut(mut buf.slabs[si])
+    std.bytes.store_u64_le_slice(mut dst, off, v)
+}
+
+/// Reads a little-endian `u32` field from group `gid`'s inline state slot.
+@inline
+@overflow(wrap)
+pub fn sb_read_u32(buf: StateBuffer, gid: u64, col_off: u64, foff: u64) -> u32 {
+    let si = sb_slab_idx(buf, gid)
+    let off = sb_row_off(buf, gid, col_off) + foff
+    std.bytes.load_u32_le(buf.slabs[si].view_of(), off)
+}
+
+/// Writes a little-endian `u32` field into group `gid`'s inline state slot.
+@inline
+@overflow(wrap)
+pub fn sb_write_u32(mut buf: StateBuffer, gid: u64, col_off: u64, foff: u64, v: u32) {
+    let si = sb_slab_idx(buf, gid)
+    let off = sb_row_off(buf, gid, col_off) + foff
+    let dst = std.Vec.view_of_mut(mut buf.slabs[si])
+    std.bytes.store_u32_le_slice(mut dst, off, v)
+}
+
+/// Reads a `u8` field from group `gid`'s inline state slot.
+@inline
+@overflow(wrap)
+pub fn sb_read_u8(buf: StateBuffer, gid: u64, col_off: u64, foff: u64) -> u8 {
+    let si = sb_slab_idx(buf, gid)
+    let off = sb_row_off(buf, gid, col_off) + foff
+    buf.slabs[si][off]
+}
+
+/// Writes a `u8` field into group `gid`'s inline state slot.
+@inline
+@overflow(wrap)
+pub fn sb_write_u8(mut buf: StateBuffer, gid: u64, col_off: u64, foff: u64, v: u8) {
+    let si = sb_slab_idx(buf, gid)
+    let off = sb_row_off(buf, gid, col_off) + foff
+    buf.slabs[si][off] = v
+}
+
+/// Creates an empty `StateBuffer` with the given `StateLayout`.
+pub fn StateBuffer.new(layout: StateLayout) -> StateBuffer {
+    StateBuffer {
+        layout: layout.clone()
+        slabs: []
+        groups: 0u64
+        arena: ChunkedArena.new()
+        heavy_u64_uniq: []
+        heavy_str_uniq: []
+    }
+}
+
+/// Returns the total number of allocated group rows.
+@inline
+pub fn StateBuffer.groups_count(buf: StateBuffer) -> u64 {
+    buf.groups
+}
+
+/// Returns an approximate byte footprint covering slabs, arena, and overflow uniq sets.
+@overflow(wrap)
+pub fn StateBuffer.estimated_bytes(buf: StateBuffer) -> u64 {
+    let total = buf.slabs.cap() * 24u64
+    let i = 0u64
+    while i < buf.slabs.len() {
+        total += buf.slabs[i].cap()
+        i += 1u64
+    }
+    total += buf.arena.estimated_bytes()
+    total += buf.heavy_u64_uniq.cap() * 32u64
+    total += buf.heavy_str_uniq.cap() * 32u64
+    total
+}
+
+priv fn sb_init_minmax_s_range(mut buf: StateBuffer, start: u64, end: u64) {
+    let ci = 0u64
+    let ncols = buf.layout.cols.len()
+    while ci < ncols {
+        if buf.layout.cols[ci].func_id is .MinMaxS {
+            let col_off = buf.layout.cols[ci].offset.to_u64()
+            let g = start
+            while g < end {
+                sb_write_u64(mut buf, g, col_off, 0u64, ARENA_NULL)
+                g += 1u64
+            }
+        }
+        ci += 1u64
+    }
+}
+
+/// Appends `count` zero-initialized groups via paged slab allocation (no slab realloc).
+@overflow(wrap)
+pub fn StateBuffer.append_groups(mut buf: StateBuffer, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    let old_groups = buf.groups
+    let new_groups = old_groups + count
+    let stride = buf.layout.row_stride.to_u64()
+    if stride > 0u64 {
+        let rps = 1u64 << buf.layout.rows_per_slab_log2.to_u64()
+        let need_slabs = (new_groups + rps - 1u64) / rps
+        let slab_bytes = rps * stride
+        while buf.slabs.len() < need_slabs {
+            let slab: Vec<u8> = Vec.filled(slab_bytes, 0u8)
+            buf.slabs.push(move slab)
+        }
+    }
+    buf.groups = new_groups
+    if stride > 0u64 {
+        sb_init_minmax_s_range(mut buf, old_groups, new_groups)
+    }
+}
+
+/// Resets row 0 to initial empty state and clears arena/overflow sets for single-row merge.
+pub fn StateBuffer.reset_single_row(mut buf: StateBuffer) {
+    buf.arena.clear()
+    buf.heavy_u64_uniq.clear()
+    buf.heavy_str_uniq.clear()
+    let stride = buf.layout.row_stride.to_u64()
+    if buf.groups == 0u64 {
+        buf.append_groups(1u64)
+        return
+    }
+    if stride > 0u64 && buf.slabs.len() > 0u64 {
+        let i = 0u64
+        while i < stride {
+            buf.slabs[0u64][i] = 0u8
+            i += 1u64
+        }
+    }
+    buf.groups = 1u64
+    if stride > 0u64 {
+        sb_init_minmax_s_range(mut buf, 0u64, 1u64)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sb_apply_i64(mut buf: StateBuffer, mode: u8, col_off: u64, g: u64, v: i64) {
+    if mode == 0u8 {
+        let sum = sb_read_u64(buf, g, col_off, 0u64).to_i64() + v
+        sb_write_u64(mut buf, g, col_off, 0u64, sum.to_u64())
+        sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+    } else if mode == 1u8 {
+        let sum = sb_read_u64(buf, g, col_off, 0u64).to_i64() + v
+        let cnt = sb_read_u64(buf, g, col_off, 8u64) + 1u64
+        sb_write_u64(mut buf, g, col_off, 0u64, sum.to_u64())
+        sb_write_u64(mut buf, g, col_off, 8u64, cnt)
+    } else if mode == 2u8 || mode == 3u8 {
+        let has = sb_read_u8(buf, g, col_off, 8u64)
+        if has == 0u8 {
+            sb_write_u64(mut buf, g, col_off, 0u64, v.to_u64())
+            sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+        } else {
+            let cur = sb_read_u64(buf, g, col_off, 0u64).to_i64()
+            if (mode == 3u8 && v > cur) || (mode == 2u8 && v < cur) {
+                sb_write_u64(mut buf, g, col_off, 0u64, v.to_u64())
+            }
+        }
+    } else {
+        let has = sb_read_u8(buf, g, col_off, 8u64)
+        if has == 0u8 || mode == 5u8 {
+            sb_write_u64(mut buf, g, col_off, 0u64, v.to_u64())
+            sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sb_apply_u64(mut buf: StateBuffer, mode: u8, col_off: u64, g: u64, v: u64) {
+    if mode == 0u8 {
+        let sum = sb_read_u64(buf, g, col_off, 0u64) + v
+        sb_write_u64(mut buf, g, col_off, 0u64, sum)
+        sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+    } else if mode == 1u8 {
+        let sum = sb_read_u64(buf, g, col_off, 0u64) + v
+        let cnt = sb_read_u64(buf, g, col_off, 8u64) + 1u64
+        sb_write_u64(mut buf, g, col_off, 0u64, sum)
+        sb_write_u64(mut buf, g, col_off, 8u64, cnt)
+    } else if mode == 2u8 || mode == 3u8 {
+        let has = sb_read_u8(buf, g, col_off, 8u64)
+        if has == 0u8 {
+            sb_write_u64(mut buf, g, col_off, 0u64, v)
+            sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+        } else {
+            let cur = sb_read_u64(buf, g, col_off, 0u64)
+            if (mode == 3u8 && v > cur) || (mode == 2u8 && v < cur) {
+                sb_write_u64(mut buf, g, col_off, 0u64, v)
+            }
+        }
+    } else {
+        let has = sb_read_u8(buf, g, col_off, 8u64)
+        if has == 0u8 || mode == 5u8 {
+            sb_write_u64(mut buf, g, col_off, 0u64, v)
+            sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sb_apply_f64(mut buf: StateBuffer, mode: u8, col_off: u64, g: u64, v: f64) {
+    if mode == 0u8 {
+        let sum = std.f64.from_bits(sb_read_u64(buf, g, col_off, 0u64)) + v
+        sb_write_u64(mut buf, g, col_off, 0u64, std.f64.to_bits(sum))
+        sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+    } else if mode == 1u8 {
+        let sum = std.f64.from_bits(sb_read_u64(buf, g, col_off, 0u64)) + v
+        let cnt = sb_read_u64(buf, g, col_off, 8u64) + 1u64
+        sb_write_u64(mut buf, g, col_off, 0u64, std.f64.to_bits(sum))
+        sb_write_u64(mut buf, g, col_off, 8u64, cnt)
+    } else if mode == 2u8 || mode == 3u8 {
+        let has = sb_read_u8(buf, g, col_off, 8u64)
+        if has == 0u8 {
+            sb_write_u64(mut buf, g, col_off, 0u64, std.f64.to_bits(v))
+            sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+        } else if !std.f64.is_nan(v) {
+            let cur = std.f64.from_bits(sb_read_u64(buf, g, col_off, 0u64))
+            if std.f64.is_nan(cur) || (mode == 3u8 && v > cur) || (mode == 2u8 && v < cur) {
+                sb_write_u64(mut buf, g, col_off, 0u64, std.f64.to_bits(v))
+            }
+        }
+    } else {
+        let has = sb_read_u8(buf, g, col_off, 8u64)
+        if has == 0u8 || mode == 5u8 {
+            sb_write_u64(mut buf, g, col_off, 0u64, std.f64.to_bits(v))
+            sb_write_u8(mut buf, g, col_off, 8u64, 1u8)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sb_apply_minmax_s(
+    mut buf: StateBuffer,
+    col_off: u64,
+    g: u64,
+    v: [u8],
+    p: u64,
+    want_max: bool
+) {
+    let old_h = sb_read_u64(buf, g, col_off, 0u64)
+    let vlen = v.len()
+    if old_h == ARENA_NULL {
+        let nh = buf.arena.push_bytes(v)
+        sb_write_u64(mut buf, g, col_off, 0u64, nh)
+        sb_write_u64(mut buf, g, col_off, 8u64, p)
+        sb_write_u32(mut buf, g, col_off, 16u64, vlen.to_u32())
+        sb_write_u32(mut buf, g, col_off, 20u64, vlen.to_u32())
+        return
+    }
+    let old_p = sb_read_u64(buf, g, col_off, 8u64)
+    let better = if p != old_p {
+        if want_max { p > old_p } else { p < old_p }
+    } else {
+        let old_len = sb_read_u32(buf, g, col_off, 16u64).to_u64()
+        str_better_after_prefix8(
+            v,
+            buf.arena.slab_view(old_h),
+            arena_slab_off(old_h),
+            old_len,
+            want_max
+        )
+    }
+    if better {
+        let old_cap = sb_read_u32(buf, g, col_off, 20u64).to_u64()
+        if vlen <= old_cap {
+            buf.arena.overwrite_in_place(old_h, v)
+            sb_write_u64(mut buf, g, col_off, 8u64, p)
+            sb_write_u32(mut buf, g, col_off, 16u64, vlen.to_u32())
+        } else {
+            let nh = buf.arena.push_bytes(v)
+            sb_write_u64(mut buf, g, col_off, 0u64, nh)
+            sb_write_u64(mut buf, g, col_off, 8u64, p)
+            sb_write_u32(mut buf, g, col_off, 16u64, vlen.to_u32())
+            sb_write_u32(mut buf, g, col_off, 20u64, vlen.to_u32())
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sb_apply_any_s(mut buf: StateBuffer, col_off: u64, g: u64, v: [u8], want_last: bool) {
+    let has = sb_read_u8(buf, g, col_off, 12u64)
+    let vlen = v.len()
+    if has == 0u8 {
+        let nh = buf.arena.push_bytes(v)
+        sb_write_u64(mut buf, g, col_off, 0u64, nh)
+        sb_write_u32(mut buf, g, col_off, 8u64, vlen.to_u32())
+        sb_write_u8(mut buf, g, col_off, 12u64, 1u8)
+    } else if want_last {
+        let old_h = sb_read_u64(buf, g, col_off, 0u64)
+        let old_len = sb_read_u32(buf, g, col_off, 8u64).to_u64()
+        if vlen <= old_len {
+            buf.arena.overwrite_in_place(old_h, v)
+            sb_write_u32(mut buf, g, col_off, 8u64, vlen.to_u32())
+        } else {
+            let nh = buf.arena.push_bytes(v)
+            sb_write_u64(mut buf, g, col_off, 0u64, nh)
+            sb_write_u32(mut buf, g, col_off, 8u64, vlen.to_u32())
+        }
+    }
+}
+
+priv fn sb_add_i64_inner(
+    mut buf: StateBuffer,
+    mode: u8,
+    col_off: u64,
+    inner: bh_types.ColumnData,
+    nulls: [u8],
+    has_null: bool,
+    cmask: [u8],
+    is_if: bool,
+    idxs: [u64],
+    has_idxs: bool,
+    gids: [u64],
+    n: u64
+) {
+    let i = 0u64
+    match inner {
+        .Int8(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_i64(mut buf, mode, col_off, gids[i], xs[r].to_i64())
+                }
+                i += 1u64
+            }
+        }
+        .Int16(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_i64(mut buf, mode, col_off, gids[i], xs[r].to_i64())
+                }
+                i += 1u64
+            }
+        }
+        .Int32(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_i64(mut buf, mode, col_off, gids[i], xs[r].to_i64())
+                }
+                i += 1u64
+            }
+        }
+        .Int64(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_i64(mut buf, mode, col_off, gids[i], xs[r])
+                }
+                i += 1u64
+            }
+        }
+        other => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_i64(mut buf, mode, col_off, gids[i], col_i64_at(other, r))
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn sb_add_u64_inner(
+    mut buf: StateBuffer,
+    mode: u8,
+    col_off: u64,
+    inner: bh_types.ColumnData,
+    nulls: [u8],
+    has_null: bool,
+    cmask: [u8],
+    is_if: bool,
+    idxs: [u64],
+    has_idxs: bool,
+    gids: [u64],
+    n: u64
+) {
+    let i = 0u64
+    match inner {
+        .UInt8(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_u64(mut buf, mode, col_off, gids[i], xs[r].to_u64())
+                }
+                i += 1u64
+            }
+        }
+        .UInt16(xs) | .Date(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_u64(mut buf, mode, col_off, gids[i], xs[r].to_u64())
+                }
+                i += 1u64
+            }
+        }
+        .UInt32(xs) | .DateTime(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_u64(mut buf, mode, col_off, gids[i], xs[r].to_u64())
+                }
+                i += 1u64
+            }
+        }
+        .UInt64(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_u64(mut buf, mode, col_off, gids[i], xs[r])
+                }
+                i += 1u64
+            }
+        }
+        other => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_u64(mut buf, mode, col_off, gids[i], col_u64_at(other, r))
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn sb_add_f64_inner(
+    mut buf: StateBuffer,
+    mode: u8,
+    col_off: u64,
+    inner: bh_types.ColumnData,
+    nulls: [u8],
+    has_null: bool,
+    cmask: [u8],
+    is_if: bool,
+    idxs: [u64],
+    has_idxs: bool,
+    gids: [u64],
+    n: u64
+) {
+    let i = 0u64
+    match inner {
+        .Float32(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_f64(mut buf, mode, col_off, gids[i], xs[r].to_f64())
+                }
+                i += 1u64
+            }
+        }
+        .Float64(xs) => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_f64(mut buf, mode, col_off, gids[i], xs[r])
+                }
+                i += 1u64
+            }
+        }
+        other => {
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    sb_apply_f64(mut buf, mode, col_off, gids[i], col_f64_at(other, r))
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn sb_add_str_inner(
+    mut buf: StateBuffer,
+    is_minmax: bool,
+    flag: bool,
+    col_off: u64,
+    inner: bh_types.ColumnData,
+    nulls: [u8],
+    has_null: bool,
+    cmask: [u8],
+    is_if: bool,
+    idxs: [u64],
+    has_idxs: bool,
+    gids: [u64],
+    n: u64
+) {
+    let .String(sc) = inner else { return }
+    let i = 0u64
+    if is_minmax {
+        while i < n {
+            let r = if has_idxs { idxs[i] } else { i }
+            if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                let v = sc.get_view(r)
+                sb_apply_minmax_s(mut buf, col_off, gids[i], v, str_prefix_be8(v), flag)
+            }
+            i += 1u64
+        }
+    } else {
+        while i < n {
+            let r = if has_idxs { idxs[i] } else { i }
+            if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                sb_apply_any_s(mut buf, col_off, gids[i], sc.get_view(r), flag)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn sb_dispatch_scalar_col(
+    mut buf: StateBuffer,
+    func_id: AggFuncId,
+    col_off: u64,
+    inner: bh_types.ColumnData,
+    nulls: [u8],
+    has_null: bool,
+    cmask: [u8],
+    is_if: bool,
+    idxs: [u64],
+    has_idxs: bool,
+    gids: [u64],
+    n: u64
+) {
+    match func_id {
+        .SumI { .. } => sb_add_i64_inner(mut buf, 0u8, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AvgI => sb_add_i64_inner(mut buf, 1u8, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .MinMaxI { want_max, .. } => sb_add_i64_inner(mut buf, if want_max { 3u8 } else { 2u8 }, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AnyI { want_last, .. } => sb_add_i64_inner(mut buf, if want_last { 5u8 } else { 4u8 }, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .SumU { .. } => sb_add_u64_inner(mut buf, 0u8, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AvgU => sb_add_u64_inner(mut buf, 1u8, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .MinMaxU { want_max, .. } => sb_add_u64_inner(mut buf, if want_max { 3u8 } else { 2u8 }, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AnyU { want_last, .. } => sb_add_u64_inner(mut buf, if want_last { 5u8 } else { 4u8 }, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .SumF => sb_add_f64_inner(mut buf, 0u8, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AvgF => sb_add_f64_inner(mut buf, 1u8, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .MinMaxF { want_max, .. } => sb_add_f64_inner(mut buf, if want_max { 3u8 } else { 2u8 }, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AnyF { want_last, .. } => sb_add_f64_inner(mut buf, if want_last { 5u8 } else { 4u8 }, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .MinMaxS { want_max } => sb_add_str_inner(mut buf, true, want_max, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        .AnyS { want_last } => sb_add_str_inner(mut buf, false, want_last, col_off, inner, nulls, has_null, cmask, is_if, idxs, has_idxs, gids, n),
+        _ => {}
+    }
+}
+
+priv fn sb_scalar_add_impl(
+    mut buf: StateBuffer,
+    col_idx: u64,
+    args: Vec<bh_types.ColumnData>,
+    cmask: [u8],
+    idxs: [u64],
+    has_idxs: bool,
+    gids: [u64],
+    n: u64
+) {
+    if n == 0u64 || col_idx >= buf.layout.cols.len() {
+        return
+    }
+    let col = buf.layout.cols[col_idx].clone()
+    let col_off = col.offset.to_u64()
+    let is_if = agg_spec_is_if(col.spec)
+    let arg_pos = col.spec.arg_idx ?? 0u64
+    if col.func_id is .Count {
+        let skip_null = col.spec.kind is .CountCol
+        if skip_null && arg_pos < args.len() {
+            let (nulls, has_null): ([u8], bool) = match args[arg_pos] {
+                .Nullable { nulls, .. } => (nulls.view_of(), true),
+                _ => ([], false),
+            }
+            let i = 0u64
+            while i < n {
+                let r = if has_idxs { idxs[i] } else { i }
+                if (!is_if || cmask[i] != 0u8) && (!has_null || nulls[r] == 0u8) {
+                    let g = gids[i]
+                    sb_write_u64(mut buf, g, col_off, 0u64, sb_read_u64(buf, g, col_off, 0u64) + 1u64)
+                }
+                i += 1u64
+            }
+        } else {
+            let i = 0u64
+            while i < n {
+                if !is_if || cmask[i] != 0u8 {
+                    let g = gids[i]
+                    sb_write_u64(mut buf, g, col_off, 0u64, sb_read_u64(buf, g, col_off, 0u64) + 1u64)
+                }
+                i += 1u64
+            }
+        }
+        return
+    }
+    if arg_pos >= args.len() {
+        return
+    }
+    match args[arg_pos] {
+        .Nullable { inner, nulls } => sb_dispatch_scalar_col(mut buf, col.func_id, col_off, inner.view(), nulls.view_of(), true, cmask, is_if, idxs, has_idxs, gids, n),
+        other => sb_dispatch_scalar_col(mut buf, col.func_id, col_off, other, [], false, cmask, is_if, idxs, has_idxs, gids, n),
+    }
+}
+
+/// Adds a full batch of `rows` values into scalar aggregate column `col_idx`.
+pub fn sb_scalar_add_batch(
+    mut buf: StateBuffer,
+    col_idx: u64,
+    args: Vec<bh_types.ColumnData>,
+    cmask: [u8],
+    gids: [u64],
+    rows: u64
+) {
+    sb_scalar_add_impl(mut buf, col_idx, args, cmask, [], false, gids, rows)
+}
+
+/// Adds `n` selected row indices (`idxs[0..n]`) into scalar aggregate column `col_idx`.
+pub fn sb_scalar_add_selected(
+    mut buf: StateBuffer,
+    col_idx: u64,
+    args: Vec<bh_types.ColumnData>,
+    cmask: [u8],
+    idxs: [u64],
+    gids: [u64],
+    n: u64
+) {
+    sb_scalar_add_impl(mut buf, col_idx, args, cmask, idxs, true, gids, n)
+}
+
+/// Merges scalar column `col_idx` from `src` into `dst` using `remap[src_gid] = dst_gid`.
+@overflow(wrap)
+pub fn sb_scalar_merge_col(mut dst: StateBuffer, src: StateBuffer, col_idx: u64, remap: [u64]) {
+    if col_idx >= dst.layout.cols.len() || col_idx >= src.layout.cols.len() {
+        return
+    }
+    let fid = dst.layout.cols[col_idx].func_id.clone()
+    let col_off = dst.layout.cols[col_idx].offset.to_u64()
+    let src_off = src.layout.cols[col_idx].offset.to_u64()
+    let n = src.groups
+    if n > remap.len() {
+        return
+    }
+    let i = 0u64
+    match fid {
+        .Count => {
+            while i < n {
+                let sc = sb_read_u64(src, i, src_off, 0u64)
+                if sc != 0u64 {
+                    let g = remap[i]
+                    sb_write_u64(mut dst, g, col_off, 0u64, sb_read_u64(dst, g, col_off, 0u64) + sc)
+                }
+                i += 1u64
+            }
+        }
+        .SumI { .. } | .SumU { .. } => {
+            while i < n {
+                if sb_read_u8(src, i, src_off, 8u64) != 0u8 {
+                    let g = remap[i]
+                    let sv = sb_read_u64(src, i, src_off, 0u64)
+                    sb_write_u64(mut dst, g, col_off, 0u64, sb_read_u64(dst, g, col_off, 0u64) + sv)
+                    sb_write_u8(mut dst, g, col_off, 8u64, 1u8)
+                }
+                i += 1u64
+            }
+        }
+        .SumF => {
+            while i < n {
+                if sb_read_u8(src, i, src_off, 8u64) != 0u8 {
+                    let g = remap[i]
+                    let s = std.f64.from_bits(sb_read_u64(dst, g, col_off, 0u64))
+                        + std.f64.from_bits(sb_read_u64(src, i, src_off, 0u64))
+                    sb_write_u64(mut dst, g, col_off, 0u64, std.f64.to_bits(s))
+                    sb_write_u8(mut dst, g, col_off, 8u64, 1u8)
+                }
+                i += 1u64
+            }
+        }
+        .AvgI | .AvgU => {
+            while i < n {
+                let sc = sb_read_u64(src, i, src_off, 8u64)
+                if sc != 0u64 {
+                    let g = remap[i]
+                    let sv = sb_read_u64(src, i, src_off, 0u64)
+                    sb_write_u64(mut dst, g, col_off, 0u64, sb_read_u64(dst, g, col_off, 0u64) + sv)
+                    sb_write_u64(mut dst, g, col_off, 8u64, sb_read_u64(dst, g, col_off, 8u64) + sc)
+                }
+                i += 1u64
+            }
+        }
+        .AvgF => {
+            while i < n {
+                let sc = sb_read_u64(src, i, src_off, 8u64)
+                if sc != 0u64 {
+                    let g = remap[i]
+                    let s = std.f64.from_bits(sb_read_u64(dst, g, col_off, 0u64))
+                        + std.f64.from_bits(sb_read_u64(src, i, src_off, 0u64))
+                    sb_write_u64(mut dst, g, col_off, 0u64, std.f64.to_bits(s))
+                    sb_write_u64(mut dst, g, col_off, 8u64, sb_read_u64(dst, g, col_off, 8u64) + sc)
+                }
+                i += 1u64
+            }
+        }
+        .MinMaxI { want_max, .. } => {
+            let mode = if want_max { 3u8 } else { 2u8 }
+            while i < n {
+                if sb_read_u8(src, i, src_off, 8u64) != 0u8 {
+                    sb_apply_i64(mut dst, mode, col_off, remap[i], sb_read_u64(src, i, src_off, 0u64).to_i64())
+                }
+                i += 1u64
+            }
+        }
+        .MinMaxU { want_max, .. } => {
+            let mode = if want_max { 3u8 } else { 2u8 }
+            while i < n {
+                if sb_read_u8(src, i, src_off, 8u64) != 0u8 {
+                    sb_apply_u64(mut dst, mode, col_off, remap[i], sb_read_u64(src, i, src_off, 0u64))
+                }
+                i += 1u64
+            }
+        }
+        .MinMaxF { want_max, .. } => {
+            let mode = if want_max { 3u8 } else { 2u8 }
+            while i < n {
+                if sb_read_u8(src, i, src_off, 8u64) != 0u8 {
+                    let v = std.f64.from_bits(sb_read_u64(src, i, src_off, 0u64))
+                    sb_apply_f64(mut dst, mode, col_off, remap[i], v)
+                }
+                i += 1u64
+            }
+        }
+        .MinMaxS { want_max } => {
+            while i < n {
+                let sh = sb_read_u64(src, i, src_off, 0u64)
+                if sh != ARENA_NULL {
+                    let slen = sb_read_u32(src, i, src_off, 16u64).to_u64()
+                    let sp = sb_read_u64(src, i, src_off, 8u64)
+                    sb_apply_minmax_s(mut dst, col_off, remap[i], src.arena.slice_at(sh, slen), sp, want_max)
+                }
+                i += 1u64
+            }
+        }
+        .AnyI { want_last, .. } | .AnyU { want_last, .. } | .AnyF { want_last, .. } => {
+            let mode = if want_last { 5u8 } else { 4u8 }
+            while i < n {
+                if sb_read_u8(src, i, src_off, 8u64) != 0u8 {
+                    sb_apply_u64(mut dst, mode, col_off, remap[i], sb_read_u64(src, i, src_off, 0u64))
+                }
+                i += 1u64
+            }
+        }
+        .AnyS { want_last } => {
+            while i < n {
+                if sb_read_u8(src, i, src_off, 12u64) != 0u8 {
+                    let sh = sb_read_u64(src, i, src_off, 0u64)
+                    let slen = sb_read_u32(src, i, src_off, 8u64).to_u64()
+                    sb_apply_any_s(mut dst, col_off, remap[i], src.arena.slice_at(sh, slen), want_last)
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Finalizes scalar aggregate column `col_idx` into an exact typed `ColumnData`.
+pub fn sb_scalar_finalize_col(
+    buf: StateBuffer,
+    col_idx: u64,
+    return_type: bh_types.DataType
+) -> bh_types.ColumnData {
+    let col = buf.layout.cols[col_idx].clone()
+    let col_off = col.offset.to_u64()
+    let n = buf.groups
+    let g = 0u64
+    match col.func_id {
+        .Count => {
+            let out: Vec<u64> = Vec.with_capacity(n)
+            while g < n {
+                out.push(sb_read_u64(buf, g, col_off, 0u64))
+                g += 1u64
+            }
+            .UInt64(out)
+        }
+        .SumI { .. } | .MinMaxI { .. } | .AnyI { .. } => {
+            let vals: Vec<i64> = Vec.with_capacity(n)
+            let has: Vec<u8> = Vec.with_capacity(n)
+            while g < n {
+                vals.push(sb_read_u64(buf, g, col_off, 0u64).to_i64())
+                has.push(sb_read_u8(buf, g, col_off, 8u64))
+                g += 1u64
+            }
+            finish_int_state(move vals, has, return_type)
+        }
+        .SumU { .. } | .MinMaxU { .. } | .AnyU { .. } => {
+            let vals: Vec<u64> = Vec.with_capacity(n)
+            let has: Vec<u8> = Vec.with_capacity(n)
+            while g < n {
+                vals.push(sb_read_u64(buf, g, col_off, 0u64))
+                has.push(sb_read_u8(buf, g, col_off, 8u64))
+                g += 1u64
+            }
+            finish_uint_state(move vals, has, return_type)
+        }
+        .SumF | .MinMaxF { .. } | .AnyF { .. } => {
+            let vals: Vec<f64> = Vec.with_capacity(n)
+            let has: Vec<u8> = Vec.with_capacity(n)
+            while g < n {
+                vals.push(std.f64.from_bits(sb_read_u64(buf, g, col_off, 0u64)))
+                has.push(sb_read_u8(buf, g, col_off, 8u64))
+                g += 1u64
+            }
+            finish_float_state(move vals, has, return_type)
+        }
+        .AvgI => {
+            let sums: Vec<i64> = Vec.with_capacity(n)
+            let cnts: Vec<u64> = Vec.with_capacity(n)
+            while g < n {
+                sums.push(sb_read_u64(buf, g, col_off, 0u64).to_i64())
+                cnts.push(sb_read_u64(buf, g, col_off, 8u64))
+                g += 1u64
+            }
+            finish_avg_i64(sums, cnts, return_type)
+        }
+        .AvgU => {
+            let sums: Vec<u64> = Vec.with_capacity(n)
+            let cnts: Vec<u64> = Vec.with_capacity(n)
+            while g < n {
+                sums.push(sb_read_u64(buf, g, col_off, 0u64))
+                cnts.push(sb_read_u64(buf, g, col_off, 8u64))
+                g += 1u64
+            }
+            finish_avg_u64(sums, cnts, return_type)
+        }
+        .AvgF => {
+            let sums: Vec<f64> = Vec.with_capacity(n)
+            let cnts: Vec<u64> = Vec.with_capacity(n)
+            while g < n {
+                sums.push(std.f64.from_bits(sb_read_u64(buf, g, col_off, 0u64)))
+                cnts.push(sb_read_u64(buf, g, col_off, 8u64))
+                g += 1u64
+            }
+            finish_avg_f64(sums, cnts, return_type)
+        }
+        .MinMaxS { .. } => {
+            let dt_u = finish_unwrap_lc(return_type)
+            let nullable = dt_nullable(dt_u)
+            let sc = bh_types.StringColumn.with_capacity(n, 0u64)
+            let nulls: Vec<u8> = Vec.with_capacity(n)
+            while g < n {
+                let h = sb_read_u64(buf, g, col_off, 0u64)
+                if h == ARENA_NULL {
+                    sc.push_bytes([])
+                    if nullable { nulls.push(1u8) }
+                } else {
+                    let blen = sb_read_u32(buf, g, col_off, 16u64).to_u64()
+                    sc.push_bytes(buf.arena.slice_at(h, blen))
+                    if nullable { nulls.push(0u8) }
+                }
+                g += 1u64
+            }
+            let res: bh_types.ColumnData = if nullable {
+                .Nullable { inner: std.Box.new(.String(sc)), nulls: nulls }
+            } else {
+                .String(sc)
+            }
+            finish_wrap_lc(return_type, res)
+        }
+        .AnyS { .. } => {
+            let dt_u = finish_unwrap_lc(return_type)
+            let nullable = dt_nullable(dt_u)
+            let sc = bh_types.StringColumn.with_capacity(n, 0u64)
+            let nulls: Vec<u8> = Vec.with_capacity(n)
+            while g < n {
+                let has = sb_read_u8(buf, g, col_off, 12u64)
+                if has == 0u8 {
+                    sc.push_bytes([])
+                    if nullable { nulls.push(1u8) }
+                } else {
+                    let h = sb_read_u64(buf, g, col_off, 0u64)
+                    let blen = sb_read_u32(buf, g, col_off, 8u64).to_u64()
+                    sc.push_bytes(buf.arena.slice_at(h, blen))
+                    if nullable { nulls.push(0u8) }
+                }
+                g += 1u64
+            }
+            let res: bh_types.ColumnData = if nullable {
+                .Nullable { inner: std.Box.new(.String(sc)), nulls: nulls }
+            } else {
+                .String(sc)
+            }
+            finish_wrap_lc(return_type, res)
+        }
+        _ => bh_types.ColumnData.with_capacity(return_type, 0u64),
+    }
+}
