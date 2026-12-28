@@ -37,15 +37,16 @@ BloodHouse directly attaches ClickHouse 27.1's exact on-disk MergeTree part dire
 
 </div>
 
-| Configuration (Byte-for-Byte Identical CH 27.1 Parts) | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH Total | GeoMean vs CH | Faster than CH |
+| Configuration (Byte-for-Byte Identical CH 27.1 Parts) | Pass | Total (s) | Median (ms) | Max (ms) | Peak RSS | vs CH Pair | GeoMean vs CH | Faster than CH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **BloodHouse In-Mem (`ZSTD+T64+Sparse`, 27 parts)** | **43/43** | **8.86** | **123.7** | **1,021.3** | **6.23 GiB** | **1.03×** | **0.784×** | **29 / 43** |
-| **BloodHouse 3 GiB Spill (`ZSTD+T64+Sparse`, 27 parts)** | **43/43** | **11.31** | **123.8** | **1,660.3** | **2.95 GiB** | **1.32×** | **0.838×** | **28 / 43** |
-| Stock ClickHouse 27.1.1.1793 (`ZSTD+T64+Sparse`, same 27 parts) | 43/43 | 8.58 | 127.4 | 796.1 | 6.30 GiB | 1.00× | 1.000× | — |
+| Stock ClickHouse 27.1.1.1793 In-Mem (`ZSTD+T64+Sparse`, same 27 parts) | 43/43 | 8.58 | 127.4 | 796.1 | 6.30 GiB | 1.00× | 1.000× | — |
+| **BloodHouse 3 GiB Spill (`ZSTD+T64+Sparse`, 27 parts)** | **43/43** | **11.31** | **123.8** | **1,660.3** | **2.95 GiB** | **1.13×** | **0.856×** | **27 / 43** |
+| Stock ClickHouse 27.1.1.1793 3 GiB Spill (`ZSTD+T64+Sparse`, same 27 parts) | 43/43 | 10.05 | 117.1 | 1,268.1 | 2.89 GiB | 1.00× | 1.000× | — |
 | **BloodHouse In-Mem (`LZ4`, 1 part)** | **43/43** | **6.86** | **93.3** | **744.2** | **5.94 GiB** | **1.20×** | **0.885×** | **24 / 43** |
-| Stock ClickHouse 27.1.1.1793 (`LZ4`, same 1 part) | 43/43 | 5.74 | 74.3 | 600.0 | 6.05 GiB | 1.00× | 1.000× | — |
+| Stock ClickHouse 27.1.1.1793 In-Mem (`LZ4`, same 1 part) | 43/43 | 5.74 | 74.3 | 600.0 | 6.05 GiB | 1.00× | 1.000× | — |
 
-- **Lower Peak RAM than ClickHouse even In-Memory:** BloodHouse In-Mem peaks at **`6.23 GiB`** (`6,382 MiB`) on `ZSTD+T64+Sparse` vs ClickHouse's `6.30 GiB` (`6,456 MiB`), and **`5.94 GiB`** on `LZ4` vs ClickHouse's `6.05 GiB`. Under a hard 3 GiB cap, external spill runs all 43 queries in **`11.31 s`** at **`2.95 GiB`** Peak RSS (`0` false spills, `0` leaked spill files) while still beating uncapped ClickHouse on **28/43** queries.
+- **Lower Peak RAM than ClickHouse In-Memory, and Neck-and-Neck Under 3 GiB Spill:** BloodHouse In-Mem peaks at **`6.23 GiB`** (`6,382 MiB`) on `ZSTD+T64+Sparse` vs ClickHouse's `6.30 GiB` (`6,456 MiB`), and **`5.94 GiB`** on `LZ4` vs ClickHouse's `6.05 GiB`. Under a matched 3 GiB memory cap (ClickHouse run with `--max_memory_usage=3221225472 --max_bytes_before_external_group_by=1610612736 --max_bytes_before_external_sort=1610612736`), BloodHouse runs all 43 queries in **`11.31 s`** at **`2.95 GiB`** Peak RSS (`0` false spills, `0` leaked spill files) vs ClickHouse's **`10.05 s`** at **`2.89 GiB`** (**`1.13×`** total, **`0.856×`** geomean, **`27/43`** wins — beating ClickHouse even on spilling `Q28`!).
 - **Fresh 100M Ingest & Background Compaction:** Streaming all 100 Parquet files (`13.73 GiB`, `99,997,497` rows) with open-once batched parallel Parquet decode, column-by-column Wide writes, 2-phase Vertical/Columnar K-way merges, and disjoint parallel merges per table (`--background-merges --wait-for-merges --merge-threads 4`) completes in **`158.72 s`** (down from `683.25 s`, **4.30× faster**; vs ClickHouse's `44.56 s`), compacting down to **12 clean active parts** (`0` outdated directories vs ClickHouse's `312`, `CHECK TABLE hits = 1`) at **`12.25 GiB` Peak RSS** vs ClickHouse's `14.38 GiB` (`-2.13 GiB` lower RAM).
 
 ### All 43 Queries at 100M Rows (`ZSTD+T64+Sparse`, Same 27 Parts)
@@ -125,7 +126,7 @@ Because it's easy for autonomous agents to accidentally overfit to a fixed bench
 - **Wire & Format Interop:** Verified against `pyarrow 27.0`, ClickHouse `27.1` `Native` (`client_revision = 0`), and full-spec `Parquet` read/write, `SELECT ... INTO OUTFILE`, and generalized `file()`/`DESCRIBE file()`/`INFILE`.
 - **Differential & Anti-Cheating Fuzzing:** `1,000/1,000` differential SQL fuzzer seeds (`oracle/fuzz_diff.py`, `0` regressions) and `200/200` ClickBench mutant queries (`oracle/clickbench/fuzz_clickbench_mutants.py`) across randomized tables, columns, filters, and literals.
 - **Bidirectional Layer-1 MergeTree Interop:** ClickHouse 27.1 ↔ BloodHouse `ATTACH PART`, `CHECK TABLE = 1`, and exact `SELECT` parity in both directions across Compact, Wide, sparse Wide, multi-codec (`0x91`–`0x95`), `PARTITION BY`, 5-component mutated part names, and all supported scalar, composite (`Array`/`Tuple`/`Map`), and `LowCardinality` types.
-- **100M ClickBench Gate:** `43/43` exact pass on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts in both In-Memory (**`8.86 s`** 3-run median, **`0.784×`** geo, **`29/43`** wins, **`6.23 GiB`** Peak RSS) and 3 GiB Spill (**`11.31 s`** 3-run median, **`2.95 GiB`** max Peak RSS, **`28/43`** wins, `0` false spills, `0` leftover spill files) modes, plus **`6.86 s`** (`0.885×` geo, **`24/43`** wins) on ClickHouse's exact 1-part `LZ4` dataset, `CHECK TABLE hits = 1` on both datasets, and `158.72 s` fresh 100M ingest/merge (`12/12` parts).
+- **100M ClickBench Gate:** `43/43` exact pass on ClickHouse 27.1's exact 27 `ZSTD+T64+Sparse` parts in both In-Memory (**`8.86 s`** 3-run median, **`0.784×`** geo, **`29/43`** wins, **`6.23 GiB`** Peak RSS vs CH `8.58 s` / `6.30 GiB`) and 3 GiB Spill (**`11.31 s`** 3-run median, **`2.95 GiB`** max Peak RSS, **`0.856×`** geo, **`27/43`** wins vs CH 3 GiB Spill `10.05 s` / `2.89 GiB`, `0` false spills, `0` leftover spill files) modes, plus **`6.86 s`** (`0.885×` geo, **`24/43`** wins) on ClickHouse's exact 1-part `LZ4` dataset, `CHECK TABLE hits = 1` on both datasets, and `158.72 s` fresh 100M ingest/merge (`12/12` parts).
 
 ---
 

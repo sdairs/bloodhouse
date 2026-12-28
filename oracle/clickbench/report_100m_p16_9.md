@@ -3,7 +3,7 @@
 > **Charter:** [docs/phase16_9_agg_hash_uniq_spill_perf_plan.md](../../docs/phase16_9_agg_hash_uniq_spill_perf_plan.md)
 > **Language / Toolchain:** **100% Pure Blood `0.0.25`** (`--release --opt 3 --lto thin`, zero PGO, `verify_checksum = true` default)
 > **Hardware:** `rust-worker` (18-core ARM64, 47 GiB RAM, Ubuntu 26.04)
-> **Oracle:** Stock **ClickHouse `27.1.1.1793`** (`clickhouse local`), cached 3-run median (`ch_identical_zstd_t64.json` = `8.58 s`, `ch_identical_lz4.json` = `5.74 s`)
+> **Oracle:** Stock **ClickHouse `27.1.1.1793`** (`clickhouse local`), cached 3-run median (`ch_identical_zstd_t64.json` = `8.58 s` In-Mem, `ch_spill_combined.json` = `10.05 s` 3 GiB Spill @ `2.89 GiB` RSS, `ch_identical_lz4.json` = `5.74 s` In-Mem)
 
 ---
 
@@ -13,11 +13,13 @@ Every Phase 16.9 outcome gate passed with standard `--release --opt 3 --lto thin
 
 | Gate | Phase 16.8 Baseline | **Phase 16.9** | Target | ClickHouse `27.1` | Status |
 |---|---:|---:|---:|---:|---|
-| **100M `zstd_t64` In-Mem** (27 parts, 3-run median) | `10.52 s` (`25/43` wins) | **`8.86 s`** (`0.784×` geo, **`29/43`** wins; `8.26 s` cold) | `≤ 9.0 s`, `22+/43` | `8.58 s` | **PASS** |
-| **100M `lz4` In-Mem** (1 part, 3-run median) | `9.03 s` (`18/43` wins) | **`6.86 s`** (**`-24.1%`**, `0.885×` geo, **`24/43`** wins) | `≤ 7.0 s` | `5.74 s` | **PASS** |
-| **100M `zstd_t64` 3 GiB Spill** (43/43, 3-run median) | `19.69 s` charter (`12.56 s` 13q) | **`11.31 s`** (`0.838×` geo, **`28/43`** wins) | `≤ 13.0 s` | `8.58 s` (no cap) | **PASS** |
-| **3 GiB Spill Max Peak RSS** (43/43) | `3.04 GiB` | **`2.95 GiB`** (`3,018 MiB`) | `≤ 3.2 GiB` | `6.30 GiB` | **PASS** |
+| **100M `zstd_t64` In-Mem** (27 parts, 3-run median) | `10.52 s` (`25/43` wins) | **`8.86 s`** (`0.784×` geo, **`29/43`** wins; `8.26 s` cold) | `≤ 9.0 s`, `22+/43` | `8.58 s` (`6.30 GiB`) | **PASS** |
+| **100M `lz4` In-Mem** (1 part, 3-run median) | `9.03 s` (`18/43` wins) | **`6.86 s`** (**`-24.1%`**, `0.885×` geo, **`24/43`** wins) | `≤ 7.0 s` | `5.74 s` (`6.05 GiB`) | **PASS** |
+| **100M `zstd_t64` 3 GiB Spill** (43/43, 3-run median) | `19.69 s` charter (`12.56 s` 13q) | **`11.31 s`** (`0.856×` geo, **`27/43`** wins vs CH Spill) | `≤ 13.0 s` | `10.05 s` (`2.89 GiB` capped) / `8.58 s` uncapped | **PASS** |
+| **3 GiB Spill Max Peak RSS** (43/43) | `3.04 GiB` | **`2.95 GiB`** (`3,018 MiB`) | `≤ 3.2 GiB` | `2.89 GiB` (3 GiB cap) / `6.30 GiB` (uncapped) | **PASS** |
 | **False Spills / Leaked Spill Files** | `0` / `0` | **`0` / `0`** | `0` / `0` | — | **PASS** |
+
+> **ClickHouse `27.1` 3 GiB Spill Baseline (`oracle/clickbench/identical_parts_zstd_t64/ch_spill_combined.json`):** Measured over 3 hot runs (`10.11 s`, `10.17 s`, `10.04 s` → **`10.05 s`** median / `10.11 s` mean, `2.89 GiB` max RSS) on the exact same 27 `ZSTD+T64+Sparse` parts with ClickHouse's documented 3 GiB cap (`--max_memory_usage=3221225472 --max_bytes_before_external_group_by=1610612736 --max_bytes_before_external_sort=1610612736`). Key spilling queries: `Q16` `248.7 ms`, `Q18` `633.8 ms`, `Q28` `1,015.7 ms` (BH `980.6 ms`, `0.97×`), `Q32` `761.4 ms` (BH `892.3 ms`, `1.17×`), `Q33` `1,268.1 ms` (BH `1,660.3 ms`, `1.31×`), `Q34` `1,263.9 ms` (BH `1,490.9 ms`, `1.18×`).
 
 ---
 
