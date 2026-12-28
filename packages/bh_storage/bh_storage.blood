@@ -188,12 +188,52 @@ pub struct ScanPlan {
     pub key_prune_ns: u64 = 0
     pub cache_events: bh_trace.ProfileCounters = bh_trace.ProfileCounters.zero()
     pub stripes: Vec<ChunkStripe> = []
+    pub plan_worker_traces: Vec<bh_trace.WorkerTrace> = []
 }
 
 /// Maximum number of warm per-stream decompressed blocks retained per worker context.
 /// Keyed 1-slot-per-stream so sequential scans reuse the exact same L2/L3-hot
 /// `DecompressBuf` in place instead of pinning 24 stale blocks per worker.
 pub const MAX_WORKER_BLOCK_SLOTS: u64 = 12u64
+
+/// Maximum number of open stream handles (`ReadMap` + `Shared<Fd>`) retained inside a
+/// worker-local `WorkerReadCtx` (128 prevents mid-chunk eviction on 105-column `SELECT *`).
+pub const MAX_WORKER_HANDLE_SLOTS: u64 = 128u64
+
+/// Maximum number of shared `.cmrk2` mark vectors retained inside a worker-local `WorkerReadCtx`.
+pub const MAX_WORKER_MARKS_SLOTS: u64 = 128u64
+
+/// Worker-local cached read-only file mapping (`<= 16 MiB` `.bin` streams).
+pub linear struct WorkerMapHandle {
+    pub path: str
+    pub gen: u64
+    pub pooled: bool
+    pub map: std.ReadMap
+    pub stamp: u64
+}
+
+pub fn WorkerMapHandle.into_parts(move h: WorkerMapHandle) -> (str, u64, bool, std.ReadMap) {
+    let WorkerMapHandle { path, gen, pooled, map, stamp } = h
+    let _ = stamp
+    (path, gen, pooled, move map)
+}
+
+/// Worker-local cached shared read-only file descriptor (`> 16 MiB` `.bin` streams).
+pub linear struct WorkerFdHandle {
+    pub path: str
+    pub gen: u64
+    pub size: u64
+    pub fd: std.sync.Shared<std.os.Fd>
+    pub stamp: u64
+}
+
+/// Worker-local cached shared immutable marks vector (`<stream>.cmrk2`).
+pub linear struct WorkerMarksHandle {
+    pub path: str
+    pub gen: u64
+    pub marks: std.sync.Shared<Vec<bh_part_format.Mark>>
+    pub stamp: u64
+}
 
 /// One cached decompressed ClickHouse block inside a worker-local `WorkerReadCtx`.
 pub struct StreamBlockEntry {
@@ -207,9 +247,12 @@ pub struct StreamBlockEntry {
 /// Persistent per-worker storage read context threaded from `bh_exec` workers into
 /// `bh_mergetree`. Retains warm `DecompressBuf` allocations (avoiding `memset(0)` and
 /// `munmap` churn mid-scan), shared codec scratch, reusable `pread` I/O buffer
-/// (with single-stream read-ahead window reuse), cross-block span scratch, and a
-/// cached LowCardinality dictionary buffer.
-pub struct WorkerReadCtx {
+/// (with single-stream read-ahead window reuse), cross-block span scratch, a
+/// cached LowCardinality dictionary buffer, a 1-slot `EngineKind` cache keyed by
+/// `(table_key, cache_gen)`, up to `MAX_WORKER_MARKS_SLOTS` shared mark vectors,
+/// and up to `MAX_WORKER_HANDLE_SLOTS` open stream handles (`ReadMap` / `Shared<Fd>`)
+/// for zero-mutex reuse across chunks.
+pub linear struct WorkerReadCtx {
     pub blocks: Vec<StreamBlockEntry>
     pub clock: u64
     pub decompress_scratch: bh_codec.DecompressScratch
@@ -219,6 +262,15 @@ pub struct WorkerReadCtx {
     pub span_scratch: Vec<u8>
     pub dict_key: str
     pub dict_data: Vec<u8>
+    pub map_handles: Vec<WorkerMapHandle>
+    pub fd_handles: Vec<WorkerFdHandle>
+    pub handle_clock: u64
+    pub engine_cache_key: str
+    pub engine_cache_gen: u64
+    pub engine_cache_val: EngineKind
+    pub has_engine_cache: bool
+    pub marks_handles: Vec<WorkerMarksHandle>
+    pub marks_clock: u64
 }
 
 pub fn WorkerReadCtx.new() -> WorkerReadCtx {
@@ -232,7 +284,530 @@ pub fn WorkerReadCtx.new() -> WorkerReadCtx {
         span_scratch: Vec.new<u8>()
         dict_key: ""
         dict_data: Vec.new<u8>()
+        map_handles: Vec.new_linear<WorkerMapHandle>()
+        fd_handles: Vec.new_linear<WorkerFdHandle>()
+        handle_clock: 0u64
+        engine_cache_key: ""
+        engine_cache_gen: 0u64
+        engine_cache_val: .MergeTree
+        has_engine_cache: false
+        marks_handles: Vec.new_linear<WorkerMarksHandle>()
+        marks_clock: 0u64
     }
+}
+
+priv fn close_worker_map_handle(move h: WorkerMapHandle) {
+    let WorkerMapHandle { path, gen, pooled, map, stamp } = h
+    let _ = path
+    let _ = gen
+    let _ = pooled
+    let _ = stamp
+    std.ReadMap.close(move map) ?? ()
+}
+
+priv fn close_worker_fd_handle(move h: WorkerFdHandle) needs { std.sys.Fs } {
+    let WorkerFdHandle { path, gen, size, fd, stamp } = h
+    let _ = path
+    let _ = gen
+    let _ = size
+    let _ = stamp
+    std.sync.Shared.release_with<std.os.Fd>(move fd, |move raw_fd: std.os.Fd| {
+        std.sys.Fs.close_quiet(move raw_fd)
+    })
+}
+
+priv fn close_worker_marks_handle(move h: WorkerMarksHandle) {
+    let WorkerMarksHandle { path, gen, marks, stamp } = h
+    let _ = path
+    let _ = gen
+    let _ = stamp
+    std.sync.Shared.release(move marks)
+}
+
+/// Releases all worker-local cached `ReadMap`, `Shared<Fd>`, and `Shared<Vec<Mark>>` handles.
+pub fn WorkerReadCtx.close(move ctx: WorkerReadCtx) needs { std.sys.Fs } {
+    let WorkerReadCtx {
+        blocks,
+        clock,
+        decompress_scratch,
+        io_buf,
+        io_key,
+        io_file_off,
+        span_scratch,
+        dict_key,
+        dict_data,
+        map_handles,
+        fd_handles,
+        handle_clock,
+        engine_cache_key,
+        engine_cache_gen,
+        engine_cache_val,
+        has_engine_cache,
+        marks_handles,
+        marks_clock,
+    } = ctx
+    let _ = blocks
+    let _ = clock
+    let _ = decompress_scratch
+    let _ = io_buf
+    let _ = io_key
+    let _ = io_file_off
+    let _ = span_scratch
+    let _ = dict_key
+    let _ = dict_data
+    let _ = handle_clock
+    let _ = engine_cache_key
+    let _ = engine_cache_gen
+    let _ = engine_cache_val
+    let _ = has_engine_cache
+    let _ = marks_clock
+    Vec.drain_with<WorkerMapHandle>(move map_handles, |move h: WorkerMapHandle| {
+        close_worker_map_handle(move h)
+    })
+    Vec.drain_with<WorkerFdHandle>(move fd_handles, |move h: WorkerFdHandle| {
+        close_worker_fd_handle(move h)
+    })
+    Vec.drain_with<WorkerMarksHandle>(move marks_handles, |move h: WorkerMarksHandle| {
+        close_worker_marks_handle(move h)
+    })
+}
+
+/// Returns the cached `EngineKind` for `key` if present and `cur_gen` matches.
+pub fn WorkerReadCtx.get_engine_cache(
+    ctx: WorkerReadCtx,
+    key: str,
+    cur_gen: u64,
+) -> Option<EngineKind> {
+    if ctx.has_engine_cache && ctx.engine_cache_gen == cur_gen && ctx.engine_cache_key == key {
+        .Some(ctx.engine_cache_val)
+    } else {
+        .None
+    }
+}
+
+/// Updates the 1-slot worker-local `EngineKind` cache.
+pub fn WorkerReadCtx.put_engine_cache(
+    mut ctx: WorkerReadCtx,
+    key: str,
+    cur_gen: u64,
+    engine: EngineKind,
+) {
+    ctx.engine_cache_key = key.clone()
+    ctx.engine_cache_gen = cur_gen
+    ctx.engine_cache_val = engine
+    ctx.has_engine_cache = true
+}
+
+/// Returns total number of cached `.cmrk2` mark handles retained in `ctx`.
+pub fn WorkerReadCtx.marks_handle_count(ctx: WorkerReadCtx) -> u64 {
+    ctx.marks_handles.len_linear()
+}
+
+/// Looks up a matching `Shared<Vec<Mark>>` handle in `ctx` (zero mutex) and returns a shared clone.
+/// If the cached handle's generation differs from `cur_gen`, it is evicted and `.None` returned.
+pub fn WorkerReadCtx.get_marks_handle(
+    mut ctx: WorkerReadCtx,
+    path: str,
+    cur_gen: u64,
+) -> Option<std.sync.Shared<Vec<bh_part_format.Mark>>> {
+    let n = ctx.marks_handles.len_linear()
+    let i: u64 = 0u64
+    while i < n {
+        let matched = ctx.marks_handles.view_linear()[i].path == path
+        if matched {
+            let is_fresh = ctx.marks_handles.view_linear()[i].gen == cur_gen
+            if is_fresh {
+                ctx.marks_clock += 1u64
+                let st = ctx.marks_clock
+                let opt_h: Option<WorkerMarksHandle> = try {
+                    .Some(std.Vec.swap_remove<WorkerMarksHandle>(mut ctx.marks_handles, i)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move opt_h {
+                    .Some(h) => {
+                        let out_marks = std.sync.Shared.share(h.marks)
+                        let WorkerMarksHandle { path: hp, gen: hg, marks: hm, stamp: _ } = h
+                        ctx.marks_handles.push_linear(WorkerMarksHandle {
+                            path: hp
+                            gen: hg
+                            marks: move hm
+                            stamp: st
+                        })
+                        return .Some(move out_marks)
+                    },
+                    .None => return .None,
+                }
+            } else {
+                let opt_h: Option<WorkerMarksHandle> = try {
+                    .Some(std.Vec.swap_remove<WorkerMarksHandle>(mut ctx.marks_handles, i)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move opt_h {
+                    .Some(h) => close_worker_marks_handle(move h),
+                    .None => (),
+                }
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn WorkerReadCtx.evict_one_marks_handle(mut ctx: WorkerReadCtx) {
+    let n = ctx.marks_handles.len_linear()
+    if n == 0u64 {
+        return ()
+    }
+    let mview = ctx.marks_handles.view_linear()
+    let best_idx: u64 = 0u64
+    let best_stamp: u64 = mview[0u64].stamp
+    let i: u64 = 1u64
+    while i < n {
+        let st = mview[i].stamp
+        if st < best_stamp {
+            best_idx = i
+            best_stamp = st
+        }
+        i += 1u64
+    }
+    let opt_h: Option<WorkerMarksHandle> = try {
+        .Some(std.Vec.swap_remove<WorkerMarksHandle>(mut ctx.marks_handles, best_idx)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match move opt_h {
+        .Some(h) => close_worker_marks_handle(move h),
+        .None => (),
+    }
+}
+
+/// Inserts or updates a `WorkerMarksHandle` in `ctx`, evicting LRU beyond `MAX_WORKER_MARKS_SLOTS`.
+pub fn WorkerReadCtx.put_marks_handle(
+    mut ctx: WorkerReadCtx,
+    path: str,
+    gen: u64,
+    move marks: std.sync.Shared<Vec<bh_part_format.Mark>>,
+) {
+    let i: u64 = ctx.marks_handles.len_linear()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.marks_handles.view_linear()[i].path == path {
+            let opt_old: Option<WorkerMarksHandle> = try {
+                .Some(std.Vec.swap_remove<WorkerMarksHandle>(mut ctx.marks_handles, i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match move opt_old {
+                .Some(old) => close_worker_marks_handle(move old),
+                .None => (),
+            }
+        }
+    }
+    if ctx.marks_handles.len_linear() >= MAX_WORKER_MARKS_SLOTS {
+        ctx.evict_one_marks_handle()
+    }
+    ctx.marks_clock += 1u64
+    ctx.marks_handles.push_linear(WorkerMarksHandle {
+        path: path.clone()
+        gen
+        marks: move marks
+        stamp: ctx.marks_clock
+    })
+}
+
+/// Returns total number of open stream handles currently retained in `ctx`.
+pub fn WorkerReadCtx.handle_count(ctx: WorkerReadCtx) -> u64 {
+    ctx.map_handles.len_linear() + ctx.fd_handles.len_linear()
+}
+
+/// Takes a matching `WorkerMapHandle` out of `ctx` for the duration of a read (zero mutex).
+/// If the cached handle's generation differs from `cur_gen`, it is closed and `.None` returned.
+pub fn WorkerReadCtx.take_map_handle(
+    mut ctx: WorkerReadCtx,
+    path: str,
+    cur_gen: u64,
+) -> Option<WorkerMapHandle> {
+    let n = ctx.map_handles.len_linear()
+    let i: u64 = 0u64
+    while i < n {
+        let matched = ctx.map_handles.view_linear()[i].path == path
+        if matched {
+            let opt_h: Option<WorkerMapHandle> = try {
+                .Some(std.Vec.swap_remove<WorkerMapHandle>(mut ctx.map_handles, i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match move opt_h {
+                .Some(h) => {
+                    if h.gen == cur_gen {
+                        ctx.handle_clock += 1u64
+                        let st = ctx.handle_clock
+                        let WorkerMapHandle { path: hp, gen: hg, pooled: hpool, map: hm, stamp: _ } = h
+                        return .Some(WorkerMapHandle { path: hp, gen: hg, pooled: hpool, map: move hm, stamp: st })
+                    } else {
+                        close_worker_map_handle(move h)
+                        return .None
+                    }
+                },
+                .None => return .None,
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up a matching `Shared<Fd>` handle in `ctx` (zero mutex) and returns a shared clone.
+/// If the cached handle's generation differs from `cur_gen`, it is evicted and `.None` returned.
+pub fn WorkerReadCtx.get_fd_handle(
+    mut ctx: WorkerReadCtx,
+    path: str,
+    cur_gen: u64,
+) -> Option<(std.sync.Shared<std.os.Fd>, u64, u64)> needs { std.sys.Fs } {
+    let n = ctx.fd_handles.len_linear()
+    let i: u64 = 0u64
+    while i < n {
+        let matched = ctx.fd_handles.view_linear()[i].path == path
+        if matched {
+            let is_fresh = ctx.fd_handles.view_linear()[i].gen == cur_gen
+            if is_fresh {
+                ctx.handle_clock += 1u64
+                let st = ctx.handle_clock
+                let opt_h: Option<WorkerFdHandle> = try {
+                    .Some(std.Vec.swap_remove<WorkerFdHandle>(mut ctx.fd_handles, i)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move opt_h {
+                    .Some(h) => {
+                        let out_fd = std.sync.Shared.share(h.fd)
+                        let out_size = h.size
+                        let out_gen = h.gen
+                        let WorkerFdHandle { path: hp, gen: hg, size: hs, fd: hf, stamp: _ } = h
+                        ctx.fd_handles.push_linear(WorkerFdHandle {
+                            path: hp
+                            gen: hg
+                            size: hs
+                            fd: move hf
+                            stamp: st
+                        })
+                        return .Some((move out_fd, out_size, out_gen))
+                    },
+                    .None => return .None,
+                }
+            } else {
+                let opt_h: Option<WorkerFdHandle> = try {
+                    .Some(std.Vec.swap_remove<WorkerFdHandle>(mut ctx.fd_handles, i)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move opt_h {
+                    .Some(h) => close_worker_fd_handle(move h),
+                    .None => (),
+                }
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Evicts the least-recently-used handle across `map_handles` and `fd_handles`.
+/// If the victim is a `WorkerFdHandle`, it is released immediately and `.None` returned.
+/// If the victim is a `WorkerMapHandle`, it is returned so the caller can return it to a pool.
+priv fn WorkerReadCtx.evict_one_handle(mut ctx: WorkerReadCtx) -> Option<WorkerMapHandle> needs { std.sys.Fs } {
+    let mn = ctx.map_handles.len_linear()
+    let fn_len = ctx.fd_handles.len_linear()
+    if mn == 0u64 && fn_len == 0u64 {
+        return .None
+    }
+    let best_is_map = false
+    let best_idx: u64 = 0u64
+    let best_stamp: u64 = 0u64
+    let have_best = false
+    let mview = ctx.map_handles.view_linear()
+    let i: u64 = 0u64
+    while i < mn {
+        let st = mview[i].stamp
+        if !have_best || st < best_stamp {
+            have_best = true
+            best_is_map = true
+            best_idx = i
+            best_stamp = st
+        }
+        i += 1u64
+    }
+    let fview = ctx.fd_handles.view_linear()
+    let j: u64 = 0u64
+    while j < fn_len {
+        let st = fview[j].stamp
+        if !have_best || st < best_stamp {
+            have_best = true
+            best_is_map = false
+            best_idx = j
+            best_stamp = st
+        }
+        j += 1u64
+    }
+    if best_is_map {
+        try {
+            .Some(std.Vec.swap_remove<WorkerMapHandle>(mut ctx.map_handles, best_idx)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    } else {
+        let opt_h: Option<WorkerFdHandle> = try {
+            .Some(std.Vec.swap_remove<WorkerFdHandle>(mut ctx.fd_handles, best_idx)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move opt_h {
+            .Some(h) => close_worker_fd_handle(move h),
+            .None => (),
+        }
+        .None
+    }
+}
+
+/// Inserts or updates a `WorkerMapHandle` in `ctx`, returning any evicted `WorkerMapHandle`.
+pub fn WorkerReadCtx.put_map_handle(
+    mut ctx: WorkerReadCtx,
+    path: str,
+    gen: u64,
+    pooled: bool,
+    move map: std.ReadMap,
+) -> Option<WorkerMapHandle> needs { std.sys.Fs } {
+    // Drop any existing entry with the same path first.
+    let i: u64 = ctx.map_handles.len_linear()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.map_handles.view_linear()[i].path == path {
+            let opt_old: Option<WorkerMapHandle> = try {
+                .Some(std.Vec.swap_remove<WorkerMapHandle>(mut ctx.map_handles, i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match move opt_old {
+                .Some(old) => close_worker_map_handle(move old),
+                .None => (),
+            }
+        }
+    }
+    let evicted: Option<WorkerMapHandle> = if ctx.handle_count() >= MAX_WORKER_HANDLE_SLOTS {
+        ctx.evict_one_handle()
+    } else {
+        .None
+    }
+    ctx.handle_clock += 1u64
+    ctx.map_handles.push_linear(WorkerMapHandle {
+        path: path.clone()
+        gen
+        pooled
+        map: move map
+        stamp: ctx.handle_clock
+    })
+    move evicted
+}
+
+/// Inserts or updates a `WorkerFdHandle` in `ctx`, returning any evicted `WorkerMapHandle`.
+pub fn WorkerReadCtx.put_fd_handle(
+    mut ctx: WorkerReadCtx,
+    path: str,
+    gen: u64,
+    size: u64,
+    move fd: std.sync.Shared<std.os.Fd>,
+) -> Option<WorkerMapHandle> needs { std.sys.Fs } {
+    let i: u64 = ctx.fd_handles.len_linear()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.fd_handles.view_linear()[i].path == path {
+            let opt_old: Option<WorkerFdHandle> = try {
+                .Some(std.Vec.swap_remove<WorkerFdHandle>(mut ctx.fd_handles, i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match move opt_old {
+                .Some(old) => close_worker_fd_handle(move old),
+                .None => (),
+            }
+        }
+    }
+    let evicted: Option<WorkerMapHandle> = if ctx.handle_count() >= MAX_WORKER_HANDLE_SLOTS {
+        ctx.evict_one_handle()
+    } else {
+        .None
+    }
+    ctx.handle_clock += 1u64
+    ctx.fd_handles.push_linear(WorkerFdHandle {
+        path: path.clone()
+        gen
+        size
+        fd: move fd
+        stamp: ctx.handle_clock
+    })
+    move evicted
+}
+
+/// Evicts all worker-local handles whose generation differs from `cur_gen`, returning
+/// evicted `WorkerMapHandle`s so callers may return or close them.
+pub fn WorkerReadCtx.evict_stale_handles(
+    mut ctx: WorkerReadCtx,
+    cur_gen: u64,
+) -> Vec<WorkerMapHandle> needs { std.sys.Fs } {
+    let out = Vec.new_linear<WorkerMapHandle>()
+    let i = ctx.map_handles.len_linear()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.map_handles.view_linear()[i].gen != cur_gen {
+            let opt_h: Option<WorkerMapHandle> = try {
+                .Some(std.Vec.swap_remove<WorkerMapHandle>(mut ctx.map_handles, i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match move opt_h {
+                .Some(h) => out.push_linear(move h),
+                .None => (),
+            }
+        }
+    }
+    let j = ctx.fd_handles.len_linear()
+    while j > 0u64 {
+        j -= 1u64
+        if ctx.fd_handles.view_linear()[j].gen != cur_gen {
+            let opt_h: Option<WorkerFdHandle> = try {
+                .Some(std.Vec.swap_remove<WorkerFdHandle>(mut ctx.fd_handles, j)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match move opt_h {
+                .Some(h) => close_worker_fd_handle(move h),
+                .None => (),
+            }
+        }
+    }
+    move out
+}
+
+/// Drains all cached `WorkerMapHandle`s out of `ctx` (e.g. so a caller can return them to
+/// a `ReadMapCache` pool before calling `ctx.close()`).
+pub fn WorkerReadCtx.drain_map_handles(mut ctx: WorkerReadCtx) -> Vec<WorkerMapHandle> {
+    let out = Vec.new_linear<WorkerMapHandle>()
+    while ctx.map_handles.len_linear() > 0u64 {
+        let opt_h: Option<WorkerMapHandle> = try {
+            .Some(std.Vec.swap_remove<WorkerMapHandle>(mut ctx.map_handles, 0u64)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move opt_h {
+            .Some(h) => out.push_linear(move h),
+            .None => break,
+        }
+    }
+    move out
 }
 
 /// Looks up `(key, offset)` in the worker-local LRU block cache and updates its stamp on hit.
@@ -411,6 +986,10 @@ pub shareable service TableStore {
             decode_ns: res.decode_ns
             cache_events: res.cache_events
         }
+    }
+    fn return_read_ctx(mut ctx: WorkerReadCtx) -> () {
+        let _ = ctx.handle_count()
+        ()
     }
     fn optimize(db: str, table: str, is_final: bool) -> () fails { Error }
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { Error }

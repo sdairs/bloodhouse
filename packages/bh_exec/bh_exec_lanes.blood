@@ -390,6 +390,10 @@ priv fn lane_scan_stream_worker(
     let wscope = bh_trace.WorkerScope.begin(bh_trace.QueryTracer.is_enabled())
     defer finish_worker_scope(wscope)
     let ctx = bh_storage.WorkerReadCtx.new()
+    defer {
+        bh_storage.TableStore.return_read_ctx(mut ctx)
+        bh_storage.WorkerReadCtx.close(move ctx)
+    }
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
     let n_stripes = stripes.len()
@@ -942,6 +946,10 @@ pub fn exec_parallel_scan_to_sink(
     }
     if total <= 1u64 || threads <= 1u64 || tiny_limit {
         let ser_ctx = bh_storage.WorkerReadCtx.new()
+        defer {
+            bh_storage.TableStore.return_read_ctx(mut ser_ctx)
+            bh_storage.WorkerReadCtx.close(move ser_ctx)
+        }
         let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
         let op_deltas = stateless_ops_init_deltas(ops)
         let cols_seen: Vec<str> = []
@@ -1431,6 +1439,58 @@ priv fn lane_agg_feed_block(
     }
 }
 
+priv fn lane_agg_feed_selected_block(
+    mut agg: bh_agg.Aggregator,
+    agg_plan: BoundAggPlan,
+    move work: bh_types.Block,
+    sel: bh_types.Selection,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    worker_count: u64,
+    gate: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    if bh_types.Selection.selected_rows(sel, work.rows) == 0u64 {
+        return ()
+    }
+    let chunk_bytes = estimate_block_mem_bytes(work)
+    lane_agg_reserve_bytes(tracker, chunk_bytes)
+    defer lane_agg_release_bytes(tracker, chunk_bytes)
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let effective_pct = high_water_pct
+    let effective_min_worker = min_worker_spill_bytes
+    let n_w = if worker_count > 0u64 { worker_count } else { 1u64 }
+    let est_bytes = agg.estimated_bytes()
+    let (eff_limit, emergency): (u64, bool) = std.sync.Shared.with<bh_storage.MemoryTracker, (u64, bool)>(
+        tracker,
+        |mt: bh_storage.MemoryTracker| -> (u64, bool) {
+            (mt.effective_limit(), mt.should_spill(65u64))
+        }
+    )
+    let target_bytes = agg_worker_spill_target(
+        eff_limit, low_water_pct, n_w, emergency, est_bytes, effective_min_worker
+    )
+    let sp_before: u64 = if trace_on { agg.spill_ns() } else { 0u64 }
+    let agg_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    bound_agg_feed_selected_owned(
+        mut agg, agg_plan, move work, sel, tracker,
+        effective_pct, effective_min_worker,
+        gate, mut local_snap, mut stats, mut trace, target_bytes
+    )?
+    if trace_on {
+        let total_dt = bh_trace.elapsed_since(agg_t0)
+        let sp_after = agg.spill_ns()
+        let sp_delta = if sp_after >= sp_before { sp_after - sp_before } else { 0u64 }
+        trace.aggregate_ns += if total_dt >= sp_delta { total_dt - sp_delta } else { 0u64 }
+    }
+}
+
 priv fn lane_agg_reserve_bytes(
     tracker: std.sync.Shared<bh_storage.MemoryTracker>,
     bytes: u64
@@ -1493,6 +1553,10 @@ priv fn lane_scan_agg_worker(
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer bh_agg.TopKKeyGate.release_shared(move gate_child)
     let ctx = bh_storage.WorkerReadCtx.new()
+    defer {
+        bh_storage.TableStore.return_read_ctx(mut ctx)
+        bh_storage.WorkerReadCtx.close(move ctx)
+    }
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let agg_delta = bh_trace.OperatorDelta.zero(agg_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
@@ -1685,6 +1749,61 @@ priv fn lane_scan_agg_worker(
                     let ws = bh_storage.ScanStats.zero()
                     let wt = bh_trace.TraceMetrics.zero()
                     let scan_snap = op_perf_begin(leaf_node_id)
+                    if ops.len() == 0u64 {
+                        let sc = scan_chunk_filtered_bound_selected_with_ctx(
+                            prepared, chunks[idx], output_cols_opt, .None,
+                            mut ws, mut wt, mut ctx
+                        )?
+                        if ws.chunks_read > 0u64 {
+                            add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
+                        }
+                        add_unique_cols(mut read_cols, sc.read_cols)
+                        wt.rows_filtered += sc.rows
+                        stats_add(mut stats, ws)
+                        trace.accumulate(wt)
+                        if leaf_node_id > 0u64 {
+                            let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                            leaf_delta.rows_in += ws.rows_read
+                            leaf_delta.rows_out += sc.rows
+                            leaf_delta.blocks_out += sc.blocks.len()
+                            let ob_bytes = 0u64
+                            let obi = 0u64
+                            while obi < sc.blocks.len() {
+                                ob_bytes += bh_types.Block.approx_bytes(sc.blocks[obi])
+                                obi += 1u64
+                            }
+                            leaf_delta.output_bytes += ob_bytes
+                            op_delta_add_scan_chunk(mut leaf_delta, ws, wt)
+                        }
+                        let bi = 0u64
+                        while bi < sc.blocks.len() {
+                            let blk = std.mem.replace(mut sc.blocks[bi], bh_types.Block.empty())
+                            let sel: bh_types.Selection = if bi < sc.sel.len() {
+                                std.mem.replace(mut sc.sel[bi], .All)
+                            } else {
+                                .All
+                            }
+                            let agg_in_rows = bh_types.Selection.selected_rows(sel, blk.rows)
+                            if agg_in_rows > 0u64 {
+                                let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(blk) } else { 0u64 }
+                                let agg_snap = op_perf_begin(agg_node_id)
+                                lane_agg_feed_selected_block(
+                                    mut agg, agg_plan, move blk, sel, tracker_child, workers,
+                                    gate_child, mut local_snap,
+                                    high_water_pct, low_water_pct, min_worker_spill_bytes,
+                                    mut stats, mut trace
+                                )?
+                                if agg_node_id > 0u64 {
+                                    let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
+                                    agg_delta.rows_in += agg_in_rows
+                                    agg_delta.blocks_in += 1u64
+                                    agg_delta.input_bytes += agg_in_bytes
+                                }
+                            }
+                            bi += 1u64
+                        }
+                        continue
+                    }
                     let sc = scan_chunk_filtered_bound_with_ctx(
                         prepared, chunks[idx], output_cols_opt, .None,
                         mut ws, mut wt, mut ctx
@@ -2406,6 +2525,10 @@ priv fn lane_scan_join_agg_worker(
     defer bh_agg.TopKKeyGate.release_shared(move gate_child)
     defer release_shared_hts(move my_hts)
     let ctx = bh_storage.WorkerReadCtx.new()
+    defer {
+        bh_storage.TableStore.return_read_ctx(mut ctx)
+        bh_storage.WorkerReadCtx.close(move ctx)
+    }
     let leaf_delta = bh_trace.OperatorDelta.zero(scan_node_id)
     let agg_delta = bh_trace.OperatorDelta.zero(agg_node_id)
     let leaf_op_deltas = stateless_ops_init_deltas(leaf_ops)
@@ -3048,6 +3171,10 @@ priv fn lane_scan_probe_scatter_worker(
     defer std.sync.Shared.release_atomic<bool>(move stop_child)
 
     let ctx = bh_storage.WorkerReadCtx.new()
+    defer {
+        bh_storage.TableStore.return_read_ctx(mut ctx)
+        bh_storage.WorkerReadCtx.close(move ctx)
+    }
     let leaf_delta = bh_trace.OperatorDelta.zero(scan_node_id)
     let leaf_op_deltas = stateless_ops_init_deltas(leaf_ops)
     let stats = bh_storage.ScanStats.zero()
@@ -3869,6 +3996,10 @@ priv fn lane_sort_worker(
     let wscope = bh_trace.WorkerScope.begin(trace_on)
     defer finish_worker_scope(wscope)
     let ctx = bh_storage.WorkerReadCtx.new()
+    defer {
+        bh_storage.TableStore.return_read_ctx(mut ctx)
+        bh_storage.WorkerReadCtx.close(move ctx)
+    }
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
     let proj_delta = bh_trace.OperatorDelta.zero(if spec.project_items.is_some() { spec.project_node_id } else { 0u64 })

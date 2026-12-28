@@ -49,6 +49,9 @@ pub struct BoundAggPlan {
     pub in_order_prefix_len: u64
     pub scalar_fast_count: bool
     pub topk_order: Option<bh_agg.TopKKeyOrder>
+    pub having_prefilter: Option<bh_plan.HavingPrefilterSpec> = .None
+    pub having_scalar_preds: Vec<bh_agg.HavingScalarPred> = []
+    pub having_prefilter_all_scalar: bool = false
 }
 
 /// Optional fused HAVING + TopK(cap) pushdown into 256-bucket two-level finalization.
@@ -65,6 +68,7 @@ pub struct BoundPostAggFusion {
 pub struct BoundAggFinalizeResult {
     pub block: bh_types.Block
     pub having_applied: bool
+    pub having_prefilter_skipped: u64 = 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,6 +1241,238 @@ priv fn ban_translate_topk_spec(
 
 /// Lowers every valid `bh_plan.AggSpec` into a `BoundAggPlan`.
 /// Never returns an `Option`; invalid aggregate shapes fail with an `Error`.
+priv fn ban_is_cheap_scalar_def(def: BoundAggDef) -> bool {
+    if def.spec.distinct {
+        return false
+    }
+    let kind_ok = match def.spec.kind {
+        .Count | .CountCol | .Sum | .Avg | .Min | .Max | .Any | .AnyLast => true,
+        _ => false,
+    }
+    if !kind_ok {
+        return false
+    }
+    let dt_u = bh_types.unwrap_low_cardinality_type(def.spec.return_type.clone())
+    let base = match dt_u {
+        .Nullable(inner) => inner.get(),
+        other => other,
+    }
+    match base {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Int8 | .Int16 | .Int32 | .Int64
+        | .Float32 | .Float64
+        | .Date | .DateTime | .Date32 | .Bool => true,
+        _ => false,
+    }
+}
+
+priv fn ban_having_op_from_ast(op: bh_ast.BinaryOp) -> Option<bh_agg.HavingCmpOp> {
+    match op {
+        .Eq => .Some(.Eq),
+        .Ne => .Some(.Ne),
+        .Lt => .Some(.Lt),
+        .Le => .Some(.Le),
+        .Gt => .Some(.Gt),
+        .Ge => .Some(.Ge),
+        _ => .None,
+    }
+}
+
+priv fn ban_flip_having_op(op: bh_agg.HavingCmpOp) -> bh_agg.HavingCmpOp {
+    match op {
+        .Eq => .Eq,
+        .Ne => .Ne,
+        .Lt => .Gt,
+        .Le => .Ge,
+        .Gt => .Lt,
+        .Ge => .Le,
+    }
+}
+
+priv fn ban_extract_having_const(e: bh_plan.BoundExpr) -> Option<bh_agg.HavingScalarConst> {
+    let cur = ban_strip_alias(e)
+    match cur {
+        .Constant { value, .. } => match value {
+            .UInt64(v) => .Some(.U64(v)),
+            .Int64(v) => .Some(.I64(v)),
+            .Float64(v) => .Some(.F64(v)),
+            .Date(v) => .Some(.U64(v.to_u64())),
+            .DateTime(v) => .Some(.U64(v.to_u64())),
+            .Date32(v) => .Some(.I64(v.to_i64())),
+            .Bool(v) => .Some(.U64(if v { 1u64 } else { 0u64 })),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn ban_extract_scalar_agg_def_idx(
+    e: bh_plan.BoundExpr,
+    defs: Vec<BoundAggDef>
+) -> Option<u64> {
+    let cur = ban_strip_alias(e)
+    match cur.clone() {
+        .AggCall { .. } => {
+            match ban_find_def_index(defs.clone(), cur) {
+                .Some(di) => {
+                    if di < defs.len() && ban_is_cheap_scalar_def(defs[di]) {
+                        .Some(di)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn ban_extract_having_scalar_pred(
+    e: bh_plan.BoundExpr,
+    defs: Vec<BoundAggDef>
+) -> Option<bh_agg.HavingScalarPred> {
+    let cur = ban_strip_alias(e)
+    match cur {
+        .Binary { op, left, right, .. } => {
+            let hop = match ban_having_op_from_ast(op) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let l = left.get().clone()
+            let r = right.get().clone()
+            match ban_extract_scalar_agg_def_idx(l.clone(), defs.clone()) {
+                .Some(di) => match ban_extract_having_const(r.clone()) {
+                    .Some(c) => return .Some(bh_agg.HavingScalarPred {
+                        agg_idx: di
+                        op: hop
+                        rhs: c
+                    }),
+                    .None => (),
+                },
+                .None => (),
+            }
+            match ban_extract_having_const(l) {
+                .Some(c) => match ban_extract_scalar_agg_def_idx(r, defs) {
+                    .Some(di) => return .Some(bh_agg.HavingScalarPred {
+                        agg_idx: di
+                        op: ban_flip_having_op(hop)
+                        rhs: c
+                    }),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn ban_collect_having_def_indices(
+    e: bh_plan.BoundExpr,
+    defs: Vec<BoundAggDef>,
+    mut out: Vec<u64>
+) -> bool {
+    match e.clone() {
+        .Constant => true,
+        .Column | .WindowCall | .InSubquery | .ScalarSubquery | .ExistsSubquery => false,
+        .AggCall { .. } => {
+            match ban_find_def_index(defs.clone(), e) {
+                .Some(di) => {
+                    if !out.contains(di) {
+                        out.push(di)
+                    }
+                    true
+                }
+                .None => false,
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. } => {
+            ban_collect_having_def_indices(expr.get().clone(), defs, mut out)
+        }
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            ban_collect_having_def_indices(left.get().clone(), defs.clone(), mut out)
+                && ban_collect_having_def_indices(right.get().clone(), defs, mut out)
+        }
+        .FuncCall { args, .. } => {
+            for arg in args {
+                if !ban_collect_having_def_indices(arg, defs, mut out) {
+                    return false
+                }
+            }
+            true
+        }
+        .Tuple { items, .. } => {
+            for item in items {
+                if !ban_collect_having_def_indices(item, defs, mut out) {
+                    return false
+                }
+            }
+            true
+        }
+        .Between { expr, low, high, .. } => {
+            ban_collect_having_def_indices(expr.get().clone(), defs.clone(), mut out)
+                && ban_collect_having_def_indices(low.get().clone(), defs.clone(), mut out)
+                && ban_collect_having_def_indices(high.get().clone(), defs, mut out)
+        }
+        .InList { expr, list, .. } => {
+            if !ban_collect_having_def_indices(expr.get().clone(), defs.clone(), mut out) {
+                return false
+            }
+            for item in list {
+                if !ban_collect_having_def_indices(item, defs, mut out) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn ban_build_having_prefilter(
+    spec_opt: Option<bh_plan.HavingPrefilterSpec>,
+    defs: Vec<BoundAggDef>
+) -> (Option<bh_plan.HavingPrefilterSpec>, Vec<bh_agg.HavingScalarPred>, bool) {
+    let spec = match spec_opt {
+        .Some(s) => s,
+        .None => return (.None, [], false),
+    }
+    let kept_preds: Vec<bh_plan.BoundExpr> = []
+    let def_indices: Vec<u64> = []
+    let scalar_preds: Vec<bh_agg.HavingScalarPred> = []
+    let all_scalar = true
+    for pred in spec.predicates.clone() {
+        let local_idxs: Vec<u64> = []
+        if !ban_collect_having_def_indices(pred.clone(), defs, mut local_idxs) || local_idxs.len() == 0u64 {
+            continue
+        }
+        kept_preds.push(pred.clone())
+        for di in local_idxs {
+            if !def_indices.contains(di) {
+                def_indices.push(di)
+            }
+        }
+        match ban_extract_having_scalar_pred(pred, defs) {
+            .Some(sp) => scalar_preds.push(sp),
+            .None => all_scalar = false,
+        }
+    }
+    if kept_preds.len() == 0u64 {
+        return (.None, [], false)
+    }
+    let full = spec.full_having && kept_preds.len() == spec.predicates.len()
+    let eff_all_scalar = all_scalar && scalar_preds.len() == kept_preds.len()
+    (
+        .Some(bh_plan.HavingPrefilterSpec {
+            predicates: kept_preds
+            agg_indices: def_indices
+            full_having: full
+        }),
+        scalar_preds,
+        eff_all_scalar
+    )
+}
+
 pub fn build_bound_agg_plan(
     agg_spec: bh_plan.AggSpec,
     mut stats: bh_storage.ScanStats,
@@ -1370,6 +1606,9 @@ pub fn build_bound_agg_plan(
         }
     }
 
+    let (having_pf, having_scalar_preds, having_all_scalar) =
+        ban_build_having_prefilter(agg_spec.having_prefilter.clone(), defs.clone())
+
     BoundAggPlan {
         key_exprs: key_exprs
         key_types: key_types
@@ -1385,6 +1624,9 @@ pub fn build_bound_agg_plan(
         in_order_prefix_len: agg_spec.in_order_prefix_len
         scalar_fast_count: agg_spec.scalar_fast_count
         topk_order: topk_order
+        having_prefilter: having_pf
+        having_scalar_preds: having_scalar_preds
+        having_prefilter_all_scalar: having_all_scalar
     }
 }
 
@@ -1705,6 +1947,153 @@ pub fn bound_agg_eval_chunk_owned(
     (key_cols, arg_cols)
 }
 
+/// Evaluates the plan's dynamic key and aggregate argument expressions over the
+/// rows selected by `idxs`. Computed expressions run first while `work` still
+/// owns every column; direct column references are then moved zero-copy out of
+/// `work` and flagged with `use_sel = true` (avoiding clones even when a wide
+/// string column is used by both a computed expression and a direct aggregate).
+pub fn bound_agg_eval_selected_owned(
+    plan: BoundAggPlan,
+    move work: bh_types.Block,
+    idxs: [u64],
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> (Vec<bh_types.ColumnData>, Vec<bool>, Vec<Vec<bh_types.ColumnData>>, Vec<Vec<bool>>)
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let eval_count = plan.eval_exprs.len()
+    let eval_uses: Vec<u64> = Vec.filled<u64>(eval_count, 0u64)
+    for idx in plan.key_eval_idxs.clone() {
+        eval_uses[idx] += 1u64
+    }
+    let di_uses = 0u64
+    while di_uses < plan.defs.len() {
+        for idx in plan.defs[di_uses].arg_eval_idxs.clone() {
+            eval_uses[idx] += 1u64
+        }
+        di_uses += 1u64
+    }
+
+    let direct_work_col: Vec<Option<u64>> = Vec.with_capacity(eval_count)
+    let work_uses: Vec<u64> = Vec.filled<u64>(work.columns.len(), 0u64)
+    let eval_cols_opt: Vec<Option<bh_types.ColumnData>> = Vec.with_capacity(eval_count)
+    let ei_init = 0u64
+    while ei_init < eval_count {
+        direct_work_col.push(.None)
+        eval_cols_opt.push(.None)
+        ei_init += 1u64
+    }
+    // Pass 1: record direct column refs and evaluate ALL computed expressions
+    // while `work` still owns every column.
+    let ei = 0u64
+    while ei < eval_count {
+        let is_direct = false
+        match plan.eval_exprs[ei] {
+            .Column { cref, .. } => {
+                match resolve_bound_col_idx(work, cref) {
+                    .Some(pair) => {
+                        let (ci, parts) = pair
+                        if parts.len() == 0u64 {
+                            direct_work_col[ei] = .Some(ci)
+                            work_uses[ci] += 1u64
+                            is_direct = true
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            _ => ()
+        }
+        if !is_direct {
+            let col = eval_bound_expr_selected(
+                plan.eval_exprs[ei], work, idxs, mut stats, mut trace
+            )?
+            eval_cols_opt[ei] = .Some(col.data)
+        }
+        ei += 1u64
+    }
+
+    // Pass 2: move direct columns out of `work` with `use_sel = true`, and
+    // computed columns out of `eval_cols_opt` with `use_sel = false`.
+    let eval_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(eval_count)
+    let eval_use_sel: Vec<bool> = Vec.with_capacity(eval_count)
+    let ei2 = 0u64
+    while ei2 < eval_count {
+        match direct_work_col[ei2] {
+            .Some(ci) => {
+                work_uses[ci] -= 1u64
+                if work_uses[ci] == 0u64 {
+                    let moved = std.mem.replace(
+                        mut work.columns[ci].data,
+                        .UInt8([])
+                    )
+                    eval_cols.push(move moved)
+                } else {
+                    eval_cols.push(work.columns[ci].data.clone_data())
+                }
+                eval_use_sel.push(true)
+            }
+            .None => {
+                let held = std.mem.replace(
+                    mut eval_cols_opt[ei2],
+                    Option<bh_types.ColumnData>.None
+                )
+                match held {
+                    .Some(data) => eval_cols.push(move data),
+                    .None => fail Error { code: 43u32, msg: "missing evaluated selected aggregate expression" },
+                }
+                eval_use_sel.push(false)
+            }
+        }
+        ei2 += 1u64
+    }
+
+    // Pass 3: distribute evaluated columns and selection flags to keys and args.
+    let key_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(plan.key_eval_idxs.len())
+    let key_use_sel: Vec<bool> = Vec.with_capacity(plan.key_eval_idxs.len())
+    for idx in plan.key_eval_idxs.clone() {
+        eval_uses[idx] -= 1u64
+        key_use_sel.push(eval_use_sel[idx])
+        if eval_uses[idx] == 0u64 {
+            let moved = std.mem.replace(
+                mut eval_cols[idx],
+                .UInt8([])
+            )
+            key_cols.push(move moved)
+        } else {
+            key_cols.push(eval_cols[idx].clone_data())
+        }
+    }
+    let arg_cols: Vec<Vec<bh_types.ColumnData>> = Vec.with_capacity(plan.defs.len())
+    let arg_use_sel: Vec<Vec<bool>> = Vec.with_capacity(plan.defs.len())
+    let di = 0u64
+    while di < plan.defs.len() {
+        let acs: Vec<bh_types.ColumnData> = Vec.with_capacity(
+            plan.defs[di].arg_eval_idxs.len()
+        )
+        let afl: Vec<bool> = Vec.with_capacity(
+            plan.defs[di].arg_eval_idxs.len()
+        )
+        for idx in plan.defs[di].arg_eval_idxs.clone() {
+            eval_uses[idx] -= 1u64
+            afl.push(eval_use_sel[idx])
+            if eval_uses[idx] == 0u64 {
+                let moved = std.mem.replace(
+                    mut eval_cols[idx],
+                    .UInt8([])
+                )
+                acs.push(move moved)
+            } else {
+                acs.push(eval_cols[idx].clone_data())
+            }
+        }
+        arg_cols.push(move acs)
+        arg_use_sel.push(move afl)
+        di += 1u64
+    }
+    (key_cols, key_use_sel, arg_cols, arg_use_sel)
+}
+
 /// Evaluates the plan's dynamic key and aggregate argument expressions for one chunk.
 pub fn bound_agg_eval_chunk(
     plan: BoundAggPlan,
@@ -1900,6 +2289,76 @@ pub fn bound_agg_feed_tracked_gate_owned(
         min_worker_spill_bytes, held, mut local_snap, mut stats, mut trace,
         target_bytes
     )?
+}
+
+/// Feeds one owned upstream chunk paired with a `Selection` overlay into `agg`.
+/// `.All` delegates directly to `bound_agg_feed_tracked_gate_owned` with zero
+/// overhead; `.Indices(idxs)` evaluates computed expressions over `idxs` and
+/// forwards direct columns zero-copy via `Aggregator.update_block_selected_with_tracker_target`.
+pub fn bound_agg_feed_selected_owned(
+    mut agg: bh_agg.Aggregator,
+    plan: BoundAggPlan,
+    move work: bh_types.Block,
+    sel: bh_types.Selection,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    soft_ratio_pct: u64,
+    min_worker_spill_bytes: u64,
+    gate: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    target_bytes: u64 = 0u64
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    match sel {
+        .All => {
+            bound_agg_feed_tracked_gate_owned(
+                mut agg, plan, move work, tracker, soft_ratio_pct,
+                min_worker_spill_bytes, gate, mut local_snap, mut stats, mut trace,
+                target_bytes
+            )?
+        }
+        .Indices(idxs) => {
+            ExecGuard.check_cancelled_or_timeout()?
+            if idxs.len() == 0u64 {
+                return
+            }
+            if plan.topk_order.is_some() {
+                let mat = bh_types.SelectedBlock.materialize(
+                    bh_types.SelectedBlock { block: work, sel: .Indices(idxs.clone()) }
+                )
+                bound_agg_feed_tracked_gate_owned(
+                    mut agg, plan, move mat, tracker, soft_ratio_pct,
+                    min_worker_spill_bytes, gate, mut local_snap, mut stats, mut trace,
+                    target_bytes
+                )?
+                return
+            }
+            let iv = idxs.view_of()
+            let (key_cols, key_use_sel, arg_cols, arg_use_sel) = bound_agg_eval_selected_owned(
+                plan, move work, iv, mut stats, mut trace
+            )?
+            let res: std.Result<(), Error> = std.sync.Shared.with<bh_storage.MemoryTracker, std.Result<(), Error>>(
+                tracker,
+                |mt: bh_storage.MemoryTracker| -> std.Result<(), Error> {
+                    try {
+                        agg.update_block_selected_with_tracker_target(
+                            key_cols, key_use_sel.view_of(), arg_cols, arg_use_sel, iv,
+                            mt, soft_ratio_pct, min_worker_spill_bytes, target_bytes
+                        )?
+                        std.Result<(), Error>.Ok(())
+                    } catch {
+                        bh_agg.Error { msg } => .Err(Error { code: 43u32, msg: msg.clone() }),
+                    }
+                }
+            )
+            match res {
+                .Ok(()) => (),
+                .Err(e) => fail e,
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2297,7 +2756,7 @@ priv fn ban_build_premat_plan(
     plan: BoundAggPlan,
     fusion: BoundPostAggFusion
 ) -> Option<BanPreMatPlan> {
-    if fusion.having.is_some() {
+    if fusion.having.is_some() || plan.having_prefilter.is_some() {
         return .None
     }
     if fusion.cap == 0u64 || fusion.cap > 100_000u64 {
@@ -4508,6 +4967,283 @@ priv fn ban_merge_bucket_state_only(
     }
 }
 
+priv struct BanPrefilterBlockOut {
+    pub block: bh_types.Block
+    pub groups_total: u64
+    pub groups_skipped: u64
+    pub full_having_applied: bool
+}
+
+priv fn ban_eval_having_subset_gids(
+    plan: BoundAggPlan,
+    hp: bh_plan.HavingPrefilterSpec,
+    move subset_cols: Vec<bh_types.ColumnData>,
+    ngroups: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Vec<u64>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    if ngroups == 0u64 {
+        return []
+    }
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(hp.agg_indices.len())
+    let k = 0u64
+    for data in move subset_cols {
+        if k < hp.agg_indices.len() {
+            let di = hp.agg_indices[k]
+            cols.push(bh_types.Column {
+                name: "__ag$di"
+                dtype: plan.defs[di].spec.return_type.clone()
+                data: data
+            })
+        }
+        k += 1u64
+    }
+    let sub_blk = bh_types.Block { columns: cols, rows: ngroups }
+    let passing: Vec<u64> = Vec.with_capacity(ngroups)
+    let gi = 0u64
+    while gi < ngroups {
+        passing.push(gi)
+        gi += 1u64
+    }
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    for pred in hp.predicates.clone() {
+        if sub_blk.rows == 0u64 {
+            break
+        }
+        let f0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let hrw = rewrite_bound_expr_for_agg(pred, plan)
+        let cond = eval_bound_expr_chunk(hrw, sub_blk, mut stats, mut trace)?
+        let idxs = match_indices(cond, sub_blk.rows)
+        if trace_on {
+            trace.filter_ns += bh_trace.elapsed_since(f0)
+        }
+        if idxs.len() == 0u64 {
+            return []
+        }
+        if idxs.len() < sub_blk.rows {
+            let next_passing: Vec<u64> = Vec.with_capacity(idxs.len())
+            for ix in idxs.view_of() {
+                next_passing.push(passing[ix])
+            }
+            passing = next_passing
+            sub_blk = take_block(sub_blk, idxs)
+        }
+    }
+    passing
+}
+
+priv fn ban_finalize_bucket_with_prefilter(
+    move acc: bh_agg.BucketState,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    plan: BoundAggPlan,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BanPrefilterBlockOut
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    match plan.having_prefilter.clone() {
+        .Some(hp) => {
+            if plan.having_prefilter_all_scalar && plan.having_scalar_preds.len() > 0u64 {
+                let fin_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                let out = try {
+                    acc.finalize_having_prefilter(
+                        key_names, agg_names, plan.having_scalar_preds.clone()
+                    )?
+                } catch {
+                    bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                }
+                let restored = if out.block.rows > 0u64 {
+                    ban_restore_agg_block(plan, move out.block)?
+                } else {
+                    ban_empty_agg_block(plan)
+                }
+                if trace_on {
+                    trace.aggregate_ns += bh_trace.elapsed_since(fin_t0)
+                }
+                return BanPrefilterBlockOut {
+                    block: restored
+                    groups_total: out.groups_total
+                    groups_skipped: out.groups_skipped
+                    full_having_applied: hp.full_having
+                }
+            }
+            let fin_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let norm = try {
+                acc.normalize_in_memory()?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let (subset_cols, ngroups) = norm.finalize_agg_subset(hp.agg_indices.view_of())
+            if trace_on {
+                trace.aggregate_ns += bh_trace.elapsed_since(fin_t0)
+            }
+            if ngroups == 0u64 {
+                return BanPrefilterBlockOut {
+                    block: ban_empty_agg_block(plan)
+                    groups_total: 0u64
+                    groups_skipped: 0u64
+                    full_having_applied: hp.full_having
+                }
+            }
+            let passing = ban_eval_having_subset_gids(
+                plan.clone(), hp.clone(), move subset_cols, ngroups, mut stats, mut trace
+            )?
+            let skipped = ngroups - passing.len()
+            if passing.len() == 0u64 {
+                return BanPrefilterBlockOut {
+                    block: ban_empty_agg_block(plan)
+                    groups_total: ngroups
+                    groups_skipped: skipped
+                    full_having_applied: hp.full_having
+                }
+            }
+            let fin_t1: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let blk = try {
+                norm.finalize_selected_gids(key_names, agg_names, passing.view_of())?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let restored = ban_restore_agg_block(plan, move blk)?
+            if trace_on {
+                trace.aggregate_ns += bh_trace.elapsed_since(fin_t1)
+            }
+            BanPrefilterBlockOut {
+                block: restored
+                groups_total: ngroups
+                groups_skipped: skipped
+                full_having_applied: hp.full_having
+            }
+        }
+        .None => {
+            let fin_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let blk = try {
+                acc.finalize(key_names, agg_names)?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let total = blk.rows
+            let restored = ban_restore_agg_block(plan, move blk)?
+            if trace_on {
+                trace.aggregate_ns += bh_trace.elapsed_since(fin_t0)
+            }
+            BanPrefilterBlockOut {
+                block: restored
+                groups_total: total
+                groups_skipped: 0u64
+                full_having_applied: false
+            }
+        }
+    }
+}
+
+priv fn ban_finalize_agg_with_prefilter(
+    move dst: bh_agg.Aggregator,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    plan: BoundAggPlan,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BanPrefilterBlockOut
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    match plan.having_prefilter.clone() {
+        .Some(hp) => {
+            if plan.having_prefilter_all_scalar && plan.having_scalar_preds.len() > 0u64 {
+                let out = try {
+                    dst.finalize_having_prefilter(
+                        key_names, agg_names, plan.having_scalar_preds.clone()
+                    )?
+                } catch {
+                    bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+                }
+                let restored = if out.block.rows > 0u64 {
+                    ban_restore_agg_block(plan, move out.block)?
+                } else {
+                    ban_empty_agg_block(plan)
+                }
+                return BanPrefilterBlockOut {
+                    block: restored
+                    groups_total: out.groups_total
+                    groups_skipped: out.groups_skipped
+                    full_having_applied: hp.full_having
+                }
+            }
+            let (subset_cols, ngroups) = dst.finalize_agg_subset(hp.agg_indices.view_of())
+            if ngroups == 0u64 {
+                return BanPrefilterBlockOut {
+                    block: ban_empty_agg_block(plan)
+                    groups_total: 0u64
+                    groups_skipped: 0u64
+                    full_having_applied: hp.full_having
+                }
+            }
+            let passing = ban_eval_having_subset_gids(
+                plan.clone(), hp.clone(), move subset_cols, ngroups, mut stats, mut trace
+            )?
+            let skipped = ngroups - passing.len()
+            if passing.len() == 0u64 {
+                return BanPrefilterBlockOut {
+                    block: ban_empty_agg_block(plan)
+                    groups_total: ngroups
+                    groups_skipped: skipped
+                    full_having_applied: hp.full_having
+                }
+            }
+            let blk = try {
+                dst.finalize_selected_gids(key_names, agg_names, passing.view_of())?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let restored = ban_restore_agg_block(plan, move blk)?
+            BanPrefilterBlockOut {
+                block: restored
+                groups_total: ngroups
+                groups_skipped: skipped
+                full_having_applied: hp.full_having
+            }
+        }
+        .None => {
+            let total = dst.groups_count()
+            let raw = try {
+                dst.finalize(key_names, agg_names)?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let restored = ban_restore_agg_block(plan, move raw)?
+            BanPrefilterBlockOut {
+                block: restored
+                groups_total: total
+                groups_skipped: 0u64
+                full_having_applied: false
+            }
+        }
+    }
+}
+
+priv fn ban_merge_bucket_states_pf(
+    move states: Vec<bh_agg.BucketState>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    plan: BoundAggPlan,
+    wave_pool_sh: view std.sync.Shared<bh_agg.WaveFilePool>,
+    mut decode_scratch: bh_agg.SpillDecodeScratch,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<BanPrefilterBlockOut>
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    match ban_merge_bucket_state_only(move states, wave_pool_sh, mut decode_scratch, mut trace)? {
+        .None => .None,
+        .Some(acc) => .Some(ban_finalize_bucket_with_prefilter(
+            move acc, key_names, agg_names, plan, mut stats, mut trace
+        )?),
+    }
+}
+
 priv fn ban_merge_bucket_states(
     move states: Vec<bh_agg.BucketState>,
     key_names: Vec<str>,
@@ -4616,18 +5352,19 @@ priv fn ban_process_bucket_into_topk(
         }
         .None => ()
     }
-    let fin_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-    let blk = try {
-        acc.finalize(key_names, agg_names)?
-    } catch {
-        bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+    let pf = ban_finalize_bucket_with_prefilter(
+        move acc, key_names, agg_names, plan, mut stats, mut trace
+    )?
+    let bucket_groups = pf.groups_total
+    trace.having_prefilter_skipped += pf.groups_skipped
+    if pf.block.rows == 0u64 {
+        return (seq_in, bucket_groups)
     }
-    let fin = ban_restore_agg_block(plan, move blk)?
-    if trace_on {
-        trace.aggregate_ns += bh_trace.elapsed_since(fin_t0)
+    let filtered = if pf.full_having_applied {
+        pf.block
+    } else {
+        ban_apply_having(plan, fusion.having, move pf.block, mut stats, mut trace)?
     }
-    let bucket_groups = fin.rows
-    let filtered = ban_apply_having(plan, fusion.having, move fin, mut stats, mut trace)?
     if filtered.rows == 0u64 {
         return (seq_in, bucket_groups)
     }
@@ -4824,17 +5561,24 @@ priv fn ban_parallel_final_bucket_worker(
                 }
             )
         }
-        match ban_merge_bucket_states(
+        match ban_merge_bucket_states_pf(
             move states, key_names, agg_names, plan,
-            wave_pool_sh, mut decode_scratch, mut trace
+            wave_pool_sh, mut decode_scratch, mut stats, mut trace
         )? {
-            .Some(fin) => {
-                groups += fin.rows
-                let filtered = ban_apply_having(
-                    plan, having, move fin, mut stats, mut trace
-                )?
-                if filtered.rows > 0u64 {
-                    blocks.push((bucket, filtered))
+            .Some(pf) => {
+                groups += pf.groups_total
+                trace.having_prefilter_skipped += pf.groups_skipped
+                if pf.block.rows > 0u64 {
+                    let filtered = if pf.full_having_applied {
+                        pf.block
+                    } else {
+                        ban_apply_having(
+                            plan, having, move pf.block, mut stats, mut trace
+                        )?
+                    }
+                    if filtered.rows > 0u64 {
+                        blocks.push((bucket, filtered))
+                    }
                 }
             }
             .None => ()
@@ -5278,18 +6022,36 @@ priv fn ban_finalize_core(
             }
             .None => ()
         }
-        trace.groups_created += dst.groups_count()
-        let raw = try {
-            dst.finalize(key_names, agg_names)?
-        } catch {
-            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
-        }
-        let finalized = ban_restore_agg_block(plan, move raw)?
+        let pf = ban_finalize_agg_with_prefilter(
+            move dst, key_names, agg_names, plan, mut stats, mut trace
+        )?
+        trace.groups_created += pf.groups_total
+        trace.having_prefilter_skipped += pf.groups_skipped
         if trace_on {
             let dt = bh_trace.elapsed_since(single_t0)
             trace.aggregate_ns += if dt >= parallel_wait_ns { dt - parallel_wait_ns } else { 0u64 }
         }
-        return ban_apply_fusion_to_block(plan, fusion, move finalized, mut stats, mut trace)?
+        let eff_fusion: Option<BoundPostAggFusion> = if pf.full_having_applied {
+            match fusion.clone() {
+                .Some(f) => .Some(BoundPostAggFusion {
+                    having: .None
+                    order_by: f.order_by
+                    cap: f.cap
+                    sort_by_keys_when_unordered: f.sort_by_keys_when_unordered
+                }),
+                .None => .None,
+            }
+        } else {
+            fusion
+        }
+        let fres = ban_apply_fusion_to_block(
+            plan, eff_fusion, move pf.block, mut stats, mut trace
+        )?
+        if pf.full_having_applied {
+            fres.having_applied = true
+        }
+        fres.having_prefilter_skipped = pf.groups_skipped
+        return fres
     }
 
     let need_conv = 0u64
@@ -5474,6 +6236,7 @@ priv fn ban_finalize_two_level_fused_par(
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     let trace_on = bh_trace.QueryTracer.is_enabled()
+    let skipped_before = trace.having_prefilter_skipped
     let (descs, nulls) = ban_fusion_sort_dirs(plan, f)
     let pmat_opt = ban_build_premat_plan(plan, f)
     let owned_aggs = std.mem.take(mut aggs)
@@ -5544,6 +6307,7 @@ priv fn ban_finalize_two_level_fused_par(
     BoundAggFinalizeResult {
         block: winners
         having_applied: f.having.is_some()
+        having_prefilter_skipped: trace.having_prefilter_skipped - skipped_before
     }
 }
 
@@ -5563,6 +6327,7 @@ priv fn ban_finalize_two_level_fused_serial(
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     let trace_on = bh_trace.QueryTracer.is_enabled()
+    let skipped_before = trace.having_prefilter_skipped
     let (descs, nulls) = ban_fusion_sort_dirs(plan, f)
     let pmat_opt = ban_build_premat_plan(plan, f)
     let heap = TopKHeap.new(f.cap, descs, nulls)
@@ -5620,6 +6385,7 @@ priv fn ban_finalize_two_level_fused_serial(
     BoundAggFinalizeResult {
         block: winners
         having_applied: f.having.is_some()
+        having_prefilter_skipped: trace.having_prefilter_skipped - skipped_before
     }
 }
 
@@ -5639,13 +6405,18 @@ priv fn ban_finalize_two_level_full_par(
 ) -> BoundAggFinalizeResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
+    let skipped_before = trace.having_prefilter_skipped
     let having_opt: Option<bh_plan.BoundExpr> = match fusion.clone() {
         .Some(f) => f.having.clone(),
         .None => .None,
     }
-    let having_applied = match fusion.clone() {
-        .Some(f) => f.having.is_some(),
+    let hp_full = match plan.having_prefilter.clone() {
+        .Some(hp) => hp.full_having,
         .None => false,
+    }
+    let having_applied = match fusion.clone() {
+        .Some(f) => f.having.is_some() || hp_full,
+        .None => hp_full,
     }
     let out_blocks: Vec<bh_types.Block> = []
     let total_groups = 0u64
@@ -5731,6 +6502,7 @@ priv fn ban_finalize_two_level_full_par(
     BoundAggFinalizeResult {
         block: final_block
         having_applied: having_applied
+        having_prefilter_skipped: trace.having_prefilter_skipped - skipped_before
     }
 }
 
@@ -5749,13 +6521,18 @@ priv fn ban_finalize_two_level_full_serial(
 ) -> BoundAggFinalizeResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
+    let skipped_before = trace.having_prefilter_skipped
     let having_opt: Option<bh_plan.BoundExpr> = match fusion.clone() {
         .Some(f) => f.having.clone(),
         .None => .None,
     }
-    let having_applied = match fusion.clone() {
-        .Some(f) => f.having.is_some(),
+    let hp_full = match plan.having_prefilter.clone() {
+        .Some(hp) => hp.full_having,
         .None => false,
+    }
+    let having_applied = match fusion.clone() {
+        .Some(f) => f.having.is_some() || hp_full,
+        .None => hp_full,
     }
     let out_blocks: Vec<bh_types.Block> = []
     let total_groups = 0u64
@@ -5783,17 +6560,24 @@ priv fn ban_finalize_two_level_full_serial(
                 }
             )
         }
-        match ban_merge_bucket_states(
+        match ban_merge_bucket_states_pf(
             move states, key_names, agg_names, plan,
-            wave_pool_sh, mut decode_scratch, mut trace
+            wave_pool_sh, mut decode_scratch, mut stats, mut trace
         )? {
-            .Some(fin) => {
-                total_groups += fin.rows
-                let filtered = ban_apply_having(
-                    plan, having_opt, move fin, mut stats, mut trace
-                )?
-                if filtered.rows > 0u64 {
-                    out_blocks.push(move filtered)
+            .Some(pf) => {
+                total_groups += pf.groups_total
+                trace.having_prefilter_skipped += pf.groups_skipped
+                if pf.block.rows > 0u64 {
+                    let filtered = if pf.full_having_applied {
+                        pf.block
+                    } else {
+                        ban_apply_having(
+                            plan, having_opt, move pf.block, mut stats, mut trace
+                        )?
+                    }
+                    if filtered.rows > 0u64 {
+                        out_blocks.push(move filtered)
+                    }
                 }
             }
             .None => ()
@@ -5819,6 +6603,7 @@ priv fn ban_finalize_two_level_full_serial(
     BoundAggFinalizeResult {
         block: final_block
         having_applied: having_applied
+        having_prefilter_skipped: trace.having_prefilter_skipped - skipped_before
     }
 }
 

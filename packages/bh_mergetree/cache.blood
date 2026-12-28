@@ -50,11 +50,170 @@ pub struct CachedPartEntry {
     pub schema_id: u64
 }
 
-/// Deduplicated immutable mark vectors keyed by `"<part>/<stream>.cmrk2"`.
+/// Shard count for `MarksCache` and `PlanMarksCache` (power of 2 for bitmask routing).
+pub const N_MARKS_SHARDS: u64 = 16u64
+pub const MARKS_SHARD_MASK: u64 = 15u64
+
+/// Shard count for `ShardedReadMapCache` and `ShardedFdCache` (power of 2).
+pub const N_BIN_SHARDS: u64 = 32u64
+pub const BIN_SHARD_MASK: u64 = 31u64
+
+priv fn path_shard_idx(key: str, mask: u64) -> u64 {
+    bh_hash.fast_hash_bytes(std.bytes.of_str(key)) & mask
+}
+
+priv fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move flag, |move wf: std.sync.WaitFlag| {
+        std.sync.WaitFlag.close(move wf)
+    })
+}
+
+priv fn notify_wait_flag(flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(flag, |wf: std.sync.WaitFlag| {
+        std.sync.WaitFlag.notify_all(wf)
+    })
+}
+
+priv fn load_cache_gen(gen: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(gen, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(.Relaxed)
+    })
+}
+
+priv fn load_cache_gen_acquire(gen: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(gen, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(.Acquire)
+    })
+}
+
+priv fn bump_cache_gen(gen: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(gen, |a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, .Release)
+    })
+}
+
+priv fn atomic_sub_sat(a: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, ()>(a, |at: std.sync.Atomic<u64>| {
+        let cur = at.load(.Relaxed)
+        while true {
+            let next = if cur >= n { cur - n } else { 0u64 }
+            let (actual, ok) = at.compare_exchange(cur, next, .Relaxed, .Relaxed)
+            if ok {
+                break
+            }
+            cur = actual
+        }
+    })
+}
+
+/// Helper to remove an entry at `idx` from parallel `(keys, flags, map)` single-flight tracking.
+priv fn remove_inflight_entry(
+    mut inflight_flags: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    mut inflight_keys: Vec<str>,
+    mut inflight_map: Map<str, u64>,
+    key: str,
+) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    let idx: u64 = match inflight_map.get_view_str(key) {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    let _ = inflight_map.remove(key.clone())
+    let last = inflight_keys.len() - 1u64
+    let opt_flag: Option<std.sync.Shared<std.sync.WaitFlag>> = try {
+        let _ = std.Vec.swap_remove<str>(mut inflight_keys, idx)?
+        .Some(std.Vec.swap_remove<std.sync.Shared<std.sync.WaitFlag>>(mut inflight_flags, idx)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if idx < last && idx < inflight_keys.len() {
+        let moved_key = inflight_keys[idx].clone()
+        inflight_map.insert(moved_key, idx)
+    }
+    move opt_flag
+}
+
+/// Helper to remove an entry at `idx` from a `Map<str, Vec<u64>>` index list (for `ReadMapCache`).
+priv fn idx_map_push(mut m: Map<str, Vec<u64>>, key: str, idx: u64) {
+    match m.get_cloned(key.clone()) {
+        .Some(v) => {
+            v.push(idx)
+            m.insert(key.clone(), v)
+        },
+        .None => {
+            m.insert(key.clone(), [idx])
+        },
+    }
+}
+
+priv fn idx_map_remove_one(mut m: Map<str, Vec<u64>>, key: str, idx: u64) {
+    match m.get_cloned(key.clone()) {
+        .Some(v) => {
+            let i = v.len()
+            while i > 0u64 {
+                i -= 1u64
+                if v[i] == idx {
+                    let _ = try {
+                        let _ = std.Vec.swap_remove<u64>(mut v, i)?
+                        true
+                    } catch {
+                        std.NotFound { .. } => false,
+                    }
+                    break
+                }
+            }
+            if v.len() == 0u64 {
+                let _ = m.remove(key.clone())
+            } else {
+                m.insert(key.clone(), v)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn idx_map_replace(mut m: Map<str, Vec<u64>>, key: str, old_idx: u64, new_idx: u64) {
+    match m.get_cloned(key.clone()) {
+        .Some(v) => {
+            let i: u64 = 0u64
+            while i < v.len() {
+                if v[i] == old_idx {
+                    v[i] = new_idx
+                    break
+                }
+                i += 1u64
+            }
+            m.insert(key.clone(), v)
+        },
+        .None => (),
+    }
+}
+
+priv fn idx_map_last_idx(m: Map<str, Vec<u64>>, key: str) -> Option<u64> {
+    match m.get_view_str(key) {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                .Some(v[v.len() - 1u64])
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Deduplicated immutable mark vectors keyed by `"<part>/<stream>.cmrk2"`, with
+/// per-key single-flight coalescing via `WaitFlag`.
 pub struct MarksCache {
     pub slots: Vec<std.sync.Shared<Vec<bh_part_format.Mark>>>
     pub keys: Vec<str>
     pub key_to_idx: Map<str, u64>
+    pub inflight_flags: Vec<std.sync.Shared<std.sync.WaitFlag>>
+    pub inflight_keys: Vec<str>
+    pub inflight_map: Map<str, u64>
+    pub generation: u64
 }
 
 pub fn MarksCache.new() -> MarksCache {
@@ -62,17 +221,30 @@ pub fn MarksCache.new() -> MarksCache {
         slots: Vec.new_linear<std.sync.Shared<Vec<bh_part_format.Mark>>>()
         keys: []
         key_to_idx: Map.new<str, u64>()
+        inflight_flags: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        inflight_keys: []
+        inflight_map: Map.new<str, u64>()
+        generation: 0u64
     }
 }
 
 pub fn MarksCache.release(move mc: MarksCache) {
-    let MarksCache { slots, keys, key_to_idx } = mc
+    let MarksCache { slots, keys, key_to_idx, inflight_flags, inflight_keys, inflight_map, generation } = mc
     let _ = keys
     let _ = key_to_idx
+    let _ = inflight_keys
+    let _ = inflight_map
+    let _ = generation
     Vec.drain_with<std.sync.Shared<Vec<bh_part_format.Mark>>>(
         move slots,
         |move ms: std.sync.Shared<Vec<bh_part_format.Mark>>| {
             std.sync.Shared.release(move ms)
+        },
+    )
+    Vec.drain_with<std.sync.Shared<std.sync.WaitFlag>>(
+        move inflight_flags,
+        |move fl: std.sync.Shared<std.sync.WaitFlag>| {
+            release_wait_flag(move fl)
         },
     )
 }
@@ -146,8 +318,112 @@ pub fn store_cached_marks(
     )
 }
 
+priv linear enum MarksFlightAcquire {
+    Hit(std.sync.Shared<Vec<bh_part_format.Mark>>)
+    Leader { flag: std.sync.Shared<std.sync.WaitFlag>, gen: u64 }
+    Wait(std.sync.Shared<std.sync.WaitFlag>)
+}
+
+/// Single-flight loader on a single `MarksCache` shard.
+/// Guarantees that concurrent misses for the same `key` execute `load_marks` once,
+/// wait outside the shard mutex on a `WaitFlag`, and never deadlock on loader errors.
+/// Returns `(marks_handle, was_hit)`.
+pub fn get_or_load_marks_in_shard(
+    marks_shard: std.sync.Shared<std.sync.Mutex<MarksCache>>,
+    key: str,
+    load_marks: () -> std.Result<Vec<bh_part_format.Mark>, bh_storage.Error>,
+) -> (std.sync.Shared<Vec<bh_part_format.Mark>>, bool) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    while true {
+        let state = std.sync.Shared.with_mutex<MarksCache, MarksFlightAcquire>(
+            marks_shard,
+            |mut mc: MarksCache| -> MarksFlightAcquire {
+                match mc.lookup_shared(key) {
+                    .Some(existing) => .Hit(move existing),
+                    .None => match mc.inflight_map.get_view_str(key) {
+                        .Some(v) => {
+                            let idx = v.to_owned()
+                            .Wait(std.sync.Shared.share(mc.inflight_flags.view_linear()[idx]))
+                        },
+                        .None => {
+                            let flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+                            let caller_flag = std.sync.Shared.share(flag)
+                            let idx = mc.inflight_flags.len_linear()
+                            mc.inflight_flags.push_linear(move flag)
+                            mc.inflight_keys.push(key.clone())
+                            mc.inflight_map.insert(key.clone(), idx)
+                            .Leader { flag: move caller_flag, gen: mc.generation }
+                        },
+                    },
+                }
+            },
+        )
+        match move state {
+            .Hit(ms) => return (move ms, true),
+            .Wait(flag) => {
+                std.sync.Shared.with<std.sync.WaitFlag, ()>(flag, |wf: std.sync.WaitFlag| {
+                    let _ = std.sync.WaitFlag.wait_cancel(wf, .None)
+                })
+                release_wait_flag(move flag)
+            },
+            .Leader { flag, gen } => {
+                let load_res: std.Result<Vec<bh_part_format.Mark>, bh_storage.Error> = load_marks()
+                match move load_res {
+                    .Ok(marks) => {
+                        let shared = std.sync.Shared.new<Vec<bh_part_format.Mark>>(marks)
+                        let (out_handle, removed_flag) = std.sync.Shared.with_mutex<MarksCache, (std.sync.Shared<Vec<bh_part_format.Mark>>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+                            marks_shard,
+                            |mut mc: MarksCache| -> (std.sync.Shared<Vec<bh_part_format.Mark>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                                let h = if mc.generation == gen {
+                                    mc.insert_shared(key, move shared)
+                                } else {
+                                    move shared
+                                }
+                                let rf = remove_inflight_entry(
+                                    mut mc.inflight_flags,
+                                    mut mc.inflight_keys,
+                                    mut mc.inflight_map,
+                                    key,
+                                )
+                                (move h, move rf)
+                            },
+                        )
+                        notify_wait_flag(flag)
+                        release_wait_flag(move flag)
+                        match move removed_flag {
+                            .Some(rf) => release_wait_flag(move rf),
+                            .None => (),
+                        }
+                        return (move out_handle, false)
+                    },
+                    .Err(e) => {
+                        let removed_flag = std.sync.Shared.with_mutex<MarksCache, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                            marks_shard,
+                            |mut mc: MarksCache| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                                remove_inflight_entry(
+                                    mut mc.inflight_flags,
+                                    mut mc.inflight_keys,
+                                    mut mc.inflight_map,
+                                    key,
+                                )
+                            },
+                        )
+                        notify_wait_flag(flag)
+                        release_wait_flag(move flag)
+                        match move removed_flag {
+                            .Some(rf) => release_wait_flag(move rf),
+                            .None => (),
+                        }
+                        fail e
+                    },
+                }
+            },
+        }
+    }
+    fail format_err("unreachable marks single-flight loop")
+}
+
 pub fn MarksCache.retain_prefix(move mc: MarksCache, prefix: str) -> MarksCache {
-    let MarksCache { slots, keys, key_to_idx } = mc
+    let MarksCache { slots, keys, key_to_idx, inflight_flags, inflight_keys, inflight_map, generation } = mc
     let _ = key_to_idx
     let kept_slots = Vec.new_linear<std.sync.Shared<Vec<bh_part_format.Mark>>>()
     let kept_keys: Vec<str> = []
@@ -170,6 +446,10 @@ pub fn MarksCache.retain_prefix(move mc: MarksCache, prefix: str) -> MarksCache 
         slots: kept_slots
         keys: kept_keys
         key_to_idx: kept_map
+        inflight_flags
+        inflight_keys
+        inflight_map
+        generation: generation + 1u64
     }
 }
 
@@ -177,6 +457,104 @@ pub fn release_marks_cache(move s: std.sync.Shared<std.sync.Mutex<MarksCache>>) 
     std.sync.Shared.release_mutex_with(move s, |move mc: MarksCache| {
         MarksCache.release(move mc)
     })
+}
+
+/// 16-shard `MarksCache` with per-key single-flight coalescing.
+pub struct ShardedMarksCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<MarksCache>>>
+}
+
+pub fn ShardedMarksCache.new() -> ShardedMarksCache {
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<MarksCache>>>()
+    let i: u64 = 0u64
+    while i < N_MARKS_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<MarksCache>(MarksCache.new()))
+        i += 1u64
+    }
+    ShardedMarksCache { shards }
+}
+
+pub fn ShardedMarksCache.release(move sc: ShardedMarksCache) {
+    let ShardedMarksCache { shards } = sc
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<MarksCache>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<MarksCache>>| {
+            release_marks_cache(move s)
+        },
+    )
+}
+
+pub fn ShardedMarksCache.shard_idx(sc: ShardedMarksCache, key: str) -> u64 {
+    let _ = sc.shards.len_linear()
+    path_shard_idx(key, MARKS_SHARD_MASK)
+}
+
+pub fn ShardedMarksCache.len(sc: ShardedMarksCache) -> u64 {
+    let total: u64 = 0u64
+    let view = sc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        total += std.sync.Shared.with_mutex<MarksCache, u64>(view[i], |mut mc: MarksCache| -> u64 {
+            mc.len()
+        })
+        i += 1u64
+    }
+    total
+}
+
+pub fn ShardedMarksCache.contains(sc: ShardedMarksCache, key: str) -> bool {
+    let idx = sc.shard_idx(key)
+    let sh = sc.shards.view_linear()[idx]
+    std.sync.Shared.with_mutex<MarksCache, bool>(sh, |mut mc: MarksCache| -> bool {
+        mc.key_to_idx.contains_str(key)
+    })
+}
+
+pub fn lookup_cached_marks_sharded(
+    marks_cache: ShardedMarksCache,
+    key: str,
+) -> Option<std.sync.Shared<Vec<bh_part_format.Mark>>> {
+    let idx = marks_cache.shard_idx(key)
+    lookup_cached_marks(marks_cache.shards.view_linear()[idx], key)
+}
+
+pub fn store_cached_marks_sharded(
+    marks_cache: ShardedMarksCache,
+    key: str,
+    move new_ms: std.sync.Shared<Vec<bh_part_format.Mark>>,
+) -> std.sync.Shared<Vec<bh_part_format.Mark>> {
+    let idx = marks_cache.shard_idx(key)
+    store_cached_marks(marks_cache.shards.view_linear()[idx], key, move new_ms)
+}
+
+pub fn get_or_load_marks_sharded(
+    marks_cache: ShardedMarksCache,
+    key: str,
+    load_marks: () -> std.Result<Vec<bh_part_format.Mark>, bh_storage.Error>,
+) -> (std.sync.Shared<Vec<bh_part_format.Mark>>, bool) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let idx = marks_cache.shard_idx(key)
+    get_or_load_marks_in_shard(marks_cache.shards.view_linear()[idx], key, load_marks)?
+}
+
+/// Acquires immutable `.cmrk2` marks for `key`, checking worker-local `ctx.marks_handles`
+/// FIRST (zero mutex, lock-free generation check), and falling back to the 16-shard
+/// `ShardedMarksCache` only on a worker-local miss. Returns `(marks_handle, was_hit)`.
+pub fn acquire_marks_worker(
+    marks_cache: ShardedMarksCache,
+    cache_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    key: str,
+    mut ctx: bh_storage.WorkerReadCtx,
+    load_marks: () -> std.Result<Vec<bh_part_format.Mark>, bh_storage.Error>,
+) -> (std.sync.Shared<Vec<bh_part_format.Mark>>, bool) needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let cur_gen = load_cache_gen(cache_gen)
+    match move ctx.get_marks_handle(key, cur_gen) {
+        .Some(ms) => return (move ms, true),
+        .None => (),
+    }
+    let (stored, was_hit) = get_or_load_marks_sharded(marks_cache, key, load_marks)?
+    let worker_ref = std.sync.Shared.share(stored)
+    ctx.put_marks_handle(key, cur_gen, move worker_ref)
+    (move stored, was_hit)
 }
 
 /// Maximum number of cached read-only file mappings retained in a `ReadMapCache`.
@@ -196,12 +574,12 @@ pub linear struct OpenBinFile {
 }
 
 /// Unified stream source for `.bin` reading:
-/// - `Mapped` for files `<= 16 MiB` (pooled `std.ReadMap`)
-/// - `FdPread` for files `> 16 MiB` (pooled `OpenBinFile` + `pread` into worker `io_buf`)
+/// - `Mapped` for files `<= 16 MiB` (pooled `std.ReadMap`, cached per worker in `WorkerReadCtx`)
+/// - `FdPread` for files `> 16 MiB` (shared `Shared<std.os.Fd>` across all workers + `pread`)
 /// - `InMem` for in-memory test byte vectors
 pub linear enum BinSource {
     Mapped { map: std.ReadMap, path: str, gen: u64, pooled: bool }
-    FdPread { file: OpenBinFile, path: str, gen: u64, pooled: bool }
+    FdPread { fd: std.sync.Shared<std.os.Fd>, size: u64, path: str, gen: u64, pooled: bool }
     InMem(Vec<u8>)
 }
 
@@ -219,11 +597,12 @@ pub fn close_bin_source_quiet(move src: BinSource) needs { std.sys.Fs } {
             let _ = pooled
             close_read_map_quiet(move map)
         },
-        .FdPread { file, path, gen, pooled } => {
+        .FdPread { fd, size, path, gen, pooled } => {
+            let _ = size
             let _ = path
             let _ = gen
             let _ = pooled
-            close_open_bin_file_quiet(move file)
+            close_shared_fd_quiet(move fd)
         },
         .InMem(v) => {
             let _ = v
@@ -241,19 +620,18 @@ pub fn close_bin_sources_quiet(move srcs: Vec<BinSource>) needs { std.sys.Fs } {
 pub fn bin_source_len(src: BinSource) -> u64 {
     match src {
         .Mapped { map, .. } => map.len(),
-        .FdPread { file, .. } => file.size,
+        .FdPread { size, .. } => size,
         .InMem(v) => v.len(),
     }
 }
 
-/// Lock-free checkout/return pool of uniquely-owned read-only file mappings (`<= 16 MiB`)
-/// keyed by full file path. Callers briefly lock to check out a `std.ReadMap`, perform all
-/// mmap reads and decompression completely lock-free, and return the mapping afterward. A
-/// monotonic `generation` ensures mappings checked out before an invalidation are closed
-/// rather than returned to the pool.
+/// Checkout/return pool of uniquely-owned read-only file mappings (`<= 16 MiB`)
+/// keyed by full file path with O(1) `Map<str, Vec<u64>>` lookup. Used both standalone
+/// and as each shard of `ShardedReadMapCache`.
 pub struct ReadMapCache {
     pub slots: Vec<std.ReadMap>
     pub keys: Vec<str>
+    pub key_to_idxs: Map<str, Vec<u64>>
     pub generation: u64
     pub total_bytes: u64
 }
@@ -262,6 +640,7 @@ pub fn ReadMapCache.new() -> ReadMapCache {
     ReadMapCache {
         slots: Vec.new_linear<std.ReadMap>()
         keys: []
+        key_to_idxs: Map.new<str, Vec<u64>>()
         generation: 0u64
         total_bytes: 0u64
     }
@@ -277,8 +656,9 @@ priv fn close_read_map_vec(move maps: Vec<std.ReadMap>) {
 }
 
 pub fn ReadMapCache.release(move rc: ReadMapCache) {
-    let ReadMapCache { slots, keys, generation, total_bytes } = rc
+    let ReadMapCache { slots, keys, key_to_idxs, generation, total_bytes } = rc
     let _ = keys
+    let _ = key_to_idxs
     let _ = generation
     let _ = total_bytes
     close_read_map_vec(move slots)
@@ -296,6 +676,29 @@ priv fn ReadMapCache.subtract_bytes(mut rc: ReadMapCache, n: u64) {
     }
 }
 
+priv fn ReadMapCache.swap_remove_at(mut rc: ReadMapCache, idx: u64) -> Option<std.ReadMap> {
+    let n = rc.keys.len()
+    if idx >= n {
+        return .None
+    }
+    let last = n - 1u64
+    let removed_key = rc.keys[idx].clone()
+    let opt_m: Option<std.ReadMap> = try {
+        let _ = std.Vec.swap_remove<str>(mut rc.keys, idx)?
+        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, idx)?
+        rc.subtract_bytes(m.len())
+        .Some(move m)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    idx_map_remove_one(mut rc.key_to_idxs, removed_key, idx)
+    if idx < last && idx < rc.keys.len() {
+        let moved_key = rc.keys[idx].clone()
+        idx_map_replace(mut rc.key_to_idxs, moved_key, last, idx)
+    }
+    move opt_m
+}
+
 priv fn try_checkout_read_map(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
     path: str,
@@ -304,22 +707,10 @@ priv fn try_checkout_read_map(
         read_map_cache,
         |mut rc: ReadMapCache| -> (Option<std.ReadMap>, u64) {
             let g = rc.generation
-            let i = rc.keys.len()
-            while i > 0u64 {
-                i -= 1u64
-                if rc.keys[i] == path {
-                    let opt_m: Option<std.ReadMap> = try {
-                        let _ = std.Vec.swap_remove<str>(mut rc.keys, i)?
-                        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, i)?
-                        rc.subtract_bytes(m.len())
-                        .Some(move m)
-                    } catch {
-                        std.NotFound { .. } => .None,
-                    }
-                    return (move opt_m, g)
-                }
+            match idx_map_last_idx(rc.key_to_idxs, path) {
+                .Some(idx) => (rc.swap_remove_at(idx), g),
+                .None => (.None, g),
             }
-            (.None, g)
         },
     )
 }
@@ -349,21 +740,15 @@ pub fn return_read_map(
             while rc.slots.len_linear() >= MAX_CACHED_READ_MAPS
                 || (rc.total_bytes + mlen > MAX_CACHED_READ_MAP_BYTES && rc.slots.len_linear() > 0u64)
             {
-                let old_opt: Option<std.ReadMap> = try {
-                    let _ = std.Vec.swap_remove<str>(mut rc.keys, 0u64)?
-                    let old = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, 0u64)?
-                    rc.subtract_bytes(old.len())
-                    .Some(move old)
-                } catch {
-                    std.NotFound { .. } => .None,
-                }
-                match move old_opt {
+                match move rc.swap_remove_at(0u64) {
                     .Some(old) => out.push_linear(move old),
                     .None => break,
                 }
             }
+            let idx = rc.slots.len_linear()
             rc.slots.push_linear(move m)
             rc.keys.push(path.clone())
+            idx_map_push(mut rc.key_to_idxs, path, idx)
             rc.total_bytes += mlen
             move out
         },
@@ -374,51 +759,47 @@ pub fn return_read_map(
 priv fn drain_prefix_read_maps(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
     prefix: str,
-) {
-    let dropped = std.sync.Shared.with_mutex<ReadMapCache, Vec<std.ReadMap>>(
+) -> (u64, u64) {
+    let (dropped, dropped_count, dropped_bytes) = std.sync.Shared.with_mutex<ReadMapCache, (Vec<std.ReadMap>, u64, u64)>(
         read_map_cache,
-        |mut rc: ReadMapCache| -> Vec<std.ReadMap> {
+        |mut rc: ReadMapCache| -> (Vec<std.ReadMap>, u64, u64) {
             rc.generation += 1u64
             let evicted = Vec.new_linear<std.ReadMap>()
+            let d_cnt: u64 = 0u64
+            let d_bytes: u64 = 0u64
             let i = rc.keys.len()
             while i > 0u64 {
                 i -= 1u64
                 if std.text.starts_with(rc.keys[i], prefix.clone()) {
-                    let opt_m: Option<std.ReadMap> = try {
-                        let _ = std.Vec.swap_remove<str>(mut rc.keys, i)?
-                        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, i)?
-                        rc.subtract_bytes(m.len())
-                        .Some(move m)
-                    } catch {
-                        std.NotFound { .. } => .None,
-                    }
-                    match move opt_m {
-                        .Some(m) => evicted.push_linear(move m),
+                    match move rc.swap_remove_at(i) {
+                        .Some(m) => {
+                            d_cnt += 1u64
+                            d_bytes += m.len()
+                            evicted.push_linear(move m)
+                        },
                         .None => (),
                     }
                 }
             }
-            move evicted
+            (move evicted, d_cnt, d_bytes)
         },
     )
     close_read_map_vec(move dropped)
+    (dropped_count, dropped_bytes)
 }
 
 priv fn drain_part_dir_read_maps(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
-    part_dirs: Vec<str>,
-) {
-    let exact: Vec<str> = []
-    let prefixes: Vec<str> = []
-    for pd in part_dirs {
-        exact.push(pd.clone())
-        prefixes.push("${pd}/")
-    }
-    let dropped = std.sync.Shared.with_mutex<ReadMapCache, Vec<std.ReadMap>>(
+    exact: Vec<str>,
+    prefixes: Vec<str>,
+) -> (u64, u64) {
+    let (dropped, dropped_count, dropped_bytes) = std.sync.Shared.with_mutex<ReadMapCache, (Vec<std.ReadMap>, u64, u64)>(
         read_map_cache,
-        |mut rc: ReadMapCache| -> Vec<std.ReadMap> {
+        |mut rc: ReadMapCache| -> (Vec<std.ReadMap>, u64, u64) {
             rc.generation += 1u64
             let evicted = Vec.new_linear<std.ReadMap>()
+            let d_cnt: u64 = 0u64
+            let d_bytes: u64 = 0u64
             let i = rc.keys.len()
             while i > 0u64 {
                 i -= 1u64
@@ -434,24 +815,21 @@ priv fn drain_part_dir_read_maps(
                     }
                 }
                 if should_drop {
-                    let opt_m: Option<std.ReadMap> = try {
-                        let _ = std.Vec.swap_remove<str>(mut rc.keys, i)?
-                        let m = std.Vec.swap_remove<std.ReadMap>(mut rc.slots, i)?
-                        rc.subtract_bytes(m.len())
-                        .Some(move m)
-                    } catch {
-                        std.NotFound { .. } => .None,
-                    }
-                    match move opt_m {
-                        .Some(m) => evicted.push_linear(move m),
+                    match move rc.swap_remove_at(i) {
+                        .Some(m) => {
+                            d_cnt += 1u64
+                            d_bytes += m.len()
+                            evicted.push_linear(move m)
+                        },
                         .None => (),
                     }
                 }
             }
-            move evicted
+            (move evicted, d_cnt, d_bytes)
         },
     )
     close_read_map_vec(move dropped)
+    (dropped_count, dropped_bytes)
 }
 
 pub fn release_read_map_cache(move s: std.sync.Shared<std.sync.Mutex<ReadMapCache>>) {
@@ -460,14 +838,185 @@ pub fn release_read_map_cache(move s: std.sync.Shared<std.sync.Mutex<ReadMapCach
     })
 }
 
-/// Bounded checkout/return pool of open read-only file descriptors (`> 16 MiB` `.bin` files).
-/// Workers check out an `OpenBinFile` briefly under the mutex, perform all `pread` calls
-/// completely lock-free into their reusable `WorkerReadCtx.io_buf`, and return the descriptor
-/// afterward without `open`/`close`/`mmap`/`munmap` churn.
+/// 32-shard `ReadMapCache` with O(1) key lookup and global atomic byte/count bounds.
+pub struct ShardedReadMapCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<ReadMapCache>>>
+    pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    pub total_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+    pub total_maps: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ShardedReadMapCache.new_with_gen(
+    move cache_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> ShardedReadMapCache {
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<ReadMapCache>>>()
+    let i: u64 = 0u64
+    while i < N_BIN_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<ReadMapCache>(ReadMapCache.new()))
+        i += 1u64
+    }
+    ShardedReadMapCache {
+        shards
+        cache_gen
+        total_bytes: std.sync.Shared.new_atomic<u64>(0u64)
+        total_maps: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn ShardedReadMapCache.new() -> ShardedReadMapCache {
+    ShardedReadMapCache.new_with_gen(std.sync.Shared.new_atomic<u64>(0u64))
+}
+
+pub fn ShardedReadMapCache.release(move sc: ShardedReadMapCache) {
+    let ShardedReadMapCache { shards, cache_gen, total_bytes, total_maps } = sc
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<ReadMapCache>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<ReadMapCache>>| {
+            release_read_map_cache(move s)
+        },
+    )
+    std.sync.Shared.release_atomic<u64>(move cache_gen)
+    std.sync.Shared.release_atomic<u64>(move total_bytes)
+    std.sync.Shared.release_atomic<u64>(move total_maps)
+}
+
+pub fn ShardedReadMapCache.shard_idx(sc: ShardedReadMapCache, path: str) -> u64 {
+    let _ = sc.shards.len_linear()
+    path_shard_idx(path, BIN_SHARD_MASK)
+}
+
+pub fn sharded_read_map_gen(sc: ShardedReadMapCache) -> u64 {
+    load_cache_gen(sc.cache_gen)
+}
+
+priv fn try_checkout_read_map_sharded(
+    sc: ShardedReadMapCache,
+    path: str,
+) -> (Option<std.ReadMap>, u64) {
+    let g = load_cache_gen_acquire(sc.cache_gen)
+    let idx = sc.shard_idx(path)
+    let sh = sc.shards.view_linear()[idx]
+    let (opt_m, _sg) = try_checkout_read_map(sh, path)
+    match move opt_m {
+        .Some(m) => {
+            let mlen = m.len()
+            atomic_sub_sat(sc.total_maps, 1u64)
+            atomic_sub_sat(sc.total_bytes, mlen)
+            (.Some(move m), g)
+        },
+        .None => (.None, g),
+    }
+}
+
+pub fn return_read_map_sharded(
+    sc: ShardedReadMapCache,
+    path: str,
+    move m: std.ReadMap,
+    gen: u64,
+) {
+    let mlen = m.len()
+    if mlen > MAX_CACHED_READ_MAP_SINGLE_BYTES {
+        close_read_map_quiet(move m)
+        return ()
+    }
+    let cur_gen = load_cache_gen_acquire(sc.cache_gen)
+    if gen != cur_gen {
+        close_read_map_quiet(move m)
+        return ()
+    }
+    let sidx = sc.shard_idx(path)
+    let sh = sc.shards.view_linear()[sidx]
+    let cur_maps = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(sc.total_maps, |a: std.sync.Atomic<u64>| -> u64 { a.load(.Relaxed) })
+    let cur_bytes = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(sc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 { a.load(.Relaxed) })
+    let need_evict = cur_maps >= MAX_CACHED_READ_MAPS || (cur_bytes + mlen > MAX_CACHED_READ_MAP_BYTES)
+    let (evicted, ev_count, ev_bytes, stored) = std.sync.Shared.with_mutex<ReadMapCache, (Vec<std.ReadMap>, u64, u64, bool)>(
+        sh,
+        |mut rc: ReadMapCache| -> (Vec<std.ReadMap>, u64, u64, bool) {
+            let out = Vec.new_linear<std.ReadMap>()
+            let c_ev: u64 = 0u64
+            let b_ev: u64 = 0u64
+            if load_cache_gen_acquire(sc.cache_gen) != gen {
+                out.push_linear(move m)
+                return (move out, 0u64, 0u64, false)
+            }
+            if need_evict && rc.slots.len_linear() > 0u64 {
+                match move rc.swap_remove_at(0u64) {
+                    .Some(old) => {
+                        c_ev += 1u64
+                        b_ev += old.len()
+                        out.push_linear(move old)
+                    },
+                    .None => (),
+                }
+            }
+            if need_evict && c_ev == 0u64 {
+                out.push_linear(move m)
+                return (move out, 0u64, 0u64, false)
+            }
+            let idx = rc.slots.len_linear()
+            rc.slots.push_linear(move m)
+            rc.keys.push(path.clone())
+            idx_map_push(mut rc.key_to_idxs, path, idx)
+            rc.total_bytes += mlen
+            (move out, c_ev, b_ev, true)
+        },
+    )
+    if ev_count > 0u64 {
+        atomic_sub_sat(sc.total_maps, ev_count)
+        atomic_sub_sat(sc.total_bytes, ev_bytes)
+    }
+    if stored {
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(sc.total_maps, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, .Relaxed) })
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(sc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(mlen, .Relaxed) })
+    }
+    close_read_map_vec(move evicted)
+}
+
+priv fn drain_prefix_read_maps_sharded(sc: ShardedReadMapCache, prefix: str) {
+    let total_c: u64 = 0u64
+    let total_b: u64 = 0u64
+    let view = sc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        let (dc, db) = drain_prefix_read_maps(view[i], prefix)
+        total_c += dc
+        total_b += db
+        i += 1u64
+    }
+    atomic_sub_sat(sc.total_maps, total_c)
+    atomic_sub_sat(sc.total_bytes, total_b)
+}
+
+priv fn drain_part_dir_read_maps_sharded(sc: ShardedReadMapCache, part_dirs: Vec<str>) {
+    let exact: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for pd in part_dirs {
+        exact.push(pd.clone())
+        prefixes.push("${pd}/")
+    }
+    let total_c: u64 = 0u64
+    let total_b: u64 = 0u64
+    let view = sc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        let (dc, db) = drain_part_dir_read_maps(view[i], exact, prefixes)
+        total_c += dc
+        total_b += db
+        i += 1u64
+    }
+    atomic_sub_sat(sc.total_maps, total_c)
+    atomic_sub_sat(sc.total_bytes, total_b)
+}
+
+/// Bounded cache of shared read-only file descriptors (`> 16 MiB` `.bin` files) storing
+/// `std.sync.Shared<std.os.Fd>` so all workers share the exact same open FD simultaneously
+/// via lock-free POSIX `pread`, with O(1) `Map<str, u64>` lookup and LRU eviction.
 pub struct FdCache {
-    pub slots: Vec<OpenBinFile>
+    pub slots: Vec<std.sync.Shared<std.os.Fd>>
+    pub sizes: Vec<u64>
     pub keys: Vec<str>
     pub stamps: Vec<u64>
+    pub key_to_idx: Map<str, u64>
     pub clock: u64
     pub generation: u64
     pub max_fds: u64
@@ -475,9 +1024,11 @@ pub struct FdCache {
 
 pub fn FdCache.new() -> FdCache {
     FdCache {
-        slots: Vec.new_linear<OpenBinFile>()
+        slots: Vec.new_linear<std.sync.Shared<std.os.Fd>>()
+        sizes: []
         keys: []
         stamps: []
+        key_to_idx: Map.new<str, u64>()
         clock: 0u64
         generation: 0u64
         max_fds: MAX_CACHED_FDS
@@ -487,32 +1038,36 @@ pub fn FdCache.new() -> FdCache {
 pub fn FdCache.with_capacity_limit(max_fds: u64) -> FdCache {
     let lim = if max_fds == 0u64 { 1u64 } else { max_fds }
     FdCache {
-        slots: Vec.new_linear<OpenBinFile>()
+        slots: Vec.new_linear<std.sync.Shared<std.os.Fd>>()
+        sizes: []
         keys: []
         stamps: []
+        key_to_idx: Map.new<str, u64>()
         clock: 0u64
         generation: 0u64
         max_fds: lim
     }
 }
 
-priv fn close_open_bin_file_vec(move files: Vec<OpenBinFile>) needs { std.sys.Fs } {
-    Vec.drain_with<OpenBinFile>(
-        move files,
-        |move f: OpenBinFile| {
-            close_open_bin_file_quiet(move f)
+priv fn close_shared_fd_vec(move fds: Vec<std.sync.Shared<std.os.Fd>>) needs { std.sys.Fs } {
+    Vec.drain_with<std.sync.Shared<std.os.Fd>>(
+        move fds,
+        |move fd: std.sync.Shared<std.os.Fd>| {
+            close_shared_fd_quiet(move fd)
         },
     )
 }
 
 pub fn FdCache.release(move fc: FdCache) needs { std.sys.Fs } {
-    let FdCache { slots, keys, stamps, clock, generation, max_fds } = fc
+    let FdCache { slots, sizes, keys, stamps, key_to_idx, clock, generation, max_fds } = fc
+    let _ = sizes
     let _ = keys
     let _ = stamps
+    let _ = key_to_idx
     let _ = clock
     let _ = generation
     let _ = max_fds
-    close_open_bin_file_vec(move slots)
+    close_shared_fd_vec(move slots)
 }
 
 pub fn FdCache.len(fc: FdCache) -> u64 {
@@ -533,121 +1088,154 @@ priv fn FdCache.find_lru_idx(fc: FdCache) -> u64 {
     best
 }
 
-priv fn try_checkout_open_fd(
+priv fn FdCache.swap_remove_at(mut fc: FdCache, idx: u64) -> Option<std.sync.Shared<std.os.Fd>> {
+    let n = fc.keys.len()
+    if idx >= n {
+        return .None
+    }
+    let last = n - 1u64
+    let removed_key = fc.keys[idx].clone()
+    let _ = fc.key_to_idx.remove(removed_key)
+    let opt_f: Option<std.sync.Shared<std.os.Fd>> = try {
+        let _ = std.Vec.swap_remove<str>(mut fc.keys, idx)?
+        let _ = std.Vec.swap_remove<u64>(mut fc.sizes, idx)?
+        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, idx)?
+        let f = std.Vec.swap_remove<std.sync.Shared<std.os.Fd>>(mut fc.slots, idx)?
+        .Some(move f)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if idx < last && idx < fc.keys.len() {
+        let moved_key = fc.keys[idx].clone()
+        fc.key_to_idx.insert(moved_key, idx)
+    }
+    move opt_f
+}
+
+priv fn FdCache.lookup_shared(mut fc: FdCache, path: str) -> Option<(std.sync.Shared<std.os.Fd>, u64)> {
+    match fc.key_to_idx.get_view_str(path) {
+        .Some(v) => {
+            let idx = v.to_owned()
+            if idx < fc.slots.len_linear() {
+                fc.clock += 1u64
+                fc.stamps[idx] = fc.clock
+                let fd = std.sync.Shared.share(fc.slots.view_linear()[idx])
+                let sz = fc.sizes[idx]
+                .Some((move fd, sz))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn try_lookup_shared_fd(
     fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
     path: str,
-) -> (Option<OpenBinFile>, u64) {
-    std.sync.Shared.with_mutex<FdCache, (Option<OpenBinFile>, u64)>(
+) -> (Option<(std.sync.Shared<std.os.Fd>, u64)>, u64) {
+    std.sync.Shared.with_mutex<FdCache, (Option<(std.sync.Shared<std.os.Fd>, u64)>, u64)>(
         fd_cache,
-        |mut fc: FdCache| -> (Option<OpenBinFile>, u64) {
+        |mut fc: FdCache| -> (Option<(std.sync.Shared<std.os.Fd>, u64)>, u64) {
             let g = fc.generation
-            let i = fc.keys.len()
-            while i > 0u64 {
-                i -= 1u64
-                if fc.keys[i] == path {
-                    let opt_f: Option<OpenBinFile> = try {
-                        let _ = std.Vec.swap_remove<str>(mut fc.keys, i)?
-                        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, i)?
-                        let f = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, i)?
-                        .Some(move f)
-                    } catch {
-                        std.NotFound { .. } => .None,
-                    }
-                    return (move opt_f, g)
-                }
-            }
-            (.None, g)
+            (fc.lookup_shared(path), g)
         },
     )
 }
 
-pub fn return_open_fd(
+/// Inserts a `Shared<std.os.Fd>` into `fd_cache` (or returns a `.share()` of an existing
+/// entry for the same path) and enforces LRU eviction. Returns `(stored_handle, inserted_delta)`.
+priv fn store_shared_fd(
     fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
     path: str,
-    move obf: OpenBinFile,
+    move fd: std.sync.Shared<std.os.Fd>,
+    size: u64,
     gen: u64,
-) needs { std.sys.Fs } {
-    let evicted = std.sync.Shared.with_mutex<FdCache, Vec<OpenBinFile>>(
+) -> (std.sync.Shared<std.os.Fd>, i64) needs { std.sys.Fs } {
+    let (out_fd, evicted, delta) = std.sync.Shared.with_mutex<FdCache, (std.sync.Shared<std.os.Fd>, Vec<std.sync.Shared<std.os.Fd>>, i64)>(
         fd_cache,
-        |mut fc: FdCache| -> Vec<OpenBinFile> {
-            let out = Vec.new_linear<OpenBinFile>()
+        |mut fc: FdCache| -> (std.sync.Shared<std.os.Fd>, Vec<std.sync.Shared<std.os.Fd>>, i64) {
+            let out = Vec.new_linear<std.sync.Shared<std.os.Fd>>()
             if fc.generation != gen {
-                out.push_linear(move obf)
-                return move out
+                let caller = std.sync.Shared.share(fd)
+                out.push_linear(move fd)
+                return (move caller, move out, 0)
             }
+            match fc.lookup_shared(path) {
+                .Some(existing) => {
+                    let (ex_fd, _ex_sz) = existing
+                    out.push_linear(move fd)
+                    return (move ex_fd, move out, 0)
+                },
+                .None => (),
+            }
+            let d: i64 = 1
             while fc.slots.len_linear() >= fc.max_fds && fc.slots.len_linear() > 0u64 {
                 let victim = fc.find_lru_idx()
-                let old_opt: Option<OpenBinFile> = try {
-                    let _ = std.Vec.swap_remove<str>(mut fc.keys, victim)?
-                    let _ = std.Vec.swap_remove<u64>(mut fc.stamps, victim)?
-                    let old = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, victim)?
-                    .Some(move old)
-                } catch {
-                    std.NotFound { .. } => .None,
-                }
-                match move old_opt {
-                    .Some(old) => out.push_linear(move old),
+                match move fc.swap_remove_at(victim) {
+                    .Some(old) => {
+                        d -= 1
+                        out.push_linear(move old)
+                    },
                     .None => break,
                 }
             }
             fc.clock += 1u64
-            fc.slots.push_linear(move obf)
+            let caller = std.sync.Shared.share(fd)
+            let idx = fc.slots.len_linear()
+            fc.slots.push_linear(move fd)
+            fc.sizes.push(size)
             fc.keys.push(path.clone())
             fc.stamps.push(fc.clock)
-            move out
+            fc.key_to_idx.insert(path.clone(), idx)
+            (move caller, move out, d)
         },
     )
-    close_open_bin_file_vec(move evicted)
+    close_shared_fd_vec(move evicted)
+    (move out_fd, delta)
 }
 
 priv fn drain_prefix_fds(
     fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
     prefix: str,
-) needs { std.sys.Fs } {
-    let dropped = std.sync.Shared.with_mutex<FdCache, Vec<OpenBinFile>>(
+) -> u64 needs { std.sys.Fs } {
+    let (dropped, cnt) = std.sync.Shared.with_mutex<FdCache, (Vec<std.sync.Shared<std.os.Fd>>, u64)>(
         fd_cache,
-        |mut fc: FdCache| -> Vec<OpenBinFile> {
+        |mut fc: FdCache| -> (Vec<std.sync.Shared<std.os.Fd>>, u64) {
             fc.generation += 1u64
-            let evicted = Vec.new_linear<OpenBinFile>()
+            let evicted = Vec.new_linear<std.sync.Shared<std.os.Fd>>()
+            let c: u64 = 0u64
             let i = fc.keys.len()
             while i > 0u64 {
                 i -= 1u64
                 if std.text.starts_with(fc.keys[i], prefix.clone()) {
-                    let opt_f: Option<OpenBinFile> = try {
-                        let _ = std.Vec.swap_remove<str>(mut fc.keys, i)?
-                        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, i)?
-                        let f = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, i)?
-                        .Some(move f)
-                    } catch {
-                        std.NotFound { .. } => .None,
-                    }
-                    match move opt_f {
-                        .Some(f) => evicted.push_linear(move f),
+                    match move fc.swap_remove_at(i) {
+                        .Some(f) => {
+                            c += 1u64
+                            evicted.push_linear(move f)
+                        },
                         .None => (),
                     }
                 }
             }
-            move evicted
+            (move evicted, c)
         },
     )
-    close_open_bin_file_vec(move dropped)
+    close_shared_fd_vec(move dropped)
+    cnt
 }
 
 priv fn drain_part_dir_fds(
     fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
-    part_dirs: Vec<str>,
-) needs { std.sys.Fs } {
-    let exact: Vec<str> = []
-    let prefixes: Vec<str> = []
-    for pd in part_dirs {
-        exact.push(pd.clone())
-        prefixes.push("${pd}/")
-    }
-    let dropped = std.sync.Shared.with_mutex<FdCache, Vec<OpenBinFile>>(
+    exact: Vec<str>,
+    prefixes: Vec<str>,
+) -> u64 needs { std.sys.Fs } {
+    let (dropped, cnt) = std.sync.Shared.with_mutex<FdCache, (Vec<std.sync.Shared<std.os.Fd>>, u64)>(
         fd_cache,
-        |mut fc: FdCache| -> Vec<OpenBinFile> {
+        |mut fc: FdCache| -> (Vec<std.sync.Shared<std.os.Fd>>, u64) {
             fc.generation += 1u64
-            let evicted = Vec.new_linear<OpenBinFile>()
+            let evicted = Vec.new_linear<std.sync.Shared<std.os.Fd>>()
+            let c: u64 = 0u64
             let i = fc.keys.len()
             while i > 0u64 {
                 i -= 1u64
@@ -663,24 +1251,20 @@ priv fn drain_part_dir_fds(
                     }
                 }
                 if should_drop {
-                    let opt_f: Option<OpenBinFile> = try {
-                        let _ = std.Vec.swap_remove<str>(mut fc.keys, i)?
-                        let _ = std.Vec.swap_remove<u64>(mut fc.stamps, i)?
-                        let f = std.Vec.swap_remove<OpenBinFile>(mut fc.slots, i)?
-                        .Some(move f)
-                    } catch {
-                        std.NotFound { .. } => .None,
-                    }
-                    match move opt_f {
-                        .Some(f) => evicted.push_linear(move f),
+                    match move fc.swap_remove_at(i) {
+                        .Some(f) => {
+                            c += 1u64
+                            evicted.push_linear(move f)
+                        },
                         .None => (),
                     }
                 }
             }
-            move evicted
+            (move evicted, c)
         },
     )
-    close_open_bin_file_vec(move dropped)
+    close_shared_fd_vec(move dropped)
+    cnt
 }
 
 pub fn release_fd_cache(move s: std.sync.Shared<std.sync.Mutex<FdCache>>) needs { std.sys.Fs } {
@@ -689,9 +1273,97 @@ pub fn release_fd_cache(move s: std.sync.Shared<std.sync.Mutex<FdCache>>) needs 
     })
 }
 
-/// Checks out a pooled `BinSource` for `path`:
+/// 32-shard `FdCache` storing `std.sync.Shared<std.os.Fd>` with O(1) lookup,
+/// shared zero-copy concurrent `pread`, and bounded LRU eviction.
+pub struct ShardedFdCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<FdCache>>>
+    pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    pub per_shard_max: u64
+}
+
+pub fn ShardedFdCache.new_with_gen(
+    move cache_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_fds: u64,
+) -> ShardedFdCache {
+    let lim = if max_fds < N_BIN_SHARDS {
+        1u64
+    } else {
+        (max_fds + N_BIN_SHARDS - 1u64) / N_BIN_SHARDS
+    }
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<FdCache>>>()
+    let i: u64 = 0u64
+    while i < N_BIN_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<FdCache>(FdCache.with_capacity_limit(lim)))
+        i += 1u64
+    }
+    ShardedFdCache {
+        shards
+        cache_gen
+        per_shard_max: lim
+    }
+}
+
+pub fn ShardedFdCache.new() -> ShardedFdCache {
+    ShardedFdCache.new_with_gen(std.sync.Shared.new_atomic<u64>(0u64), MAX_CACHED_FDS)
+}
+
+pub fn ShardedFdCache.release(move sc: ShardedFdCache) needs { std.sys.Fs } {
+    let ShardedFdCache { shards, cache_gen, per_shard_max } = sc
+    let _ = per_shard_max
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<FdCache>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<FdCache>>| {
+            release_fd_cache(move s)
+        },
+    )
+    std.sync.Shared.release_atomic<u64>(move cache_gen)
+}
+
+pub fn ShardedFdCache.shard_idx(sc: ShardedFdCache, path: str) -> u64 {
+    let _ = sc.shards.len_linear()
+    path_shard_idx(path, BIN_SHARD_MASK)
+}
+
+pub fn ShardedFdCache.len(sc: ShardedFdCache) -> u64 {
+    let total: u64 = 0u64
+    let view = sc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        total += std.sync.Shared.with_mutex<FdCache, u64>(view[i], |mut fc: FdCache| -> u64 {
+            fc.len()
+        })
+        i += 1u64
+    }
+    total
+}
+
+priv fn drain_prefix_fds_sharded(sc: ShardedFdCache, prefix: str) needs { std.sys.Fs } {
+    let view = sc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        let _ = drain_prefix_fds(view[i], prefix)
+        i += 1u64
+    }
+}
+
+priv fn drain_part_dir_fds_sharded(sc: ShardedFdCache, part_dirs: Vec<str>) needs { std.sys.Fs } {
+    let exact: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for pd in part_dirs {
+        exact.push(pd.clone())
+        prefixes.push("${pd}/")
+    }
+    let view = sc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        let _ = drain_part_dir_fds(view[i], exact, prefixes)
+        i += 1u64
+    }
+}
+
+/// Checks out a pooled `BinSource` for `path` from single-shard caches:
 /// - files `<= mmap_threshold_bytes` use `ReadMapCache` (`std.ReadMap`)
-/// - files `> mmap_threshold_bytes` use `FdCache` (`OpenBinFile` + `pread`)
+/// - files `> mmap_threshold_bytes` use `FdCache` (`Shared<std.os.Fd>` + `pread`)
 pub fn open_bin_source_cached_with_threshold_traced(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
     fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
@@ -710,13 +1382,14 @@ pub fn open_bin_source_cached_with_threshold_traced(
         },
         .None => (),
     }
-    let (fd_hit, fd_gen) = try_checkout_open_fd(fd_cache, path)
+    let (fd_hit, fd_gen) = try_lookup_shared_fd(fd_cache, path)
     match move fd_hit {
-        .Some(f) => {
+        .Some(pair) => {
+            let (fd, size) = pair
             if trace_on {
                 events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
             }
-            return .FdPread { file: move f, path: path.clone(), gen: fd_gen, pooled: true }
+            return .FdPread { fd: move fd, size, path: path.clone(), gen: fd_gen, pooled: true }
         },
         .None => (),
     }
@@ -745,14 +1418,81 @@ pub fn open_bin_source_cached_with_threshold_traced(
         fs_advise_seq(mapped)
         .Mapped { map: move mapped, path: path.clone(), gen: map_gen, pooled: true }
     } else {
-        let obf = OpenBinFile { fd: move fd, size }
-        .FdPread { file: move obf, path: path.clone(), gen: fd_gen, pooled: true }
+        let sfd = std.sync.Shared.new<std.os.Fd>(move fd)
+        let (stored_fd, _delta) = store_shared_fd(fd_cache, path, move sfd, size, fd_gen)
+        .FdPread { fd: move stored_fd, size, path: path.clone(), gen: fd_gen, pooled: true }
+    }
+}
+
+/// Checks out a pooled `BinSource` for `path` from 32-shard caches:
+/// - files `<= mmap_threshold_bytes` use `ShardedReadMapCache` (`std.ReadMap`)
+/// - files `> mmap_threshold_bytes` use `ShardedFdCache` (`Shared<std.os.Fd>` + `pread`)
+pub fn open_bin_source_sharded_with_threshold_traced(
+    read_map_cache: ShardedReadMapCache,
+    fd_cache: ShardedFdCache,
+    path: str,
+    mmap_threshold_bytes: u64,
+    trace_on: bool,
+    mut events: bh_trace.ProfileCounters,
+) -> BinSource needs { std.sys.Fs } fails { bh_storage.Error } {
+    let (map_hit, map_gen) = try_checkout_read_map_sharded(read_map_cache, path)
+    match move map_hit {
+        .Some(m) => {
+            if trace_on {
+                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
+            }
+            return .Mapped { map: move m, path: path.clone(), gen: map_gen, pooled: true }
+        },
+        .None => (),
+    }
+    let fd_idx = fd_cache.shard_idx(path)
+    let fd_sh = fd_cache.shards.view_linear()[fd_idx]
+    let cur_gen = load_cache_gen_acquire(fd_cache.cache_gen)
+    let (fd_hit, fd_shard_gen) = try_lookup_shared_fd(fd_sh, path)
+    match move fd_hit {
+        .Some(pair) => {
+            let (fd, size) = pair
+            if trace_on {
+                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
+            }
+            return .FdPread { fd: move fd, size, path: path.clone(), gen: cur_gen, pooled: true }
+        },
+        .None => (),
+    }
+    if trace_on {
+        events.add(bh_trace.PE_READ_MAP_CACHE_MISSES, 1u64)
+    }
+    let fd = fs_open(path, .Read)?
+    let size = try {
+        fs_size(fd)?
+    } catch {
+        bh_storage.Error { code, msg } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail bh_storage.Error { code, msg }
+        },
+    }
+    if size <= mmap_threshold_bytes {
+        let mapped = try {
+            std.sys.Fs.mmap_ro_fd(fd)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                fail mkerr(ERR_IO, "mmap failed: $path")
+            },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        fs_advise_seq(mapped)
+        .Mapped { map: move mapped, path: path.clone(), gen: map_gen, pooled: true }
+    } else {
+        let sfd = std.sync.Shared.new<std.os.Fd>(move fd)
+        let (stored_fd, _delta) = store_shared_fd(fd_sh, path, move sfd, size, fd_shard_gen)
+        .FdPread { fd: move stored_fd, size, path: path.clone(), gen: cur_gen, pooled: true }
     }
 }
 
 pub fn return_bin_source(
     read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>,
-    fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
+    _fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>,
     move src: BinSource,
 ) needs { std.sys.Fs } {
     match move src {
@@ -763,12 +1503,12 @@ pub fn return_bin_source(
                 close_read_map_quiet(move map)
             }
         },
-        .FdPread { file, path, gen, pooled } => {
-            if pooled {
-                return_open_fd(fd_cache, path, move file, gen)
-            } else {
-                close_open_bin_file_quiet(move file)
-            }
+        .FdPread { fd, size, path, gen, pooled } => {
+            let _ = size
+            let _ = path
+            let _ = gen
+            let _ = pooled
+            close_shared_fd_quiet(move fd)
         },
         .InMem(v) => {
             let _ = v
@@ -784,6 +1524,168 @@ pub fn return_bin_sources(
 ) needs { std.sys.Fs } {
     Vec.drain_with<BinSource>(move srcs, |move s: BinSource| {
         return_bin_source(read_map_cache, fd_cache, move s)
+    })
+}
+
+pub fn return_bin_source_sharded(
+    read_map_cache: ShardedReadMapCache,
+    move src: BinSource,
+) needs { std.sys.Fs } {
+    match move src {
+        .Mapped { map, path, gen, pooled } => {
+            if pooled {
+                return_read_map_sharded(read_map_cache, path, move map, gen)
+            } else {
+                close_read_map_quiet(move map)
+            }
+        },
+        .FdPread { fd, size, path, gen, pooled } => {
+            let _ = size
+            let _ = path
+            let _ = gen
+            let _ = pooled
+            close_shared_fd_quiet(move fd)
+        },
+        .InMem(v) => {
+            let _ = v
+            ()
+        },
+    }
+}
+
+pub fn return_bin_sources_sharded(
+    read_map_cache: ShardedReadMapCache,
+    move srcs: Vec<BinSource>,
+) needs { std.sys.Fs } {
+    Vec.drain_with<BinSource>(move srcs, |move s: BinSource| {
+        return_bin_source_sharded(read_map_cache, move s)
+    })
+}
+
+/// Returns an evicted `WorkerMapHandle` back to `ShardedReadMapCache` (or closes it if unpooled/stale).
+priv fn return_evicted_map_handle(
+    read_map_cache: ShardedReadMapCache,
+    move opt_h: Option<bh_storage.WorkerMapHandle>,
+) {
+    match move opt_h {
+        .Some(h) => {
+            let (path, gen, pooled, map) = bh_storage.WorkerMapHandle.into_parts(move h)
+            if pooled {
+                return_read_map_sharded(read_map_cache, path, move map, gen)
+            } else {
+                close_read_map_quiet(move map)
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Returns all worker-local `ReadMap` handles retained in `ctx` back to `read_map_cache`.
+pub fn return_worker_handles_to_cache(
+    mut ctx: bh_storage.WorkerReadCtx,
+    read_map_cache: ShardedReadMapCache,
+) {
+    let drained = ctx.drain_map_handles()
+    Vec.drain_with<bh_storage.WorkerMapHandle>(
+        move drained,
+        |move h: bh_storage.WorkerMapHandle| {
+            return_evicted_map_handle(read_map_cache, .Some(move h))
+        },
+    )
+}
+
+/// Acquires a `BinSource` for `path`, checking worker-local `ctx` FIRST (zero mutex, zero
+/// syscall, lock-free generation check), and falling back to the 32-shard global caches only
+/// on a worker-local miss.
+pub fn acquire_bin_source_worker(
+    read_map_cache: ShardedReadMapCache,
+    fd_cache: ShardedFdCache,
+    path: str,
+    mmap_threshold_bytes: u64,
+    mut ctx: bh_storage.WorkerReadCtx,
+    trace_on: bool,
+    mut events: bh_trace.ProfileCounters,
+) -> BinSource needs { std.sys.Fs } fails { bh_storage.Error } {
+    let cur_gen = load_cache_gen(read_map_cache.cache_gen)
+    match move ctx.take_map_handle(path, cur_gen) {
+        .Some(h) => {
+            if trace_on {
+                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
+            }
+            let (hp, hg, hpool, hm) = bh_storage.WorkerMapHandle.into_parts(move h)
+            return .Mapped { map: move hm, path: hp, gen: hg, pooled: hpool }
+        },
+        .None => (),
+    }
+    match move ctx.get_fd_handle(path, cur_gen) {
+        .Some(triple) => {
+            let (fd, size, gen) = triple
+            if trace_on {
+                events.add(bh_trace.PE_READ_MAP_CACHE_HITS, 1u64)
+            }
+            return .FdPread { fd: move fd, size, path: path.clone(), gen, pooled: true }
+        },
+        .None => (),
+    }
+    let src = open_bin_source_sharded_with_threshold_traced(
+        read_map_cache,
+        fd_cache,
+        path,
+        mmap_threshold_bytes,
+        trace_on,
+        mut events,
+    )?
+    // Cache `.FdPread` handles in `ctx` immediately (they are `Shared<Fd>` so caller keeps its ref).
+    match move src {
+        .FdPread { fd, size, path: sp, gen, pooled } => {
+            let worker_fd = std.sync.Shared.share(fd)
+            let evicted = ctx.put_fd_handle(sp, gen, size, move worker_fd)
+            return_evicted_map_handle(read_map_cache, move evicted)
+            .FdPread { fd: move fd, size, path: sp, gen, pooled }
+        },
+        other => move other,
+    }
+}
+
+/// Retains a `.Mapped` `BinSource` in worker-local `ctx` (evicting LRU to `read_map_cache`
+/// if `ctx` exceeds `MAX_WORKER_HANDLE_SLOTS`), and simply releases `.FdPread` refs (already
+/// cached in `ctx.fd_handles` and `ShardedFdCache`).
+pub fn release_bin_source_to_worker(
+    read_map_cache: ShardedReadMapCache,
+    move src: BinSource,
+    mut ctx: bh_storage.WorkerReadCtx,
+) needs { std.sys.Fs } {
+    match move src {
+        .Mapped { map, path, gen, pooled } => {
+            let cur_gen = load_cache_gen(read_map_cache.cache_gen)
+            if gen != cur_gen {
+                close_read_map_quiet(move map)
+            } else {
+                let evicted = ctx.put_map_handle(path, gen, pooled, move map)
+                return_evicted_map_handle(read_map_cache, move evicted)
+            }
+        },
+        .FdPread { fd, size, path, gen, pooled } => {
+            let _ = size
+            let _ = path
+            let _ = gen
+            let _ = pooled
+            close_shared_fd_quiet(move fd)
+        },
+        .InMem(v) => {
+            let _ = v
+            ()
+        },
+    }
+}
+
+pub fn release_bin_sources_to_worker(
+    read_map_cache: ShardedReadMapCache,
+    move srcs: Vec<BinSource>,
+    mut ctx: bh_storage.WorkerReadCtx,
+) needs { std.sys.Fs } {
+    Vec.drain_with<BinSource>(move srcs, |move s: BinSource| {
+        release_bin_source_to_worker(read_map_cache, move s, mut ctx)
     })
 }
 
@@ -804,12 +1706,419 @@ pub fn open_bin_source_cached_traced(
     )?
 }
 
+/// One shard of `PlanMarksCache` storing `std.sync.Shared<CachedPlanMarks>` with
+/// per-key single-flight coalescing via `WaitFlag`.
+pub struct PlanMarksShard {
+    pub slots: Vec<std.sync.Shared<CachedPlanMarks>>
+    pub keys: Vec<str>
+    pub key_to_idx: Map<str, u64>
+    pub inflight_flags: Vec<std.sync.Shared<std.sync.WaitFlag>>
+    pub inflight_keys: Vec<str>
+    pub inflight_map: Map<str, u64>
+    pub generation: u64
+}
+
+pub fn PlanMarksShard.new() -> PlanMarksShard {
+    PlanMarksShard {
+        slots: Vec.new_linear<std.sync.Shared<CachedPlanMarks>>()
+        keys: []
+        key_to_idx: Map.new<str, u64>()
+        inflight_flags: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        inflight_keys: []
+        inflight_map: Map.new<str, u64>()
+        generation: 0u64
+    }
+}
+
+pub fn PlanMarksShard.release(move ps: PlanMarksShard) {
+    let PlanMarksShard { slots, keys, key_to_idx, inflight_flags, inflight_keys, inflight_map, generation } = ps
+    let _ = keys
+    let _ = key_to_idx
+    let _ = inflight_keys
+    let _ = inflight_map
+    let _ = generation
+    Vec.drain_with<std.sync.Shared<CachedPlanMarks>>(
+        move slots,
+        |move pm: std.sync.Shared<CachedPlanMarks>| {
+            std.sync.Shared.release(move pm)
+        },
+    )
+    Vec.drain_with<std.sync.Shared<std.sync.WaitFlag>>(
+        move inflight_flags,
+        |move fl: std.sync.Shared<std.sync.WaitFlag>| {
+            release_wait_flag(move fl)
+        },
+    )
+}
+
+priv fn PlanMarksShard.lookup_shared(
+    ps: PlanMarksShard,
+    key: str,
+) -> Option<std.sync.Shared<CachedPlanMarks>> {
+    match ps.key_to_idx.get_view_str(key) {
+        .Some(v) => {
+            let idx = v.to_owned()
+            let view = ps.slots.view_linear()
+            if idx < view.len() {
+                .Some(std.sync.Shared.share(view[idx]))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn PlanMarksShard.upsert_shared(
+    mut ps: PlanMarksShard,
+    key: str,
+    move new_pm: std.sync.Shared<CachedPlanMarks>,
+) -> std.sync.Shared<CachedPlanMarks> {
+    match ps.key_to_idx.get_view_str(key) {
+        .Some(v) => {
+            let idx = v.to_owned()
+            let existing_has_pri = std.sync.Shared.with<CachedPlanMarks, bool>(
+                ps.slots.view_linear()[idx],
+                |pm: CachedPlanMarks| -> bool { pm.has_primary },
+            )
+            let new_has_pri = std.sync.Shared.with<CachedPlanMarks, bool>(
+                new_pm,
+                |pm: CachedPlanMarks| -> bool { pm.has_primary },
+            )
+            if existing_has_pri && !new_has_pri {
+                std.sync.Shared.release(move new_pm)
+                return std.sync.Shared.share(ps.slots.view_linear()[idx])
+            }
+            let caller = std.sync.Shared.share(new_pm)
+            let old_opt: Option<std.sync.Shared<CachedPlanMarks>> = try {
+                ps.slots.push_linear(move new_pm)
+                Option.Some(std.Vec.swap_remove<std.sync.Shared<CachedPlanMarks>>(mut ps.slots, idx)?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match move old_opt {
+                .Some(old) => std.sync.Shared.release(move old),
+                .None => (),
+            }
+            move caller
+        },
+        .None => {
+            let idx = ps.slots.len_linear()
+            let caller = std.sync.Shared.share(new_pm)
+            ps.slots.push_linear(move new_pm)
+            ps.keys.push(key.clone())
+            ps.key_to_idx.insert(key.clone(), idx)
+            move caller
+        },
+    }
+}
+
+priv fn PlanMarksShard.retain_prefix(move ps: PlanMarksShard, prefix: str) -> PlanMarksShard {
+    let PlanMarksShard { slots, keys, key_to_idx, inflight_flags, inflight_keys, inflight_map, generation } = ps
+    let _ = key_to_idx
+    let kept_slots = Vec.new_linear<std.sync.Shared<CachedPlanMarks>>()
+    let kept_keys: Vec<str> = []
+    let kept_map: Map<str, u64> = Map.new()
+    let idx: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<CachedPlanMarks>>(
+        move slots,
+        |move pm: std.sync.Shared<CachedPlanMarks>| {
+            if idx < keys.len() && !std.text.starts_with(keys[idx], prefix.clone()) {
+                kept_map.insert(keys[idx].clone(), kept_keys.len())
+                kept_keys.push(keys[idx].clone())
+                kept_slots.push_linear(move pm)
+            } else {
+                std.sync.Shared.release(move pm)
+            }
+            idx += 1u64
+        },
+    )
+    PlanMarksShard {
+        slots: kept_slots
+        keys: kept_keys
+        key_to_idx: kept_map
+        inflight_flags
+        inflight_keys
+        inflight_map
+        generation: generation + 1u64
+    }
+}
+
+priv fn PlanMarksShard.evict_part_dirs(move ps: PlanMarksShard, part_dirs: Vec<str>) -> PlanMarksShard {
+    let PlanMarksShard { slots, keys, key_to_idx, inflight_flags, inflight_keys, inflight_map, generation } = ps
+    let _ = key_to_idx
+    let kept_slots = Vec.new_linear<std.sync.Shared<CachedPlanMarks>>()
+    let kept_keys: Vec<str> = []
+    let kept_map: Map<str, u64> = Map.new()
+    let idx: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<CachedPlanMarks>>(
+        move slots,
+        |move pm: std.sync.Shared<CachedPlanMarks>| {
+            let should_drop = false
+            if idx < keys.len() {
+                for pd in part_dirs {
+                    if keys[idx] == pd {
+                        should_drop = true
+                    }
+                }
+            }
+            if idx < keys.len() && !should_drop {
+                kept_map.insert(keys[idx].clone(), kept_keys.len())
+                kept_keys.push(keys[idx].clone())
+                kept_slots.push_linear(move pm)
+            } else {
+                std.sync.Shared.release(move pm)
+            }
+            idx += 1u64
+        },
+    )
+    PlanMarksShard {
+        slots: kept_slots
+        keys: kept_keys
+        key_to_idx: kept_map
+        inflight_flags
+        inflight_keys
+        inflight_map
+        generation: generation + 1u64
+    }
+}
+
+/// 16-shard `PlanMarksCache` storing `std.sync.Shared<CachedPlanMarks>` with single-flight coalescing.
+pub struct PlanMarksCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<PlanMarksShard>>>
+}
+
+pub fn PlanMarksCache.new() -> PlanMarksCache {
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<PlanMarksShard>>>()
+    let i: u64 = 0u64
+    while i < N_MARKS_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<PlanMarksShard>(PlanMarksShard.new()))
+        i += 1u64
+    }
+    PlanMarksCache { shards }
+}
+
+pub fn PlanMarksCache.release(move pc: PlanMarksCache) {
+    let PlanMarksCache { shards } = pc
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<PlanMarksShard>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<PlanMarksShard>>| {
+            std.sync.Shared.release_mutex_with(move s, |move ps: PlanMarksShard| {
+                PlanMarksShard.release(move ps)
+            })
+        },
+    )
+}
+
+pub fn PlanMarksCache.shard_idx(pc: PlanMarksCache, key: str) -> u64 {
+    let _ = pc.shards.len_linear()
+    path_shard_idx(key, MARKS_SHARD_MASK)
+}
+
+pub fn PlanMarksCache.len(pc: PlanMarksCache) -> u64 {
+    let total: u64 = 0u64
+    let view = pc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        total += std.sync.Shared.with_mutex<PlanMarksShard, u64>(view[i], |mut ps: PlanMarksShard| -> u64 {
+            ps.key_to_idx.len()
+        })
+        i += 1u64
+    }
+    total
+}
+
+pub fn PlanMarksCache.contains(pc: PlanMarksCache, key: str) -> bool {
+    let idx = pc.shard_idx(key)
+    let sh = pc.shards.view_linear()[idx]
+    std.sync.Shared.with_mutex<PlanMarksShard, bool>(sh, |mut ps: PlanMarksShard| -> bool {
+        ps.key_to_idx.contains_str(key)
+    })
+}
+
+/// Immutable combined part metadata + schema stored inside the 16-shard `ShardedPartMetaCache`
+/// so chunk readers can borrow it via `Shared.with` with zero global `cache.data` mutex
+/// contention and zero per-chunk cloning of 105-column schemas.
+pub struct SharedChunkPartMeta {
+    pub dir: str
+    pub is_wide: bool
+    pub rows: u64
+    pub mark_kind: bh_part_format.MarkKind
+    pub marks_file: str
+    pub with_size_stream: bool
+    pub columns: Vec<bh_part_format.ColumnEntry>
+    pub col_dtypes: Vec<bh_types.DataType>
+    pub substreams: Vec<bh_part_format.ColumnSubstreams>
+    pub substream_base: Vec<u64>
+    pub col_index: Map<str, u64>
+    pub marks: Vec<bh_part_format.Mark>
+}
+
+/// One shard of `ShardedPartMetaCache` storing `std.sync.Shared<SharedChunkPartMeta>`.
+pub struct PartMetaShard {
+    pub slots: Vec<std.sync.Shared<SharedChunkPartMeta>>
+    pub keys: Vec<str>
+    pub key_to_idx: Map<str, u64>
+}
+
+pub fn PartMetaShard.new() -> PartMetaShard {
+    PartMetaShard {
+        slots: Vec.new_linear<std.sync.Shared<SharedChunkPartMeta>>()
+        keys: []
+        key_to_idx: Map.new<str, u64>()
+    }
+}
+
+pub fn PartMetaShard.release(move ps: PartMetaShard) {
+    let PartMetaShard { slots, keys, key_to_idx } = ps
+    let _ = keys
+    let _ = key_to_idx
+    Vec.drain_with<std.sync.Shared<SharedChunkPartMeta>>(
+        move slots,
+        |move pm: std.sync.Shared<SharedChunkPartMeta>| {
+            std.sync.Shared.release(move pm)
+        },
+    )
+}
+
+priv fn PartMetaShard.lookup_shared(
+    ps: PartMetaShard,
+    key: str,
+) -> Option<std.sync.Shared<SharedChunkPartMeta>> {
+    match ps.key_to_idx.get_view_str(key) {
+        .Some(v) => {
+            let idx = v.to_owned()
+            let view = ps.slots.view_linear()
+            if idx < view.len() {
+                .Some(std.sync.Shared.share(view[idx]))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn PartMetaShard.upsert_shared(
+    mut ps: PartMetaShard,
+    key: str,
+    move new_pm: std.sync.Shared<SharedChunkPartMeta>,
+) -> std.sync.Shared<SharedChunkPartMeta> {
+    match ps.lookup_shared(key) {
+        .Some(existing) => {
+            std.sync.Shared.release(move new_pm)
+            existing
+        },
+        .None => {
+            let idx = ps.slots.len_linear()
+            let caller = std.sync.Shared.share(new_pm)
+            ps.slots.push_linear(move new_pm)
+            ps.keys.push(key.clone())
+            ps.key_to_idx.insert(key.clone(), idx)
+            move caller
+        },
+    }
+}
+
+priv fn PartMetaShard.retain_prefix(move ps: PartMetaShard, prefix: str) -> PartMetaShard {
+    let PartMetaShard { slots, keys, key_to_idx } = ps
+    let _ = key_to_idx
+    let kept_slots = Vec.new_linear<std.sync.Shared<SharedChunkPartMeta>>()
+    let kept_keys: Vec<str> = []
+    let kept_map: Map<str, u64> = Map.new()
+    let idx: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<SharedChunkPartMeta>>(
+        move slots,
+        |move pm: std.sync.Shared<SharedChunkPartMeta>| {
+            if idx < keys.len() && !std.text.starts_with(keys[idx], prefix.clone()) {
+                kept_map.insert(keys[idx].clone(), kept_keys.len())
+                kept_keys.push(keys[idx].clone())
+                kept_slots.push_linear(move pm)
+            } else {
+                std.sync.Shared.release(move pm)
+            }
+            idx += 1u64
+        },
+    )
+    PartMetaShard {
+        slots: kept_slots
+        keys: kept_keys
+        key_to_idx: kept_map
+    }
+}
+
+priv fn PartMetaShard.evict_part_dirs(move ps: PartMetaShard, part_dirs: Vec<str>) -> PartMetaShard {
+    let PartMetaShard { slots, keys, key_to_idx } = ps
+    let _ = key_to_idx
+    let kept_slots = Vec.new_linear<std.sync.Shared<SharedChunkPartMeta>>()
+    let kept_keys: Vec<str> = []
+    let kept_map: Map<str, u64> = Map.new()
+    let idx: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<SharedChunkPartMeta>>(
+        move slots,
+        |move pm: std.sync.Shared<SharedChunkPartMeta>| {
+            let should_drop = false
+            if idx < keys.len() {
+                for pd in part_dirs {
+                    if keys[idx] == pd {
+                        should_drop = true
+                    }
+                }
+            }
+            if idx < keys.len() && !should_drop {
+                kept_map.insert(keys[idx].clone(), kept_keys.len())
+                kept_keys.push(keys[idx].clone())
+                kept_slots.push_linear(move pm)
+            } else {
+                std.sync.Shared.release(move pm)
+            }
+            idx += 1u64
+        },
+    )
+    PartMetaShard {
+        slots: kept_slots
+        keys: kept_keys
+        key_to_idx: kept_map
+    }
+}
+
+/// 16-shard cache storing `std.sync.Shared<SharedChunkPartMeta>` keyed by `part_dir`.
+pub struct ShardedPartMetaCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<PartMetaShard>>>
+}
+
+pub fn ShardedPartMetaCache.new() -> ShardedPartMetaCache {
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<PartMetaShard>>>()
+    let i: u64 = 0u64
+    while i < N_MARKS_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<PartMetaShard>(PartMetaShard.new()))
+        i += 1u64
+    }
+    ShardedPartMetaCache { shards }
+}
+
+pub fn ShardedPartMetaCache.release(move pc: ShardedPartMetaCache) {
+    let ShardedPartMetaCache { shards } = pc
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<PartMetaShard>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<PartMetaShard>>| {
+            std.sync.Shared.release_mutex_with(move s, |move ps: PartMetaShard| {
+                PartMetaShard.release(move ps)
+            })
+        },
+    )
+}
+
+pub fn ShardedPartMetaCache.shard_idx(pc: ShardedPartMetaCache, key: str) -> u64 {
+    let _ = pc.shards.len_linear()
+    path_shard_idx(key, MARKS_SHARD_MASK)
+}
+
 /// Mutable state protected by the primary `PartCache` mutex.
 pub struct PartCacheData {
     pub specs: Map<str, bh_storage.TableSpec>
     pub active_parts: Map<str, Vec<str>>
     pub parts: Map<str, CachedPartMeta>
-    pub plan_marks: Map<str, CachedPlanMarks>
     pub part_minmax: Map<str, Vec<CachedMinMax>>
     pub part_entries: Map<str, CachedPartEntry>
     pub part_col_stats: Map<str, Vec<bh_storage.ColumnPartStats>>
@@ -820,36 +2129,45 @@ pub struct PartCacheData {
 /// Thread-safe cache shared by a single `TableStore` layer instance.
 pub struct PartCache {
     pub data: std.sync.Shared<std.sync.Mutex<PartCacheData>>
-    pub marks_cache: std.sync.Shared<std.sync.Mutex<MarksCache>>
-    pub read_map_cache: std.sync.Shared<std.sync.Mutex<ReadMapCache>>
-    pub fd_cache: std.sync.Shared<std.sync.Mutex<FdCache>>
+    pub plan_marks: PlanMarksCache
+    pub marks_cache: ShardedMarksCache
+    pub part_meta_cache: ShardedPartMetaCache
+    pub read_map_cache: ShardedReadMapCache
+    pub fd_cache: ShardedFdCache
+    pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub fn PartCache.new() -> PartCache {
+    let cache_gen = std.sync.Shared.new_atomic<u64>(0u64)
     PartCache {
         data: std.sync.Shared.new_mutex<PartCacheData>(PartCacheData {
             specs: Map.new<str, bh_storage.TableSpec>()
             active_parts: Map.new<str, Vec<str>>()
             parts: Map.new<str, CachedPartMeta>()
-            plan_marks: Map.new<str, CachedPlanMarks>()
             part_minmax: Map.new<str, Vec<CachedMinMax>>()
             part_entries: Map.new<str, CachedPartEntry>()
             part_col_stats: Map.new<str, Vec<bh_storage.ColumnPartStats>>()
             schemas: []
             schema_key_to_id: Map.new<str, u64>()
         })
-        marks_cache: std.sync.Shared.new_mutex<MarksCache>(MarksCache.new())
-        read_map_cache: std.sync.Shared.new_mutex<ReadMapCache>(ReadMapCache.new())
-        fd_cache: std.sync.Shared.new_mutex<FdCache>(FdCache.new())
+        plan_marks: PlanMarksCache.new()
+        marks_cache: ShardedMarksCache.new()
+        part_meta_cache: ShardedPartMetaCache.new()
+        read_map_cache: ShardedReadMapCache.new_with_gen(std.sync.Shared.share(cache_gen))
+        fd_cache: ShardedFdCache.new_with_gen(std.sync.Shared.share(cache_gen), MAX_CACHED_FDS)
+        cache_gen
     }
 }
 
 pub fn PartCache.release(move cache: PartCache) needs { std.sys.Fs } {
-    let PartCache { data, marks_cache, read_map_cache, fd_cache } = cache
+    let PartCache { data, plan_marks, marks_cache, part_meta_cache, read_map_cache, fd_cache, cache_gen } = cache
     std.sync.Shared.release_mutex(move data)
-    release_marks_cache(move marks_cache)
-    release_read_map_cache(move read_map_cache)
-    release_fd_cache(move fd_cache)
+    PlanMarksCache.release(move plan_marks)
+    ShardedMarksCache.release(move marks_cache)
+    ShardedPartMetaCache.release(move part_meta_cache)
+    ShardedReadMapCache.release(move read_map_cache)
+    ShardedFdCache.release(move fd_cache)
+    std.sync.Shared.release_atomic<u64>(move cache_gen)
 }
 
 /// Returns the cached `TableSpec` for `db.table`, loading and caching it on a miss.
@@ -1110,30 +2428,23 @@ priv fn schema_summary(
     )
 }
 
-/// Stores a plan-marks entry, keeping an existing entry that already has a primary index.
-priv fn store_plan_marks(
+/// Stores a plan-marks entry as `Shared<CachedPlanMarks>`, keeping an existing entry
+/// that already has a primary index. Returns a shared handle without cloning `CachedPlanMarks`.
+priv fn store_plan_marks_shared(
     cache: PartCache,
     part_dir: str,
-    loaded: CachedPlanMarks,
-) -> CachedPlanMarks {
-    std.sync.Shared.with_mutex<PartCacheData, CachedPlanMarks>(
-        cache.data,
-        |mut d: PartCacheData| -> CachedPlanMarks {
-            match d.plan_marks.get_view_str(part_dir) {
-                .Some(old) => {
-                    let old_better = old.has_primary && !loaded.has_primary
-                    if old_better {
-                        old.to_owned()
-                    } else {
-                        d.plan_marks.insert(part_dir.clone(), loaded.clone())
-                        loaded.clone()
-                    }
-                },
-                .None => {
-                    d.plan_marks.insert(part_dir.clone(), loaded.clone())
-                    loaded.clone()
-                },
+    move loaded_shared: std.sync.Shared<CachedPlanMarks>,
+    gen: u64,
+) -> std.sync.Shared<CachedPlanMarks> {
+    let sidx = cache.plan_marks.shard_idx(part_dir)
+    let sh = cache.plan_marks.shards.view_linear()[sidx]
+    std.sync.Shared.with_mutex<PlanMarksShard, std.sync.Shared<CachedPlanMarks>>(
+        sh,
+        |mut ps: PlanMarksShard| -> std.sync.Shared<CachedPlanMarks> {
+            if ps.generation != gen {
+                return move loaded_shared
             }
+            ps.upsert_shared(part_dir, move loaded_shared)
         },
     )
 }
@@ -1147,14 +2458,20 @@ priv struct ExistingEntryInfo {
 
 priv fn store_marks_shared(cache: PartCache, key: str, move marks: Vec<bh_part_format.Mark>) {
     let shared = std.sync.Shared.new<Vec<bh_part_format.Mark>>(move marks)
-    let handle = store_cached_marks(cache.marks_cache, key, move shared)
+    let handle = store_cached_marks_sharded(cache.marks_cache, key, move shared)
     std.sync.Shared.release(move handle)
 }
 
-/// Returns cached plan marks (and primary index when `need_primary`), loading only the
-/// metadata actually needed for planning. Populates the part entry cache as well so a
-/// later first chunk read does not re-read `columns.txt`, `columns_substreams.txt`, or
-/// `serialization.json`.
+priv linear enum PlanMarksFlightAcquire {
+    Hit(std.sync.Shared<CachedPlanMarks>)
+    Leader { flag: std.sync.Shared<std.sync.WaitFlag>, gen: u64, old_marks: Option<Vec<bh_part_format.Mark>> }
+    Wait(std.sync.Shared<std.sync.WaitFlag>)
+}
+
+/// Returns cached `Shared<CachedPlanMarks>` (and primary index when `need_primary`),
+/// using per-part single-flight `WaitFlag` coalescing and zero deep cloning on cache hits.
+/// Populates the part entry cache as well so a later first chunk read does not re-read
+/// `columns.txt`, `columns_substreams.txt`, or `serialization.json`.
 priv fn cached_plan_marks_traced(
     cache: PartCache,
     part_dir: str,
@@ -1162,205 +2479,308 @@ priv fn cached_plan_marks_traced(
     need_primary: bool,
     trace_on: bool,
     mut events: bh_trace.ProfileCounters,
-) -> CachedPlanMarks needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
-    let usable = std.sync.Shared.with_mutex<PartCacheData, Option<CachedPlanMarks>>(
-        cache.data,
-        |mut d: PartCacheData| -> Option<CachedPlanMarks> {
-            match d.plan_marks.get_view_str(part_dir) {
-                .Some(pm) => {
-                    if !need_primary || pm.has_primary {
-                        .Some(pm.to_owned())
+) -> std.sync.Shared<CachedPlanMarks> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let sidx = cache.plan_marks.shard_idx(part_dir)
+    let sh = cache.plan_marks.shards.view_linear()[sidx]
+    let recorded_miss = false
+    while true {
+        let state = std.sync.Shared.with_mutex<PlanMarksShard, PlanMarksFlightAcquire>(
+            sh,
+            |mut ps: PlanMarksShard| -> PlanMarksFlightAcquire {
+                let old_marks_opt: Option<Vec<bh_part_format.Mark>> = .None
+                match ps.lookup_shared(part_dir) {
+                    .Some(pm) => {
+                        let usable = std.sync.Shared.with<CachedPlanMarks, bool>(
+                            pm,
+                            |inner: CachedPlanMarks| -> bool {
+                                !need_primary || inner.has_primary
+                            },
+                        )
+                        if usable {
+                            return .Hit(move pm)
+                        }
+                        let om = std.sync.Shared.with<CachedPlanMarks, Vec<bh_part_format.Mark>>(
+                            pm,
+                            |inner: CachedPlanMarks| -> Vec<bh_part_format.Mark> {
+                                inner.marks.clone()
+                            },
+                        )
+                        old_marks_opt = .Some(om)
+                        std.sync.Shared.release(move pm)
+                    },
+                    .None => (),
+                }
+                match ps.inflight_map.get_view_str(part_dir) {
+                    .Some(v) => {
+                        let idx = v.to_owned()
+                        .Wait(std.sync.Shared.share(ps.inflight_flags.view_linear()[idx]))
+                    },
+                    .None => {
+                        let flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+                        let caller_flag = std.sync.Shared.share(flag)
+                        let idx = ps.inflight_flags.len_linear()
+                        ps.inflight_flags.push_linear(move flag)
+                        ps.inflight_keys.push(part_dir.clone())
+                        ps.inflight_map.insert(part_dir.clone(), idx)
+                        .Leader { flag: move caller_flag, gen: ps.generation, old_marks: old_marks_opt }
+                    },
+                }
+            },
+        )
+        match move state {
+            .Hit(pm) => {
+                if trace_on && !recorded_miss {
+                    events.add(bh_trace.PE_PLAN_MARKS_CACHE_HITS, 1u64)
+                }
+                return move pm
+            },
+            .Wait(flag) => {
+                if trace_on && !recorded_miss {
+                    events.add(bh_trace.PE_PLAN_MARKS_CACHE_MISSES, 1u64)
+                    recorded_miss = true
+                }
+                std.sync.Shared.with<std.sync.WaitFlag, ()>(flag, |wf: std.sync.WaitFlag| {
+                    let _ = std.sync.WaitFlag.wait_cancel(wf, .None)
+                })
+                release_wait_flag(move flag)
+            },
+            .Leader { flag, gen, old_marks } => {
+                if trace_on && !recorded_miss {
+                    events.add(bh_trace.PE_PLAN_MARKS_CACHE_MISSES, 1u64)
+                    recorded_miss = true
+                }
+                let load_res: std.Result<(std.sync.Shared<CachedPlanMarks>, str, bool, bh_part_format.MarkKind, str, bool, u64), bh_storage.Error> = try {
+                    let existing_info = std.sync.Shared.with_mutex<PartCacheData, Option<ExistingEntryInfo>>(
+                        cache.data,
+                        |mut d: PartCacheData| -> Option<ExistingEntryInfo> {
+                            match d.part_entries.get_view_str(part_dir) {
+                                .Some(e) => .Some(ExistingEntryInfo {
+                                    schema_id: e.schema_id
+                                    is_wide: e.is_wide
+                                    mark_kind: e.mark_kind
+                                    marks_file: e.marks_file.clone()
+                                }),
+                                .None => .None,
+                            }
+                        },
+                    )
+                    let is_wide = if existing_info is .Some(info) {
+                        info.is_wide
+                    } else {
+                        !fs_exists("$part_dir/data.bin")?
+                    }
+                    let fast_loaded: Option<std.sync.Shared<CachedPlanMarks>> = if !need_primary && old_marks is .None && is_wide && spec.columns.len() > 0u64 {
+                        let escaped = bh_part_format.escape_stream_name(spec.columns[0].name)
+                        let first_cmrk2 = "${escaped}.cmrk2"
+                        if fs_exists("$part_dir/$first_cmrk2")? {
+                            let raw = fs_read("$part_dir/$first_cmrk2")?
+                            let marks = try {
+                                bh_part_format.parse_cmrk2(raw)?
+                            } catch {
+                                bh_part_format.Error { msg } => fail format_err(msg),
+                            }
+                            store_marks_shared(cache, "$part_dir/$first_cmrk2", marks.clone())
+                            let loaded_sh = std.sync.Shared.new<CachedPlanMarks>(CachedPlanMarks {
+                                is_wide: true
+                                marks
+                                primary: []
+                                has_primary: false
+                            })
+                            .Some(move loaded_sh)
+                        } else {
+                            .None
+                        }
                     } else {
                         .None
                     }
-                },
-                .None => .None,
-            }
-        },
-    )
-    match usable {
-        .Some(pm) => {
-            if trace_on {
-                events.add(bh_trace.PE_PLAN_MARKS_CACHE_HITS, 1u64)
-            }
-            return pm
-        },
-        .None => {
-            if trace_on {
-                events.add(bh_trace.PE_PLAN_MARKS_CACHE_MISSES, 1u64)
-            }
-        },
-    }
-    let old_marks_opt = std.sync.Shared.with_mutex<PartCacheData, Option<Vec<bh_part_format.Mark>>>(
-        cache.data,
-        |mut d: PartCacheData| -> Option<Vec<bh_part_format.Mark>> {
-            match d.plan_marks.get_view_str(part_dir) {
-                .Some(pm) => .Some(pm.marks.clone()),
-                .None => .None,
-            }
-        },
-    )
-    let existing_info = std.sync.Shared.with_mutex<PartCacheData, Option<ExistingEntryInfo>>(
-        cache.data,
-        |mut d: PartCacheData| -> Option<ExistingEntryInfo> {
-            match d.part_entries.get_view_str(part_dir) {
-                .Some(e) => .Some(ExistingEntryInfo {
-                    schema_id: e.schema_id
-                    is_wide: e.is_wide
-                    mark_kind: e.mark_kind
-                    marks_file: e.marks_file.clone()
-                }),
-                .None => .None,
-            }
-        },
-    )
-    let is_wide = if existing_info is .Some(info) {
-        info.is_wide
-    } else {
-        !fs_exists("$part_dir/data.bin")?
-    }
-    if !need_primary && old_marks_opt is .None && is_wide && spec.columns.len() > 0u64 {
-        let escaped = bh_part_format.escape_stream_name(spec.columns[0].name)
-        let first_cmrk2 = "${escaped}.cmrk2"
-        if fs_exists("$part_dir/$first_cmrk2")? {
-            let raw = fs_read("$part_dir/$first_cmrk2")?
-            let marks = try {
-                bh_part_format.parse_cmrk2(raw)?
-            } catch {
-                bh_part_format.Error { msg } => fail format_err(msg),
-            }
-            let loaded = CachedPlanMarks {
-                is_wide: true
-                marks
-                primary: []
-                has_primary: false
-            }
-            let stored = store_plan_marks(cache, part_dir, loaded)
-            store_marks_shared(cache, "$part_dir/$first_cmrk2", stored.marks.clone())
-            return stored
-        }
-    }
-    let schema_id: u64 = if existing_info is .Some(info) {
-        info.schema_id
-    } else {
-        let columns_text = fs_read_text("$part_dir/columns.txt")?
-        let subs_text = fs_read_text("$part_dir/columns_substreams.txt")?
-        let ser_text = fs_read_text("$part_dir/serialization.json")?
-        ensure_schema_id(cache, columns_text, subs_text, ser_text)?
-    }
-    let order_by: Vec<str> = if need_primary { spec.order_by.clone() } else { [] }
-    let info = schema_summary(cache, schema_id, order_by)
-    if need_primary && info.missing_order_col.len() > 0u64 {
-        fail table_err("order_by column '${info.missing_order_col}' missing in part $part_dir")
-    }
-    let detected_kind: bh_part_format.MarkKind = .Cmrk4
-    let detected_file = ""
-    if is_wide {
-        detected_kind = .Cmrk2
-        if existing_info is .Some(e) {
-            if e.marks_file.len() > 0u64 {
-                detected_file = e.marks_file.clone()
-            } else if info.first_stream.len() > 0u64 {
-                detected_file = "${info.first_stream}.cmrk2"
-            }
-        } else if info.first_stream.len() > 0u64 {
-            detected_file = "${info.first_stream}.cmrk2"
-        }
-    } else if fs_exists("$part_dir/data.cmrk4")? {
-        detected_kind = .Cmrk4
-        detected_file = "data.cmrk4"
-    } else if fs_exists("$part_dir/data.cmrk3")? {
-        detected_kind = .Cmrk3
-        detected_file = "data.cmrk3"
-    } else {
-        fail format_err("part has no mark file: $part_dir")
-    }
-    let wide_marks_key = ""
-    let marks: Vec<bh_part_format.Mark> = match old_marks_opt {
-        .Some(old_marks) => old_marks,
-        .None => if is_wide {
-            if detected_file.len() > 0u64 {
-                wide_marks_key = "$part_dir/${detected_file}"
-                let raw = fs_read("$part_dir/${detected_file}")?
-                try {
-                    bh_part_format.parse_cmrk2(raw)?
+                    match move fast_loaded {
+                        .Some(loaded_sh) => std.Result.Ok((move loaded_sh, "", true, bh_part_format.MarkKind.Cmrk2, "", false, 0u64)),
+                        .None => {
+                            let schema_id: u64 = if existing_info is .Some(info) {
+                                info.schema_id
+                            } else {
+                                let columns_text = fs_read_text("$part_dir/columns.txt")?
+                                let subs_text = fs_read_text("$part_dir/columns_substreams.txt")?
+                                let ser_text = fs_read_text("$part_dir/serialization.json")?
+                                ensure_schema_id(cache, columns_text, subs_text, ser_text)?
+                            }
+                            let order_by: Vec<str> = if need_primary { spec.order_by.clone() } else { [] }
+                            let info = schema_summary(cache, schema_id, order_by)
+                            if need_primary && info.missing_order_col.len() > 0u64 {
+                                fail table_err("order_by column '${info.missing_order_col}' missing in part $part_dir")
+                            }
+                            let detected_kind: bh_part_format.MarkKind = .Cmrk4
+                            let detected_file = ""
+                            if is_wide {
+                                detected_kind = .Cmrk2
+                                if existing_info is .Some(e) {
+                                    if e.marks_file.len() > 0u64 {
+                                        detected_file = e.marks_file.clone()
+                                    } else if info.first_stream.len() > 0u64 {
+                                        detected_file = "${info.first_stream}.cmrk2"
+                                    }
+                                } else if info.first_stream.len() > 0u64 {
+                                    detected_file = "${info.first_stream}.cmrk2"
+                                }
+                            } else if fs_exists("$part_dir/data.cmrk4")? {
+                                detected_kind = .Cmrk4
+                                detected_file = "data.cmrk4"
+                            } else if fs_exists("$part_dir/data.cmrk3")? {
+                                detected_kind = .Cmrk3
+                                detected_file = "data.cmrk3"
+                            } else {
+                                fail format_err("part has no mark file: $part_dir")
+                            }
+                            let wide_marks_key = ""
+                            let marks: Vec<bh_part_format.Mark> = match old_marks {
+                                .Some(om) => om,
+                                .None => if is_wide {
+                                    if detected_file.len() > 0u64 {
+                                        wide_marks_key = "$part_dir/${detected_file}"
+                                        let raw = fs_read("$part_dir/${detected_file}")?
+                                        try {
+                                            bh_part_format.parse_cmrk2(raw)?
+                                        } catch {
+                                            bh_part_format.Error { msg } => fail format_err(msg),
+                                        }
+                                    } else {
+                                        []
+                                    }
+                                } else {
+                                    let num_streams = if detected_kind is .Cmrk4 { info.n_substreams } else { info.n_columns }
+                                    let raw = fs_read("$part_dir/${detected_file}")?
+                                    try {
+                                        bh_part_format.parse_marks(raw, num_streams)?
+                                    } catch {
+                                        bh_part_format.Error { msg } => fail format_err(msg),
+                                    }
+                                },
+                            }
+                            let primary: Vec<Vec<bh_types.Field>> = []
+                            if need_primary && info.key_entries.len() > 0u64 && fs_exists("$part_dir/primary.cidx")? {
+                                let pri_raw = fs_read("$part_dir/primary.cidx")?
+                                primary = try {
+                                    bh_part_format.parse_primary_cidx(pri_raw, info.key_entries)?
+                                } catch {
+                                    bh_part_format.Error { msg } => fail format_err(msg),
+                                }
+                            }
+                            if wide_marks_key.len() > 0u64 {
+                                store_marks_shared(cache, wide_marks_key, marks.clone())
+                            }
+                            let loaded_sh = std.sync.Shared.new<CachedPlanMarks>(CachedPlanMarks {
+                                is_wide
+                                marks
+                                primary
+                                has_primary: need_primary
+                            })
+                            std.Result.Ok((move loaded_sh, wide_marks_key, is_wide, detected_kind, detected_file, true, schema_id))
+                        },
+                    }
                 } catch {
-                    bh_part_format.Error { msg } => fail format_err(msg),
+                    bh_storage.Error { code, msg } => std.Result.Err(bh_storage.Error { code, msg }),
                 }
-            } else {
-                []
-            }
-        } else {
-            let num_streams = if detected_kind is .Cmrk4 { info.n_substreams } else { info.n_columns }
-            let raw = fs_read("$part_dir/${detected_file}")?
-            try {
-                bh_part_format.parse_marks(raw, num_streams)?
-            } catch {
-                bh_part_format.Error { msg } => fail format_err(msg),
-            }
-        },
-    }
-    let primary: Vec<Vec<bh_types.Field>> = []
-    if need_primary && info.key_entries.len() > 0u64 && fs_exists("$part_dir/primary.cidx")? {
-        let pri_raw = fs_read("$part_dir/primary.cidx")?
-        primary = try {
-            bh_part_format.parse_primary_cidx(pri_raw, info.key_entries)?
-        } catch {
-            bh_part_format.Error { msg } => fail format_err(msg),
+                match move load_res {
+                    .Ok(tuple) => {
+                        let (loaded_sh, _wkey, is_wide, detected_kind, detected_file, update_entry, schema_id) = tuple
+                        if update_entry {
+                            let entry_marks: Vec<bh_part_format.Mark> = if is_wide {
+                                []
+                            } else {
+                                std.sync.Shared.with<CachedPlanMarks, Vec<bh_part_format.Mark>>(
+                                    loaded_sh,
+                                    |inner: CachedPlanMarks| -> Vec<bh_part_format.Mark> {
+                                        inner.marks.clone()
+                                    },
+                                )
+                            }
+                            std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
+                                match d.part_entries.get_view_str(part_dir) {
+                                    .Some(old) => {
+                                        let updated = CachedPartEntry {
+                                            dir: old.dir.clone()
+                                            is_wide: old.is_wide
+                                            rows: old.rows
+                                            rows_loaded: old.rows_loaded
+                                            mark_kind: detected_kind
+                                            marks_file: detected_file.clone()
+                                            marks: if old.marks.len() > 0u64 { old.marks.clone() } else { entry_marks.clone() }
+                                            marks_loaded: true
+                                            primary: old.primary.clone()
+                                            has_primary: old.has_primary
+                                            schema_id: old.schema_id
+                                        }
+                                        d.part_entries.insert(part_dir.clone(), updated)
+                                    },
+                                    .None => {
+                                        let entry = CachedPartEntry {
+                                            dir: part_dir.clone()
+                                            is_wide
+                                            rows: 0u64
+                                            rows_loaded: false
+                                            mark_kind: detected_kind
+                                            marks_file: detected_file.clone()
+                                            marks: entry_marks.clone()
+                                            marks_loaded: true
+                                            primary: []
+                                            has_primary: false
+                                            schema_id
+                                        }
+                                        d.part_entries.insert(part_dir.clone(), entry.clone())
+                                    },
+                                }
+                            })
+                        }
+                        let (out_handle, removed_flag) = std.sync.Shared.with_mutex<PlanMarksShard, (std.sync.Shared<CachedPlanMarks>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(
+                            sh,
+                            |mut ps: PlanMarksShard| -> (std.sync.Shared<CachedPlanMarks>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+                                let h = if ps.generation == gen {
+                                    ps.upsert_shared(part_dir, move loaded_sh)
+                                } else {
+                                    move loaded_sh
+                                }
+                                let rf = remove_inflight_entry(
+                                    mut ps.inflight_flags,
+                                    mut ps.inflight_keys,
+                                    mut ps.inflight_map,
+                                    part_dir,
+                                )
+                                (move h, move rf)
+                            },
+                        )
+                        notify_wait_flag(flag)
+                        release_wait_flag(move flag)
+                        match move removed_flag {
+                            .Some(rf) => release_wait_flag(move rf),
+                            .None => (),
+                        }
+                        return move out_handle
+                    },
+                    .Err(e) => {
+                        let removed_flag = std.sync.Shared.with_mutex<PlanMarksShard, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                            sh,
+                            |mut ps: PlanMarksShard| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                                remove_inflight_entry(
+                                    mut ps.inflight_flags,
+                                    mut ps.inflight_keys,
+                                    mut ps.inflight_map,
+                                    part_dir,
+                                )
+                            },
+                        )
+                        notify_wait_flag(flag)
+                        release_wait_flag(move flag)
+                        match move removed_flag {
+                            .Some(rf) => release_wait_flag(move rf),
+                            .None => (),
+                        }
+                        fail e
+                    },
+                }
+            },
         }
     }
-    let loaded = CachedPlanMarks {
-        is_wide
-        marks
-        primary
-        has_primary: need_primary
-    }
-    let stored = store_plan_marks(cache, part_dir, loaded)
-    if wide_marks_key.len() > 0u64 {
-        store_marks_shared(cache, wide_marks_key, stored.marks.clone())
-    }
-    let entry_marks: Vec<bh_part_format.Mark> = if is_wide {
-        []
-    } else {
-        stored.marks.clone()
-    }
-    std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
-        match d.part_entries.get_view_str(part_dir) {
-            .Some(old) => {
-                let updated = CachedPartEntry {
-                    dir: old.dir.clone()
-                    is_wide: old.is_wide
-                    rows: old.rows
-                    rows_loaded: old.rows_loaded
-                    mark_kind: detected_kind
-                    marks_file: detected_file.clone()
-                    marks: if old.marks.len() > 0u64 { old.marks.clone() } else { entry_marks.clone() }
-                    marks_loaded: true
-                    primary: old.primary.clone()
-                    has_primary: old.has_primary
-                    schema_id: old.schema_id
-                }
-                d.part_entries.insert(part_dir.clone(), updated)
-            },
-            .None => {
-                let entry = CachedPartEntry {
-                    dir: part_dir.clone()
-                    is_wide
-                    rows: 0u64
-                    rows_loaded: false
-                    mark_kind: detected_kind
-                    marks_file: detected_file.clone()
-                    marks: entry_marks.clone()
-                    marks_loaded: true
-                    primary: []
-                    has_primary: false
-                    schema_id
-                }
-                d.part_entries.insert(part_dir.clone(), entry.clone())
-            },
-        }
-    })
-    stored
+    fail format_err("unreachable plan_marks single-flight loop")
 }
 
 pub fn cached_plan_marks(
@@ -1368,7 +2788,7 @@ pub fn cached_plan_marks(
     part_dir: str,
     spec: bh_storage.TableSpec,
     need_primary: bool,
-) -> CachedPlanMarks needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+) -> std.sync.Shared<CachedPlanMarks> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
     let ignored = bh_trace.ProfileCounters.zero()
     cached_plan_marks_traced(cache, part_dir, spec, need_primary, false, mut ignored)?
 }
@@ -1479,8 +2899,146 @@ priv fn load_and_cache_part_entry_traced(
     true
 }
 
+/// Helper to compute `substream_base` for Compact parts from cached schema columns/substreams.
+priv fn build_compact_substream_base(schema: CachedPartSchema) -> Vec<u64> {
+    let substream_base: Vec<u64> = []
+    let flat: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < schema.columns.len() {
+        substream_base.push(flat)
+        let count = if ci < schema.substreams.len() {
+            schema.substreams[ci].substreams.len()
+        } else {
+            bh_part_format.substream_count_for_type_for_mode(schema.columns[ci].type_name, true)
+        }
+        flat += count
+        ci += 1u64
+    }
+    substream_base
+}
+
+/// Returns immutable `Shared<SharedChunkPartMeta>` from the 16-shard `part_meta_cache`,
+/// populating it on a miss from `PartCacheData` (and disk via `load_and_cache_part_entry_traced`).
+/// Hot-path hits perform ONE shard lookup and ZERO global `cache.data` mutex acquisitions.
+pub fn cached_part_meta_shared_traced(
+    cache: PartCache,
+    part_dir: str,
+    trace_on: bool,
+    mut events: bh_trace.ProfileCounters,
+) -> std.sync.Shared<SharedChunkPartMeta> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let sidx = cache.part_meta_cache.shard_idx(part_dir)
+    let sh = cache.part_meta_cache.shards.view_linear()[sidx]
+    let fast_hit = std.sync.Shared.with_mutex<PartMetaShard, Option<std.sync.Shared<SharedChunkPartMeta>>>(
+        sh,
+        |mut ps: PartMetaShard| -> Option<std.sync.Shared<SharedChunkPartMeta>> {
+            ps.lookup_shared(part_dir)
+        },
+    )
+    match move fast_hit {
+        .Some(pm) => {
+            if trace_on {
+                events.add(bh_trace.PE_PART_CACHE_HITS, 1u64)
+            }
+            return move pm
+        },
+        .None => (),
+    }
+    let attempts: u64 = 0u64
+    let recorded = false
+    while attempts < 8u64 {
+        let snap_opt = std.sync.Shared.with_mutex<PartCacheData, Option<SharedChunkPartMeta>>(
+            cache.data,
+            |mut d: PartCacheData| -> Option<SharedChunkPartMeta> {
+                let entry = match d.part_entries.get_view_str(part_dir) {
+                    .Some(e) => e,
+                    .None => return .None,
+                }
+                if !entry.rows_loaded {
+                    return .None
+                }
+                let schema = match d.schemas.get_view(entry.schema_id) {
+                    .Some(s) => s,
+                    .None => return .None,
+                }
+                let substream_base: Vec<u64> = if entry.is_wide {
+                    []
+                } else {
+                    build_compact_substream_base(schema.clone())
+                }
+                .Some(SharedChunkPartMeta {
+                    dir: entry.dir.clone()
+                    is_wide: entry.is_wide
+                    rows: entry.rows
+                    mark_kind: entry.mark_kind
+                    marks_file: entry.marks_file.clone()
+                    with_size_stream: schema.with_size_stream
+                    columns: schema.columns.clone()
+                    col_dtypes: schema.col_dtypes.clone()
+                    substreams: schema.substreams.clone()
+                    substream_base
+                    col_index: schema.col_index.clone()
+                    marks: if entry.is_wide { [] } else { entry.marks.clone() }
+                })
+            },
+        )
+        match snap_opt {
+            .Some(meta) => {
+                if trace_on && !recorded {
+                    events.add(bh_trace.PE_PART_CACHE_HITS, 1u64)
+                }
+                let shared = std.sync.Shared.new<SharedChunkPartMeta>(meta)
+                return std.sync.Shared.with_mutex<PartMetaShard, std.sync.Shared<SharedChunkPartMeta>>(
+                    sh,
+                    |mut ps: PartMetaShard| -> std.sync.Shared<SharedChunkPartMeta> {
+                        ps.upsert_shared(part_dir, move shared)
+                    },
+                )
+            },
+            .None => {
+                let was_miss = load_and_cache_part_entry_traced(cache, part_dir)?
+                if trace_on && !recorded {
+                    if was_miss {
+                        events.add(bh_trace.PE_PART_CACHE_MISSES, 1u64)
+                    } else {
+                        events.add(bh_trace.PE_PART_CACHE_HITS, 1u64)
+                    }
+                    recorded = true
+                }
+                attempts += 1u64
+            },
+        }
+    }
+    fail format_err("part metadata entry vanished: $part_dir")
+}
+
+/// Builds a `LoadedPart` for a Compact part from a `Shared<SharedChunkPartMeta>`.
+pub fn build_compact_loaded_part_from_shared(
+    meta: std.sync.Shared<SharedChunkPartMeta>,
+) -> LoadedPart {
+    std.sync.Shared.with<SharedChunkPartMeta, LoadedPart>(
+        meta,
+        |m: SharedChunkPartMeta| -> LoadedPart {
+            LoadedPart {
+                dir: m.dir.clone()
+                columns: m.columns.clone()
+                col_dtypes: m.col_dtypes.clone()
+                substreams: m.substreams.clone()
+                substream_base: m.substream_base.clone()
+                mark_kind: m.mark_kind
+                marks: m.marks.clone()
+                primary: []
+                rows: m.rows
+                with_size_stream: m.with_size_stream
+                marks_file: m.marks_file.clone()
+                is_wide: false
+            }
+        },
+    )
+}
+
 /// Builds a `LoadedPart` for a chunk read. Wide parts include only the projected
 /// columns; Compact parts include the full schema needed for stream decoding.
+/// Merged single-lock fast path avoids double-acquiring `cache.data` on cache hits.
 priv fn cached_part_for_chunk_traced(
     cache: PartCache,
     part_dir: str,
@@ -1491,26 +3049,6 @@ priv fn cached_part_for_chunk_traced(
     let attempts: u64 = 0
     let recorded = false
     while attempts < 8u64 {
-        let need_load = std.sync.Shared.with_mutex<PartCacheData, bool>(
-            cache.data,
-            |mut d: PartCacheData| -> bool {
-                match d.part_entries.get_view_str(part_dir) {
-                    .Some(e) => !e.rows_loaded,
-                    .None => true,
-                }
-            },
-        )
-        if need_load {
-            let was_miss = load_and_cache_part_entry_traced(cache, part_dir)?
-            if trace_on && !recorded {
-                if was_miss {
-                    events.add(bh_trace.PE_PART_CACHE_MISSES, 1u64)
-                } else {
-                    events.add(bh_trace.PE_PART_CACHE_HITS, 1u64)
-                }
-                recorded = true
-            }
-        }
         let built = std.sync.Shared.with_mutex<PartCacheData, Option<LoadedPart>>(
             cache.data,
             |mut d: PartCacheData| -> Option<LoadedPart> {
@@ -1602,19 +3140,7 @@ priv fn cached_part_for_chunk_traced(
                         })
                     }
                 } else {
-                    let substream_base: Vec<u64> = []
-                    let flat: u64 = 0
-                    let ci: u64 = 0
-                    while ci < schema.columns.len() {
-                        substream_base.push(flat)
-                        let count = if ci < schema.substreams.len() {
-                            schema.substreams[ci].substreams.len()
-                        } else {
-                            bh_part_format.substream_count_for_type_for_mode(schema.columns[ci].type_name, true)
-                        }
-                        flat += count
-                        ci += 1u64
-                    }
+                    let substream_base = build_compact_substream_base(schema.clone())
                     .Some(LoadedPart {
                         dir: entry.dir.clone()
                         columns: schema.columns.clone()
@@ -1639,7 +3165,18 @@ priv fn cached_part_for_chunk_traced(
                 }
                 return part
             },
-            .None => attempts += 1u64,
+            .None => {
+                let was_miss = load_and_cache_part_entry_traced(cache, part_dir)?
+                if trace_on && !recorded {
+                    if was_miss {
+                        events.add(bh_trace.PE_PART_CACHE_MISSES, 1u64)
+                    } else {
+                        events.add(bh_trace.PE_PART_CACHE_HITS, 1u64)
+                    }
+                    recorded = true
+                }
+                attempts += 1u64
+            },
         }
     }
     fail format_err("part metadata entry vanished: $part_dir")
@@ -1962,26 +3499,49 @@ pub fn cached_part_col_stats(
 pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) needs { std.sys.Fs } {
     let tkey = "$db/$table"
     let prefix = "$data_dir/data/$db/$table/"
+    bump_cache_gen(cache.cache_gen)
     std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
         let _ = d.specs.remove(tkey.clone())
         let _ = d.active_parts.remove(tkey.clone())
         d.parts.retain(|k: str, _v: CachedPartMeta| -> bool { !std.text.starts_with(k, prefix.clone()) })
-        d.plan_marks.retain(|k: str, _v: CachedPlanMarks| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_minmax.retain(|k: str, _v: Vec<CachedMinMax>| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_entries.retain(|k: str, _v: CachedPartEntry| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_col_stats.retain(|k: str, _v: Vec<bh_storage.ColumnPartStats>| -> bool { !std.text.starts_with(k, prefix.clone()) })
     })
-    std.sync.Shared.with_mutex<MarksCache, ()>(cache.marks_cache, |mut mc: MarksCache| {
-        let next = mc.retain_prefix(prefix.clone())
-        mc = next
-    })
-    drain_prefix_read_maps(cache.read_map_cache, prefix)
-    drain_prefix_fds(cache.fd_cache, prefix)
+    let pm_view = cache.plan_marks.shards.view_linear()
+    let pi: u64 = 0u64
+    while pi < pm_view.len() {
+        std.sync.Shared.with_mutex<PlanMarksShard, ()>(pm_view[pi], |mut ps: PlanMarksShard| {
+            let next = ps.retain_prefix(prefix.clone())
+            ps = next
+        })
+        pi += 1u64
+    }
+    let mc_view = cache.marks_cache.shards.view_linear()
+    let mi: u64 = 0u64
+    while mi < mc_view.len() {
+        std.sync.Shared.with_mutex<MarksCache, ()>(mc_view[mi], |mut mc: MarksCache| {
+            let next = mc.retain_prefix(prefix.clone())
+            mc = next
+        })
+        mi += 1u64
+    }
+    let pmeta_view = cache.part_meta_cache.shards.view_linear()
+    let pmi: u64 = 0u64
+    while pmi < pmeta_view.len() {
+        std.sync.Shared.with_mutex<PartMetaShard, ()>(pmeta_view[pmi], |mut ps: PartMetaShard| {
+            let next = ps.retain_prefix(prefix.clone())
+            ps = next
+        })
+        pmi += 1u64
+    }
+    drain_prefix_read_maps_sharded(cache.read_map_cache, prefix)
+    drain_prefix_fds_sharded(cache.fd_cache, prefix)
 }
 
 /// Evicts mark-cache entries whose key is a removed part directory or lies under it.
 priv fn MarksCache.evict_part_dirs(move mc: MarksCache, part_dirs: Vec<str>) -> MarksCache {
-    let MarksCache { slots, keys, key_to_idx } = mc
+    let MarksCache { slots, keys, key_to_idx, inflight_flags, inflight_keys, inflight_map, generation } = mc
     let _ = key_to_idx
     let exact: Vec<str> = []
     let prefixes: Vec<str> = []
@@ -2023,6 +3583,10 @@ priv fn MarksCache.evict_part_dirs(move mc: MarksCache, part_dirs: Vec<str>) -> 
         slots: kept_slots
         keys: kept_keys
         key_to_idx: kept_map
+        inflight_flags
+        inflight_keys
+        inflight_map
+        generation: generation + 1u64
     }
 }
 
@@ -2041,20 +3605,43 @@ pub fn invalidate_parts_surgical(
     for name in removed_parts {
         part_dirs.push("$base/$name")
     }
+    bump_cache_gen(cache.cache_gen)
     std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
         let _ = d.active_parts.remove(tkey.clone())
         for pd in part_dirs.clone() {
             let _ = d.parts.remove(pd.clone())
-            let _ = d.plan_marks.remove(pd.clone())
             let _ = d.part_minmax.remove(pd.clone())
             let _ = d.part_entries.remove(pd.clone())
             let _ = d.part_col_stats.remove(pd.clone())
         }
     })
-    std.sync.Shared.with_mutex<MarksCache, ()>(cache.marks_cache, |mut mc: MarksCache| {
-        let next = mc.evict_part_dirs(part_dirs.clone())
-        mc = next
-    })
-    drain_part_dir_read_maps(cache.read_map_cache, part_dirs)
-    drain_part_dir_fds(cache.fd_cache, part_dirs)
+    let pm_view = cache.plan_marks.shards.view_linear()
+    let pi: u64 = 0u64
+    while pi < pm_view.len() {
+        std.sync.Shared.with_mutex<PlanMarksShard, ()>(pm_view[pi], |mut ps: PlanMarksShard| {
+            let next = ps.evict_part_dirs(part_dirs.clone())
+            ps = next
+        })
+        pi += 1u64
+    }
+    let mc_view = cache.marks_cache.shards.view_linear()
+    let mi: u64 = 0u64
+    while mi < mc_view.len() {
+        std.sync.Shared.with_mutex<MarksCache, ()>(mc_view[mi], |mut mc: MarksCache| {
+            let next = mc.evict_part_dirs(part_dirs.clone())
+            mc = next
+        })
+        mi += 1u64
+    }
+    let pmeta_view = cache.part_meta_cache.shards.view_linear()
+    let pmi: u64 = 0u64
+    while pmi < pmeta_view.len() {
+        std.sync.Shared.with_mutex<PartMetaShard, ()>(pmeta_view[pmi], |mut ps: PartMetaShard| {
+            let next = ps.evict_part_dirs(part_dirs.clone())
+            ps = next
+        })
+        pmi += 1u64
+    }
+    drain_part_dir_read_maps_sharded(cache.read_map_cache, part_dirs)
+    drain_part_dir_fds_sharded(cache.fd_cache, part_dirs)
 }

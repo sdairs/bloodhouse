@@ -6250,6 +6250,145 @@ priv fn lower_join_plan(
     }
 }
 
+priv fn is_numeric_prefilter_dtype(dt: bh_types.DataType) -> bool {
+    match opt_unwrap_lc_nullable(dt) {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .UInt128
+        | .Int8 | .Int16 | .Int32 | .Int64 | .Int128
+        | .Float32 | .Float64
+        | .Date | .Date32 | .DateTime | .DateTime64 => true,
+        _ => false
+    }
+}
+
+priv fn is_cheap_scalar_agg(e: BoundExpr) -> bool {
+    match e {
+        .AggCall { name, distinct, dtype, .. } => {
+            if distinct {
+                return false
+            }
+            let low = std.text.ascii_lower_str(name)
+            if low == "count" || low == "sum" || low == "avg" || low == "average" {
+                return true
+            }
+            if low == "min" || low == "max" || low == "any" || low == "anylast" {
+                return is_numeric_prefilter_dtype(dtype)
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn find_agg_index(e: BoundExpr, aggs: Vec<BoundExpr>) -> Option<u64> {
+    let i = 0u64
+    while i < aggs.len() {
+        if opt_expr_struct_eq(e, aggs[i]) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn collect_having_prefilter_deps(
+    e: BoundExpr,
+    aggs: Vec<BoundExpr>,
+    mut refs: Vec<u64>
+) -> bool {
+    match e.clone() {
+        .Constant => true,
+        .Column | .WindowCall | .InSubquery | .ScalarSubquery | .ExistsSubquery => false,
+        .AggCall { .. } => {
+            match find_agg_index(e.clone(), aggs) {
+                .Some(idx) => {
+                    if !is_cheap_scalar_agg(aggs[idx].clone()) {
+                        return false
+                    }
+                    if !refs.contains(idx) {
+                        refs.push(idx)
+                    }
+                    true
+                }
+                .None => false
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Alias { expr, .. } => {
+            collect_having_prefilter_deps(expr.get().clone(), aggs, mut refs)
+        }
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
+            collect_having_prefilter_deps(left.get().clone(), aggs, mut refs)
+                && collect_having_prefilter_deps(right.get().clone(), aggs, mut refs)
+        }
+        .FuncCall { name, args, is_deterministic, .. } => {
+            if !is_deterministic || is_volatile_function_name(name) {
+                return false
+            }
+            for arg in args {
+                if !collect_having_prefilter_deps(arg, aggs, mut refs) {
+                    return false
+                }
+            }
+            true
+        }
+        .Tuple { items, .. } => {
+            for item in items {
+                if !collect_having_prefilter_deps(item, aggs, mut refs) {
+                    return false
+                }
+            }
+            true
+        }
+        .Between { expr, low, high, .. } => {
+            collect_having_prefilter_deps(expr.get().clone(), aggs, mut refs)
+                && collect_having_prefilter_deps(low.get().clone(), aggs, mut refs)
+                && collect_having_prefilter_deps(high.get().clone(), aggs, mut refs)
+        }
+        .InList { expr, list, .. } => {
+            if !collect_having_prefilter_deps(expr.get().clone(), aggs, mut refs) {
+                return false
+            }
+            for item in list {
+                if !collect_having_prefilter_deps(item, aggs, mut refs) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn compute_having_prefilter(
+    predicate: BoundExpr,
+    aggs: Vec<BoundExpr>
+) -> Option<HavingPrefilterSpec> {
+    let conjuncts: Vec<BoundExpr> = []
+    split_and_conjuncts(predicate, mut conjuncts)
+    let prefilter_preds: Vec<BoundExpr> = []
+    let agg_indices: Vec<u64> = []
+    for c in conjuncts.clone() {
+        if expr_has_volatile_fn(c.clone()) {
+            continue
+        }
+        let refs: Vec<u64> = []
+        if collect_having_prefilter_deps(c.clone(), aggs, mut refs) && refs.len() > 0u64 {
+            prefilter_preds.push(c.clone())
+            for idx in refs {
+                if !agg_indices.contains(idx) {
+                    agg_indices.push(idx)
+                }
+            }
+        }
+    }
+    if prefilter_preds.len() == 0u64 {
+        return .None
+    }
+    .Some(HavingPrefilterSpec {
+        predicates: prefilter_preds.clone()
+        agg_indices
+        full_having: prefilter_preds.len() == conjuncts.len()
+    })
+}
+
 priv fn lower_plan(
     plan: LogicalPlan,
     size_ctx: Vec<(u64, str)>
@@ -6288,7 +6427,38 @@ priv fn lower_plan(
         }
         .One => .One,
         .Filter { input, predicate } => {
-            let pi = lower_plan(input.get().clone(), size_ctx)?
+            let pi = match input.get().clone() {
+                .Aggregate { input: agg_in, keys, aggs, output_schema: _, had_group_by } => {
+                    let hp: Option<HavingPrefilterSpec> = if keys.len() > 0u64 {
+                        compute_having_prefilter(predicate.clone(), aggs.clone())
+                    } else {
+                        .None
+                    }
+                    let lowered = lower_aggregate_plan(
+                        agg_in.get().clone(), keys, aggs, had_group_by, .None, size_ctx
+                    )?
+                    match hp {
+                        .Some(pf) => match lowered {
+                            .Aggregate { input: lin, spec } => {
+                                let new_spec = AggSpec {
+                                    keys: spec.keys.clone()
+                                    derived_key_rewrites: spec.derived_key_rewrites.clone()
+                                    in_order_prefix_len: spec.in_order_prefix_len
+                                    aggs: spec.aggs.clone()
+                                    scalar_fast_count: spec.scalar_fast_count
+                                    topk_keys: spec.topk_keys.clone()
+                                    had_group_by: spec.had_group_by
+                                    having_prefilter: .Some(pf)
+                                }
+                                PhysicalPlan.Aggregate { input: lin, spec: new_spec }
+                            }
+                            other => other
+                        },
+                        .None => lowered
+                    }
+                }
+                _ => lower_plan(input.get().clone(), size_ctx)?
+            }
             .Filter {
                 input: std.Box.new(pi.clone())
                 predicate: predicate.clone()
