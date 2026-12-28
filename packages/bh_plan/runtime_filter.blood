@@ -1,0 +1,807 @@
+/// Runtime Join Filter physical planner pushdown pass for `bh_plan`.
+///
+/// Walks a lowered `PhysicalPlan` in deterministic pre-order, identifies eligible
+/// Hash Joins, checks key type compatibility, resolves probe equi-keys down to
+/// target MergeTree `Scan` nodes, and attaches `PrewhereStageKind.RuntimeFilter`
+/// stages ordered by build-side selectivity cost.
+namespace bh_plan
+
+priv fn rf_strip_qualifier(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() == 0u64 {
+        return name.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn rf_unwrap_dt(dt: bh_types.DataType) -> bh_types.DataType {
+    match dt {
+        .Nullable(inner) => rf_unwrap_dt(inner.get().clone()),
+        .LowCardinality(inner) => rf_unwrap_dt(inner.get().clone()),
+        other => other.clone(),
+    }
+}
+
+priv fn rf_is_unsigned_or_bool(dt: bh_types.DataType) -> bool {
+    match dt {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Bool => true,
+        _ => false,
+    }
+}
+
+priv fn rf_is_narrow_unsigned(dt: bh_types.DataType) -> bool {
+    match dt {
+        .UInt8 | .UInt16 | .UInt32 => true,
+        _ => false,
+    }
+}
+
+priv fn rf_is_signed(dt: bh_types.DataType) -> bool {
+    match dt {
+        .Int8 | .Int16 | .Int32 | .Int64 => true,
+        _ => false,
+    }
+}
+
+priv fn rf_is_supported_exact_type(dt: bh_types.DataType) -> bool {
+    match dt {
+        .UInt8
+        | .UInt16
+        | .UInt32
+        | .UInt64
+        | .Int8
+        | .Int16
+        | .Int32
+        | .Int64
+        | .Bool
+        | .Date
+        | .Date32
+        | .DateTime
+        | .IPv4
+        | .UUID
+        | .String
+        | .Float32
+        | .Float64 => true,
+        _ => false,
+    }
+}
+
+/// Checks whether a probe key type and build key type are compatible for a
+/// runtime join filter after unwrapping `Nullable` and `LowCardinality`.
+pub fn rf_types_compatible(probe_dt: bh_types.DataType, build_dt: bh_types.DataType) -> bool {
+    let p = rf_unwrap_dt(probe_dt)
+    let b = rf_unwrap_dt(build_dt)
+    if p == b {
+        if rf_is_supported_exact_type(p.clone()) {
+            return true
+        }
+        match p {
+            .DateTime64 { .. } => return true,
+            .Decimal32 { .. } => return true,
+            .Decimal64 { .. } => return true,
+            .Enum8(_) => return true,
+            .Enum16(_) => return true,
+            .FixedString(_) => return true,
+            _ => return false,
+        }
+    }
+    match (p.clone(), b.clone()) {
+        (.DateTime64 { scale: s1, .. }, .DateTime64 { scale: s2, .. }) => s1 == s2,
+        (.Decimal32 { scale: s1, .. }, .Decimal32 { scale: s2, .. }) => s1 == s2,
+        (.Decimal64 { scale: s1, .. }, .Decimal64 { scale: s2, .. }) => s1 == s2,
+        (.FixedString(n1), .FixedString(n2)) => n1 == n2,
+        _ => {
+            if rf_is_unsigned_or_bool(p.clone()) && rf_is_unsigned_or_bool(b.clone()) {
+                return true
+            }
+            if rf_is_signed(p.clone()) && rf_is_signed(b.clone()) {
+                return true
+            }
+            if (rf_is_narrow_unsigned(p.clone()) && rf_is_signed(b.clone()))
+                || (rf_is_signed(p) && rf_is_narrow_unsigned(b))
+            {
+                return true
+            }
+            false
+        }
+    }
+}
+
+priv fn rf_join_is_eligible(spec: JoinSpec) -> bool {
+    if spec.strictness == .Asof {
+        return false
+    }
+    if spec.kind == .Cross || spec.kind == .Full || spec.kind == .LeftAnti || spec.kind == .RightAnti {
+        return false
+    }
+    let kind_ok = match spec.build_side {
+        .Right => {
+            spec.kind == .Inner || spec.kind == .Right || spec.kind == .LeftSemi || spec.kind == .RightSemi
+        }
+        .Left => {
+            spec.kind == .Inner || spec.kind == .Left || spec.kind == .LeftSemi || spec.kind == .RightSemi
+        }
+    }
+    if !kind_ok {
+        return false
+    }
+    spec.using_cols.len() > 0u64 || spec.equi_keys.len() > 0u64
+}
+
+priv fn rf_join_preserves_left(kind: bh_ast.JoinKind) -> bool {
+    kind == .Inner || kind == .Cross || kind == .Left || kind == .LeftSemi || kind == .LeftAnti
+}
+
+priv fn rf_join_preserves_right(kind: bh_ast.JoinKind) -> bool {
+    kind == .Inner || kind == .Cross || kind == .Right || kind == .RightSemi || kind == .RightAnti
+}
+
+priv fn rf_plan_contains_source_id(plan: PhysicalPlan, sid: u64) -> bool {
+    if sid == 0u64 {
+        return false
+    }
+    match plan.clone() {
+        .Scan(spec) => spec.source_id == sid,
+        .SystemScan { source_id, .. } => source_id == sid,
+        .TableFuncScan { source_id, .. } => source_id == sid,
+        .One => false,
+        .Filter { input, .. }
+        | .Project { input, .. }
+        | .ArrayJoin { input, .. }
+        | .Aggregate { input, .. }
+        | .Window { input, .. }
+        | .Distinct { input }
+        | .Sort { input, .. }
+        | .LimitBy { input, .. }
+        | .Limit { input, .. } => rf_plan_contains_source_id(input.get().clone(), sid),
+        .Join { left, right, .. } | .Union { left, right, .. } => {
+            rf_plan_contains_source_id(left.get().clone(), sid)
+                || rf_plan_contains_source_id(right.get().clone(), sid)
+        }
+    }
+}
+
+priv fn rf_plan_outputs_col(plan: PhysicalPlan, col_name: str) -> bool {
+    let bare = rf_strip_qualifier(col_name)
+    match plan.clone() {
+        .Scan(spec) => {
+            for pc in spec.projected_columns {
+                if rf_strip_qualifier(pc) == bare {
+                    return true
+                }
+            }
+            false
+        }
+        .SystemScan { projected_columns, schema, .. } => {
+            if projected_columns.len() > 0u64 {
+                for pc in projected_columns {
+                    if rf_strip_qualifier(pc) == bare {
+                        return true
+                    }
+                }
+                return false
+            }
+            for oc in schema {
+                if rf_strip_qualifier(oc.name) == bare {
+                    return true
+                }
+            }
+            false
+        }
+        .TableFuncScan { schema, .. } => {
+            for oc in schema {
+                if rf_strip_qualifier(oc.name) == bare {
+                    return true
+                }
+            }
+            false
+        }
+        .One => false,
+        .Filter { input, .. }
+        | .ArrayJoin { input, .. }
+        | .Distinct { input }
+        | .Sort { input, .. }
+        | .LimitBy { input, .. }
+        | .Limit { input, .. } => rf_plan_outputs_col(input.get().clone(), bare),
+        .Project { output_schema, .. } => {
+            for oc in output_schema {
+                if rf_strip_qualifier(oc.name) == bare {
+                    return true
+                }
+            }
+            false
+        }
+        .Join { spec, .. } => {
+            for oc in spec.output_schema {
+                if rf_strip_qualifier(oc.name) == bare {
+                    return true
+                }
+            }
+            false
+        }
+        .Aggregate { input, spec } => {
+            for k in spec.keys {
+                match strip_alias_expr(k) {
+                    .Column { cref, .. } => {
+                        if rf_strip_qualifier(cref.name) == bare {
+                            return true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            rf_plan_outputs_col(input.get().clone(), bare)
+        }
+        .Window { output_schema, .. } => {
+            for oc in output_schema {
+                if rf_strip_qualifier(oc.name) == bare {
+                    return true
+                }
+            }
+            false
+        }
+        .Union { output_schema, .. } => {
+            for oc in output_schema {
+                if rf_strip_qualifier(oc.name) == bare {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn rf_schema_lookup_dtype(schema: Vec<OutputColumn>, col_name: str) -> Option<bh_types.DataType> {
+    let bare = rf_strip_qualifier(col_name)
+    for oc in schema {
+        if oc.name == col_name || rf_strip_qualifier(oc.name) == bare {
+            return .Some(oc.dtype.clone())
+        }
+    }
+    .None
+}
+
+priv fn rf_plan_col_dtype(plan: PhysicalPlan, cref: ColumnRef) -> Option<bh_types.DataType> {
+    let bare = rf_strip_qualifier(cref.name.clone())
+    match plan.clone() {
+        .Scan(_) | .One => .None,
+        .SystemScan { schema, .. } | .TableFuncScan { schema, .. } => {
+            rf_schema_lookup_dtype(schema, bare)
+        }
+        .Filter { input, .. }
+        | .ArrayJoin { input, .. }
+        | .Distinct { input }
+        | .Sort { input, .. }
+        | .LimitBy { input, .. }
+        | .Limit { input, .. } => rf_plan_col_dtype(input.get().clone(), cref),
+        .Project { input, items, output_schema } => {
+            for it in items {
+                if it.output_name == cref.name || rf_strip_qualifier(it.output_name) == bare {
+                    match strip_alias_expr(it.expr) {
+                        .Column { cref: inner_cref, dtype: inner_dt } => {
+                            match rf_plan_col_dtype(input.get().clone(), inner_cref) {
+                                .Some(d) => return .Some(d),
+                                .None => return .Some(inner_dt),
+                            }
+                        }
+                        other => return .Some(BoundExpr.dtype(other)),
+                    }
+                }
+            }
+            rf_schema_lookup_dtype(output_schema, bare)
+        }
+        .Join { left, right, spec } => {
+            if cref.source_id != 0u64 {
+                if rf_plan_contains_source_id(left.get().clone(), cref.source_id) {
+                    match rf_plan_col_dtype(left.get().clone(), cref.clone()) {
+                        .Some(d) => return .Some(d),
+                        .None => return rf_schema_lookup_dtype(spec.output_schema, bare),
+                    }
+                }
+                if rf_plan_contains_source_id(right.get().clone(), cref.source_id) {
+                    match rf_plan_col_dtype(right.get().clone(), cref.clone()) {
+                        .Some(d) => return .Some(d),
+                        .None => return rf_schema_lookup_dtype(spec.output_schema, bare),
+                    }
+                }
+                return .None
+            }
+            if rf_plan_outputs_col(left.get().clone(), bare.clone()) {
+                match rf_plan_col_dtype(left.get().clone(), cref.clone()) {
+                    .Some(d) => return .Some(d),
+                    .None => return rf_schema_lookup_dtype(spec.output_schema, bare),
+                }
+            }
+            if rf_plan_outputs_col(right.get().clone(), bare.clone()) {
+                match rf_plan_col_dtype(right.get().clone(), cref.clone()) {
+                    .Some(d) => return .Some(d),
+                    .None => return rf_schema_lookup_dtype(spec.output_schema, bare),
+                }
+            }
+            rf_schema_lookup_dtype(spec.output_schema, bare)
+        }
+        .Aggregate { input, .. } => rf_plan_col_dtype(input.get().clone(), cref),
+        .Window { output_schema, .. } => rf_schema_lookup_dtype(output_schema, bare),
+        .Union { output_schema, .. } => rf_schema_lookup_dtype(output_schema, bare),
+    }
+}
+
+priv fn rf_resolve_probe_target(
+    probe_plan: PhysicalPlan,
+    cref: ColumnRef,
+    col_dtype: bh_types.DataType
+) -> Option<(u64, str, bh_types.DataType)> {
+    let bare = rf_strip_qualifier(cref.name.clone())
+    match probe_plan.clone() {
+        .Scan(spec) => {
+            if spec.engine != .MergeTree {
+                return .None
+            }
+            let sid_match = if cref.source_id == 0u64 {
+                spec.projected_columns.contains(bare.clone())
+            } else {
+                cref.source_id == spec.source_id
+            }
+            if !sid_match {
+                return .None
+            }
+            if !spec.projected_columns.contains(bare.clone()) {
+                return .None
+            }
+            .Some((spec.source_id, bare, col_dtype.clone()))
+        }
+        .Filter { input, .. } => {
+            rf_resolve_probe_target(input.get().clone(), cref, col_dtype)
+        }
+        .Project { input, items, .. } => {
+            for it in items {
+                if it.output_name == cref.name || rf_strip_qualifier(it.output_name) == bare {
+                    match strip_alias_expr(it.expr) {
+                        .Column { cref: inner_cref, dtype: inner_dt } => {
+                            return rf_resolve_probe_target(input.get().clone(), inner_cref, inner_dt)
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        }
+        .Join { left, right, spec: child_spec } => {
+            let go_left = if cref.source_id != 0u64 {
+                rf_plan_contains_source_id(left.get().clone(), cref.source_id)
+            } else {
+                rf_plan_outputs_col(left.get().clone(), bare.clone())
+            }
+            if go_left {
+                if !rf_join_preserves_left(child_spec.kind) {
+                    return .None
+                }
+                return rf_resolve_probe_target(left.get().clone(), cref, col_dtype)
+            }
+            let go_right = if cref.source_id != 0u64 {
+                rf_plan_contains_source_id(right.get().clone(), cref.source_id)
+            } else {
+                rf_plan_outputs_col(right.get().clone(), bare.clone())
+            }
+            if go_right {
+                if !rf_join_preserves_right(child_spec.kind) {
+                    return .None
+                }
+                return rf_resolve_probe_target(right.get().clone(), cref, col_dtype)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn rf_build_is_selective(plan: PhysicalPlan) -> bool {
+    match plan.clone() {
+        .Scan(s) => {
+            s.prewhere_stages.len() > 0u64 || s.prewhere_expr.is_some() || s.residual_filter.is_some()
+        }
+        .Filter | .Limit | .LimitBy | .Aggregate | .Distinct => true,
+        .Project { input, .. } | .Sort { input, .. } | .Window { input, .. } => {
+            rf_build_is_selective(input.get().clone())
+        }
+        .Join { left, right, spec } => {
+            spec.kind == .Inner
+                || spec.kind == .LeftSemi
+                || spec.kind == .RightSemi
+                || rf_build_is_selective(left.get().clone())
+                || rf_build_is_selective(right.get().clone())
+        }
+        _ => false,
+    }
+}
+
+priv fn rf_cost_score(probe_dtype: bh_types.DataType, build_is_selective: bool) -> u64 {
+    let raw_w = bh_types.type_fixed_byte_width(probe_dtype)
+    let w = if raw_w == 0u64 { 32u64 } else { raw_w }
+    if build_is_selective {
+        w * 2u64
+    } else {
+        1000u64 + w * 4u64
+    }
+}
+
+priv fn rf_stage_is_pinned_first(kind: PrewhereStageKind) -> bool {
+    kind == .RowExists || kind == .Explicit
+}
+
+priv fn rf_insert_stage_sorted(stages: Vec<PrewhereStage>, new_stage: PrewhereStage) -> Vec<PrewhereStage> {
+    let out: Vec<PrewhereStage> = []
+    let inserted = false
+    let i = 0u64
+    while i < stages.len() {
+        let st = stages[i].clone()
+        if !inserted && !rf_stage_is_pinned_first(st.kind) && new_stage.cost_score < st.cost_score {
+            out.push(new_stage.clone())
+            inserted = true
+        }
+        out.push(st)
+        i += 1u64
+    }
+    if !inserted {
+        out.push(new_stage.clone())
+    }
+    out
+}
+
+priv fn rf_attach_stage_to_scan(
+    plan: PhysicalPlan,
+    target_source_id: u64,
+    probe_col: str,
+    stage: PrewhereStage
+) -> (PhysicalPlan, bool) {
+    match plan.clone() {
+        .Scan(spec) => {
+            if spec.engine != .MergeTree
+                || spec.source_id != target_source_id
+                || !spec.projected_columns.contains(probe_col.clone())
+            {
+                return (plan.clone(), false)
+            }
+            if spec.prewhere_stages.len() >= 10u64 {
+                return (plan.clone(), false)
+            }
+            let was_empty = spec.prewhere_stages.len() == 0u64
+            let new_stages = rf_insert_stage_sorted(spec.prewhere_stages.clone(), stage)
+            let new_pw_cols = spec.prewhere_cols.clone()
+            if !new_pw_cols.contains(probe_col.clone()) {
+                new_pw_cols.push(probe_col.clone())
+            }
+            let new_late: Vec<str> = []
+            if was_empty {
+                let size_base_cols: Vec<str> = []
+                for pair in spec.size_subcols.clone() {
+                    size_base_cols.push(pair.0.clone())
+                }
+                for pc in spec.projected_columns.clone() {
+                    if !pc.starts_with(bh_storage.SIZE_SUBCOL_PREFIX)
+                        && !size_base_cols.contains(pc.clone())
+                        && !new_pw_cols.contains(pc.clone())
+                    {
+                        new_late.push(pc.clone())
+                    }
+                }
+            } else {
+                for lc in spec.late_mat_cols.clone() {
+                    if lc != probe_col {
+                        new_late.push(lc.clone())
+                    }
+                }
+            }
+            let updated_spec = ScanSpec {
+                source_id: spec.source_id
+                database: spec.database.clone()
+                table: spec.table.clone()
+                engine: spec.engine
+                projected_columns: spec.projected_columns.clone()
+                prewhere_expr: spec.prewhere_expr.clone()
+                prewhere_cols: new_pw_cols
+                prewhere_stages: new_stages
+                late_mat_cols: new_late
+                residual_filter: spec.residual_filter.clone()
+                size_subcols: spec.size_subcols.clone()
+                scan_req: spec.scan_req.clone()
+                pruning_description: spec.pruning_description.clone()
+                partition_pruning_description: spec.partition_pruning_description.clone()
+            }
+            (.Scan(updated_spec), true)
+        }
+        .Filter { input, predicate } => {
+            let (new_in, attached) = rf_attach_stage_to_scan(
+                input.get().clone(), target_source_id, probe_col, stage
+            )
+            if !attached {
+                return (plan.clone(), false)
+            }
+            (.Filter { input: std.Box.new(new_in.clone()), predicate: predicate.clone() }, true)
+        }
+        .Project { input, items, output_schema } => {
+            let (new_in, attached) = rf_attach_stage_to_scan(
+                input.get().clone(), target_source_id, probe_col, stage
+            )
+            if !attached {
+                return (plan.clone(), false)
+            }
+            (.Project { input: std.Box.new(new_in.clone()), items: items.clone(), output_schema: output_schema.clone() }, true)
+        }
+        .Join { left, right, spec } => {
+            let go_left = if target_source_id != 0u64 {
+                rf_plan_contains_source_id(left.get().clone(), target_source_id)
+            } else {
+                rf_plan_outputs_col(left.get().clone(), probe_col.clone())
+            }
+            if go_left {
+                if !rf_join_preserves_left(spec.kind) {
+                    return (plan.clone(), false)
+                }
+                let (new_left, attached) = rf_attach_stage_to_scan(
+                    left.get().clone(), target_source_id, probe_col, stage
+                )
+                if !attached {
+                    return (plan.clone(), false)
+                }
+                return (.Join { left: std.Box.new(new_left.clone()), right: right.clone(), spec: spec.clone() }, true)
+            }
+            let go_right = if target_source_id != 0u64 {
+                rf_plan_contains_source_id(right.get().clone(), target_source_id)
+            } else {
+                rf_plan_outputs_col(right.get().clone(), probe_col.clone())
+            }
+            if go_right {
+                if !rf_join_preserves_right(spec.kind) {
+                    return (plan.clone(), false)
+                }
+                let (new_right, attached) = rf_attach_stage_to_scan(
+                    right.get().clone(), target_source_id, probe_col, stage
+                )
+                if !attached {
+                    return (plan.clone(), false)
+                }
+                return (.Join { left: left.clone(), right: std.Box.new(new_right.clone()), spec: spec.clone() }, true)
+            }
+            (plan.clone(), false)
+        }
+        _ => (plan.clone(), false),
+    }
+}
+
+priv fn rf_try_attach_for_key(
+    probe_plan: PhysicalPlan,
+    key_idx: u64,
+    probe_cref: ColumnRef,
+    probe_dt: bh_types.DataType,
+    build_dt: bh_types.DataType,
+    build_sel: bool,
+    mut next_rf_id: u64,
+    mut out_specs: Vec<RuntimeFilterSpec>
+) -> PhysicalPlan {
+    match rf_resolve_probe_target(probe_plan.clone(), probe_cref, probe_dt) {
+        .None => probe_plan.clone(),
+        .Some((target_sid, probe_col, resolved_probe_dt)) => {
+            if !rf_types_compatible(resolved_probe_dt.clone(), build_dt.clone()) {
+                return probe_plan.clone()
+            }
+            let rf_id = next_rf_id
+            let cost = rf_cost_score(resolved_probe_dt.clone(), build_sel)
+            let stage = PrewhereStage {
+                kind: .RuntimeFilter
+                read_cols: [probe_col.clone()]
+                conjuncts: []
+                cost_score: cost
+                runtime_filter_id: rf_id
+            }
+            let (updated_probe, attached) = rf_attach_stage_to_scan(
+                probe_plan.clone(), target_sid, probe_col.clone(), stage
+            )
+            if !attached {
+                return probe_plan.clone()
+            }
+            next_rf_id += 1u64
+            out_specs.push(RuntimeFilterSpec {
+                filter_id: rf_id
+                key_idx
+                probe_source_id: target_sid
+                probe_col
+                probe_dtype: resolved_probe_dt
+                build_dtype: build_dt.clone()
+                build_is_selective: build_sel
+                allows_null: false
+            })
+            updated_probe.clone()
+        }
+    }
+}
+
+/// Returns `true` if `plan` contains any `.Join` node (read-only, zero clones).
+pub fn rf_plan_has_join(plan: PhysicalPlan) -> bool {
+    match plan {
+        .Join { .. } => true,
+        .Scan(_) | .SystemScan | .TableFuncScan | .One => false,
+        .Filter { input, .. }
+        | .Project { input, .. }
+        | .ArrayJoin { input, .. }
+        | .Aggregate { input, .. }
+        | .Window { input, .. }
+        | .Distinct { input }
+        | .Sort { input, .. }
+        | .LimitBy { input, .. }
+        | .Limit { input, .. } => rf_plan_has_join(std.Box.view(input)),
+        .Union { left, right, .. } => {
+            rf_plan_has_join(std.Box.view(left)) || rf_plan_has_join(std.Box.view(right))
+        }
+    }
+}
+
+priv fn rf_pushdown_walk(plan: PhysicalPlan, mut next_rf_id: u64) -> PhysicalPlan {
+    match plan.clone() {
+        .Scan(spec) => .Scan(spec),
+        .SystemScan { source_id, table, schema, projected_columns } => .SystemScan {
+            source_id
+            table
+            schema
+            projected_columns
+        },
+        .TableFuncScan { source_id, name, args, schema } => .TableFuncScan {
+            source_id
+            name
+            args
+            schema
+        },
+        .One => .One,
+        .Filter { input, predicate } => {
+            .Filter {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                predicate
+            }
+        }
+        .Project { input, items, output_schema } => {
+            .Project {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                items
+                output_schema
+            }
+        }
+        .ArrayJoin { input, clause } => {
+            .ArrayJoin {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                clause
+            }
+        }
+        .Aggregate { input, spec } => {
+            .Aggregate {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                spec
+            }
+        }
+        .Window { input, windows, output_schema } => {
+            .Window {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                windows
+                output_schema
+            }
+        }
+        .Distinct { input } => {
+            .Distinct {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+            }
+        }
+        .Sort { input, spec } => {
+            .Sort {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                spec
+            }
+        }
+        .LimitBy { input, clause } => {
+            .LimitBy {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                clause
+            }
+        }
+        .Limit { input, limit, offset } => {
+            .Limit {
+                input: std.Box.new(rf_pushdown_walk(input.get().clone(), mut next_rf_id))
+                limit
+                offset
+            }
+        }
+        .Union { left, right, mode, output_schema } => {
+            let new_left = rf_pushdown_walk(left.get().clone(), mut next_rf_id)
+            let new_right = rf_pushdown_walk(right.get().clone(), mut next_rf_id)
+            .Union {
+                left: std.Box.new(new_left)
+                right: std.Box.new(new_right)
+                mode
+                output_schema
+            }
+        }
+        .Join { left, right, spec } => {
+            let cur_left = left.get().clone()
+            let cur_right = right.get().clone()
+            let rfs: Vec<RuntimeFilterSpec> = spec.runtime_filters.clone()
+            if rf_join_is_eligible(spec.clone()) {
+                let probe_is_left = spec.build_side == .Right
+                let probe_plan = if probe_is_left { cur_left.clone() } else { cur_right.clone() }
+                let build_plan = if probe_is_left { cur_right.clone() } else { cur_left.clone() }
+                let build_sel = rf_build_is_selective(build_plan.clone())
+                if spec.using_cols.len() > 0u64 {
+                    let ki = 0u64
+                    while ki < spec.using_cols.len() {
+                        let ub = spec.using_cols[ki].clone()
+                        let probe_cref = if probe_is_left { ub.left_col.clone() } else { ub.right_col.clone() }
+                        let build_cref = if probe_is_left { ub.right_col.clone() } else { ub.left_col.clone() }
+                        let probe_dt = match rf_plan_col_dtype(probe_plan.clone(), probe_cref.clone()) {
+                            .Some(d) => d,
+                            .None => ub.common_type.clone(),
+                        }
+                        let build_dt = match rf_plan_col_dtype(build_plan, build_cref) {
+                            .Some(d) => d,
+                            .None => ub.common_type.clone(),
+                        }
+                        probe_plan = rf_try_attach_for_key(
+                            probe_plan, ki, probe_cref, probe_dt, build_dt,
+                            build_sel, mut next_rf_id, mut rfs
+                        )
+                        ki += 1u64
+                    }
+                } else {
+                    let ki = 0u64
+                    while ki < spec.equi_keys.len() {
+                        let pair = spec.equi_keys[ki].clone()
+                        let probe_expr = strip_alias_expr(if probe_is_left { pair.left.clone() } else { pair.right.clone() })
+                        let build_expr = strip_alias_expr(if probe_is_left { pair.right.clone() } else { pair.left.clone() })
+                        match probe_expr {
+                            .Column { cref: probe_cref, dtype: probe_dt } => {
+                                let build_dt = BoundExpr.dtype(build_expr)
+                                probe_plan = rf_try_attach_for_key(
+                                    probe_plan, ki, probe_cref, probe_dt, build_dt,
+                                    build_sel, mut next_rf_id, mut rfs
+                                )
+                            }
+                            _ => (),
+                        }
+                        ki += 1u64
+                    }
+                }
+                if probe_is_left {
+                    cur_left = probe_plan
+                } else {
+                    cur_right = probe_plan
+                }
+            }
+            let final_left = rf_pushdown_walk(cur_left, mut next_rf_id)
+            let final_right = rf_pushdown_walk(cur_right, mut next_rf_id)
+            let new_spec = JoinSpec {
+                kind: spec.kind
+                strictness: spec.strictness
+                using_cols: spec.using_cols.clone()
+                equi_keys: spec.equi_keys.clone()
+                residual_expr: spec.residual_expr.clone()
+                output_schema: spec.output_schema.clone()
+                left_alias: spec.left_alias.clone()
+                right_alias: spec.right_alias.clone()
+                asof_key: spec.asof_key.clone()
+                build_side: spec.build_side
+                runtime_filters: rfs
+            }
+            .Join {
+                left: std.Box.new(final_left)
+                right: std.Box.new(final_right)
+                spec: new_spec
+            }
+        }
+    }
+}
+
+/// Pushes runtime join filters from eligible Hash Join build sides down to target
+/// probe MergeTree scans as cost-ordered `PrewhereStageKind.RuntimeFilter` stages.
+pub fn pushdown_join_runtime_filters(plan: PhysicalPlan) -> PhysicalPlan {
+    if !rf_plan_has_join(plan) {
+        return plan.clone()
+    }
+    let next_rf_id = 1u64
+    rf_pushdown_walk(plan, mut next_rf_id)
+}

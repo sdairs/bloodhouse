@@ -34,6 +34,7 @@ pub struct GraceHashJoinConfig {
     pub right_sample: bh_types.Block
     pub budget: SpillBudget
     pub join_node_id: u64 = 0u64
+    pub runtime_filters: Vec<bh_plan.RuntimeFilterSpec> = []
 }
 
 /// Spillable Grace Hash Join operator. Linear so `cleanup` is statically required on every
@@ -71,6 +72,7 @@ pub linear struct GraceHashJoinOperator {
     pub spill_disk_bytes: u64
     pub spill_ns: u64
     pub any_right_seen: JoinMatchBitset
+    pub rf_spill_trackers: Vec<RfSpillMinMax> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -121,12 +123,85 @@ priv fn gj_probe_semi_preserved_for(kind: bh_ast.JoinKind, build_is_left: bool) 
     }
 }
 
+priv fn gj_partition_can_skip(
+    cfg: GraceHashJoinConfig,
+    track_build_matched: bool,
+    b_frames: u64,
+    p_frames: u64
+) -> bool {
+    if b_frames == 0u64 && p_frames == 0u64 {
+        return true
+    }
+    if b_frames == 0u64 {
+        let probe_preserved = gj_probe_outer_preserved_for(cfg.kind, cfg.build_is_left)
+            || (cfg.kind is .LeftAnti && !cfg.build_is_left)
+            || (cfg.kind is .RightAnti && cfg.build_is_left)
+        if !probe_preserved {
+            return true
+        }
+    }
+    if p_frames == 0u64 && !track_build_matched {
+        return true
+    }
+    false
+}
+
+priv fn gj_remove_file_quiet(path: str) -> () needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    ()
+}
+
 priv fn gj_release_tracker_opt(
     move opt: Option<std.sync.Shared<bh_storage.MemoryTracker>>
 ) {
     match move opt {
         .Some(t) => bh_storage.MemoryTracker.release_shared(move t),
         .None => (),
+    }
+}
+
+priv fn gj_update_rf_spill_trackers(
+    mut trackers: Vec<RfSpillMinMax>,
+    specs: [bh_plan.RuntimeFilterSpec],
+    key_cols: [bh_types.Column]
+) {
+    let ti = 0u64
+    let n = trackers.len()
+    let sn = specs.len()
+    while ti < n && ti < sn {
+        let kidx = specs[ti].key_idx
+        if kidx < key_cols.len() {
+            RfSpillMinMax.feed_column(mut trackers[ti], key_cols[kidx])
+        }
+        ti += 1u64
+    }
+}
+
+priv fn gj_publish_rf_spill_trackers(trackers: [RfSpillMinMax]) needs { ExecGuard } {
+    let ti = 0u64
+    while ti < trackers.len() {
+        let rf = trackers[ti].finish()
+        let fid = rf.filter_id
+        ExecGuard.runtime_filter_put(fid, std.sync.Shared.new<RuntimeFilter>(move rf))
+        ti += 1u64
+    }
+}
+
+priv fn gj_publish_rfs_from_keys(
+    specs: [bh_plan.RuntimeFilterSpec],
+    key_cols: [bh_types.Column]
+) needs { ExecGuard } {
+    let ri = 0u64
+    while ri < specs.len() {
+        let rfs = specs[ri]
+        if rfs.key_idx < key_cols.len() {
+            let rf = RuntimeFilter.build_from_column(key_cols[rfs.key_idx], rfs)
+            ExecGuard.runtime_filter_put(
+                rfs.filter_id,
+                std.sync.Shared.new<RuntimeFilter>(move rf)
+            )
+        }
+        ri += 1u64
     }
 }
 
@@ -213,9 +288,13 @@ priv fn gj_prepare_key_cols(
     let raw = gj_eval_key_cols(block, exprs, mut stats, mut trace)?
     let out: Vec<bh_types.Column> = Vec.with_capacity(common_types.len())
     let i = 0u64
-    while i < common_types.len() {
-        let coerced = coerce_column_to(clone_column(raw[i]), common_types[i].clone())?
-        out.push(coerced)
+    for col in move raw {
+        if col.dtype == common_types[i] {
+            out.push(move col)
+        } else {
+            let coerced = coerce_column_to(move col, common_types[i].clone())?
+            out.push(coerced)
+        }
         i += 1u64
     }
     out
@@ -223,17 +302,15 @@ priv fn gj_prepare_key_cols(
 
 priv fn gj_part_ids_for_cols(
     kind: RHKeyKind,
-    key_cols: Vec<bh_types.Column>,
+    move key_cols: Vec<bh_types.Column>,
     rows: u64,
-    null_matches: Vec<u8>,
+    null_matches: [u8],
     num_parts: u64,
     level: u64
 ) -> Vec<u8> {
     let datas: Vec<bh_types.ColumnData> = Vec.with_capacity(key_cols.len())
-    let i = 0u64
-    while i < key_cols.len() {
-        datas.push(key_cols[i].data.clone_data())
-        i += 1u64
+    for kcol in move key_cols {
+        datas.push(kcol.data)
     }
     let mask_opt = rh_compute_valid_mask(datas.view_of(), rows, null_matches)
     match move mask_opt {
@@ -247,10 +324,6 @@ priv fn gj_part_ids_for_cols(
             kind, datas.view_of(), rows, .None, num_parts, level
         ),
     }
-}
-
-priv fn gj_concat_blocks(blocks: Vec<bh_types.Block>) -> bh_types.Block {
-    bh_types.Block.concat_many(blocks.view_of())
 }
 
 priv fn gj_read_all_blocks(path: str) -> Vec<bh_types.Block>
@@ -344,6 +417,94 @@ priv fn gj_emit_tail_shared(
 // Cross-chunk ANY-by-build filtered probe over a shared hash table
 // ---------------------------------------------------------------------------
 
+priv fn gj_probe_any_build_ht(
+    ht: JoinHashTable,
+    probe_block: bh_types.Block,
+    raw_probe_keys: Vec<bh_types.Column>,
+    spec: HashJoinProbeSpec,
+    track_build_matched: bool,
+    seed_bits: Vec<u64>,
+    seed_rows: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> (bh_types.Block, JoinMatchBitset, Vec<u64>)
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let out = if spec.build_is_left {
+        htj_probe_chunk_core(
+            ht, probe_block, raw_probe_keys, spec, track_build_matched,
+            ht.build_block, probe_block, mut stats, mut trace
+        )?
+    } else {
+        htj_probe_chunk_core(
+            ht, probe_block, raw_probe_keys, spec, track_build_matched,
+            probe_block, ht.build_block, mut stats, mut trace
+        )?
+    }
+    let probe_rows = probe_block.rows
+    let build_rows = ht.build_rows
+    let seen_num = if seed_rows >= build_rows { seed_rows } else { build_rows }
+    let seen = JoinMatchBitset {
+        bits: seed_bits.clone()
+        num_rows: seen_num
+    }
+    let probe_kept = JoinMatchBitset.new(probe_rows)
+    let probe_dropped = JoinMatchBitset.new(probe_rows)
+    let kept_l: Vec<u64> = []
+    let kept_r: Vec<u64> = []
+    let out_n = out.left_idxs.len()
+    let j = 0u64
+    while j < out_n {
+        let li = out.left_idxs[j]
+        let ri = out.right_idxs[j]
+        if li != std.u64.MAX && ri != std.u64.MAX {
+            let br = if spec.build_is_left { li } else { ri }
+            let pr = if spec.build_is_left { ri } else { li }
+            if seen.get(br) {
+                probe_dropped.set(pr)
+            } else {
+                seen.set(br)
+                probe_kept.set(pr)
+                kept_l.push(li)
+                kept_r.push(ri)
+            }
+        } else {
+            let pr = if spec.build_is_left { ri } else { li }
+            probe_kept.set(pr)
+            kept_l.push(li)
+            kept_r.push(ri)
+        }
+        j += 1u64
+    }
+    if gj_probe_outer_preserved_for(spec.kind, spec.build_is_left) {
+        let pr = 0u64
+        while pr < probe_rows {
+            if probe_dropped.get(pr) && !probe_kept.get(pr) {
+                if spec.build_is_left {
+                    kept_l.push(std.u64.MAX)
+                    kept_r.push(pr)
+                } else {
+                    kept_l.push(pr)
+                    kept_r.push(std.u64.MAX)
+                }
+            }
+            pr += 1u64
+        }
+    }
+    let blk = if spec.build_is_left {
+        htj_materialize_chunk(
+            ht.build_block, probe_block, spec.out_cols,
+            kept_l.view_of(), kept_r.view_of()
+        )?
+    } else {
+        htj_materialize_chunk(
+            probe_block, ht.build_block, spec.out_cols,
+            kept_l.view_of(), kept_r.view_of()
+        )?
+    }
+    (blk, out.matched, seen.bits)
+}
+
 priv fn gj_probe_shared_any_build(
     shared_ht: std.sync.Shared<JoinHashTable>,
     probe_block: bh_types.Block,
@@ -366,79 +527,11 @@ priv fn gj_probe_shared_any_build(
                 try {
                     let wstats = bh_storage.ScanStats.zero()
                     let wtrace = bh_trace.TraceMetrics.zero()
-                    let out = if spec.build_is_left {
-                        htj_probe_chunk_core(
-                            ht, probe_block, raw_probe_keys, spec, track_build_matched,
-                            ht.build_block, probe_block, mut wstats, mut wtrace
-                        )?
-                    } else {
-                        htj_probe_chunk_core(
-                            ht, probe_block, raw_probe_keys, spec, track_build_matched,
-                            probe_block, ht.build_block, mut wstats, mut wtrace
-                        )?
-                    }
-                    let probe_rows = probe_block.rows
-                    let build_rows = ht.build_rows
-                    let seen_num = if seed_rows >= build_rows { seed_rows } else { build_rows }
-                    let seen = JoinMatchBitset {
-                        bits: seed_bits.clone()
-                        num_rows: seen_num
-                    }
-                    let probe_kept = JoinMatchBitset.new(probe_rows)
-                    let probe_dropped = JoinMatchBitset.new(probe_rows)
-                    let kept_l: Vec<u64> = []
-                    let kept_r: Vec<u64> = []
-                    let out_n = out.left_idxs.len()
-                    let j = 0u64
-                    while j < out_n {
-                        let li = out.left_idxs[j]
-                        let ri = out.right_idxs[j]
-                        if li != std.u64.MAX && ri != std.u64.MAX {
-                            let br = if spec.build_is_left { li } else { ri }
-                            let pr = if spec.build_is_left { ri } else { li }
-                            if seen.get(br) {
-                                probe_dropped.set(pr)
-                            } else {
-                                seen.set(br)
-                                probe_kept.set(pr)
-                                kept_l.push(li)
-                                kept_r.push(ri)
-                            }
-                        } else {
-                            let pr = if spec.build_is_left { ri } else { li }
-                            probe_kept.set(pr)
-                            kept_l.push(li)
-                            kept_r.push(ri)
-                        }
-                        j += 1u64
-                    }
-                    if gj_probe_outer_preserved_for(spec.kind, spec.build_is_left) {
-                        let pr = 0u64
-                        while pr < probe_rows {
-                            if probe_dropped.get(pr) && !probe_kept.get(pr) {
-                                if spec.build_is_left {
-                                    kept_l.push(std.u64.MAX)
-                                    kept_r.push(pr)
-                                } else {
-                                    kept_l.push(pr)
-                                    kept_r.push(std.u64.MAX)
-                                }
-                            }
-                            pr += 1u64
-                        }
-                    }
-                    let blk = if spec.build_is_left {
-                        htj_materialize_chunk(
-                            ht.build_block, probe_block, spec.out_cols,
-                            kept_l.view_of(), kept_r.view_of()
-                        )?
-                    } else {
-                        htj_materialize_chunk(
-                            probe_block, ht.build_block, spec.out_cols,
-                            kept_l.view_of(), kept_r.view_of()
-                        )?
-                    }
-                    .Ok((blk, out.matched, seen.bits, wstats, wtrace))
+                    let (blk, bits, seen) = gj_probe_any_build_ht(
+                        ht, probe_block, raw_probe_keys, spec, track_build_matched,
+                        seed_bits, seed_rows, mut wstats, mut wtrace
+                    )?
+                    .Ok((blk, bits, seen, wstats, wtrace))
                 } catch {
                     Error { code, msg } => .Err(Error { code: code, msg: msg }),
                 }
@@ -665,6 +758,27 @@ priv fn gj_new_with_arena(
                 || (cfg.kind is .Left && !cfg.build_is_left))
             && no_residual)
     let is_nested_loop = cfg.common_types.len() == 0u64
+    let rf_spill_trackers: Vec<RfSpillMinMax> = Vec.with_capacity(cfg.runtime_filters.len())
+    let rfi = 0u64
+    while rfi < cfg.runtime_filters.len() {
+        let rfs = cfg.runtime_filters[rfi]
+        let tracker_spec = if rfs.key_idx < cfg.common_types.len() {
+            bh_plan.RuntimeFilterSpec {
+                filter_id: rfs.filter_id
+                key_idx: rfs.key_idx
+                probe_source_id: rfs.probe_source_id
+                probe_col: rfs.probe_col.clone()
+                probe_dtype: rfs.probe_dtype.clone()
+                build_dtype: cfg.common_types[rfs.key_idx].clone()
+                build_is_selective: rfs.build_is_selective
+                allows_null: rfs.allows_null
+            }
+        } else {
+            rfs.clone()
+        }
+        rf_spill_trackers.push(RfSpillMinMax.new(tracker_spec))
+        rfi += 1u64
+    }
     GraceHashJoinOperator {
         cfg: cfg.clone()
         key_kind: key_kind
@@ -692,6 +806,7 @@ priv fn gj_new_with_arena(
         spill_disk_bytes: 0u64
         spill_ns: 0u64
         any_right_seen: JoinMatchBitset.new(0u64)
+        rf_spill_trackers: rf_spill_trackers
     }
 }
 
@@ -722,19 +837,31 @@ priv fn GraceHashJoinOperator.transition_build_to_spill(
 ) -> () needs { std.sys.Fs, ExecGuard }
     fails { Error } {
     let sp_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let chunks = std.mem.take(mut op.build_chunks)
+    let key_chunks = std.mem.take(mut op.build_key_chunks)
     if op.is_nested_loop {
         let path = op.arena.alloc_path("join_nl_build")?
         let w = SpillBlockWriter.new(path)
         let i = 0u64
         let orig_bytes = 0u64
-        while i < op.build_chunks.len() {
-            let blk = op.build_chunks[i].clone_block()
-            orig_bytes += bh_types.Block.approx_bytes(blk)
-            w.write_block(blk)?
-            i += 1u64
+        let w_res: std.Result<(), Error> = try {
+            while i < chunks.len() {
+                let blk = std.mem.replace(mut chunks[i], bh_types.Block.empty())
+                orig_bytes += bh_types.Block.approx_bytes(blk)
+                w.write_block(blk)?
+                i += 1u64
+            }
+            .Ok(())
+        } catch {
+            e => .Err(e),
         }
-        op.build_chunks.clear()
-        op.build_key_chunks.clear()
+        match w_res {
+            .Err(e) => {
+                w.close()
+                fail e
+            }
+            .Ok(()) => (),
+        }
         op.mem.sub(orig_bytes)
         op.nl_build_path = path
         op.nl_build_writer = .Some(w)
@@ -754,23 +881,41 @@ priv fn GraceHashJoinOperator.transition_build_to_spill(
     )?
     let i = 0u64
     let orig_bytes = 0u64
-    while i < op.build_chunks.len() {
-        let blk = op.build_chunks[i].clone_block()
-        orig_bytes += bh_types.Block.approx_bytes(blk)
-        let key_cols = op.build_key_chunks[i].clone()
-        let part_ids = gj_part_ids_for_cols(
-            op.key_kind,
-            key_cols,
-            blk.rows,
-            op.cfg.null_matches,
-            JOIN_SPILL_NUM_PARTS,
-            0u64
-        )
-        router.scatter_block(blk, part_ids.view_of(), mut op.mem)?
-        i += 1u64
+    let scatter_res: std.Result<(), Error> = try {
+        while i < chunks.len() {
+            let blk = std.mem.replace(mut chunks[i], bh_types.Block.empty())
+            orig_bytes += bh_types.Block.approx_bytes(blk)
+            let empty_keys: Vec<bh_types.Column> = []
+            let key_cols = std.mem.replace(mut key_chunks[i], move empty_keys)
+            if op.rf_spill_trackers.len() > 0u64 {
+                gj_update_rf_spill_trackers(
+                    mut op.rf_spill_trackers,
+                    op.cfg.runtime_filters.view_of(),
+                    key_cols.view_of()
+                )
+            }
+            let part_ids = gj_part_ids_for_cols(
+                op.key_kind,
+                move key_cols,
+                blk.rows,
+                op.cfg.null_matches.view_of(),
+                JOIN_SPILL_NUM_PARTS,
+                0u64
+            )
+            router.scatter_block(blk, part_ids.view_of(), mut op.mem)?
+            i += 1u64
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
     }
-    op.build_chunks.clear()
-    op.build_key_chunks.clear()
+    match scatter_res {
+        .Err(e) => {
+            router.close()
+            fail e
+        }
+        .Ok(()) => (),
+    }
     op.mem.sub(orig_bytes)
     op.build_router = .Some(router)
     op.spilled = true
@@ -822,11 +967,18 @@ pub fn GraceHashJoinOperator.feed_build_block(
                 mut stats,
                 mut trace
             )?
+            if op.rf_spill_trackers.len() > 0u64 {
+                gj_update_rf_spill_trackers(
+                    mut op.rf_spill_trackers,
+                    op.cfg.runtime_filters.view_of(),
+                    key_cols.view_of()
+                )
+            }
             let part_ids = gj_part_ids_for_cols(
                 op.key_kind,
-                key_cols,
+                move key_cols,
                 block.rows,
-                op.cfg.null_matches,
+                op.cfg.null_matches.view_of(),
                 JOIN_SPILL_NUM_PARTS,
                 0u64
             )
@@ -915,11 +1067,15 @@ pub fn GraceHashJoinOperator.finish_build(
     let trace_on = bh_trace.QueryTracer.is_enabled()
     if op.spilled {
         op.finalize_spilled_build(trace_on)?
+        if !op.is_nested_loop && op.rf_spill_trackers.len() > 0u64 {
+            gj_publish_rf_spill_trackers(op.rf_spill_trackers.view_of())
+        }
         return ()
     }
     let prep_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-    let nchunks = op.build_chunks.len()
-    let build_block = if nchunks == 0u64 {
+    let chunks = std.mem.take(mut op.build_chunks)
+    let key_chunks = std.mem.take(mut op.build_key_chunks)
+    let build_block = if chunks.len() == 0u64 {
         let sample = if op.cfg.build_is_left {
             op.cfg.left_sample
         } else {
@@ -927,29 +1083,37 @@ pub fn GraceHashJoinOperator.finish_build(
         }
         gj_empty_like(sample)
     } else {
-        gj_concat_blocks(op.build_chunks)
+        bh_types.Block.concat_many_owned(move chunks)
     }
     if !op.is_nested_loop {
         let key_count = op.cfg.common_types.len()
         let raw_build_keys: Vec<bh_types.Column> = Vec.with_capacity(key_count)
         let ki = 0u64
         while ki < key_count {
-            if op.build_key_chunks.len() == 0u64 {
+            if key_chunks.len() == 0u64 {
                 raw_build_keys.push(bh_types.Column {
                     name: ""
                     dtype: op.cfg.common_types[ki].clone()
                     data: bh_types.ColumnData.new_empty(op.cfg.common_types[ki].clone())
                 })
+            } else if key_chunks.len() == 1u64 {
+                let empty_col = bh_types.Column {
+                    name: ""
+                    dtype: op.cfg.common_types[ki].clone()
+                    data: bh_types.ColumnData.new_empty(op.cfg.common_types[ki].clone())
+                }
+                raw_build_keys.push(std.mem.replace(mut key_chunks[0u64][ki], move empty_col))
             } else {
-                let key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(op.build_key_chunks.len())
+                let key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(key_chunks.len())
                 let ci = 0u64
-                while ci < op.build_key_chunks.len() {
-                    key_datas.push(op.build_key_chunks[ci][ki].data.clone_data())
+                while ci < key_chunks.len() {
+                    let empty_d = bh_types.ColumnData.new_empty(op.cfg.common_types[ki].clone())
+                    key_datas.push(std.mem.replace(mut key_chunks[ci][ki].data, move empty_d))
                     ci += 1u64
                 }
                 let mut_data = bh_types.concat_column_data_many(key_datas.view_of())
                 raw_build_keys.push(bh_types.Column {
-                    name: op.build_key_chunks[0u64][ki].name.clone()
+                    name: key_chunks[0u64][ki].name.clone()
                     dtype: op.cfg.common_types[ki].clone()
                     data: mut_data
                 })
@@ -959,16 +1123,33 @@ pub fn GraceHashJoinOperator.finish_build(
         if trace_on {
             bh_trace.QueryTracer.record_stage("join", bh_trace.elapsed_since(prep_t0))
         }
-        let ht = JoinHashTable.build(
-            build_block,
-            raw_build_keys,
+        if op.cfg.runtime_filters.len() > 0u64 {
+            gj_publish_rfs_from_keys(
+                op.cfg.runtime_filters.view_of(),
+                raw_build_keys.view_of()
+            )
+        }
+        let budget = op.cfg.budget
+        let spill_keys_opt: Option<Vec<bh_types.Column>> = if budget.enabled {
+            .Some(raw_build_keys.clone())
+        } else {
+            .None
+        }
+        let spill_block_opt: Option<bh_types.Block> = if budget.enabled && op.keys_only {
+            .Some(build_block.clone_block())
+        } else {
+            .None
+        }
+        let build_rows_in = build_block.rows
+        let ht = JoinHashTable.build_owned(
+            move build_block,
+            move raw_build_keys,
             op.cfg.common_types,
             op.cfg.null_matches,
             op.keys_only,
             op.single_match_per_key,
             op.cfg.join_node_id
         )?
-        let budget = op.cfg.budget
         op.mem.sync_to(ht.estimated_bytes(), budget.enabled)?
         let should_spill_now = gj_should_spill(budget, op.mem.held_bytes)
         if should_spill_now {
@@ -981,18 +1162,36 @@ pub fn GraceHashJoinOperator.finish_build(
                 JOIN_SPILL_FLUSH_ROWS,
                 JOIN_SPILL_FLUSH_BYTES
             )?
+            let spill_keys = match move spill_keys_opt {
+                .Some(ks) => ks,
+                .None => [],
+            }
             let part_ids = gj_part_ids_for_cols(
                 op.key_kind,
-                raw_build_keys,
-                build_block.rows,
-                op.cfg.null_matches,
+                move spill_keys,
+                build_rows_in,
+                op.cfg.null_matches.view_of(),
                 JOIN_SPILL_NUM_PARTS,
                 0u64
             )
-            router.scatter_block(build_block, part_ids.view_of(), mut op.mem)?
+            let scatter_block = match move spill_block_opt {
+                .Some(b) => b,
+                .None => std.mem.replace(mut ht.build_block, bh_types.Block.empty()),
+            }
+            let sc_res: std.Result<(), Error> = try {
+                router.scatter_block(scatter_block, part_ids.view_of(), mut op.mem)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match sc_res {
+                .Err(e) => {
+                    router.close()
+                    fail e
+                }
+                .Ok(()) => (),
+            }
             op.build_router = .Some(router)
-            op.build_chunks.clear()
-            op.build_key_chunks.clear()
             op.spilled = true
             op.spill_count += 1u64
             let _ = ht
@@ -1015,8 +1214,6 @@ pub fn GraceHashJoinOperator.finish_build(
         }
         op.build_matched = JoinMatchBitset.new(build_rows)
         op.any_right_seen = JoinMatchBitset.new(build_rows)
-        op.build_chunks.clear()
-        op.build_key_chunks.clear()
         return ()
     }
     if trace_on {
@@ -1026,8 +1223,6 @@ pub fn GraceHashJoinOperator.finish_build(
     op.nl_build_block = .Some(build_block)
     op.build_matched = JoinMatchBitset.new(build_rows)
     op.any_right_seen = JoinMatchBitset.new(build_rows)
-    op.build_chunks.clear()
-    op.build_key_chunks.clear()
     ()
 }
 
@@ -1071,9 +1266,9 @@ pub fn GraceHashJoinOperator.feed_probe_block(
             )?
             let part_ids = gj_part_ids_for_cols(
                 op.key_kind,
-                key_cols,
+                move key_cols,
                 block.rows,
-                op.cfg.null_matches,
+                op.cfg.null_matches.view_of(),
                 JOIN_SPILL_NUM_PARTS,
                 0u64
             )
@@ -1281,9 +1476,10 @@ priv fn GraceHashJoinOperator.replay_partition(
             JOIN_SPILL_FLUSH_ROWS,
             JOIN_SPILL_FLUSH_BYTES
         )?
+        defer brouter.close()
         let i = 0u64
         while i < build_blocks.len() {
-            let blk = build_blocks[i].clone_block()
+            let blk = std.mem.replace(mut build_blocks[i], bh_types.Block.empty())
             let key_cols = gj_prepare_key_cols(
                 blk,
                 op.cfg.build_key_exprs,
@@ -1293,9 +1489,9 @@ priv fn GraceHashJoinOperator.replay_partition(
             )?
             let part_ids = gj_part_ids_for_cols(
                 op.key_kind,
-                key_cols,
+                move key_cols,
                 blk.rows,
-                op.cfg.null_matches,
+                op.cfg.null_matches.view_of(),
                 JOIN_SPILL_NUM_PARTS,
                 next_level
             )
@@ -1318,9 +1514,9 @@ priv fn GraceHashJoinOperator.replay_partition(
                         )?
                         let part_ids = gj_part_ids_for_cols(
                             op.key_kind,
-                            key_cols,
+                            move key_cols,
                             blk.rows,
-                            op.cfg.null_matches,
+                            op.cfg.null_matches.view_of(),
                             JOIN_SPILL_NUM_PARTS,
                             next_level
                         )
@@ -1339,6 +1535,7 @@ priv fn GraceHashJoinOperator.replay_partition(
             JOIN_SPILL_FLUSH_ROWS,
             JOIN_SPILL_FLUSH_BYTES
         )?
+        defer prouter.close()
         let pr = SpillBlockReader.open(probe_path)?
         defer pr.close()
         let more_probe = true
@@ -1360,9 +1557,9 @@ priv fn GraceHashJoinOperator.replay_partition(
                             )?
                             let part_ids = gj_part_ids_for_cols(
                                 op.key_kind,
-                                key_cols,
+                                move key_cols,
                                 pblk.rows,
-                                op.cfg.null_matches,
+                                op.cfg.null_matches.view_of(),
                                 JOIN_SPILL_NUM_PARTS,
                                 next_level
                             )
@@ -1389,7 +1586,12 @@ priv fn GraceHashJoinOperator.replay_partition(
                 break
             }
             ExecGuard.check_cancelled_or_timeout()?
-            if brouter.writers[sp].frames == 0u64 && prouter.writers[sp].frames == 0u64 {
+            if gj_partition_can_skip(
+                op.cfg,
+                op.track_build_matched,
+                brouter.writers[sp].frames,
+                prouter.writers[sp].frames
+            ) {
                 op.arena.remove_file(brouter.paths[sp].clone())
                 op.arena.remove_file(prouter.paths[sp].clone())
                 sp += 1u64
@@ -1412,7 +1614,7 @@ priv fn GraceHashJoinOperator.replay_partition(
         }
         gj_empty_like(sample)
     } else {
-        gj_concat_blocks(build_blocks)
+        bh_types.Block.concat_many_owned(move build_blocks)
     }
     let raw_build_keys = gj_eval_key_cols(
         build_block,
@@ -1423,9 +1625,9 @@ priv fn GraceHashJoinOperator.replay_partition(
     if trace_on {
         trace.join_ns += bh_trace.elapsed_since(prep_t0)
     }
-    let ht = JoinHashTable.build(
-        build_block,
-        raw_build_keys,
+    let ht = JoinHashTable.build_owned(
+        move build_block,
+        move raw_build_keys,
         op.cfg.common_types,
         op.cfg.null_matches,
         op.keys_only,
@@ -1531,6 +1733,1375 @@ priv fn GraceHashJoinOperator.replay_partition(
 }
 
 // ---------------------------------------------------------------------------
+// Parallel partition replay
+// ---------------------------------------------------------------------------
+
+priv enum JoinReplayMsg {
+    Block(bh_types.Block)
+    Err(Error)
+    Done
+}
+
+priv struct JoinReplayWorkerResult {
+    pub stats: bh_storage.ScanStats
+    pub trace: bh_trace.TraceMetrics
+    pub spill_disk_bytes: u64
+    pub spill_ns: u64
+    pub spill_count: u64
+}
+
+priv fn JoinReplayWorkerResult.zero() -> JoinReplayWorkerResult {
+    JoinReplayWorkerResult {
+        stats: bh_storage.ScanStats.zero()
+        trace: bh_trace.TraceMetrics.zero()
+        spill_disk_bytes: 0u64
+        spill_ns: 0u64
+        spill_count: 0u64
+    }
+}
+
+priv fn JoinReplayWorkerResult.accumulate(
+    mut dst: JoinReplayWorkerResult,
+    src: JoinReplayWorkerResult
+) {
+    stats_add(mut dst.stats, src.stats)
+    dst.trace.accumulate(src.trace)
+    dst.spill_disk_bytes += src.spill_disk_bytes
+    dst.spill_ns += src.spill_ns
+    dst.spill_count += src.spill_count
+}
+
+priv fn gj_set_stop(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    stop_flag.with(|a: std.sync.Atomic<bool>| -> () {
+        a.store(true, .Release)
+    })
+}
+
+priv fn gj_is_stopped(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stop_flag.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(.Acquire)
+    })
+}
+
+priv fn gj_claim_next(next_idx: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    next_idx.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, .AcqRel)
+    })
+}
+
+priv fn gj_replay_partition_worker(
+    cfg: GraceHashJoinConfig,
+    key_kind: RHKeyKind,
+    out_cols: Vec<HashJoinOutCol>,
+    keys_only: bool,
+    single_match: bool,
+    track_build_matched: bool,
+    parent_arena_dir: str,
+    part_id: u64,
+    build_path: str,
+    probe_path: str,
+    level: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    worker_sink: std.sync.Sink<JoinReplayMsg>,
+    mut wres: JoinReplayWorkerResult
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    if gj_is_stopped(stop_flag) {
+        return ()
+    }
+    ExecGuard.check_cancelled_or_timeout()?
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let next_level = level + 1u64
+    let build_blocks: Vec<bh_types.Block> = []
+    let build_bytes = 0u64
+    let rec_spill = false
+    let sp_read_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let br = SpillBlockReader.open(build_path)?
+    defer br.close()
+    let reading_build = true
+    while reading_build {
+        if gj_is_stopped(stop_flag) {
+            return ()
+        }
+        ExecGuard.check_cancelled_or_timeout()?
+        match br.next_block()? {
+            .None => reading_build = false,
+            .Some(blk) => {
+                if blk.rows > 0u64 {
+                    build_bytes += bh_types.Block.approx_bytes(blk)
+                    build_blocks.push(blk)
+                    if level < JOIN_SPILL_MAX_REC_LEVEL
+                        && gj_should_spill(cfg.budget, build_bytes)
+                    {
+                        rec_spill = true
+                        reading_build = false
+                    }
+                }
+            }
+        }
+    }
+    if trace_on {
+        wres.spill_ns += bh_trace.elapsed_since(sp_read_t0)
+    }
+    if rec_spill {
+        let sp_rec_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let rec_arena = SpillArena.new_in(parent_arena_dir, "rec_p${part_id}_l${next_level}")
+        defer rec_arena.cleanup()
+        let mem = OpMemAccount.new()
+        defer mem.release_all()
+        let brouter = SpillPartitionRouter.new(
+            mut rec_arena,
+            "join_build_l${next_level}",
+            JOIN_SPILL_NUM_PARTS,
+            JOIN_SPILL_FLUSH_ROWS,
+            JOIN_SPILL_FLUSH_BYTES
+        )?
+        defer brouter.close()
+        let i = 0u64
+        while i < build_blocks.len() {
+            if gj_is_stopped(stop_flag) {
+                return ()
+            }
+            let blk = std.mem.replace(mut build_blocks[i], bh_types.Block.empty())
+            let key_cols = gj_prepare_key_cols(
+                blk,
+                cfg.build_key_exprs,
+                cfg.common_types,
+                mut wres.stats,
+                mut wres.trace
+            )?
+            let part_ids = gj_part_ids_for_cols(
+                key_kind,
+                move key_cols,
+                blk.rows,
+                cfg.null_matches.view_of(),
+                JOIN_SPILL_NUM_PARTS,
+                next_level
+            )
+            brouter.scatter_block(blk, part_ids.view_of(), mut mem)?
+            i += 1u64
+        }
+        let more_build = true
+        while more_build {
+            if gj_is_stopped(stop_flag) {
+                return ()
+            }
+            ExecGuard.check_cancelled_or_timeout()?
+            match br.next_block()? {
+                .None => more_build = false,
+                .Some(blk) => {
+                    if blk.rows > 0u64 {
+                        let key_cols = gj_prepare_key_cols(
+                            blk,
+                            cfg.build_key_exprs,
+                            cfg.common_types,
+                            mut wres.stats,
+                            mut wres.trace
+                        )?
+                        let part_ids = gj_part_ids_for_cols(
+                            key_kind,
+                            move key_cols,
+                            blk.rows,
+                            cfg.null_matches.view_of(),
+                            JOIN_SPILL_NUM_PARTS,
+                            next_level
+                        )
+                        brouter.scatter_block(blk, part_ids.view_of(), mut mem)?
+                    }
+                }
+            }
+        }
+        brouter.flush_all(mut mem)?
+        wres.spill_disk_bytes += brouter.total_disk_bytes
+
+        let prouter = SpillPartitionRouter.new(
+            mut rec_arena,
+            "join_probe_l${next_level}",
+            JOIN_SPILL_NUM_PARTS,
+            JOIN_SPILL_FLUSH_ROWS,
+            JOIN_SPILL_FLUSH_BYTES
+        )?
+        defer prouter.close()
+        let pr = SpillBlockReader.open(probe_path)?
+        defer pr.close()
+        let more_probe = true
+        while more_probe {
+            if gj_is_stopped(stop_flag) {
+                return ()
+            }
+            ExecGuard.check_cancelled_or_timeout()?
+            match pr.next_block()? {
+                .None => more_probe = false,
+                .Some(pblk) => {
+                    if pblk.rows > 0u64 {
+                        let key_cols = gj_prepare_key_cols(
+                            pblk,
+                            cfg.probe_key_exprs,
+                            cfg.common_types,
+                            mut wres.stats,
+                            mut wres.trace
+                        )?
+                        let part_ids = gj_part_ids_for_cols(
+                            key_kind,
+                            move key_cols,
+                            pblk.rows,
+                            cfg.null_matches.view_of(),
+                            JOIN_SPILL_NUM_PARTS,
+                            next_level
+                        )
+                        prouter.scatter_block(pblk, part_ids.view_of(), mut mem)?
+                    }
+                }
+            }
+        }
+        prouter.flush_all(mut mem)?
+        wres.spill_disk_bytes += prouter.total_disk_bytes
+        wres.spill_count += 1u64
+        let bpaths_rec = brouter.paths.clone()
+        let ppaths_rec = prouter.paths.clone()
+        let bframes_rec: Vec<u64> = Vec.with_capacity(JOIN_SPILL_NUM_PARTS)
+        let pframes_rec: Vec<u64> = Vec.with_capacity(JOIN_SPILL_NUM_PARTS)
+        let fi = 0u64
+        while fi < JOIN_SPILL_NUM_PARTS {
+            bframes_rec.push(brouter.writers[fi].frames)
+            pframes_rec.push(prouter.writers[fi].frames)
+            fi += 1u64
+        }
+        brouter.close()
+        prouter.close()
+        gj_remove_file_quiet(build_path)
+        gj_remove_file_quiet(probe_path)
+        if trace_on {
+            wres.spill_ns += bh_trace.elapsed_since(sp_rec_t0)
+        }
+        let rec_dir = rec_arena.dir.clone()
+        let sp = 0u64
+        while sp < JOIN_SPILL_NUM_PARTS {
+            if gj_is_stopped(stop_flag) {
+                break
+            }
+            ExecGuard.check_cancelled_or_timeout()?
+            if gj_partition_can_skip(cfg, track_build_matched, bframes_rec[sp], pframes_rec[sp]) {
+                gj_remove_file_quiet(bpaths_rec[sp].clone())
+                gj_remove_file_quiet(ppaths_rec[sp].clone())
+                sp += 1u64
+                continue
+            }
+            gj_replay_partition_worker(
+                cfg, key_kind, out_cols, keys_only, single_match, track_build_matched,
+                rec_dir, sp, bpaths_rec[sp].clone(), ppaths_rec[sp].clone(),
+                next_level, stop_flag, worker_sink, mut wres
+            )?
+            sp += 1u64
+        }
+        return ()
+    }
+
+    let prep_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let build_block = if build_blocks.len() == 0u64 {
+        let sample = if cfg.build_is_left {
+            cfg.left_sample
+        } else {
+            cfg.right_sample
+        }
+        gj_empty_like(sample)
+    } else {
+        bh_types.Block.concat_many_owned(move build_blocks)
+    }
+    let raw_build_keys = gj_eval_key_cols(
+        build_block,
+        cfg.build_key_exprs,
+        mut wres.stats,
+        mut wres.trace
+    )?
+    if trace_on {
+        wres.trace.join_ns += bh_trace.elapsed_since(prep_t0)
+    }
+    let build_rows = build_block.rows
+    let ht = if build_rows >= 65_536u64 {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            JoinHashTable.build_owned(
+                move build_block,
+                move raw_build_keys,
+                cfg.common_types,
+                cfg.null_matches,
+                keys_only,
+                single_match,
+                cfg.join_node_id
+            )?
+        }
+    } else {
+        JoinHashTable.build_owned(
+            move build_block,
+            move raw_build_keys,
+            cfg.common_types,
+            cfg.null_matches,
+            keys_only,
+            single_match,
+            cfg.join_node_id
+        )?
+    }
+    let pmem = OpMemAccount.new()
+    defer pmem.release_all()
+    pmem.sync_to(ht.estimated_bytes(), cfg.budget.enabled)?
+    let spec = gj_make_probe_spec(cfg, out_cols)
+    let any_by_build = cfg.strictness is .Any
+        && gj_any_dedupe_by_build(cfg.kind, cfg.build_is_left)
+    let matched = JoinMatchBitset.new(build_rows)
+    let any_seen = JoinMatchBitset.new(build_rows)
+    let sp_open_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let pr = SpillBlockReader.open(probe_path)?
+    defer pr.close()
+    if trace_on {
+        wres.spill_ns += bh_trace.elapsed_since(sp_open_t0)
+    }
+    let more = true
+    let stop = false
+    while more && !stop {
+        if gj_is_stopped(stop_flag) {
+            stop = true
+        } else {
+            ExecGuard.check_cancelled_or_timeout()?
+            let sp_nb_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let next_p = pr.next_block()?
+            if trace_on {
+                wres.spill_ns += bh_trace.elapsed_since(sp_nb_t0)
+            }
+            match next_p {
+                .None => more = false,
+                .Some(pblk) => {
+                    if pblk.rows > 0u64 {
+                        if any_by_build {
+                            let ke_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                            let raw_pkeys = gj_eval_key_cols(
+                                pblk,
+                                cfg.probe_key_exprs,
+                                mut wres.stats,
+                                mut wres.trace
+                            )?
+                            let seed = any_seen.bits.clone()
+                            let seed_rows = any_seen.num_rows
+                            let (out_blk, bits, new_seen) = gj_probe_any_build_ht(
+                                ht, pblk, raw_pkeys, spec, track_build_matched, seed, seed_rows,
+                                mut wres.stats, mut wres.trace
+                            )?
+                            if trace_on {
+                                wres.trace.join_ns += bh_trace.elapsed_since(ke_t0)
+                            }
+                            any_seen.bits = new_seen
+                            matched.merge_or(bits)
+                            if out_blk.rows > 0u64 {
+                                wres.stats.rows_read += out_blk.rows
+                                wres.trace.rows_read += out_blk.rows
+                                let send_res = std.sync.Sink.send<JoinReplayMsg>(
+                                    worker_sink, .Block(move out_blk)
+                                )
+                                match send_res {
+                                    .Ok(()) => ()
+                                    .Err(_) => {
+                                        gj_set_stop(stop_flag)
+                                        stop = true
+                                    }
+                                }
+                            }
+                        } else {
+                            let j_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                            let out_blk = htj_probe_chunk_with_exprs(
+                                ht, pblk, cfg.probe_key_exprs.view_of(), spec, track_build_matched,
+                                mut matched, mut wres.stats, mut wres.trace
+                            )?
+                            if trace_on {
+                                wres.trace.join_ns += bh_trace.elapsed_since(j_t0)
+                            }
+                            if out_blk.rows > 0u64 {
+                                let send_res = std.sync.Sink.send<JoinReplayMsg>(
+                                    worker_sink, .Block(move out_blk)
+                                )
+                                match send_res {
+                                    .Ok(()) => ()
+                                    .Err(_) => {
+                                        gj_set_stop(stop_flag)
+                                        stop = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if track_build_matched && !gj_is_stopped(stop_flag) {
+        let j_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let tail = htj_emit_build_tail(
+            ht, matched, spec,
+            cfg.left_sample, cfg.right_sample,
+            mut wres.stats, mut wres.trace
+        )?
+        if trace_on {
+            wres.trace.join_ns += bh_trace.elapsed_since(j_t0)
+        }
+        if tail.rows > 0u64 {
+            wres.stats.rows_read += tail.rows
+            wres.trace.rows_read += tail.rows
+            let _ = std.sync.Sink.send<JoinReplayMsg>(worker_sink, .Block(move tail))
+        }
+    }
+    gj_remove_file_quiet(build_path)
+    gj_remove_file_quiet(probe_path)
+    ()
+}
+
+priv fn gj_replay_partitions_parallel(
+    mut op: GraceHashJoinOperator,
+    bpaths: Vec<str>,
+    ppaths: Vec<str>,
+    non_empty: Vec<u64>,
+    workers: u64,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let ch: std.sync.Channel<JoinReplayMsg> = std.sync.Channel.new<JoinReplayMsg>(workers * 2u64)
+    defer std.sync.Channel.release<JoinReplayMsg>(move ch)
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move stop_flag)
+    let next_idx = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move next_idx)
+    let results_mu = std.sync.Shared.new_mutex<JoinReplayWorkerResult>(JoinReplayWorkerResult.zero())
+    defer std.sync.Shared.release_mutex<JoinReplayWorkerResult>(move results_mu)
+
+    let cfg_snap = op.cfg.clone()
+    let out_cols_snap = op.out_cols.clone()
+    let key_kind = op.key_kind
+    let keys_only = op.keys_only
+    let single_match = op.single_match_per_key
+    let track_build_matched = op.track_build_matched
+    let parent_arena_dir = op.arena.dir.clone()
+
+    let outcome: std.Result<(), Error> = scope {
+        let prod_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            defer std.sync.Channel.close<JoinReplayMsg>(ch)
+            let wresults: Vec<JoinReplayWorkerResult> =
+                std.tasks.for_n_bounded<JoinReplayWorkerResult>(
+                    workers,
+                    workers,
+                    |wi: u64| -> JoinReplayWorkerResult {
+                        let _ = wi
+                        let stop_child = std.sync.Shared.share<std.sync.Atomic<bool>>(stop_flag)
+                        defer std.sync.Shared.release_atomic<bool>(move stop_child)
+                        let next_child = std.sync.Shared.share<std.sync.Atomic<u64>>(next_idx)
+                        defer std.sync.Shared.release_atomic<u64>(move next_child)
+                        let worker_sink = std.sync.Channel.sink<JoinReplayMsg>(ch)
+                        defer std.sync.Sink.release<JoinReplayMsg>(move worker_sink)
+                        let wres = JoinReplayWorkerResult.zero()
+                        let done = false
+                        while !done {
+                            if gj_is_stopped(stop_child) {
+                                break
+                            }
+                            let idx = gj_claim_next(next_child)
+                            if idx >= non_empty.len() {
+                                break
+                            }
+                            let p = non_empty[idx]
+                            let bpath = bpaths[p].clone()
+                            let ppath = ppaths[p].clone()
+                            let part_res: std.Result<(), Error> = try {
+                                gj_replay_partition_worker(
+                                    cfg_snap, key_kind, out_cols_snap, keys_only,
+                                    single_match, track_build_matched,
+                                    parent_arena_dir, p, bpath, ppath, 0u64,
+                                    stop_child, worker_sink, mut wres
+                                )?
+                                .Ok(())
+                            } catch {
+                                e => .Err(e),
+                            }
+                            match part_res {
+                                .Ok(()) => ()
+                                .Err(e) => {
+                                    gj_set_stop(stop_child)
+                                    let _ = std.sync.Sink.send<JoinReplayMsg>(worker_sink, .Err(e))
+                                    done = true
+                                }
+                            }
+                        }
+                        wres
+                    }
+                )
+            let merged = JoinReplayWorkerResult.zero()
+            for wr in wresults {
+                merged.accumulate(wr)
+            }
+            std.sync.Shared.with_mutex<JoinReplayWorkerResult, ()>(
+                results_mu,
+                { mut dst: JoinReplayWorkerResult => {
+                    dst.accumulate(merged)
+                } }
+            )
+            ()
+        }
+        let coord_res: std.Result<(), Error> = try {
+            let first_err: Option<Error> = .None
+            let running = !sink.reached_limit
+            while running {
+                let recv_res: std.Result<JoinReplayMsg, std.sync.ChannelClosed> = try {
+                    .Ok(std.sync.Channel.recv<JoinReplayMsg>(ch)?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .Err(std.sync.ChannelClosed {}),
+                }
+                match recv_res {
+                    .Err(_) => break
+                    .Ok(msg) => {
+                        match move msg {
+                            .Done => ()
+                            .Err(e) => {
+                                if first_err is .None {
+                                    first_err = .Some(e)
+                                }
+                                gj_set_stop(stop_flag)
+                                std.sync.Channel.close<JoinReplayMsg>(ch)
+                                break
+                            }
+                            .Block(blk) => {
+                                let push_res: std.Result<bool, Error> = try {
+                                    .Ok(pipe_sink_push(mut sink, move blk)?)
+                                } catch {
+                                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                                }
+                                match push_res {
+                                    .Ok(done) => {
+                                        if done {
+                                            gj_set_stop(stop_flag)
+                                            std.sync.Channel.close<JoinReplayMsg>(ch)
+                                            break
+                                        }
+                                    }
+                                    .Err(e) => {
+                                        if first_err is .None {
+                                            first_err = .Some(e)
+                                        }
+                                        gj_set_stop(stop_flag)
+                                        std.sync.Channel.close<JoinReplayMsg>(ch)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match first_err {
+                .Some(e) => fail e
+                .None => ()
+            }
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move prod_task)
+        coord_res
+    }
+
+    let merged_w = std.sync.Shared.with_mutex<JoinReplayWorkerResult, JoinReplayWorkerResult>(
+        results_mu,
+        { mut dst: JoinReplayWorkerResult => {
+            std.mem.replace(mut dst, JoinReplayWorkerResult.zero())
+        } }
+    )
+    stats_add(mut stats, merged_w.stats)
+    trace.accumulate(merged_w.trace)
+    op.spill_disk_bytes += merged_w.spill_disk_bytes
+    op.spill_ns += merged_w.spill_ns
+    op.spill_count += merged_w.spill_count
+
+    match outcome {
+        .Ok(()) => ()
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel partition replay directly into thread-local aggregators
+// ---------------------------------------------------------------------------
+
+priv struct JoinReplayAggWorkerResult {
+    pub agg: bh_agg.Aggregator
+    pub stats: bh_storage.ScanStats
+    pub trace: bh_trace.TraceMetrics
+    pub spill_disk_bytes: u64
+    pub spill_ns: u64
+    pub spill_count: u64
+    pub probe_rows_in: u64
+    pub join_rows_out: u64
+    pub join_ns: u64
+    pub agg_ns: u64
+    pub post_op_ns: Vec<u64>
+}
+
+priv fn gj_feed_agg_output_block(
+    move out_blk: bh_types.Block,
+    post_ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    mut agg: bh_agg.Aggregator,
+    tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    workers: u64,
+    gate_child: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    join_node_id: u64,
+    agg_node_id: u64,
+    mut join_delta: bh_trace.OperatorDelta,
+    mut agg_delta: bh_trace.OperatorDelta,
+    mut post_op_deltas: Vec<bh_trace.OperatorDelta>,
+    mut wres: JoinReplayWorkerResult,
+    mut join_rows_out: u64
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    if out_blk.rows == 0u64 {
+        return ()
+    }
+    let j_rows = out_blk.rows
+    join_rows_out += j_rows
+    if join_node_id > 0u64 {
+        join_delta.rows_out += j_rows
+        join_delta.blocks_out += 1u64
+        join_delta.output_bytes += bh_types.Block.approx_bytes(out_blk)
+    }
+    let cur = if post_ops.len() > 0u64 {
+        apply_stateless_ops_owned_prof(
+            move out_blk, post_ops, mut wres.stats, mut wres.trace, mut post_op_deltas, true
+        )?
+    } else {
+        out_blk
+    }
+    if cur.rows == 0u64 {
+        return ()
+    }
+    let chunk_bytes = estimate_block_mem_bytes(cur)
+    lane_agg_reserve_bytes(tracker_child, chunk_bytes)
+    defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+    let agg_in_rows = cur.rows
+    let agg_in_bytes: u64 = if agg_node_id > 0u64 {
+        bh_types.Block.approx_bytes(cur)
+    } else {
+        0u64
+    }
+    let agg_snap = op_perf_begin(agg_node_id)
+    lane_agg_feed_block(
+        mut agg, agg_plan, move cur, tracker_child, workers,
+        gate_child, mut local_snap,
+        high_water_pct, low_water_pct, min_worker_spill_bytes,
+        mut wres.stats, mut wres.trace
+    )?
+    if agg_node_id > 0u64 {
+        let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
+        agg_delta.rows_in += agg_in_rows
+        agg_delta.blocks_in += 1u64
+        agg_delta.input_bytes += agg_in_bytes
+    }
+    ()
+}
+
+priv fn gj_replay_partition_to_agg_worker(
+    cfg: GraceHashJoinConfig,
+    key_kind: RHKeyKind,
+    out_cols: Vec<HashJoinOutCol>,
+    keys_only: bool,
+    single_match: bool,
+    track_build_matched: bool,
+    post_ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    mut agg: bh_agg.Aggregator,
+    tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    workers: u64,
+    gate_child: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    parent_arena_dir: str,
+    part_id: u64,
+    build_path: str,
+    probe_path: str,
+    level: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    join_node_id: u64,
+    agg_node_id: u64,
+    mut join_delta: bh_trace.OperatorDelta,
+    mut agg_delta: bh_trace.OperatorDelta,
+    mut post_op_deltas: Vec<bh_trace.OperatorDelta>,
+    mut wres: JoinReplayWorkerResult,
+    mut probe_rows_in: u64,
+    mut join_rows_out: u64
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    if gj_is_stopped(stop_flag) {
+        return ()
+    }
+    ExecGuard.check_cancelled_or_timeout()?
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let next_level = level + 1u64
+    let build_blocks: Vec<bh_types.Block> = []
+    let build_bytes = 0u64
+    let rec_spill = false
+    let sp_read_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let br = SpillBlockReader.open(build_path)?
+    defer br.close()
+    let reading_build = true
+    while reading_build {
+        if gj_is_stopped(stop_flag) {
+            return ()
+        }
+        ExecGuard.check_cancelled_or_timeout()?
+        match br.next_block()? {
+            .None => reading_build = false,
+            .Some(blk) => {
+                if blk.rows > 0u64 {
+                    build_bytes += bh_types.Block.approx_bytes(blk)
+                    build_blocks.push(blk)
+                    if level < JOIN_SPILL_MAX_REC_LEVEL
+                        && gj_should_spill(cfg.budget, build_bytes)
+                    {
+                        rec_spill = true
+                        reading_build = false
+                    }
+                }
+            }
+        }
+    }
+    if trace_on {
+        wres.spill_ns += bh_trace.elapsed_since(sp_read_t0)
+    }
+    if rec_spill {
+        let sp_rec_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let rec_arena = SpillArena.new_in(parent_arena_dir, "rec_p${part_id}_l${next_level}")
+        defer rec_arena.cleanup()
+        let mem = OpMemAccount.new()
+        defer mem.release_all()
+        let brouter = SpillPartitionRouter.new(
+            mut rec_arena,
+            "join_build_l${next_level}",
+            JOIN_SPILL_NUM_PARTS,
+            JOIN_SPILL_FLUSH_ROWS,
+            JOIN_SPILL_FLUSH_BYTES
+        )?
+        defer brouter.close()
+        let i = 0u64
+        while i < build_blocks.len() {
+            if gj_is_stopped(stop_flag) {
+                return ()
+            }
+            let blk = std.mem.replace(mut build_blocks[i], bh_types.Block.empty())
+            let key_cols = gj_prepare_key_cols(
+                blk,
+                cfg.build_key_exprs,
+                cfg.common_types,
+                mut wres.stats,
+                mut wres.trace
+            )?
+            let part_ids = gj_part_ids_for_cols(
+                key_kind,
+                move key_cols,
+                blk.rows,
+                cfg.null_matches.view_of(),
+                JOIN_SPILL_NUM_PARTS,
+                next_level
+            )
+            brouter.scatter_block(blk, part_ids.view_of(), mut mem)?
+            i += 1u64
+        }
+        let more_build = true
+        while more_build {
+            if gj_is_stopped(stop_flag) {
+                return ()
+            }
+            ExecGuard.check_cancelled_or_timeout()?
+            match br.next_block()? {
+                .None => more_build = false,
+                .Some(blk) => {
+                    if blk.rows > 0u64 {
+                        let key_cols = gj_prepare_key_cols(
+                            blk,
+                            cfg.build_key_exprs,
+                            cfg.common_types,
+                            mut wres.stats,
+                            mut wres.trace
+                        )?
+                        let part_ids = gj_part_ids_for_cols(
+                            key_kind,
+                            move key_cols,
+                            blk.rows,
+                            cfg.null_matches.view_of(),
+                            JOIN_SPILL_NUM_PARTS,
+                            next_level
+                        )
+                        brouter.scatter_block(blk, part_ids.view_of(), mut mem)?
+                    }
+                }
+            }
+        }
+        brouter.flush_all(mut mem)?
+        wres.spill_disk_bytes += brouter.total_disk_bytes
+
+        let prouter = SpillPartitionRouter.new(
+            mut rec_arena,
+            "join_probe_l${next_level}",
+            JOIN_SPILL_NUM_PARTS,
+            JOIN_SPILL_FLUSH_ROWS,
+            JOIN_SPILL_FLUSH_BYTES
+        )?
+        defer prouter.close()
+        let pr = SpillBlockReader.open(probe_path)?
+        defer pr.close()
+        let more_probe = true
+        while more_probe {
+            if gj_is_stopped(stop_flag) {
+                return ()
+            }
+            ExecGuard.check_cancelled_or_timeout()?
+            match pr.next_block()? {
+                .None => more_probe = false,
+                .Some(pblk) => {
+                    if pblk.rows > 0u64 {
+                        let key_cols = gj_prepare_key_cols(
+                            pblk,
+                            cfg.probe_key_exprs,
+                            cfg.common_types,
+                            mut wres.stats,
+                            mut wres.trace
+                        )?
+                        let part_ids = gj_part_ids_for_cols(
+                            key_kind,
+                            move key_cols,
+                            pblk.rows,
+                            cfg.null_matches.view_of(),
+                            JOIN_SPILL_NUM_PARTS,
+                            next_level
+                        )
+                        prouter.scatter_block(pblk, part_ids.view_of(), mut mem)?
+                    }
+                }
+            }
+        }
+        prouter.flush_all(mut mem)?
+        wres.spill_disk_bytes += prouter.total_disk_bytes
+        wres.spill_count += 1u64
+        let bpaths_rec = brouter.paths.clone()
+        let ppaths_rec = prouter.paths.clone()
+        let bframes_rec: Vec<u64> = Vec.with_capacity(JOIN_SPILL_NUM_PARTS)
+        let pframes_rec: Vec<u64> = Vec.with_capacity(JOIN_SPILL_NUM_PARTS)
+        let fi = 0u64
+        while fi < JOIN_SPILL_NUM_PARTS {
+            bframes_rec.push(brouter.writers[fi].frames)
+            pframes_rec.push(prouter.writers[fi].frames)
+            fi += 1u64
+        }
+        brouter.close()
+        prouter.close()
+        gj_remove_file_quiet(build_path)
+        gj_remove_file_quiet(probe_path)
+        if trace_on {
+            wres.spill_ns += bh_trace.elapsed_since(sp_rec_t0)
+        }
+        let rec_dir = rec_arena.dir.clone()
+        let sp = 0u64
+        while sp < JOIN_SPILL_NUM_PARTS {
+            if gj_is_stopped(stop_flag) {
+                break
+            }
+            ExecGuard.check_cancelled_or_timeout()?
+            if gj_partition_can_skip(cfg, track_build_matched, bframes_rec[sp], pframes_rec[sp]) {
+                gj_remove_file_quiet(bpaths_rec[sp].clone())
+                gj_remove_file_quiet(ppaths_rec[sp].clone())
+                sp += 1u64
+                continue
+            }
+            gj_replay_partition_to_agg_worker(
+                cfg, key_kind, out_cols, keys_only, single_match, track_build_matched,
+                post_ops, agg_plan, mut agg, tracker_child, workers,
+                gate_child, mut local_snap,
+                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                rec_dir, sp, bpaths_rec[sp].clone(), ppaths_rec[sp].clone(),
+                next_level, stop_flag, join_node_id, agg_node_id,
+                mut join_delta, mut agg_delta, mut post_op_deltas,
+                mut wres, mut probe_rows_in, mut join_rows_out
+            )?
+            sp += 1u64
+        }
+        return ()
+    }
+
+    let j_build_snap = op_perf_begin(join_node_id)
+    let prep_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let build_block = if build_blocks.len() == 0u64 {
+        let sample = if cfg.build_is_left {
+            cfg.left_sample
+        } else {
+            cfg.right_sample
+        }
+        gj_empty_like(sample)
+    } else {
+        bh_types.Block.concat_many_owned(move build_blocks)
+    }
+    let raw_build_keys = gj_eval_key_cols(
+        build_block,
+        cfg.build_key_exprs,
+        mut wres.stats,
+        mut wres.trace
+    )?
+    if trace_on {
+        wres.trace.join_ns += bh_trace.elapsed_since(prep_t0)
+    }
+    let build_rows = build_block.rows
+    let ht = if build_rows >= 65_536u64 {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            JoinHashTable.build_owned(
+                move build_block,
+                move raw_build_keys,
+                cfg.common_types,
+                cfg.null_matches,
+                keys_only,
+                single_match,
+                cfg.join_node_id
+            )?
+        }
+    } else {
+        JoinHashTable.build_owned(
+            move build_block,
+            move raw_build_keys,
+            cfg.common_types,
+            cfg.null_matches,
+            keys_only,
+            single_match,
+            cfg.join_node_id
+        )?
+    }
+    if join_node_id > 0u64 {
+        let _ = op_perf_add_into(j_build_snap, mut join_delta, true)
+    }
+    let pmem = OpMemAccount.new()
+    defer pmem.release_all()
+    pmem.sync_to(ht.estimated_bytes(), cfg.budget.enabled)?
+    let spec = gj_make_probe_spec(cfg, out_cols)
+    let any_by_build = cfg.strictness is .Any
+        && gj_any_dedupe_by_build(cfg.kind, cfg.build_is_left)
+    let matched = JoinMatchBitset.new(build_rows)
+    let any_seen = JoinMatchBitset.new(build_rows)
+    let sp_open_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let pr = SpillBlockReader.open(probe_path)?
+    defer pr.close()
+    if trace_on {
+        wres.spill_ns += bh_trace.elapsed_since(sp_open_t0)
+    }
+    let more = true
+    while more {
+        if gj_is_stopped(stop_flag) {
+            break
+        }
+        ExecGuard.check_cancelled_or_timeout()?
+        let sp_nb_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let next_p = pr.next_block()?
+        if trace_on {
+            wres.spill_ns += bh_trace.elapsed_since(sp_nb_t0)
+        }
+        match next_p {
+            .None => more = false,
+            .Some(pblk) => {
+                if pblk.rows > 0u64 {
+                    let p_rows = pblk.rows
+                    probe_rows_in += p_rows
+                    if join_node_id > 0u64 {
+                        join_delta.rows_in += p_rows
+                        join_delta.blocks_in += 1u64
+                        join_delta.input_bytes += bh_types.Block.approx_bytes(pblk)
+                    }
+                    if any_by_build {
+                        let j_snap = op_perf_begin(join_node_id)
+                        let ke_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                        let raw_pkeys = gj_eval_key_cols(
+                            pblk,
+                            cfg.probe_key_exprs,
+                            mut wres.stats,
+                            mut wres.trace
+                        )?
+                        let seed = any_seen.bits.clone()
+                        let seed_rows = any_seen.num_rows
+                        let (out_blk, bits, new_seen) = gj_probe_any_build_ht(
+                            ht, pblk, raw_pkeys, spec, track_build_matched, seed, seed_rows,
+                            mut wres.stats, mut wres.trace
+                        )?
+                        if trace_on {
+                            wres.trace.join_ns += bh_trace.elapsed_since(ke_t0)
+                        }
+                        if join_node_id > 0u64 {
+                            let _ = op_perf_add_into(j_snap, mut join_delta, true)
+                        }
+                        any_seen.bits = new_seen
+                        matched.merge_or(bits)
+                        if out_blk.rows > 0u64 {
+                            wres.stats.rows_read += out_blk.rows
+                            wres.trace.rows_read += out_blk.rows
+                            gj_feed_agg_output_block(
+                                move out_blk, post_ops, agg_plan, mut agg,
+                                tracker_child, workers, gate_child, mut local_snap,
+                                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                                join_node_id, agg_node_id,
+                                mut join_delta, mut agg_delta, mut post_op_deltas,
+                                mut wres, mut join_rows_out
+                            )?
+                        }
+                    } else {
+                        let j_snap = op_perf_begin(join_node_id)
+                        let j_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                        let out_blk = htj_probe_chunk_with_exprs(
+                            ht, pblk, cfg.probe_key_exprs.view_of(), spec, track_build_matched,
+                            mut matched, mut wres.stats, mut wres.trace
+                        )?
+                        if trace_on {
+                            wres.trace.join_ns += bh_trace.elapsed_since(j_t0)
+                        }
+                        if join_node_id > 0u64 {
+                            let _ = op_perf_add_into(j_snap, mut join_delta, true)
+                        }
+                        if out_blk.rows > 0u64 {
+                            gj_feed_agg_output_block(
+                                move out_blk, post_ops, agg_plan, mut agg,
+                                tracker_child, workers, gate_child, mut local_snap,
+                                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                                join_node_id, agg_node_id,
+                                mut join_delta, mut agg_delta, mut post_op_deltas,
+                                mut wres, mut join_rows_out
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if track_build_matched && !gj_is_stopped(stop_flag) {
+        let j_snap = op_perf_begin(join_node_id)
+        let j_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let tail = htj_emit_build_tail(
+            ht, matched, spec,
+            cfg.left_sample, cfg.right_sample,
+            mut wres.stats, mut wres.trace
+        )?
+        if trace_on {
+            wres.trace.join_ns += bh_trace.elapsed_since(j_t0)
+        }
+        if join_node_id > 0u64 {
+            let _ = op_perf_add_into(j_snap, mut join_delta, true)
+        }
+        if tail.rows > 0u64 {
+            wres.stats.rows_read += tail.rows
+            wres.trace.rows_read += tail.rows
+            gj_feed_agg_output_block(
+                move tail, post_ops, agg_plan, mut agg,
+                tracker_child, workers, gate_child, mut local_snap,
+                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                join_node_id, agg_node_id,
+                mut join_delta, mut agg_delta, mut post_op_deltas,
+                mut wres, mut join_rows_out
+            )?
+        }
+    }
+    gj_remove_file_quiet(build_path)
+    gj_remove_file_quiet(probe_path)
+    ()
+}
+
+priv fn gj_replay_agg_worker_main(
+    cfg: GraceHashJoinConfig,
+    key_kind: RHKeyKind,
+    out_cols: Vec<HashJoinOutCol>,
+    keys_only: bool,
+    single_match: bool,
+    track_build_matched: bool,
+    build_paths: [str],
+    probe_paths: [str],
+    non_empty: Vec<u64>,
+    post_ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    parent_arena_dir: str,
+    next_idx: std.sync.Atomic<u64>,
+    move stop_child: std.sync.Shared<std.sync.Atomic<bool>>,
+    worker_idx: u64,
+    workers: u64,
+    total_budget: u64,
+    spill_dir: Option<str>,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    move tracker_child: std.sync.Shared<bh_storage.MemoryTracker>,
+    move gate_child: std.sync.Shared<bh_agg.TopKKeyGate>,
+    join_node_id: u64,
+    agg_node_id: u64
+) -> JoinReplayAggWorkerResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let wscope = bh_trace.WorkerScope.begin(trace_on)
+    defer finish_worker_scope(wscope)
+    defer bh_storage.MemoryTracker.release_shared(move tracker_child)
+    defer bh_agg.TopKKeyGate.release_shared(move gate_child)
+    defer std.sync.Shared.release_atomic<bool>(move stop_child)
+
+    let prefix = "jagg_w$worker_idx"
+    let wcfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers, trace_on)
+    let agg = new_bound_agg_instance(agg_plan, wcfg)?
+    let local_snap = bh_agg.TopKThresholdSnap.empty()
+    let join_delta = bh_trace.OperatorDelta.zero(join_node_id)
+    let agg_delta = bh_trace.OperatorDelta.zero(agg_node_id)
+    let post_op_deltas = stateless_ops_init_deltas(post_ops)
+    let wres = JoinReplayWorkerResult.zero()
+    let probe_rows_in = 0u64
+    let join_rows_out = 0u64
+
+    let loop_err: Option<Error> = try {
+        loop {
+            if gj_is_stopped(stop_child) {
+                break
+            }
+            let idx = next_idx.fetch_add(1u64, .Relaxed)
+            if idx >= non_empty.len() {
+                break
+            }
+            let p = non_empty[idx]
+            let bpath = build_paths[p].clone()
+            let ppath = probe_paths[p].clone()
+            gj_replay_partition_to_agg_worker(
+                cfg, key_kind, out_cols, keys_only, single_match, track_build_matched,
+                post_ops, agg_plan, mut agg, tracker_child, workers,
+                gate_child, mut local_snap,
+                high_water_pct, low_water_pct, min_worker_spill_bytes,
+                parent_arena_dir, p, bpath, ppath, 0u64,
+                stop_child, join_node_id, agg_node_id,
+                mut join_delta, mut agg_delta, mut post_op_deltas,
+                mut wres, mut probe_rows_in, mut join_rows_out
+            )?
+        }
+        .None
+    } catch {
+        Error { code, msg } => {
+            gj_set_stop(stop_child)
+            .Some(Error { code: code, msg: msg })
+        }
+    }
+    match loop_err {
+        .Some(e) => lane_agg_worker_fail_cleanup(mut agg, tracker_child, move e)?,
+        .None => (),
+    }
+    let w_spill_bytes = agg.spill_bytes()
+    let w_spill_ns = agg.spill_ns()
+    wres.trace.spill_bytes += w_spill_bytes
+    wres.trace.spill_ns += w_spill_ns
+    if agg_node_id > 0u64 {
+        agg_delta.spill_bytes += w_spill_bytes
+        agg_delta.spill_ns += w_spill_ns
+    }
+    if join_node_id > 0u64 {
+        join_delta.threads_max = workers
+        join_delta.spill_bytes += wres.spill_disk_bytes
+        join_delta.spill_ns += wres.spill_ns
+    }
+    let join_ns = join_delta.worker_sample_ns
+    let agg_ns = agg_delta.worker_sample_ns
+    let post_op_ns = op_deltas_worker_samples(post_op_deltas)
+    op_record_delta(join_delta)
+    op_record_deltas(post_op_deltas)
+    op_record_delta(agg_delta)
+    JoinReplayAggWorkerResult {
+        agg: agg
+        stats: wres.stats
+        trace: wres.trace
+        spill_disk_bytes: wres.spill_disk_bytes
+        spill_ns: wres.spill_ns
+        spill_count: wres.spill_count
+        probe_rows_in: probe_rows_in
+        join_rows_out: join_rows_out
+        join_ns: join_ns
+        agg_ns: agg_ns
+        post_op_ns: post_op_ns
+    }
+}
+
+/// Replays spilled Grace Hash Join partitions in parallel, feeding each joined
+/// output block (and optional unmatched build tail) through `post_ops` directly
+/// into persistent thread-local `bh_agg.Aggregator` instances.
+///
+/// Returns `(finalized_agg, extra_spill_bytes, extra_spill_ns, extra_spill_count,
+/// probe_rows_in, join_rows_out, max_post_op_ns)`.
+pub fn gj_replay_partitions_parallel_to_aggs(
+    build_paths: [str],
+    probe_paths: [str],
+    b_frames: [u64],
+    p_frames: [u64],
+    cfg: GraceHashJoinConfig,
+    key_kind: RHKeyKind,
+    out_cols: Vec<HashJoinOutCol>,
+    keys_only: bool,
+    single_match: bool,
+    track_build_matched: bool,
+    post_ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    fusion: Option<BoundPostAggFusion>,
+    parent_arena_dir: str,
+    join_node_id: u64,
+    agg_node_id: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> (BoundAggFinalizeResult, u64, u64, u64, u64, u64, Vec<u64>)
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let n_parts = build_paths.len()
+    let non_empty: Vec<u64> = []
+    let p = 0u64
+    while p < n_parts {
+        let bf = if p < b_frames.len() { b_frames[p] } else { 0u64 }
+        let pf = if p < p_frames.len() { p_frames[p] } else { 0u64 }
+        if gj_partition_can_skip(cfg, track_build_matched, bf, pf) {
+            gj_remove_file_quiet(build_paths[p].clone())
+            gj_remove_file_quiet(probe_paths[p].clone())
+        } else {
+            non_empty.push(p)
+        }
+        p += 1u64
+    }
+
+    let threads = effective_threads()
+    let workers = if non_empty.len() >= 2u64 && threads >= 2u64 {
+        min_u64(threads, non_empty.len())
+    } else {
+        1u64
+    }
+    let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
+        ExecRuntime.max_bytes_before_external_group_by()
+    )
+    let spill_dir = ExecRuntime.spill_dir()
+    let (high_water_pct, low_water_pct, min_worker_spill_bytes) = agg_spill_policy(total_budget, workers)
+    let shared_tracker = new_agg_memory_tracker(total_budget)
+    defer bh_storage.MemoryTracker.release_shared(move shared_tracker)
+    let topk_order = lane_topk_order_or_dummy(agg_plan)
+    let shared_gate = bh_agg.TopKKeyGate.new_shared(topk_order, agg_plan.dyn_key_types.clone())
+    defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
+
+    let aggs: Vec<bh_agg.Aggregator> = []
+    let extra_spill_bytes = 0u64
+    let extra_spill_ns = 0u64
+    let extra_spill_count = 0u64
+    let probe_rows_in = 0u64
+    let join_rows_out = 0u64
+    let max_join_ns = 0u64
+    let max_agg_ns = 0u64
+    let max_post_op_ns: Vec<u64> = []
+
+    if non_empty.len() == 0u64 {
+        let trace_on = bh_trace.QueryTracer.is_enabled()
+        let empty_cfg = agg_config_for_worker(total_budget, spill_dir, "jagg_empty", 0u64, 1u64, trace_on)
+        let empty_agg = new_bound_agg_instance(agg_plan, empty_cfg)?
+        aggs.push(move empty_agg)
+    } else {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop_flag)
+        let next_idx = std.sync.Atomic.new<u64>(0u64)
+        let raw_results: Vec<std.Result<JoinReplayAggWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<JoinReplayAggWorkerResult, Error>>(
+                workers,
+                workers,
+                |wi: u64| -> std.Result<JoinReplayAggWorkerResult, Error> {
+                    let tracker_child = std.sync.Shared.share<bh_storage.MemoryTracker>(shared_tracker)
+                    let gate_child = std.sync.Shared.share<bh_agg.TopKKeyGate>(shared_gate)
+                    let stop_child = std.sync.Shared.share<std.sync.Atomic<bool>>(stop_flag)
+                    try {
+                        .Ok(gj_replay_agg_worker_main(
+                            cfg, key_kind, out_cols, keys_only, single_match,
+                            track_build_matched, build_paths, probe_paths, non_empty,
+                            post_ops, agg_plan, parent_arena_dir, next_idx,
+                            move stop_child, wi, workers, total_budget, spill_dir,
+                            high_water_pct, low_water_pct, min_worker_spill_bytes,
+                            move tracker_child, move gate_child,
+                            join_node_id, agg_node_id
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        let first_err: Option<Error> = .None
+        for raw in move raw_results {
+            match raw {
+                .Ok(res) => {
+                    stats_add(mut stats, res.stats)
+                    trace.accumulate(res.trace)
+                    extra_spill_bytes += res.spill_disk_bytes
+                    extra_spill_ns += res.spill_ns
+                    extra_spill_count += res.spill_count
+                    probe_rows_in += res.probe_rows_in
+                    join_rows_out += res.join_rows_out
+                    if res.join_ns > max_join_ns { max_join_ns = res.join_ns }
+                    if res.agg_ns > max_agg_ns { max_agg_ns = res.agg_ns }
+                    op_merge_worker_max_ns(mut max_post_op_ns, res.post_op_ns)
+                    aggs.push(move res.agg)
+                }
+                .Err(e) => {
+                    if first_err is .None {
+                        first_err = .Some(e)
+                    }
+                }
+            }
+        }
+        match first_err {
+            .Some(e) => {
+                trace.spill_bytes += extra_spill_bytes
+                trace.spill_ns += extra_spill_ns
+                cleanup_agg_list_tracked(mut aggs, shared_tracker)
+                fail e
+            }
+            .None => ()
+        }
+    }
+
+    trace.spill_bytes += extra_spill_bytes
+    trace.spill_ns += extra_spill_ns
+    let groups_before = trace.groups_created
+    let spill_b_before = trace.spill_bytes
+    let spill_ns_before = trace.spill_ns
+    let fin_snap = op_perf_begin(agg_node_id)
+    let out = finalize_bound_aggs(
+        agg_plan, mut aggs, shared_tracker, fusion, mut stats, mut trace
+    )?
+    if join_node_id > 0u64 && max_join_ns > 0u64 {
+        let jd = bh_trace.OperatorDelta.zero(join_node_id)
+        jd.wall_ns = max_join_ns
+        bh_trace.QueryTracer.record_operator(jd)
+    }
+    if agg_node_id > 0u64 {
+        let ad = bh_trace.OperatorDelta.zero(agg_node_id)
+        let _ = op_perf_add_into(fin_snap, mut ad, false)
+        ad.wall_ns += max_agg_ns
+        ad.rows_out = out.block.rows
+        ad.blocks_out = 1u64
+        ad.output_bytes = bh_types.Block.approx_bytes(out.block)
+        if trace.groups_created >= groups_before {
+            ad.groups_created = trace.groups_created - groups_before
+        }
+        if trace.spill_bytes >= spill_b_before {
+            ad.spill_bytes = trace.spill_bytes - spill_b_before
+        }
+        if trace.spill_ns >= spill_ns_before {
+            ad.spill_ns = trace.spill_ns - spill_ns_before
+        }
+        bh_trace.QueryTracer.record_operator(ad)
+    }
+    (out, extra_spill_bytes, extra_spill_ns, extra_spill_count, probe_rows_in, join_rows_out, max_post_op_ns)
+}
+
+// ---------------------------------------------------------------------------
 // Finish
 // ---------------------------------------------------------------------------
 
@@ -1603,37 +3174,82 @@ pub fn GraceHashJoinOperator.finish(
             .Some(r) => r,
             .None => fail Error { code: 43u32, msg: "join build spill router missing" },
         }
+        defer brouter.close()
         let prouter = match std.mem.replace(mut op.probe_router, Option<SpillPartitionRouter>.None) {
             .Some(r) => r,
             .None => fail Error { code: 43u32, msg: "join probe spill router missing" },
         }
+        defer prouter.close()
         let sp_fl_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
         prouter.flush_all(mut op.mem)?
         op.spill_disk_bytes += prouter.total_disk_bytes
         if trace_on {
             op.spill_ns += bh_trace.elapsed_since(sp_fl_t0)
         }
+        let bpaths = brouter.paths.clone()
+        let ppaths = prouter.paths.clone()
+        let bframes: Vec<u64> = Vec.with_capacity(JOIN_SPILL_NUM_PARTS)
+        let pframes: Vec<u64> = Vec.with_capacity(JOIN_SPILL_NUM_PARTS)
+        let fi = 0u64
+        while fi < JOIN_SPILL_NUM_PARTS {
+            bframes.push(brouter.writers[fi].frames)
+            pframes.push(prouter.writers[fi].frames)
+            fi += 1u64
+        }
+        brouter.close()
+        prouter.close()
+        let non_empty: Vec<u64> = []
         let p = 0u64
         while p < JOIN_SPILL_NUM_PARTS {
-            if sink.reached_limit {
-                break
+            if gj_partition_can_skip(op.cfg, op.track_build_matched, bframes[p], pframes[p]) {
+                op.arena.remove_file(bpaths[p].clone())
+                op.arena.remove_file(ppaths[p].clone())
+            } else {
+                non_empty.push(p)
             }
-            ExecGuard.check_cancelled_or_timeout()?
-            if brouter.writers[p].frames == 0u64 && prouter.writers[p].frames == 0u64 {
-                op.arena.remove_file(brouter.paths[p].clone())
-                op.arena.remove_file(prouter.paths[p].clone())
-                p += 1u64
-                continue
-            }
-            let bpath = brouter.paths[p].clone()
-            let ppath = prouter.paths[p].clone()
-            op.replay_partition(bpath, ppath, 0u64, mut sink, mut stats, mut trace)?
             p += 1u64
+        }
+        let threads = effective_threads()
+        let replay_res: std.Result<(), Error> = try {
+            if threads <= 1u64 || non_empty.len() <= 1u64 || sink.limit.is_some() {
+                let idx = 0u64
+                while idx < non_empty.len() {
+                    if sink.reached_limit {
+                        break
+                    }
+                    ExecGuard.check_cancelled_or_timeout()?
+                    let part = non_empty[idx]
+                    let bpath = bpaths[part].clone()
+                    let ppath = ppaths[part].clone()
+                    op.replay_partition(bpath, ppath, 0u64, mut sink, mut stats, mut trace)?
+                    idx += 1u64
+                }
+            } else {
+                let workers = min_u64(threads, non_empty.len())
+                gj_replay_partitions_parallel(
+                    mut op, bpaths, ppaths, non_empty, workers,
+                    mut sink, mut stats, mut trace
+                )?
+            }
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match replay_res {
+            .Err(e) => {
+                trace.spill_bytes += op.spill_disk_bytes
+                trace.spill_ns += op.spill_ns
+                op.mem.release_all()
+                op.arena.cleanup()
+                fail e
+            }
+            .Ok(()) => (),
         }
     } else {
         let sp_nl_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
         match std.mem.replace(mut op.nl_probe_writer, Option<SpillBlockWriter>.None) {
             .Some(w) => {
+                defer w.close()
                 w.finish()?
                 let meta = w.meta()
                 op.spill_disk_bytes += meta.disk_bytes
@@ -1654,7 +3270,7 @@ pub fn GraceHashJoinOperator.finish(
             }
             gj_empty_like(sample)
         } else {
-            gj_concat_blocks(build_blocks)
+            bh_types.Block.concat_many_owned(move build_blocks)
         }
         let build_rows = build_block.rows
         let matched = JoinMatchBitset.new(build_rows)
@@ -1772,17 +3388,34 @@ pub fn GraceHashJoinOperator.cleanup(
         shared_ht,
         nl_build_block: _,
         build_matched: _,
-        build_router: _,
-        probe_router: _,
-        nl_build_writer: _,
-        nl_probe_writer: _,
+        build_router,
+        probe_router,
+        nl_build_writer,
+        nl_probe_writer,
         nl_build_path: _,
         nl_probe_path: _,
         spill_count: _,
         spill_disk_bytes: _,
         spill_ns: _,
         any_right_seen: _,
+        rf_spill_trackers: _,
     } = op
+    match move build_router {
+        .Some(r) => r.close(),
+        .None => (),
+    }
+    match move probe_router {
+        .Some(r) => r.close(),
+        .None => (),
+    }
+    match move nl_build_writer {
+        .Some(w) => w.close(),
+        .None => (),
+    }
+    match move nl_probe_writer {
+        .Some(w) => w.close(),
+        .None => (),
+    }
     match move shared_ht {
         .Some(s) => std.sync.Shared.release<JoinHashTable>(move s),
         .None => (),

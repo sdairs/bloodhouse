@@ -518,12 +518,14 @@ test "join match bitset set get merge and bounds" {
 }
 
 test "join table single-shard build probe and estimated bytes" {
+    // Sparse keys exceed the perfect-hash density threshold so this test
+    // exercises the single-shard JoinInlineU64Table path.
     let left = ht_block([
-        ht_u64_col("a.k", [1u64, 2u64, 3u64])
+        ht_u64_col("a.k", [100_003u64, 200_006u64, 300_009u64])
         ht_str_col("a.v", ["a", "b", "c"])
     ], 3u64)
     let right = ht_block([
-        ht_u64_col("b.k", [2u64, 3u64, 4u64])
+        ht_u64_col("b.k", [200_006u64, 300_009u64, 400_012u64])
         ht_str_col("b.w", ["x", "y", "z"])
     ], 3u64)
     let raw_l = ht_key_from(left, 0u64)
@@ -531,8 +533,10 @@ test "join table single-shard build probe and estimated bytes" {
     let common: Vec<bh_types.DataType> = [.UInt64]
     let nm: Vec<u8> = [0u8]
     let ht = ht_test_build(right, raw_r, common, nm, false, false, 1u64)?
+    assert ht.perfect_hash is .None
     assert ht.num_shards == 1u64
     assert ht.shards.len() == 1u64
+    assert ht.shards[0u64].inline_u64 is .Some(_)
     assert ht.build_rows == 3u64
     assert ht.build_block.rows == 3u64
     let bytes = ht.estimated_bytes()
@@ -1165,7 +1169,9 @@ test "join parallel multi-shard build and shared read-only probe" {
     let rw: Vec<u64> = Vec.with_capacity(build_rows)
     let i = 0u64
     while i < build_rows {
-        rk.push(i)
+        // Sparse stride guarantees span > PERFECT_HASH_MAX_RANGE so this test
+        // exercises 16-shard parallel build + single-pass JoinInlineU64Table probe.
+        rk.push(i * 100_003u64)
         rw.push(i * 3u64 + 1u64)
         i += 1u64
     }
@@ -1178,10 +1184,10 @@ test "join parallel multi-shard build and shared read-only probe" {
     let j = 0u64
     let expect_sum = 0u64
     while j < probe_rows {
-        let k = (j * 7u64) % build_rows
-        lk.push(k)
+        let idx = (j * 7u64) % build_rows
+        lk.push(idx * 100_003u64)
         lv.push(j)
-        expect_sum += k * 3u64 + 1u64
+        expect_sum += idx * 3u64 + 1u64
         j += 1u64
     }
     let left = ht_block([
@@ -1195,8 +1201,10 @@ test "join parallel multi-shard build and shared read-only probe" {
     let ht = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         ht_test_build_pool(right, raw_r, common, nm, false, false, 4u64)?
     }
+    assert ht.perfect_hash is .None
     assert ht.num_shards == 16u64
     assert ht.shards.len() == 16u64
+    assert ht.shards[0u64].inline_u64 is .Some(_)
     assert ht.build_rows == build_rows
     let bytes_before = ht.estimated_bytes()
     let out_cols = htj_build_output_schema(.Inner, left, right, [], false, false)
@@ -1354,4 +1362,465 @@ priv fn ht_parallel_keys(n: u64, modulus: u64) -> Vec<u64> {
 
 priv fn ht_parallel_mod(n: u64, modulus: u64) -> Vec<u64> {
     ht_parallel_keys(n, modulus)
+}
+
+// ---------------------------------------------------------------------------
+// Perfect Hash Array, Inline U64 Robin Hood, and zero-copy expr probe tests
+// ---------------------------------------------------------------------------
+
+priv fn ht_i64_col(name: str, vals: Vec<i64>) -> bh_types.Column {
+    bh_types.Column {
+        name: name.clone()
+        dtype: .Int64
+        data: .Int64(vals.clone())
+    }
+}
+
+priv fn ht_f64_col(name: str, vals: Vec<f64>) -> bh_types.Column {
+    bh_types.Column {
+        name: name.clone()
+        dtype: .Float64
+        data: .Float64(vals.clone())
+    }
+}
+
+priv fn ht_nullable_i64_col(name: str, vals: Vec<Option<i64>>) -> bh_types.Column {
+    let inner: Vec<i64> = []
+    let nulls: Vec<u8> = []
+    for v in vals {
+        match v {
+            .Some(x) => {
+                inner.push(x)
+                nulls.push(0u8)
+            }
+            .None => {
+                inner.push(0i64)
+                nulls.push(1u8)
+            }
+        }
+    }
+    bh_types.Column {
+        name: name.clone()
+        dtype: .Nullable(std.Box.new(.Int64))
+        data: .Nullable {
+            inner: std.Box.new(.Int64(inner))
+            nulls: nulls
+        }
+    }
+}
+
+priv fn ht_test_probe_with_exprs(
+    ht: JoinHashTable,
+    probe_block: bh_types.Block,
+    probe_key_exprs: [bh_plan.BoundExpr],
+    spec: HashJoinProbeSpec,
+    track_build_matched: bool
+) -> (bh_types.Block, JoinMatchBitset) fails { Error } {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer { std.sync.Shared.release_mutex(move sh) }
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        NoopExecGuard
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let matched = JoinMatchBitset.new(ht.build_rows)
+            let blk = htj_probe_chunk_with_exprs(
+                ht, probe_block, probe_key_exprs, spec, track_build_matched,
+                mut matched, mut stats, mut trace
+            )?
+            (blk, matched)
+        }
+    }
+}
+
+priv fn ht_test_probe_shared_with_exprs(
+    move ht: JoinHashTable,
+    probe_block: bh_types.Block,
+    probe_key_exprs: [bh_plan.BoundExpr],
+    spec: HashJoinProbeSpec,
+    track_build_matched: bool
+) -> (bh_types.Block, JoinMatchBitset) fails { Error } {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer { std.sync.Shared.release_mutex(move sh) }
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        NoopExecGuard
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let matched = JoinMatchBitset.new(ht.build_rows)
+            let shared_ht = std.sync.Shared.new<JoinHashTable>(move ht)
+            let res: std.Result<bh_types.Block, Error> = try {
+                .Ok(htj_probe_chunk_shared_with_exprs(
+                    shared_ht, probe_block, probe_key_exprs, spec, track_build_matched,
+                    mut matched, mut stats, mut trace
+                )?)
+            } catch {
+                Error { code, msg } => .Err(Error { code: code, msg: msg }),
+            }
+            std.sync.Shared.release<JoinHashTable>(move shared_ht)
+            match res {
+                .Ok(blk) => (blk, matched)
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "join perfect hash unique, duplicate build order, and single_match_per_key" {
+    let right = ht_block([
+        ht_u64_col("b.k", [10u64, 12u64, 10u64, 11u64, 10u64])
+        ht_u64_col("b.w", [100u64, 200u64, 300u64, 400u64, 500u64])
+    ], 5u64)
+    let left = ht_block([
+        ht_u64_col("a.k", [10u64, 11u64, 99u64])
+        ht_u64_col("a.v", [1u64, 2u64, 3u64])
+    ], 3u64)
+    let raw_l = ht_key_from(left, 0u64)
+    let raw_r = ht_key_from(right, 0u64)
+    let common: Vec<bh_types.DataType> = [.UInt64]
+    let nm: Vec<u8> = [0u8]
+    let ht = ht_test_build(right, raw_r, common.clone(), nm.clone(), false, false, 1u64)?
+    assert ht.perfect_hash is .Some(_)
+    assert ht.shards.len() == 0u64
+    let out_cols = htj_build_output_schema(.Inner, left, right, [], false, false)
+    let spec = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: out_cols
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (blk, matched) = ht_test_probe(ht, left, raw_l.clone(), spec, true, 1u64)?
+    assert blk.rows == 4u64
+    let bw = ht_col(blk, "b.w")?
+    // Exact build insertion order preserved for duplicate key 10: 100, 300, 500.
+    assert ht_u64_at(bw, 0u64) == 100u64
+    assert ht_u64_at(bw, 1u64) == 300u64
+    assert ht_u64_at(bw, 2u64) == 500u64
+    assert ht_u64_at(bw, 3u64) == 400u64
+    assert matched.get(0u64)
+    assert !matched.get(1u64)
+    assert matched.get(2u64)
+    assert matched.get(3u64)
+    assert matched.get(4u64)
+
+    // single_match_per_key keeps only first row for key 10 (no next_row allocation).
+    let ht_any = ht_test_build(right, raw_r, common, nm, false, true, 1u64)?
+    match ht_any.perfect_hash {
+        .Some(ph) => {
+            assert !ph.has_duplicates
+            assert ph.next_row.len() == 0u64
+        }
+        .None => assert false,
+    }
+    let (blk_any, _) = ht_test_probe(ht_any, left, raw_l, spec, true, 1u64)?
+    assert blk_any.rows == 2u64
+    let bw_any = ht_col(blk_any, "b.w")?
+    assert ht_u64_at(bw_any, 0u64) == 100u64
+    assert ht_u64_at(bw_any, 1u64) == 400u64
+}
+
+test "join perfect hash signed negative, extreme i64/u64 probes, and nullable keys" {
+    let right_i = ht_block([
+        ht_i64_col("b.k", [-5i64, -2i64, 0i64, 3i64])
+        ht_u64_col("b.w", [10u64, 20u64, 30u64, 40u64])
+    ], 4u64)
+    let left_i = ht_block([
+        ht_i64_col("a.k", [std.i64.MIN, -6i64, -5i64, 0i64, 3i64, 4i64, std.i64.MAX])
+        ht_u64_col("a.v", [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64])
+    ], 7u64)
+    let ht_i = ht_test_build(right_i, ht_key_from(right_i, 0u64), [.Int64], [0u8], false, false, 1u64)?
+    match ht_i.perfect_hash {
+        .Some(ph) => assert ph.is_signed,
+        .None => assert false,
+    }
+    let spec_i = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: htj_build_output_schema(.Inner, left_i, right_i, [], false, false)
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (blk_i, _) = ht_test_probe(ht_i, left_i, ht_key_from(left_i, 0u64), spec_i, true, 1u64)?
+    assert blk_i.rows == 3u64
+    let bw_i = ht_col(blk_i, "b.w")?
+    assert ht_u64_at(bw_i, 0u64) == 10u64
+    assert ht_u64_at(bw_i, 1u64) == 30u64
+    assert ht_u64_at(bw_i, 2u64) == 40u64
+
+    // Build centered near i64::MIN, probe i64::MIN and i64::MAX.
+    let right_min = ht_block([
+        ht_i64_col("b.k", [std.i64.MIN, std.i64.MIN + 2i64])
+        ht_u64_col("b.w", [7u64, 9u64])
+    ], 2u64)
+    let left_min = ht_block([
+        ht_i64_col("a.k", [std.i64.MIN, std.i64.MAX, std.i64.MIN + 2i64])
+    ], 3u64)
+    let ht_min = ht_test_build(right_min, ht_key_from(right_min, 0u64), [.Int64], [0u8], false, false, 1u64)?
+    assert ht_min.perfect_hash is .Some(_)
+    let spec_min = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: htj_build_output_schema(.Inner, left_min, right_min, [], false, false)
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (blk_min, _) = ht_test_probe(ht_min, left_min, ht_key_from(left_min, 0u64), spec_min, false, 1u64)?
+    assert blk_min.rows == 2u64
+
+    // Unsigned u64::MAX probe against small dense range must miss.
+    let right_u = ht_block([
+        ht_u64_col("b.k", [1u64, 2u64, 3u64])
+        ht_u64_col("b.w", [11u64, 22u64, 33u64])
+    ], 3u64)
+    let left_u = ht_block([
+        ht_u64_col("a.k", [0u64, 2u64, std.u64.MAX])
+    ], 3u64)
+    let ht_u = ht_test_build(right_u, ht_key_from(right_u, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+    assert ht_u.perfect_hash is .Some(_)
+    let spec_u = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: htj_build_output_schema(.Inner, left_u, right_u, [], false, false)
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (blk_u, _) = ht_test_probe(ht_u, left_u, ht_key_from(left_u, 0u64), spec_u, false, 1u64)?
+    assert blk_u.rows == 1u64
+    assert ht_u64_at(ht_col(blk_u, "b.w")?, 0u64) == 22u64
+
+    // Nullable keys (null_matches = 0): NULLs are skipped, valid dense keys use perfect hash.
+    let right_n = ht_block([
+        ht_nullable_i64_col("b.k", [.None, .Some(-3i64), .Some(-1i64), .None])
+        ht_u64_col("b.w", [1u64, 2u64, 3u64, 4u64])
+    ], 4u64)
+    let left_n = ht_block([
+        ht_nullable_i64_col("a.k", [.None, .Some(-3i64), .Some(-2i64)])
+    ], 3u64)
+    let ht_n = ht_test_build(right_n, ht_key_from(right_n, 0u64), [.Nullable(std.Box.new(.Int64))], [0u8], false, false, 1u64)?
+    assert ht_n.perfect_hash is .Some(_)
+    let spec_n = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: htj_build_output_schema(.Inner, left_n, right_n, [], false, false)
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (blk_n, _) = ht_test_probe(ht_n, left_n, ht_key_from(left_n, 0u64), spec_n, false, 1u64)?
+    assert blk_n.rows == 1u64
+    assert ht_u64_at(ht_col(blk_n, "b.w")?, 0u64) == 2u64
+}
+
+test "join perfect hash density fallback and float64 exclusion" {
+    // Sparse keys exceed max(4096, valid * 4) -> falls back to JoinInlineU64Table.
+    let right_sp = ht_block([
+        ht_u64_col("b.k", [0u64, 100_000u64])
+        ht_u64_col("b.w", [10u64, 20u64])
+    ], 2u64)
+    let ht_sp = ht_test_build(right_sp, ht_key_from(right_sp, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+    assert ht_sp.perfect_hash is .None
+    assert ht_sp.shards.len() == 1u64
+    assert ht_sp.shards[0u64].inline_u64 is .Some(_)
+
+    // Span == 4_194_304 (not strictly < 4_194_304) -> falls back to JoinInlineU64Table.
+    let right_edge = ht_block([
+        ht_u64_col("b.k", [0u64, 4_194_304u64])
+    ], 2u64)
+    let ht_edge = ht_test_build(right_edge, ht_key_from(right_edge, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+    assert ht_edge.perfect_hash is .None
+    assert ht_edge.shards[0u64].inline_u64 is .Some(_)
+
+    // Float64 MUST be excluded from JoinPerfectHash and canonicalize -0.0 == +0.0 and NaN.
+    let nan = 0.0f64 / 0.0f64
+    let right_f = ht_block([
+        ht_f64_col("b.k", [0.0f64, 1.5f64, nan])
+        ht_u64_col("b.w", [10u64, 20u64, 30u64])
+    ], 3u64)
+    let left_f = ht_block([
+        ht_f64_col("a.k", [-0.0f64, 1.5f64, nan, 2.5f64])
+    ], 4u64)
+    let ht_f = ht_test_build(right_f, ht_key_from(right_f, 0u64), [.Float64], [0u8], false, false, 1u64)?
+    assert ht_f.perfect_hash is .None
+    assert ht_f.shards[0u64].inline_u64 is .Some(_)
+    let spec_f = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: htj_build_output_schema(.Inner, left_f, right_f, [], false, false)
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (blk_f, _) = ht_test_probe(ht_f, left_f, ht_key_from(left_f, 0u64), spec_f, false, 1u64)?
+    assert blk_f.rows == 3u64
+    let bw_f = ht_col(blk_f, "b.w")?
+    assert ht_u64_at(bw_f, 0u64) == 10u64
+    assert ht_u64_at(bw_f, 1u64) == 20u64
+    assert ht_u64_at(bw_f, 2u64) == 30u64
+}
+
+test "join kind parity on perfect hash and inline u64 including zero-copy expr probe" {
+    // Dense keys -> JoinPerfectHash; sparse keys -> JoinInlineU64Table.
+    let left_d = ht_block([
+        ht_u64_col("a.k", [1u64, 2u64, 2u64, 4u64])
+        ht_u64_col("a.v", [10u64, 20u64, 21u64, 40u64])
+        ht_u64_col("a.lim", [5u64, 15u64, 25u64, 35u64])
+    ], 4u64)
+    let right_d = ht_block([
+        ht_u64_col("b.k", [2u64, 2u64, 3u64])
+        ht_u64_col("b.w", [200u64, 201u64, 300u64])
+        ht_u64_col("b.lim", [20u64, 10u64, 50u64])
+    ], 3u64)
+    let left_s = ht_block([
+        ht_u64_col("a.k", [100_000u64, 200_000u64, 200_000u64, 400_000u64])
+        ht_u64_col("a.v", [10u64, 20u64, 21u64, 40u64])
+        ht_u64_col("a.lim", [5u64, 15u64, 25u64, 35u64])
+    ], 4u64)
+    let right_s = ht_block([
+        ht_u64_col("b.k", [200_000u64, 200_000u64, 300_000u64])
+        ht_u64_col("b.w", [200u64, 201u64, 300u64])
+        ht_u64_col("b.lim", [20u64, 10u64, 50u64])
+    ], 3u64)
+
+    let cases: Vec<(bh_ast.JoinKind, bh_ast.JoinStrictness, u64)> = [
+        (.Inner, .All, 4u64),
+        (.Left, .All, 6u64),
+        (.Right, .All, 5u64),
+        (.Full, .All, 7u64),
+        (.LeftSemi, .All, 2u64),
+        (.LeftAnti, .All, 2u64),
+        (.RightSemi, .All, 2u64),
+        (.RightAnti, .All, 1u64),
+        (.Inner, .Any, 2u64),
+        (.Left, .Any, 4u64),
+        (.Right, .Any, 3u64),
+        (.Full, .Any, 6u64),
+    ]
+    let kexpr: Vec<bh_plan.BoundExpr> = [ht_bound_col(1u64, 0u64, "k", "a", .UInt64)]
+    for pair in cases {
+        let kind = pair.0
+        let strictness = pair.1
+        let expected = pair.2
+        let need_tail = ht_tail_needed(kind, false)
+
+        // PerfectHash via zero-copy expr probe.
+        let ht_p = ht_test_build(right_d, ht_key_from(right_d, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+        assert ht_p.perfect_hash is .Some(_)
+        let spec_p = HashJoinProbeSpec {
+            kind: kind
+            strictness: strictness
+            build_is_left: false
+            using_keys: []
+            out_cols: htj_build_output_schema(kind, left_d, right_d, [], true, false)
+            residuals: []
+            join_use_nulls: true
+            left_coerced_using_idxs: []
+        }
+        let (pb, pm) = ht_test_probe_with_exprs(ht_p, left_d, kexpr.view_of(), spec_p, need_tail)?
+        let total_p = pb.rows
+        if need_tail {
+            let tail = ht_test_tail(ht_p, pm, spec_p, left_d, right_d, 1u64)?
+            total_p += tail.rows
+        }
+        assert total_p == expected
+
+        // InlineU64Table via zero-copy shared expr probe.
+        let ht_i = ht_test_build(right_s, ht_key_from(right_s, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+        assert ht_i.perfect_hash is .None
+        assert ht_i.shards[0u64].inline_u64 is .Some(_)
+        let spec_i = HashJoinProbeSpec {
+            kind: kind
+            strictness: strictness
+            build_is_left: false
+            using_keys: []
+            out_cols: htj_build_output_schema(kind, left_s, right_s, [], true, false)
+            residuals: []
+            join_use_nulls: true
+            left_coerced_using_idxs: []
+        }
+        let ht_i_tail = ht_test_build(right_s, ht_key_from(right_s, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+        let (ib, im) = ht_test_probe_shared_with_exprs(move ht_i, left_s, kexpr.view_of(), spec_i, need_tail)?
+        let total_i = ib.rows
+        if need_tail {
+            let tail = ht_test_tail(ht_i_tail, im, spec_i, left_s, right_s, 1u64)?
+            total_i += tail.rows
+        }
+        assert total_i == expected
+    }
+
+    // USING + residual parity on both PerfectHash and InlineU64Table.
+    let using: Vec<HashJoinUsingSpec> = [HashJoinUsingSpec {
+        name: "k"
+        left_idx: 0u64
+        right_idx: 0u64
+        common_type: .UInt64
+        left_hidden_name: ""
+        right_hidden_name: ""
+    }]
+    let residual = ht_lt_u64(1u64, 2u64, "a", 2u64, 2u64, "b")
+    let ht_pr = ht_test_build(right_d, ht_key_from(right_d, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+    let spec_pr = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: using.clone()
+        out_cols: htj_build_output_schema(.Inner, left_d, right_d, using.clone(), false, false)
+        residuals: [residual.clone()]
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (pr_blk, _) = ht_test_probe_with_exprs(ht_pr, left_d, kexpr.view_of(), spec_pr, false)?
+    assert pr_blk.rows == 1u64
+
+    let ht_ir = ht_test_build(right_s, ht_key_from(right_s, 0u64), [.UInt64], [0u8], false, false, 1u64)?
+    let spec_ir = HashJoinProbeSpec {
+        kind: .Inner
+        strictness: .All
+        build_is_left: false
+        using_keys: using.clone()
+        out_cols: htj_build_output_schema(.Inner, left_s, right_s, using, false, false)
+        residuals: [residual]
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let (ir_blk, _) = ht_test_probe_with_exprs(ht_ir, left_s, kexpr.view_of(), spec_ir, false)?
+    assert ir_blk.rows == 1u64
 }

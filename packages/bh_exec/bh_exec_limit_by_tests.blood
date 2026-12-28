@@ -241,6 +241,18 @@ priv fn lbo_field_eq(a: bh_types.Field, b: bh_types.Field) -> bool {
             .Bool(y) => x == y,
             _ => false,
         },
+        .Decimal32 { val: x, scale: sx } => match b {
+            .Decimal32 { val: y, scale: sy } => x == y && sx == sy,
+            _ => false,
+        },
+        .Decimal64 { val: x, scale: sx } => match b {
+            .Decimal64 { val: y, scale: sy } => x == y && sx == sy,
+            _ => false,
+        },
+        .Decimal128 { val: x, scale: sx } => match b {
+            .Decimal128 { val: y, scale: sy } => x.bits == y.bits && sx == sy,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1075,4 +1087,437 @@ test "limit_by_op outer LIMIT early-stop in final merge and cancellation code 39
             lb2.cleanup()
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy owned-path & helper parity tests (Job Z3a)
+// ---------------------------------------------------------------------------
+
+priv fn lbo_feed_inline_owned(
+    mut lb: LimitByOperator,
+    move block: bh_types.Block
+) -> std.Result<(Option<bh_types.Block>, bool), Error> needs { std.sys.Fs, ExecGuard } {
+    try {
+        .Ok(lb.feed_block_inline_owned(move block)?)
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+}
+
+priv fn lbo_feed_chunks_owned(
+    mut lb: LimitByOperator,
+    full_block: bh_types.Block,
+    chunk_rows: u64,
+    mut sink: PipeSink,
+    start_off: u64
+) -> () needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer } fails { Error } {
+    let off = start_off
+    while off < full_block.rows {
+        let remain = full_block.rows - off
+        let n = if remain < chunk_rows { remain } else { chunk_rows }
+        let chunk = bh_types.Block.slice_rows(full_block, off, n)
+        let done = lb.feed_block_owned(move chunk, mut sink)?
+        off += n
+        if done {
+            break
+        }
+    }
+    ()
+}
+
+priv fn lbo_run_collect_owned(
+    mut lb: LimitByOperator,
+    full_block: bh_types.Block,
+    chunk_rows: u64,
+    move sink: PipeSink,
+    start_off: u64,
+    mut trace: bh_trace.TraceMetrics
+) -> std.Result<PipeSinkResult, Error> needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer } {
+    let work: std.Result<(), Error> = try {
+        lbo_feed_chunks_owned(mut lb, full_block, chunk_rows, mut sink, start_off)?
+        lb.finish(mut sink, mut trace)?
+        .Ok(())
+    } catch {
+        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+    }
+    match work {
+        .Ok(()) => try {
+            .Ok(pipe_sink_finish(move sink, .None)?)
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        },
+        .Err(e) => {
+            pipe_sink_release(move sink)
+            .Err(e)
+        }
+    }
+}
+
+priv fn lbo_check_direct_parity(
+    full: bh_types.Block,
+    by_col_idxs: [u64],
+    limit: u64,
+    offset: u64
+) {
+    let by_cols1: Vec<bh_types.Column> = Vec.with_capacity(by_col_idxs.len())
+    let by_cols2: Vec<bh_types.Column> = Vec.with_capacity(by_col_idxs.len())
+    let i = 0u64
+    while i < by_col_idxs.len() {
+        let c = full.columns[by_col_idxs[i]]
+        by_cols1.push(c.clone())
+        by_cols2.push(c.clone())
+        i += 1u64
+    }
+    let expected = limit_by_block_columnar(full, move by_cols1, limit, offset)
+    let got_owned = limit_by_block_columnar_owned(full.clone_block(), move by_cols2, limit, offset)
+    let got_idxs = limit_by_block_by_idxs(full.clone_block(), by_col_idxs, limit, offset)
+    assert lbo_blocks_eq(got_owned, expected)
+    assert lbo_blocks_eq(got_idxs, expected)
+}
+
+priv fn lbo_pt_blk() -> bh_types.Block {
+    let sc = bh_types.StringColumn.new()
+    sc.push_str("a")
+    sc.push_str("b")
+    sc.push_str("c")
+    sc.push_str("d")
+    bh_types.Block {
+        columns: [
+            bh_types.Column { name: "v", dtype: .UInt64, data: .UInt64([100u64, 200u64, 300u64, 400u64]) }
+            bh_types.Column { name: "s", dtype: .String, data: .String(sc) }
+            bh_types.Column { name: "k", dtype: .UInt64, data: .UInt64([1u64, 2u64, 1u64, 2u64]) }
+        ]
+        rows: 4u64
+    }
+}
+
+test "limit_by_op feed_block_inline_owned passthrough modes and offset guard" {
+    provide {
+        LboTestStore
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 0u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            // num_out_cols == ncols with offset == 0: all rows survive, all 3 cols kept.
+            let b0 = "/tmp/lbo_pt_eq"
+            std.sys.Fs.make_dir_all(b0.clone())?
+            let lb0 = LimitByOperator.new_in(
+                b0.clone(), [2u64], [.UInt64], 3u64,
+                3u64, 0u64, lbo_no_spill_budget()
+            )
+            let blk0 = lbo_pt_blk()
+            let exp0 = blk0.clone_block()
+            let (out0, stop0) = lbo_feed_inline_owned(mut lb0, move blk0)?
+            assert !stop0
+            match out0 {
+                .Some(out) => {
+                    assert out.columns.len() == 3u64
+                    assert lbo_blocks_eq(out, exp0)
+                }
+                .None => assert false,
+            }
+            lb0.cleanup()
+
+            // num_out_cols < ncols with offset == 0: all rows survive, truncated to first 1 col.
+            let b1 = "/tmp/lbo_pt_lt"
+            std.sys.Fs.make_dir_all(b1.clone())?
+            let lb1 = LimitByOperator.new_in(
+                b1.clone(), [2u64], [.UInt64], 1u64,
+                3u64, 0u64, lbo_no_spill_budget()
+            )
+            let blk1 = lbo_pt_blk()
+            let (out1, stop1) = lbo_feed_inline_owned(mut lb1, move blk1)?
+            assert !stop1
+            match out1 {
+                .Some(out) => {
+                    assert out.rows == 4u64
+                    assert out.columns.len() == 1u64
+                    assert out.columns[0u64].name == "v"
+                    assert lbo_u64_at(out, 0u64, 0u64) == 100u64
+                    assert lbo_u64_at(out, 0u64, 1u64) == 200u64
+                    assert lbo_u64_at(out, 0u64, 2u64) == 300u64
+                    assert lbo_u64_at(out, 0u64, 3u64) == 400u64
+                }
+                .None => assert false,
+            }
+            lb1.cleanup()
+
+            // num_out_cols == 0 with offset == 0: emits 0 columns (NOT all columns) with all rows.
+            let b2 = "/tmp/lbo_pt_zero"
+            std.sys.Fs.make_dir_all(b2.clone())?
+            let lb2 = LimitByOperator.new_in(
+                b2.clone(), [2u64], [.UInt64], 0u64,
+                3u64, 0u64, lbo_no_spill_budget()
+            )
+            let blk2 = lbo_pt_blk()
+            let (out2, stop2) = lbo_feed_inline_owned(mut lb2, move blk2)?
+            assert !stop2
+            match out2 {
+                .Some(out) => {
+                    assert out.rows == 4u64
+                    assert out.columns.len() == 0u64
+                }
+                .None => assert false,
+            }
+            lb2.cleanup()
+
+            // offset > 0 never falsely passes through even with huge limit.
+            let b3 = "/tmp/lbo_pt_off"
+            std.sys.Fs.make_dir_all(b3.clone())?
+            let lb3 = LimitByOperator.new_in(
+                b3.clone(), [2u64], [.UInt64], 3u64,
+                100u64, 1u64, lbo_no_spill_budget()
+            )
+            let blk3 = lbo_pt_blk()
+            let by_ref3: Vec<bh_types.Column> = [blk3.columns[2u64].clone()]
+            let exp3 = limit_by_block_columnar(blk3, move by_ref3, 100u64, 1u64)
+            let (out3, stop3) = lbo_feed_inline_owned(mut lb3, move blk3)?
+            assert !stop3
+            match out3 {
+                .Some(out) => {
+                    assert out.rows == 2u64
+                    assert lbo_blocks_eq(out, exp3)
+                }
+                .None => assert false,
+            }
+            lb3.cleanup()
+
+            // offset > max multiplicity returns .None rather than passing through.
+            let b4 = "/tmp/lbo_pt_off_none"
+            std.sys.Fs.make_dir_all(b4.clone())?
+            let lb4 = LimitByOperator.new_in(
+                b4.clone(), [2u64], [.UInt64], 3u64,
+                100u64, 5u64, lbo_no_spill_budget()
+            )
+            let blk4 = lbo_pt_blk()
+            let (out4, stop4) = lbo_feed_inline_owned(mut lb4, move blk4)?
+            assert !stop4
+            assert out4 is .None
+            lb4.cleanup()
+        }
+    }
+}
+
+test "limit_by_op spilled replay all-rows-survive passthrough with and without extra BY cols" {
+    provide {
+        LboTestStore
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 0u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            // Case A: no extra BY column before __bh_lb_seq (num_out_cols == seq_col_idx).
+            let base_a = "/tmp/lbo_spill_pt_noextra"
+            std.sys.Fs.make_dir_all(base_a.clone())?
+            let full_a = lbo_kv_block(8_000u64, 4_096u64)
+            let lb_a = LimitByOperator.new_in(
+                base_a.clone(), [0u64], [.UInt64], 2u64,
+                100u64, 0u64, lbo_spill_budget(16u64 * 1024u64)
+            )
+            let sink_a = pipe_sink_collect(.None, .None)
+            let trace_a = bh_trace.TraceMetrics.zero()
+            let res_a = match lbo_run_collect_owned(
+                mut lb_a, full_a, 800u64, sink_a, 0u64, mut trace_a
+            ) {
+                .Ok(r) => r
+                .Err(e) => fail e,
+            }
+            assert lb_a.spilled
+            assert lb_a.spill_count >= 1u64
+            assert res_a.block.columns.len() == 2u64
+            assert lbo_blocks_eq(res_a.block, full_a)
+            assert lb_a.arena.files.len() == 0u64
+            assert !std.sys.Fs.exists(lb_a.arena.dir.clone())?
+            assert std.sys.Fs.list(base_a.clone())?.len() == 0u64
+
+            // Case B: hidden BY column `k` sits between `v` and `__bh_lb_seq`.
+            let base_b = "/tmp/lbo_spill_pt_extra"
+            std.sys.Fs.make_dir_all(base_b.clone())?
+            let rows = 8_000u64
+            let vs: Vec<u64> = Vec.with_capacity(rows)
+            let ks: Vec<u64> = Vec.with_capacity(rows)
+            let i = 0u64
+            while i < rows {
+                vs.push(rows - i)
+                ks.push((i * 53u64) % 4_096u64)
+                i += 1u64
+            }
+            let full_b = bh_types.Block {
+                columns: [
+                    bh_types.Column { name: "v", dtype: .UInt64, data: .UInt64(vs.clone()) }
+                    bh_types.Column { name: "k", dtype: .UInt64, data: .UInt64(ks) }
+                ]
+                rows
+            }
+            let exp_b = bh_types.Block {
+                columns: [
+                    bh_types.Column { name: "v", dtype: .UInt64, data: .UInt64(vs) }
+                ]
+                rows
+            }
+            let lb_b = LimitByOperator.new_in(
+                base_b.clone(), [1u64], [.UInt64], 1u64,
+                100u64, 0u64, lbo_spill_budget(16u64 * 1024u64)
+            )
+            let sink_b = pipe_sink_collect(.None, .None)
+            let trace_b = bh_trace.TraceMetrics.zero()
+            let res_b = match lbo_run_collect_owned(
+                mut lb_b, full_b, 800u64, sink_b, 0u64, mut trace_b
+            ) {
+                .Ok(r) => r
+                .Err(e) => fail e,
+            }
+            assert lb_b.spilled
+            assert lb_b.spill_count >= 1u64
+            assert res_b.block.columns.len() == 1u64
+            assert res_b.block.columns[0u64].name == "v"
+            assert lbo_blocks_eq(res_b.block, exp_b)
+            assert lb_b.arena.files.len() == 0u64
+            assert !std.sys.Fs.exists(lb_b.arena.dir.clone())?
+            assert std.sys.Fs.list(base_b.clone())?.len() == 0u64
+        }
+    }
+}
+
+test "limit_by_block_by_idxs and limit_by_block_columnar_owned parity across dtypes" {
+    // 1. Nullable(String) + Float64 (NaN, payload NaN, -0.0, +0.0)
+    let ns_dt = bh_types.DataType.Nullable(std.Box.new(.String))
+    let ns_col = lbo_make_col(ns_dt.clone(), [
+        .Null, .Null, .Null,
+        .String(""), .String(""),
+        .String("a"), .String("a"), .String("a"),
+    ])
+    let f_col = lbo_make_col(.Float64, [
+        .Float64(std.f64.NAN),
+        .Float64(std.f64.from_bits(0x7ff8_0000_0000_0001u64)),
+        .Float64(std.f64.NAN),
+        .Float64(std.f64.from_bits(0x8000_0000_0000_0000u64)),
+        .Float64(0.0f64),
+        .Float64(1.5f64),
+        .Float64(1.5f64),
+        .Float64(1.5f64),
+    ])
+    let nf_blk = bh_types.Block {
+        columns: [
+            bh_types.Column { name: "ns", dtype: ns_dt, data: ns_col }
+            bh_types.Column { name: "f", dtype: .Float64, data: f_col }
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64([0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]) }
+        ]
+        rows: 8u64
+    }
+    lbo_check_direct_parity(nf_blk, [0u64], 1u64, 0u64)
+    lbo_check_direct_parity(nf_blk, [1u64], 2u64, 0u64)
+    lbo_check_direct_parity(nf_blk, [0u64, 1u64], 2u64, 1u64)
+    lbo_check_direct_parity(nf_blk, [0u64, 1u64], 10u64, 0u64)
+    lbo_check_direct_parity(nf_blk, [0u64, 1u64], 0u64, 0u64)
+
+    // 2. String (including empty string)
+    let sc = bh_types.StringColumn.new()
+    sc.push_str("foo")
+    sc.push_str("")
+    sc.push_str("foo")
+    sc.push_str("bar")
+    sc.push_str("")
+    sc.push_str("foo")
+    let s_blk = bh_types.Block {
+        columns: [
+            bh_types.Column { name: "s", dtype: .String, data: .String(sc) }
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64([10u64, 11u64, 12u64, 13u64, 14u64, 15u64]) }
+        ]
+        rows: 6u64
+    }
+    lbo_check_direct_parity(s_blk, [0u64], 2u64, 0u64)
+    lbo_check_direct_parity(s_blk, [0u64], 1u64, 1u64)
+    lbo_check_direct_parity(s_blk, [0u64], 10u64, 0u64)
+
+    // 3. Decimal32, Decimal64, Decimal128
+    let d32_dt = bh_types.DataType.Decimal32 { precision: 9u8, scale: 2u8 }
+    let d64_dt = bh_types.DataType.Decimal64 { precision: 18u8, scale: 4u8 }
+    let d128_dt = bh_types.DataType.Decimal128 { precision: 38u8, scale: 6u8 }
+    let d32_col = lbo_make_col(d32_dt.clone(), [
+        .Decimal32 { val: 100i32, scale: 2u8 },
+        .Decimal32 { val: -50i32, scale: 2u8 },
+        .Decimal32 { val: 100i32, scale: 2u8 },
+        .Decimal32 { val: 100i32, scale: 2u8 },
+        .Decimal32 { val: -50i32, scale: 2u8 },
+    ])
+    let d64_col = lbo_make_col(d64_dt.clone(), [
+        .Decimal64 { val: 10000i64, scale: 4u8 },
+        .Decimal64 { val: -20000i64, scale: 4u8 },
+        .Decimal64 { val: 10000i64, scale: 4u8 },
+        .Decimal64 { val: 30000i64, scale: 4u8 },
+        .Decimal64 { val: -20000i64, scale: 4u8 },
+    ])
+    let d128_col = lbo_make_col(d128_dt.clone(), [
+        .Decimal128 { val: bh_types.I128.from_i64(42i64), scale: 6u8 },
+        .Decimal128 { val: bh_types.I128.from_i64(-7i64), scale: 6u8 },
+        .Decimal128 { val: bh_types.I128.from_i64(42i64), scale: 6u8 },
+        .Decimal128 { val: bh_types.I128.from_i64(42i64), scale: 6u8 },
+        .Decimal128 { val: bh_types.I128.from_i64(-7i64), scale: 6u8 },
+    ])
+    let dec_blk = bh_types.Block {
+        columns: [
+            bh_types.Column { name: "d32", dtype: d32_dt, data: d32_col }
+            bh_types.Column { name: "d64", dtype: d64_dt, data: d64_col }
+            bh_types.Column { name: "d128", dtype: d128_dt, data: d128_col }
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64([0u64, 1u64, 2u64, 3u64, 4u64]) }
+        ]
+        rows: 5u64
+    }
+    lbo_check_direct_parity(dec_blk, [0u64], 2u64, 0u64)
+    lbo_check_direct_parity(dec_blk, [1u64], 1u64, 0u64)
+    lbo_check_direct_parity(dec_blk, [2u64], 1u64, 1u64)
+    lbo_check_direct_parity(dec_blk, [0u64, 1u64, 2u64], 10u64, 0u64)
+
+    // 4. Sparse(UInt64) and Sparse(String)
+    let sp_u64 = bh_types.SparseColumn {
+        indices: [1u64, 3u64, 5u64]
+        values: std.Box.new(bh_types.ColumnData.UInt64([7u64, 7u64, 9u64]))
+        total_rows: 6u64
+    }
+    let sp_u64_blk = bh_types.Block {
+        columns: [
+            bh_types.Column { name: "su", dtype: .UInt64, data: .Sparse(sp_u64) }
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64([0u64, 1u64, 2u64, 3u64, 4u64, 5u64]) }
+        ]
+        rows: 6u64
+    }
+    lbo_check_direct_parity(sp_u64_blk, [0u64], 1u64, 0u64)
+    lbo_check_direct_parity(sp_u64_blk, [0u64], 2u64, 0u64)
+    lbo_check_direct_parity(sp_u64_blk, [0u64], 10u64, 0u64)
+
+    let sp_sc = bh_types.StringColumn.new()
+    sp_sc.push_str("hi")
+    sp_sc.push_str("hi")
+    sp_sc.push_str("yo")
+    let sp_str = bh_types.SparseColumn {
+        indices: [1u64, 3u64, 4u64]
+        values: std.Box.new(bh_types.ColumnData.String(sp_sc))
+        total_rows: 5u64
+    }
+    let sp_str_blk = bh_types.Block {
+        columns: [
+            bh_types.Column { name: "ss", dtype: .String, data: .Sparse(sp_str) }
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64([0u64, 1u64, 2u64, 3u64, 4u64]) }
+        ]
+        rows: 5u64
+    }
+    lbo_check_direct_parity(sp_str_blk, [0u64], 1u64, 0u64)
+    lbo_check_direct_parity(sp_str_blk, [0u64], 1u64, 1u64)
+    lbo_check_direct_parity(sp_str_blk, [0u64], 10u64, 0u64)
+
+    // 5. Empty block pass-through.
+    let empty_blk = bh_types.Block.slice_rows(s_blk, 0u64, 0u64)
+    lbo_check_direct_parity(empty_blk, [0u64], 5u64, 0u64)
 }

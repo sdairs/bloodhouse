@@ -601,6 +601,8 @@ pub struct BoundPrewhereStage {
     pub read_cols: Vec<str>
     pub conjuncts: Vec<bh_plan.BoundExpr>
     pub is_explicit_prewhere: bool = false
+    pub runtime_filter_id: u64 = 0u64
+    pub runtime_filter_col: str = ""
 }
 
 priv struct BoundPrewhereConj {
@@ -866,6 +868,7 @@ pub struct PreparedScanPlan {
     pub prewhere_stages: Vec<BoundPrewhereStage>
     pub combined_filter: Option<bh_plan.BoundExpr>
     pub scan_plan: bh_storage.ScanPlan
+    pub has_rf_stage: bool = false
 }
 
 priv fn bsn_combine_and_bound(
@@ -955,6 +958,103 @@ priv fn bsn_rewrite_proj_items(
     out
 }
 
+priv struct RfPlanInfo {
+    present: bool
+    is_empty: bool
+    is_pass_all: bool
+    empty_by_type: bool
+    est_sel_ppm: u64
+    key_bounds: Vec<bh_storage.KeyBound>
+}
+
+priv fn bsn_resolve_rf_col(
+    read_cols: [str],
+    spec: bh_storage.TableSpec
+) -> Option<(str, bh_types.DataType)> {
+    if read_cols.len() == 0u64 {
+        return .None
+    }
+    let raw = read_cols[0u64]
+    let bare = strip_qualifier(raw.clone())
+    let i = 0u64
+    while i < spec.columns.len() {
+        let c = spec.columns[i]
+        if c.name == raw || c.name == bare {
+            return .Some((c.name.clone(), c.dtype.clone()))
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < spec.columns.len() {
+        let c = spec.columns[j]
+        if std.text.eq_ignore_ascii_case(c.name, raw) || std.text.eq_ignore_ascii_case(c.name, bare) {
+            return .Some((c.name.clone(), c.dtype.clone()))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn bsn_inspect_runtime_filter(
+    rf_id: u64,
+    rf_col: str,
+    col_dtype: bh_types.DataType,
+    has_col: bool
+) -> RfPlanInfo needs { ExecGuard } {
+    let maybe_rf = ExecGuard.runtime_filter_get(rf_id)
+    match move maybe_rf {
+        .None => RfPlanInfo {
+            present: false
+            is_empty: false
+            is_pass_all: true
+            empty_by_type: false
+            est_sel_ppm: 1_000_000u64
+            key_bounds: []
+        }
+        .Some(shared_rf) => {
+            defer std.sync.Shared.release<RuntimeFilter>(move shared_rf)
+            std.sync.Shared.with<RuntimeFilter, RfPlanInfo>(
+                shared_rf,
+                |rf: RuntimeFilter| -> RfPlanInfo {
+                    if rf.is_empty() {
+                        RfPlanInfo {
+                            present: true
+                            is_empty: true
+                            is_pass_all: false
+                            empty_by_type: false
+                            est_sel_ppm: 0u64
+                            key_bounds: []
+                        }
+                    } else if rf.is_pass_all() {
+                        RfPlanInfo {
+                            present: true
+                            is_empty: false
+                            is_pass_all: true
+                            empty_by_type: false
+                            est_sel_ppm: 1_000_000u64
+                            key_bounds: []
+                        }
+                    } else {
+                        let (ebt, bounds): (bool, Vec<bh_storage.KeyBound>) = if has_col {
+                            rf.minmax_key_bounds(rf_col, col_dtype)
+                        } else {
+                            (false, [])
+                        }
+                        RfPlanInfo {
+                            present: true
+                            is_empty: false
+                            is_pass_all: false
+                            empty_by_type: ebt
+                            est_sel_ppm: rf.est_selectivity_ppm()
+                            key_bounds: bounds
+                        }
+                    }
+                }
+            )
+        }
+    }
+}
+
 /// Builds a `PreparedScanPlan` from a planner `ScanSpec`: augments the table
 /// spec with any string size subcolumns, rewrites size predicates, plans
 /// multi-stage PREWHERE, constructs the storage `ScanRequest` (preserving DNF
@@ -966,7 +1066,7 @@ pub fn prepare_bound_scan_plan(
     current_db: str,
     mut trace: bh_trace.TraceMetrics
 ) -> PreparedScanPlan
-    needs { bh_storage.TableStore, bh_funcs.Functions, bh_trace.QueryTracer }
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_trace.QueryTracer, ExecGuard }
     fails { Error } {
     let db = if scan_spec.database.len() > 0u64 {
         scan_spec.database.clone()
@@ -1032,10 +1132,62 @@ pub fn prepare_bound_scan_plan(
     let prewhere_stages: Vec<BoundPrewhereStage> = []
     let combined_filter: Option<bh_plan.BoundExpr> = .None
     let where_cols: Vec<str> = []
+    let short_circuit_empty = false
+    let rf_key_bounds: Vec<bh_storage.KeyBound> = []
+    let stage_sels: Vec<u64> = []
+    let has_rf_stage = false
     if scan_spec.prewhere_stages.len() > 0u64 {
         let seen_stage_cols: Vec<str> = []
         let all_stage_conjs: Vec<bh_plan.BoundExpr> = []
         for ps in scan_spec.prewhere_stages.clone() {
+            if ps.kind == .RuntimeFilter {
+                if ps.runtime_filter_id == 0u64 {
+                    continue
+                }
+                let (has_col, rf_col, rf_dtype): (bool, str, bh_types.DataType) =
+                    match bsn_resolve_rf_col(ps.read_cols.view_of(), spec) {
+                        .Some((cn, dt)) => (true, cn, dt)
+                        .None => (false, "", .UInt8)
+                    }
+                let info = bsn_inspect_runtime_filter(
+                    ps.runtime_filter_id, rf_col.clone(), rf_dtype.clone(), has_col
+                )
+                if !info.present {
+                    continue
+                }
+                if info.is_empty {
+                    short_circuit_empty = true
+                    break
+                }
+                if info.is_pass_all {
+                    continue
+                }
+                if !has_col {
+                    continue
+                }
+                if info.empty_by_type {
+                    short_circuit_empty = true
+                    break
+                }
+                for b in info.key_bounds {
+                    rf_key_bounds.push(b.clone())
+                }
+                has_rf_stage = true
+                let new_rc: Vec<str> = []
+                if !seen_stage_cols.contains(rf_col.clone()) {
+                    seen_stage_cols.push(rf_col.clone())
+                    new_rc.push(rf_col.clone())
+                }
+                prewhere_stages.push(BoundPrewhereStage {
+                    read_cols: new_rc
+                    conjuncts: []
+                    is_explicit_prewhere: false
+                    runtime_filter_id: ps.runtime_filter_id
+                    runtime_filter_col: rf_col
+                })
+                stage_sels.push(info.est_sel_ppm)
+                continue
+            }
             let mapped_rc: Vec<str> = []
             for rc in ps.read_cols.clone() {
                 let m = if rc.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
@@ -1065,42 +1217,109 @@ pub fn prepare_bound_scan_plan(
                 conjuncts: stage_conjs
                 is_explicit_prewhere: is_exp
             })
+            stage_sels.push(0u64)
         }
-        match where_opt.clone() {
-            .Some(w) => {
-                let w_cols = bsn_bound_spec_columns_for_expr(w.clone(), spec.clone())
-                let extra_stages = bsn_build_where_prewhere_stages(w.clone(), spec.clone(), w_cols)
-                for es in extra_stages {
-                    let new_rc: Vec<str> = []
-                    for r in es.read_cols {
-                        if !seen_stage_cols.contains(r.clone()) {
-                            seen_stage_cols.push(r.clone())
-                            new_rc.push(r.clone())
+        if !short_circuit_empty {
+            match where_opt.clone() {
+                .Some(w) => {
+                    let w_cols = bsn_bound_spec_columns_for_expr(w.clone(), spec.clone())
+                    let extra_stages = bsn_build_where_prewhere_stages(w.clone(), spec.clone(), w_cols)
+                    for es in extra_stages {
+                        let new_rc: Vec<str> = []
+                        for r in es.read_cols {
+                            if !seen_stage_cols.contains(r.clone()) {
+                                seen_stage_cols.push(r.clone())
+                                new_rc.push(r.clone())
+                            }
+                        }
+                        for cj in es.conjuncts.clone() {
+                            all_stage_conjs.push(cj.clone())
+                        }
+                        prewhere_stages.push(BoundPrewhereStage {
+                            read_cols: new_rc
+                            conjuncts: es.conjuncts.clone()
+                            is_explicit_prewhere: false
+                        })
+                        stage_sels.push(0u64)
+                    }
+                },
+                .None => (),
+            }
+            if has_rf_stage && prewhere_stages.len() >= 2u64 {
+                let reordered = false
+                let run_start = 0u64
+                while run_start < prewhere_stages.len() {
+                    if prewhere_stages[run_start].runtime_filter_id == 0u64 {
+                        run_start += 1u64
+                        continue
+                    }
+                    let run_end = run_start + 1u64
+                    while run_end < prewhere_stages.len()
+                        && prewhere_stages[run_end].runtime_filter_id > 0u64
+                    {
+                        run_end += 1u64
+                    }
+                    if run_end - run_start >= 2u64 {
+                        let k = run_start + 1u64
+                        while k < run_end {
+                            let key_st = prewhere_stages[k].clone()
+                            let key_sel = stage_sels[k]
+                            let pos = k
+                            while pos > run_start && stage_sels[pos - 1u64] > key_sel {
+                                prewhere_stages[pos] = prewhere_stages[pos - 1u64].clone()
+                                stage_sels[pos] = stage_sels[pos - 1u64]
+                                pos -= 1u64
+                                reordered = true
+                            }
+                            prewhere_stages[pos] = key_st
+                            stage_sels[pos] = key_sel
+                            k += 1u64
                         }
                     }
-                    for cj in es.conjuncts.clone() {
-                        all_stage_conjs.push(cj.clone())
-                    }
-                    prewhere_stages.push(BoundPrewhereStage {
-                        read_cols: new_rc
-                        conjuncts: es.conjuncts.clone()
-                        is_explicit_prewhere: false
-                    })
+                    run_start = run_end
                 }
-            },
-            .None => (),
-        }
-        combined_filter = bsn_combine_and_bound(all_stage_conjs)
-        where_cols = seen_stage_cols
-        match combined_filter.clone() {
-            .Some(cf) => {
-                for cn in bsn_bound_spec_columns_for_expr(cf, spec.clone()) {
-                    if !where_cols.contains(cn.clone()) {
-                        where_cols.push(cn.clone())
+                if reordered {
+                    let fresh_seen: Vec<str> = []
+                    let ri = 0u64
+                    while ri < prewhere_stages.len() {
+                        let st = prewhere_stages[ri].clone()
+                        let new_rc: Vec<str> = []
+                        if st.runtime_filter_id > 0u64 {
+                            if !fresh_seen.contains(st.runtime_filter_col.clone()) {
+                                fresh_seen.push(st.runtime_filter_col.clone())
+                                new_rc.push(st.runtime_filter_col.clone())
+                            }
+                        } else {
+                            for rc in st.read_cols.clone() {
+                                if !fresh_seen.contains(rc.clone()) {
+                                    fresh_seen.push(rc.clone())
+                                    new_rc.push(rc.clone())
+                                }
+                            }
+                        }
+                        prewhere_stages[ri] = BoundPrewhereStage {
+                            read_cols: new_rc
+                            conjuncts: st.conjuncts
+                            is_explicit_prewhere: st.is_explicit_prewhere
+                            runtime_filter_id: st.runtime_filter_id
+                            runtime_filter_col: st.runtime_filter_col
+                        }
+                        ri += 1u64
                     }
                 }
-            },
-            .None => (),
+            }
+            combined_filter = bsn_combine_and_bound(all_stage_conjs)
+            where_cols = seen_stage_cols
+            match combined_filter.clone() {
+                .Some(cf) => {
+                    for cn in bsn_bound_spec_columns_for_expr(cf, spec.clone()) {
+                        if !where_cols.contains(cn.clone()) {
+                            where_cols.push(cn.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
         }
     } else {
         let filter_parts: Vec<bh_plan.BoundExpr> = []
@@ -1120,6 +1339,39 @@ pub fn prepare_bound_scan_plan(
         prewhere_stages = build_bound_prewhere_stages(
             prewhere_opt.clone(), where_opt.clone(), spec.clone(), where_cols.clone()
         )
+    }
+
+    if short_circuit_empty {
+        let all_names_empty: Vec<str> = []
+        for n in needed_cols.clone() {
+            all_names_empty.push(bsn_map_size_name(n, size_pairs))
+        }
+        for n in scan_spec.projected_columns.clone() {
+            all_names_empty.push(bsn_map_size_name(n, size_pairs))
+        }
+        for n in scan_spec.scan_req.projected_columns.clone() {
+            all_names_empty.push(bsn_map_size_name(n, size_pairs))
+        }
+        let projected_empty = spec_columns_for_idents(all_names_empty, spec.clone())
+        return PreparedScanPlan {
+            db: db
+            table: table
+            table_spec: spec.clone()
+            projected: projected_empty
+            where_cols: []
+            extra_cols: []
+            var_width_cols: table_var_width_cols(spec.clone())
+            prewhere_stages: []
+            combined_filter: .None
+            scan_plan: bh_storage.ScanPlan {
+                chunks: []
+                parts_total: 0u64
+                marks_total: 0u64
+                marks_selected: 0u64
+                snapshot_id: 0u64
+            }
+            has_rf_stage: false
+        }
     }
 
     let all_names: Vec<str> = []
@@ -1144,9 +1396,16 @@ pub fn prepare_bound_scan_plan(
         || scan_spec.scan_req.in_sets.len() > 0u64
         || scan_spec.scan_req.key_or_branches.len() > 1u64
     let req = if has_planner_key_pruning {
+        let req_bounds = scan_spec.scan_req.key_bounds.clone()
+        if rf_key_bounds.len() > 0u64 {
+            let norm_rf_bounds = normalize_bounds_for_spec(rf_key_bounds.clone(), spec.clone())
+            for nb in norm_rf_bounds {
+                req_bounds.push(nb.clone())
+            }
+        }
         bh_storage.ScanRequest {
             projected_columns: projected.clone()
-            key_bounds: scan_spec.scan_req.key_bounds.clone()
+            key_bounds: req_bounds
             in_sets: scan_spec.scan_req.in_sets.clone()
             key_or_branches: scan_spec.scan_req.key_or_branches.clone()
             limit: .None
@@ -1176,6 +1435,12 @@ pub fn prepare_bound_scan_plan(
             collect_bound_predicate(e, mut raw_bounds, mut raw_in_sets)
         }
         let bounds = normalize_bounds_for_spec(raw_bounds, spec.clone())
+        if rf_key_bounds.len() > 0u64 {
+            let norm_rf_bounds = normalize_bounds_for_spec(rf_key_bounds.clone(), spec.clone())
+            for nb in norm_rf_bounds {
+                bounds.push(nb.clone())
+            }
+        }
         let in_sets = normalize_in_sets_for_spec(raw_in_sets, spec.clone())
         bh_storage.ScanRequest {
             projected_columns: projected.clone()
@@ -1211,6 +1476,7 @@ pub fn prepare_bound_scan_plan(
         prewhere_stages: prewhere_stages
         combined_filter: combined_filter
         scan_plan: plan
+        has_rf_stage: bsn_stages_have_runtime_filter(prewhere_stages.view_of())
     }
 }
 
@@ -1770,6 +2036,39 @@ priv fn bsn_has_dead_mark(
     false
 }
 
+priv fn bsn_stages_have_runtime_filter(stages: [BoundPrewhereStage]) -> bool {
+    let i = 0u64
+    while i < stages.len() {
+        if stages[i].runtime_filter_id > 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bsn_eval_runtime_filter_stage(
+    rf_id: u64,
+    col: bh_types.Column,
+    active_mask: [u8],
+    rows: u64
+) -> (bool, u64, Vec<u8>) needs { ExecGuard } {
+    match ExecGuard.runtime_filter_get(rf_id) {
+        .None => (false, 0u64, [])
+        .Some(shared_rf) => {
+            defer std.sync.Shared.release<RuntimeFilter>(move shared_rf)
+            std.sync.Shared.with<RuntimeFilter, (bool, u64, Vec<u8>)>(
+                shared_rf,
+                |rf: RuntimeFilter| -> (bool, u64, Vec<u8>) {
+                    let m: Vec<u8> = Vec.with_capacity(rows)
+                    let survive = rf.eval_into_mask(col, active_mask, rows, mut m)
+                    (true, survive, m)
+                }
+            )
+        }
+    }
+}
+
 priv fn bsn_scan_chunk_filtered_bound_impl(
     prepared: PreparedScanPlan,
     chunk: bh_storage.ScanChunkRef,
@@ -1789,19 +2088,18 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
     fails { Error } {
     ExecGuard.check_cancelled_or_timeout()?
     let trace_on = bh_trace.QueryTracer.is_enabled()
-    let db = prepared.db.clone()
-    let table = prepared.table.clone()
-    let filter_cols = prepared.where_cols.clone()
-    let stages = prepared.prewhere_stages.clone()
-    let index_granularity = prepared.table_spec.index_granularity
-    let var_width_cols = prepared.var_width_cols.clone()
-    let combined_filter = prepared.combined_filter.clone()
-    let topk_filter_col = topk_order_col.clone()
-    let has_where = combined_filter.is_some()
-    let use_stages = has_where && filter_cols.len() > 0u64
-        && stages.len() > 0u64
-        && (stages.len() > 1u64 || deferred_cols.len() > 0u64)
+    let has_rf_stage = prepared.has_rf_stage
+    let has_where = prepared.combined_filter.is_some() || has_rf_stage
+    let use_stages = has_where && prepared.where_cols.len() > 0u64
+        && prepared.prewhere_stages.len() > 0u64
+        && (prepared.prewhere_stages.len() > 1u64 || deferred_cols.len() > 0u64 || has_rf_stage)
     if use_stages {
+        let db = prepared.db.clone()
+        let table = prepared.table.clone()
+        let stages = prepared.prewhere_stages.clone()
+        let index_granularity = prepared.table_spec.index_granularity
+        let var_width_cols = prepared.var_width_cols.clone()
+        let topk_filter_col = topk_order_col.clone()
         let read_cols_seen: Vec<str> = []
         let mut_block = bh_types.Block.empty()
         let have_block = false
@@ -1928,7 +2226,8 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
         let si = 0u64
         while si < stages.len() {
             let stage = stages[si].clone()
-            if !stage.is_explicit_prewhere {
+            let stage_is_prewhere = stage.is_explicit_prewhere || stage.runtime_filter_id > 0u64
+            if !stage_is_prewhere {
                 all_stages_explicit_prewhere = false
             }
             let has_more_stages = si + 1u64 < stages.len()
@@ -2005,7 +2304,7 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
                         let taken = take_block(raw, idxs)
                         if trace_on {
                             let g_dt = bh_trace.elapsed_since(g_t0)
-                            if stage.is_explicit_prewhere {
+                            if stage_is_prewhere {
                                 trace.prewhere_ns += g_dt
                             } else {
                                 trace.filter_ns += g_dt
@@ -2040,6 +2339,45 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
             let conj_mask: Vec<u8> = []
             let has_conj_mask = false
             let conj_survive = 0u64
+            if stage.runtime_filter_id > 0u64 {
+                let rf_col_idx = 0u64
+                let rf_col_found = false
+                while rf_col_idx < mut_block.columns.len() && !rf_col_found {
+                    if mut_block.columns[rf_col_idx].name == stage.runtime_filter_col
+                        || ident_matches_col(mut_block.columns[rf_col_idx].name, stage.runtime_filter_col)
+                    {
+                        rf_col_found = true
+                    } else {
+                        rf_col_idx += 1u64
+                    }
+                }
+                if rf_col_found {
+                    let (rf_hit, rf_survive, rf_mask) = bsn_eval_runtime_filter_stage(
+                        stage.runtime_filter_id,
+                        mut_block.columns[rf_col_idx],
+                        active_mask.view_of(),
+                        mut_block.rows
+                    )
+                    if rf_hit {
+                        if rf_survive == 0u64 {
+                            if trace_on {
+                                trace.prewhere_ns += bh_trace.elapsed_since(st_t0)
+                            }
+                            return ScanChunkFilteredResult {
+                                blocks: []
+                                row_idxs: []
+                                base_rows: []
+                                rows: 0u64
+                                extra_read: false
+                                read_cols: read_cols_seen
+                            }
+                        }
+                        conj_mask = rf_mask
+                        has_conj_mask = true
+                        conj_survive = rf_survive
+                    }
+                }
+            }
             let stage_conjs = stage.conjuncts.clone()
             let cji = 0u64
             while cji < stage_conjs.len() {
@@ -2072,7 +2410,7 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
                         if keep_idxs.len() == 0u64 {
                             if trace_on {
                                 let st_dt = bh_trace.elapsed_since(st_t0)
-                                if stage.is_explicit_prewhere {
+                                if stage_is_prewhere {
                                     trace.prewhere_ns += st_dt
                                 } else {
                                     trace.filter_ns += st_dt
@@ -2152,7 +2490,7 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
                 if survive == 0u64 {
                     if trace_on {
                         let st_dt = bh_trace.elapsed_since(st_t0)
-                        if stage.is_explicit_prewhere {
+                        if stage_is_prewhere {
                             trace.prewhere_ns += st_dt
                         } else {
                             trace.filter_ns += st_dt
@@ -2198,7 +2536,7 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
             if active_count == 0u64 {
                 if trace_on {
                     let st_dt = bh_trace.elapsed_since(st_t0)
-                    if stage.is_explicit_prewhere {
+                    if stage_is_prewhere {
                         trace.prewhere_ns += st_dt
                     } else {
                         trace.filter_ns += st_dt
@@ -2237,7 +2575,7 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
             }
             if trace_on {
                 let st_dt = bh_trace.elapsed_since(st_t0)
-                if stage.is_explicit_prewhere {
+                if stage_is_prewhere {
                     trace.prewhere_ns += st_dt
                 } else {
                     trace.filter_ns += st_dt
@@ -2474,14 +2812,14 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
     }
     let first_read_cols: Vec<str> = if empty_output_cols {
         if has_where {
-            filter_cols.clone()
+            prepared.where_cols.clone()
         } else {
             []
         }
     } else {
         output_cols.clone()
     }
-    let res = ts_read_chunk_with_ctx(db.clone(), table.clone(), cout, first_read_cols.clone(), mut ctx)?
+    let res = ts_read_chunk_with_ctx(prepared.db, prepared.table, cout, first_read_cols, mut ctx)?
     scan_handle_chunk_result(res, mut stats, mut trace)
     let out_blocks: Vec<bh_types.Block> = []
     let out_idxs: Vec<Vec<u64>> = []
@@ -2494,7 +2832,7 @@ priv fn bsn_scan_chunk_filtered_bound_impl(
         let sb = std.mem.replace(mut res_blocks[rbi], bh_types.Block.empty())
         let rows_before = sb.rows
         if sb.rows > 0u64 {
-            match combined_filter {
+            match prepared.combined_filter {
                 .Some(w) => {
                     let where_start: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
                     let cond = eval_bound_expr_chunk(w, sb, mut stats, mut trace)?
@@ -2651,61 +2989,74 @@ priv fn bsn_bound_direct_col_col_idx(
     }
 }
 
-priv fn bsn_bound_key_col_field(col: bh_types.Column, r: u64) -> bh_types.Field {
-    if r < col.data.len() {
-        col.data.get_field(r)
-    } else {
-        default_field(col.dtype.clone())
+priv enum BsnOrderKeySource {
+    ResultCol(u64)
+    SourceCol(u64)
+    Owned(bh_types.Column)
+}
+
+priv fn bsn_bound_direct_col_idx_exact(
+    e: bh_plan.BoundExpr,
+    block: bh_types.Block
+) -> Option<u64> {
+    match e {
+        .Column { cref, .. } => {
+            match resolve_bound_col_idx(block, cref.clone()) {
+                .Some(pair) => {
+                    let (ci, parts) = pair
+                    if parts.len() == 0u64 && block.columns[ci].data.len() == block.rows {
+                        .Some(ci)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        }
+        .Alias { expr, .. } => bsn_bound_direct_col_idx_exact(expr.get().clone(), block),
+        _ => .None,
     }
 }
 
-priv fn bsn_eval_bound_order_key_columns(
-    order_by: Vec<bh_plan.BoundOrderItem>,
+priv fn bsn_eval_order_key_sources(
+    order_by: [bh_plan.BoundOrderItem],
     result: bh_types.Block,
     source: bh_types.Block,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
-) -> Vec<bh_types.Column>
+) -> Vec<BsnOrderKeySource>
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
-    let key_cols: Vec<bh_types.Column> = []
-    for item in order_by.clone() {
-        let in_source = bsn_bound_direct_col_col_idx(item.expr.clone(), source).is_some()
-        let in_result = bsn_bound_direct_col_col_idx(item.expr.clone(), result).is_some()
+    let sources: Vec<BsnOrderKeySource> = Vec.with_capacity(order_by.len())
+    let i = 0u64
+    while i < order_by.len() {
+        let expr = order_by[i].expr.clone()
+        let in_source = bsn_bound_direct_col_col_idx(expr.clone(), source).is_some()
+        let in_result = bsn_bound_direct_col_col_idx(expr.clone(), result).is_some()
         let use_result = in_result && !in_source
-        let col = if use_result {
-            eval_bound_expr(item.expr.clone(), result, result.rows, mut stats, mut trace)?
-        } else if in_source {
-            let ci = match bsn_bound_direct_col_col_idx(item.expr.clone(), source) {
-                .Some(i) => i,
-                .None => 0u64,
+        if use_result {
+            match bsn_bound_direct_col_idx_exact(expr.clone(), result) {
+                .Some(ci) => sources.push(.ResultCol(ci)),
+                .None => {
+                    let col = eval_bound_expr(expr, result, result.rows, mut stats, mut trace)?
+                    sources.push(.Owned(col))
+                }
             }
-            column_aligned_to_rows(source.columns[ci], source.rows, source.rows)
+        } else if in_source {
+            match bsn_bound_direct_col_idx_exact(expr.clone(), source) {
+                .Some(ci) => sources.push(.SourceCol(ci)),
+                .None => {
+                    let col = eval_bound_expr(expr, source, source.rows, mut stats, mut trace)?
+                    sources.push(.Owned(col))
+                }
+            }
         } else {
-            eval_bound_expr(item.expr.clone(), source, source.rows, mut stats, mut trace)?
+            let col = eval_bound_expr(expr, source, source.rows, mut stats, mut trace)?
+            sources.push(.Owned(col))
         }
-        key_cols.push(col)
+        i += 1u64
     }
-    key_cols
-}
-
-priv fn bsn_eval_bound_order_keys_rows(
-    key_cols: Vec<bh_types.Column>,
-    rows: u64
-) -> Vec<Vec<bh_types.Field>> {
-    let out: Vec<Vec<bh_types.Field>> = Vec.with_capacity(rows)
-    let r = 0u64
-    while r < rows {
-        let row: Vec<bh_types.Field> = Vec.with_capacity(key_cols.len())
-        let ki = 0u64
-        while ki < key_cols.len() {
-            row.push(bsn_bound_key_col_field(key_cols[ki], r))
-            ki += 1u64
-        }
-        out.push(row)
-        r += 1u64
-    }
-    out
+    sources
 }
 
 priv fn bsn_bound_topk_pushdown_for_order(
@@ -2804,6 +3155,69 @@ priv fn bsn_rio_eq_constraint_for_col(
             }
         }
     }
+}
+
+priv fn bsn_win_pk_dtype_safe(dt: bh_types.DataType) -> bool {
+    match dt {
+        .Nullable(_) | .Float32 | .Float64 => false,
+        .LowCardinality(inner) => match inner.get().clone() {
+            .Nullable(_) | .Float32 | .Float64 => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Whether a window's PARTITION BY matches a MergeTree primary-key prefix
+/// (possibly after equality-constrained leading PK columns), with non-nullable,
+/// non-float column types so PK order equality matches hash partition equality.
+pub fn window_pk_partition_match_bound(
+    partition_by: [bh_plan.BoundExpr],
+    combined_filter: Option<bh_plan.BoundExpr>,
+    spec: bh_storage.TableSpec
+) -> Option<Vec<str>> {
+    if !(spec.engine is .MergeTree)
+        || partition_by.len() == 0u64
+        || spec.order_by.len() == 0u64
+    {
+        return .None
+    }
+    let eq_len = 0u64
+    let eq_stop = false
+    while eq_len < spec.order_by.len() && !eq_stop {
+        match bsn_rio_eq_constraint_for_col(
+            combined_filter, spec.order_by[eq_len]
+        ) {
+            .Some(_) => eq_len += 1u64,
+            .None => eq_stop = true,
+        }
+    }
+    let m = partition_by.len()
+    if eq_len + m > spec.order_by.len() {
+        return .None
+    }
+    let matched: Vec<str> = Vec.with_capacity(m)
+    let i = 0u64
+    while i < m {
+        let pk_col = spec.order_by[eq_len + i].clone()
+        let expr_col = match bound_col_name(partition_by[i].clone()) {
+            .Some(n) => n,
+            .None => return .None,
+        }
+        if !std.text.eq_ignore_ascii_case(expr_col, pk_col) {
+            return .None
+        }
+        let dt = match spec_column_dtype(spec, pk_col.clone()) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        if !bsn_win_pk_dtype_safe(dt) {
+            return .None
+        }
+        matched.push(pk_col)
+        i += 1u64
+    }
+    .Some(matched)
 }
 
 priv fn bsn_rio_dtype_order_safe(dt: bh_types.DataType, desc: bool, nulls_first: bool) -> bool {
@@ -2968,15 +3382,69 @@ pub fn read_in_order_match_bound(
     .Some(desc)
 }
 
+priv enum RioKeyCol {
+    ResultCol(u64)
+    Owned(bh_types.ColumnData)
+}
+
 priv struct BoundRioPart {
     pub part_name: str
     pub chunks: Vec<bh_storage.ScanChunkRef>
     pub chunk_idx: u64
     pub mark_cur: u64
     pub done: bool
-    pub block: bh_types.Block
-    pub keys: Vec<Vec<bh_types.Field>>
+    pub key_cols: Vec<RioKeyCol>
+    pub rows: u64
     pub row: u64
+}
+
+priv fn bsn_rio_cmp_parts(
+    part_a: BoundRioPart,
+    block_a: bh_types.Block,
+    part_b: BoundRioPart,
+    block_b: bh_types.Block,
+    descs: [bool],
+    nulls_firsts: [bool]
+) -> Ordering {
+    let ra = part_a.row
+    let rb = part_b.row
+    let nkeys = part_a.key_cols.len()
+    let ki = 0u64
+    while ki < nkeys {
+        let desc = ki < descs.len() && descs[ki]
+        let nf = ki < nulls_firsts.len() && nulls_firsts[ki]
+        let o: Ordering = match part_a.key_cols[ki] {
+            .ResultCol(ca) => match part_b.key_cols[ki] {
+                .ResultCol(cb) => sort_cmp_col_rows(
+                    block_a.columns[ca].data, ra, block_b.columns[cb].data, rb, desc, nf
+                ),
+                .Owned(cb) => sort_cmp_col_rows(
+                    block_a.columns[ca].data, ra, cb, rb, desc, nf
+                ),
+            },
+            .Owned(ca) => match part_b.key_cols[ki] {
+                .ResultCol(cb) => sort_cmp_col_rows(
+                    ca, ra, block_b.columns[cb].data, rb, desc, nf
+                ),
+                .Owned(cb) => sort_cmp_col_rows(
+                    ca, ra, cb, rb, desc, nf
+                ),
+            },
+        }
+        if o != .Equal {
+            return o
+        }
+        ki += 1u64
+    }
+    .Equal
+}
+
+priv fn bsn_rio_dense_owned(move cd: bh_types.ColumnData) -> bh_types.ColumnData {
+    if cd.is_sparse() {
+        bh_types.ColumnData.to_dense(move cd)
+    } else {
+        cd
+    }
 }
 
 priv fn bsn_rio_load_next_bound(
@@ -2985,6 +3453,7 @@ priv fn bsn_rio_load_next_bound(
     proj_items: Vec<bh_plan.BoundProjectionItem>,
     desc: bool,
     mut parts: Vec<BoundRioPart>,
+    mut part_blocks: Vec<bh_types.Block>,
     pi: u64,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
@@ -3068,17 +3537,125 @@ priv fn bsn_rio_load_next_bound(
                 if trace_on {
                     trace.topk_sort_ns += bh_trace.elapsed_since(rev_t0)
                 }
+                let rows = ordered_raw.rows
                 let cols = bsn_eval_bound_projection_columns(
                     proj_items.clone(), ordered_raw, mut stats, mut trace
                 )?
-                let result = bh_types.Block { columns: cols, rows: ordered_raw.rows }
+                let result = bh_types.Block { columns: cols, rows: rows }
                 let key_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-                let key_cols = bsn_eval_bound_order_key_columns(
-                    order_by.clone(), result, ordered_raw,
-                    mut stats, mut trace
-                )?
-                parts[pi].block = result
-                parts[pi].keys = bsn_eval_bound_order_keys_rows(key_cols, ordered_raw.rows)
+                let nkeys = order_by.len()
+                let key_cols: Vec<RioKeyCol> = Vec.with_capacity(nkeys)
+                let deferred_raw_cols: Vec<Option<u64>> = Vec.with_capacity(nkeys)
+                let can_match_proj = proj_items.len() == result.columns.len()
+                let ki = 0u64
+                while ki < nkeys {
+                    let expr = order_by[ki].expr.clone()
+                    let in_source = bsn_bound_direct_col_col_idx(expr.clone(), ordered_raw).is_some()
+                    let in_result = bsn_bound_direct_col_col_idx(expr.clone(), result).is_some()
+                    let use_result = in_result && !in_source
+                    if use_result {
+                        match bsn_bound_direct_col_idx_exact(expr.clone(), result) {
+                            .Some(rci) => {
+                                if result.columns[rci].data.is_sparse() {
+                                    key_cols.push(.Owned(result.columns[rci].data.to_dense_ref()))
+                                } else {
+                                    key_cols.push(.ResultCol(rci))
+                                }
+                            }
+                            .None => {
+                                let col = eval_bound_expr(expr, result, result.rows, mut stats, mut trace)?
+                                let raw_cd = std.mem.replace(mut col.data, bh_types.ColumnData.Nothing(0u64))
+                                key_cols.push(.Owned(bsn_rio_dense_owned(move raw_cd)))
+                            }
+                        }
+                        deferred_raw_cols.push(.None)
+                    } else if in_source {
+                        let src_exact = bsn_bound_direct_col_idx_exact(expr.clone(), ordered_raw)
+                        let res_exact = bsn_bound_direct_col_idx_exact(expr.clone(), result)
+                        let reused_res = false
+                        match src_exact {
+                            .Some(sci) => match res_exact {
+                                .Some(rci) => {
+                                    if can_match_proj && rci < proj_items.len() && !result.columns[rci].data.is_sparse() {
+                                        match bsn_bound_direct_col_idx_exact(proj_items[rci].expr.clone(), ordered_raw) {
+                                            .Some(psci) => {
+                                                if psci == sci {
+                                                    key_cols.push(.ResultCol(rci))
+                                                    deferred_raw_cols.push(.None)
+                                                    reused_res = true
+                                                }
+                                            }
+                                            .None => (),
+                                        }
+                                    }
+                                }
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                        if !reused_res {
+                            match src_exact {
+                                .Some(sci) => {
+                                    key_cols.push(.Owned(bh_types.ColumnData.Nothing(0u64)))
+                                    deferred_raw_cols.push(.Some(sci))
+                                }
+                                .None => {
+                                    let col = eval_bound_expr(expr, ordered_raw, rows, mut stats, mut trace)?
+                                    let raw_cd = std.mem.replace(mut col.data, bh_types.ColumnData.Nothing(0u64))
+                                    key_cols.push(.Owned(bsn_rio_dense_owned(move raw_cd)))
+                                    deferred_raw_cols.push(.None)
+                                }
+                            }
+                        }
+                    } else {
+                        let col = eval_bound_expr(expr, ordered_raw, rows, mut stats, mut trace)?
+                        let raw_cd = std.mem.replace(mut col.data, bh_types.ColumnData.Nothing(0u64))
+                        key_cols.push(.Owned(bsn_rio_dense_owned(move raw_cd)))
+                        deferred_raw_cols.push(.None)
+                    }
+                    ki += 1u64
+                }
+                let moved_raw_cols: Vec<u64> = []
+                let moved_key_idxs: Vec<u64> = []
+                let ki2 = 0u64
+                while ki2 < nkeys {
+                    match deferred_raw_cols[ki2] {
+                        .None => (),
+                        .Some(sci) => {
+                            let prev_opt: Option<u64> = .None
+                            let mi = 0u64
+                            while mi < moved_raw_cols.len() {
+                                if moved_raw_cols[mi] == sci {
+                                    prev_opt = .Some(moved_key_idxs[mi])
+                                    break
+                                }
+                                mi += 1u64
+                            }
+                            match prev_opt {
+                                .Some(prev_ki) => {
+                                    let cloned = match key_cols[prev_ki] {
+                                        .Owned(cd) => cd.clone_data(),
+                                        .ResultCol(_) => bh_types.ColumnData.Nothing(0u64),
+                                    }
+                                    key_cols[ki2] = .Owned(cloned)
+                                }
+                                .None => {
+                                    let moved = std.mem.replace(
+                                        mut ordered_raw.columns[sci].data,
+                                        bh_types.ColumnData.Nothing(0u64)
+                                    )
+                                    moved_raw_cols.push(sci)
+                                    moved_key_idxs.push(ki2)
+                                    key_cols[ki2] = .Owned(bsn_rio_dense_owned(move moved))
+                                }
+                            }
+                        }
+                    }
+                    ki2 += 1u64
+                }
+                part_blocks[pi] = result
+                parts[pi].key_cols = key_cols
+                parts[pi].rows = rows
                 parts[pi].row = 0u64
                 if trace_on {
                     trace.topk_sort_ns += bh_trace.elapsed_since(key_t0)
@@ -3317,7 +3894,11 @@ pub fn try_exec_read_in_order_bound(
     if part_names.len() == 0u64 || part_names.len() > 64u64 {
         return .None
     }
+    let schema_block = bsn_empty_projection_block(
+        proj_items.clone(), prepared, mut stats, mut trace
+    )?
     let parts: Vec<BoundRioPart> = []
+    let part_blocks: Vec<bh_types.Block> = []
     let pi = 0u64
     while pi < part_names.len() {
         part_chunks[pi].sort_by { a, b => if a.mark_start < b.mark_start { .Less } else if a.mark_start > b.mark_start { .Greater } else { .Equal } }
@@ -3340,10 +3921,11 @@ pub fn try_exec_read_in_order_bound(
             chunk_idx: chunk_idx
             mark_cur: mark_cur
             done: done
-            block: bh_types.Block.empty()
-            keys: []
+            key_cols: []
+            rows: 0u64
             row: 0u64
         })
+        part_blocks.push(schema_block.clone_block())
         pi += 1u64
     }
     let descs: Vec<bool> = []
@@ -3363,87 +3945,136 @@ pub fn try_exec_read_in_order_bound(
         .Some(o) => o,
         .None => 0u64,
     }
-    let schema_block = bsn_empty_projection_block(
-        proj_items.clone(), prepared, mut stats, mut trace
-    )?
-    let out_data: Vec<bh_types.ColumnData> = []
-    for sc in schema_block.columns.clone() {
-        out_data.push(bh_types.ColumnData.new_empty(sc.dtype.clone()))
-    }
     let emitted = 0u64
-    let out_rows_val = 0u64
+    let out_parts: Vec<bh_types.Block> = []
     let rio_ctx = bh_storage.WorkerReadCtx.new()
-    while emitted < cap {
-        let p = 0u64
-        while p < parts.len() {
-            if parts[p].row >= parts[p].block.rows && !parts[p].done {
+    if parts.len() == 1u64 {
+        while emitted < cap {
+            if parts[0u64].row >= parts[0u64].rows {
+                if parts[0u64].done {
+                    break
+                }
                 bsn_rio_load_next_bound(
                     prepared, order_by, proj_items, desc,
-                    mut parts, p, mut stats, mut trace, mut cols_seen, mut parts_seen, mut rio_ctx
+                    mut parts, mut part_blocks, 0u64,
+                    mut stats, mut trace, mut cols_seen, mut parts_seen, mut rio_ctx
                 )?
+                if parts[0u64].row >= parts[0u64].rows {
+                    break
+                }
             }
-            p += 1u64
+            let merge_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let row = parts[0u64].row
+            let avail = parts[0u64].rows - row
+            if emitted < off {
+                let skip_need = off - emitted
+                let skip = if skip_need < avail { skip_need } else { avail }
+                parts[0u64].row = row + skip
+                emitted += skip
+            } else {
+                let take_need = cap - emitted
+                let need = if take_need < avail { take_need } else { avail }
+                if row == 0u64 && need == part_blocks[0u64].rows {
+                    let moved = std.mem.replace(mut part_blocks[0u64], schema_block.clone_block())
+                    out_parts.push(move moved)
+                    parts[0u64].row = parts[0u64].rows
+                } else {
+                    out_parts.push(bh_types.Block.slice_rows(part_blocks[0u64], row, need))
+                    parts[0u64].row = row + need
+                }
+                emitted += need
+            }
+            if trace_on {
+                trace.topk_sort_ns += bh_trace.elapsed_since(merge_t0)
+            }
         }
-        let merge_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-        let best: Option<u64> = .None
-        let p2 = 0u64
-        while p2 < parts.len() {
-            if parts[p2].row < parts[p2].block.rows {
-                match best {
-                    .None => best = .Some(p2),
-                    .Some(bi) => {
-                        let k_new = parts[p2].keys[parts[p2].row].clone()
-                        let k_best = parts[bi].keys[parts[bi].row].clone()
-                        if compare_sort_keys(k_new, k_best, descs, nulls_firsts) == .Less {
-                            best = .Some(p2)
+    } else {
+        let pick_parts: Vec<u32> = []
+        let pick_rows: Vec<u32> = []
+        while emitted < cap {
+            let p = 0u64
+            while p < parts.len() {
+                if parts[p].row >= parts[p].rows && !parts[p].done {
+                    if pick_parts.len() > 0u64 {
+                        let flush_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                        out_parts.push(bh_types.Block.gather_rows(
+                            part_blocks.view_of(), pick_parts.view_of(), pick_rows.view_of()
+                        ))
+                        pick_parts.clear()
+                        pick_rows.clear()
+                        if trace_on {
+                            trace.topk_sort_ns += bh_trace.elapsed_since(flush_t0)
+                        }
+                    }
+                    bsn_rio_load_next_bound(
+                        prepared, order_by, proj_items, desc,
+                        mut parts, mut part_blocks, p,
+                        mut stats, mut trace, mut cols_seen, mut parts_seen, mut rio_ctx
+                    )?
+                }
+                p += 1u64
+            }
+            let merge_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let best: Option<u64> = .None
+            let p2 = 0u64
+            while p2 < parts.len() {
+                if parts[p2].row < parts[p2].rows {
+                    match best {
+                        .None => best = .Some(p2),
+                        .Some(bi) => {
+                            if bsn_rio_cmp_parts(
+                                parts[p2], part_blocks[p2],
+                                parts[bi], part_blocks[bi],
+                                descs.view_of(), nulls_firsts.view_of()
+                            ) == .Less {
+                                best = .Some(p2)
+                            }
                         }
                     }
                 }
+                p2 += 1u64
             }
-            p2 += 1u64
-        }
-        match best {
-            .None => {
-                if trace_on {
-                    trace.topk_sort_ns += bh_trace.elapsed_since(merge_t0)
-                }
-                break
-            }
-            .Some(bi) => {
-                let row = parts[bi].row
-                if emitted >= off {
-                    let oi = 0u64
-                    while oi < out_data.len() {
-                        let f = parts[bi].block.columns[oi].data.get_field(row)
-                        out_data[oi].push_field(f)
-                        oi += 1u64
+            match best {
+                .None => {
+                    if trace_on {
+                        trace.topk_sort_ns += bh_trace.elapsed_since(merge_t0)
                     }
-                    out_rows_val += 1u64
+                    break
                 }
-                parts[bi].row += 1u64
-                emitted += 1u64
-                if trace_on {
-                    trace.topk_sort_ns += bh_trace.elapsed_since(merge_t0)
+                .Some(bi) => {
+                    let row = parts[bi].row
+                    if emitted >= off {
+                        pick_parts.push(bi.to_u32())
+                        pick_rows.push(row.to_u32())
+                    }
+                    parts[bi].row = row + 1u64
+                    emitted += 1u64
+                    if trace_on {
+                        trace.topk_sort_ns += bh_trace.elapsed_since(merge_t0)
+                    }
                 }
             }
         }
-    }
-    let out_cols: Vec<bh_types.Column> = []
-    let coi = 0u64
-    while coi < schema_block.columns.len() {
-        let dt = schema_block.columns[coi].dtype.clone()
-        let cd = std.mem.replace(mut out_data[coi], bh_types.ColumnData.new_empty(dt.clone()))
-        out_cols.push(bh_types.Column {
-            name: schema_block.columns[coi].name.clone()
-            dtype: dt
-            data: cd
-        })
-        coi += 1u64
+        if pick_parts.len() > 0u64 {
+            let flush_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            out_parts.push(bh_types.Block.gather_rows(
+                part_blocks.view_of(), pick_parts.view_of(), pick_rows.view_of()
+            ))
+            pick_parts.clear()
+            pick_rows.clear()
+            if trace_on {
+                trace.topk_sort_ns += bh_trace.elapsed_since(flush_t0)
+            }
+        }
     }
     stats.parts_read += parts_seen.len()
     trace.parts_read += parts_seen.len()
     trace.cols_read += cols_seen.len()
-    let out_blk = bh_types.Block { columns: out_cols, rows: out_rows_val }
+    let out_blk = if out_parts.len() == 0u64 {
+        schema_block
+    } else {
+        bh_types.Block.concat_many_owned(move out_parts)
+    }
     if op_on {
         bsn_case2_record_summary(
             prof, prepared, op_snap,
@@ -3527,13 +4158,1650 @@ priv fn bsn_late_mat_plan_bound(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Unboxed slab-backed BsnColumnarTopKHeap (zero Field boxing)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum BsnPrimaryBound {
+    None
+    Unsigned(u64)
+    Signed { val: i64, scale: i64 }
+    Float(f64)
+    Bytes
+}
+
+priv struct BsnColumnarTopKHeap {
+    pub cap: u64
+    pub descs: Vec<bool>
+    pub nulls_firsts: Vec<bool>
+    pub key_block: bh_types.Block
+    pub payload_block: bh_types.Block
+    pub slot_chunk: Vec<u64>
+    pub slot_row_ord: Vec<u64>
+    pub slot_lm_row: Vec<u64>
+    pub heap: Vec<u32>   // binary MAX-heap (worst winner at heap[0])
+}
+
+priv fn bsn_topk_heap_new(
+    cap: u64,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>
+) -> BsnColumnarTopKHeap {
+    BsnColumnarTopKHeap {
+        cap: cap
+        descs: descs.clone()
+        nulls_firsts: nulls_firsts.clone()
+        key_block: bh_types.Block.empty()
+        payload_block: bh_types.Block.empty()
+        slot_chunk: []
+        slot_row_ord: []
+        slot_lm_row: []
+        heap: []
+    }
+}
+
+priv struct BsnTopKWorkerResult {
+    pub key_block: bh_types.Block
+    pub payload_block: bh_types.Block
+    pub slot_chunk: Vec<u64>
+    pub slot_row_ord: Vec<u64>
+    pub slot_lm_row: Vec<u64>
+    pub stats: bh_storage.ScanStats
+    pub trace: bh_trace.TraceMetrics
+    pub read_cols: Vec<str>
+    pub parts_seen: Vec<str> = []
+    pub op_scan_ns: u64 = 0u64
+    pub op_proj_ns: u64 = 0u64
+    pub op_sort_ns: u64 = 0u64
+}
+
+priv fn bsn_read_primary_bound(col: bh_types.ColumnData, row: u64) -> BsnPrimaryBound {
+    match col {
+        .UInt8(v) => .Unsigned(v[row].to_u64()),
+        .UInt16(v) => .Unsigned(v[row].to_u64()),
+        .UInt32(v) => .Unsigned(v[row].to_u64()),
+        .UInt64(v) => .Unsigned(v[row]),
+        .Date(v) => .Unsigned(v[row].to_u64()),
+        .DateTime(v) => .Unsigned(v[row].to_u64()),
+        .IPv4(v) => .Unsigned(v[row].to_u64()),
+        .Bool(v) => .Unsigned(if v[row] != 0u8 { 1u64 } else { 0u64 }),
+        .Int8(v) => .Signed { val: v[row].to_i64(), scale: -1i64 },
+        .Int16(v) => .Signed { val: v[row].to_i64(), scale: -1i64 },
+        .Int32(v) => .Signed { val: v[row].to_i64(), scale: -1i64 },
+        .Int64(v) => .Signed { val: v[row], scale: -1i64 },
+        .Date32(v) => .Signed { val: v[row].to_i64(), scale: -1i64 },
+        .DateTime64 { values, scale, .. } => .Signed { val: values[row], scale: scale.to_i64() },
+        .Decimal32 { values, scale, .. } => .Signed { val: values[row].to_i64(), scale: scale.to_i64() },
+        .Decimal64 { values, scale, .. } => .Signed { val: values[row], scale: scale.to_i64() },
+        .Enum8 { values, .. } => .Signed { val: values[row].to_i64(), scale: -1i64 },
+        .Enum16 { values, .. } => .Signed { val: values[row].to_i64(), scale: -1i64 },
+        .Interval { values, .. } => .Signed { val: values[row], scale: -1i64 },
+        .Float32(v) => {
+            let x = v[row].to_f64()
+            if std.f64.is_nan(x) { .None } else { .Float(x) }
+        }
+        .Float64(v) => {
+            let x = v[row]
+            if std.f64.is_nan(x) { .None } else { .Float(x) }
+        }
+        .String(_) => .Bytes,
+        .FixedString(_) => .Bytes,
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 {
+                .None
+            } else {
+                bsn_read_primary_bound(std.Box.view(inner), row)
+            }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 {
+                .None
+            } else {
+                bsn_read_primary_bound(std.Box.view(lc.dict), di.to_u64())
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn bsn_col_unsigned_val(col: bh_types.ColumnData, row: u64) -> Option<u64> {
+    match col {
+        .UInt8(v) => .Some(v[row].to_u64()),
+        .UInt16(v) => .Some(v[row].to_u64()),
+        .UInt32(v) => .Some(v[row].to_u64()),
+        .UInt64(v) => .Some(v[row]),
+        .Date(v) => .Some(v[row].to_u64()),
+        .DateTime(v) => .Some(v[row].to_u64()),
+        .IPv4(v) => .Some(v[row].to_u64()),
+        .Bool(v) => .Some(if v[row] != 0u8 { 1u64 } else { 0u64 }),
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 { .None } else { bsn_col_unsigned_val(std.Box.view(inner), row) }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 { .None } else { bsn_col_unsigned_val(std.Box.view(lc.dict), di.to_u64()) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn bsn_col_signed_val(col: bh_types.ColumnData, row: u64) -> Option<(i64, i64)> {
+    match col {
+        .Int8(v) => .Some((v[row].to_i64(), -1i64)),
+        .Int16(v) => .Some((v[row].to_i64(), -1i64)),
+        .Int32(v) => .Some((v[row].to_i64(), -1i64)),
+        .Int64(v) => .Some((v[row], -1i64)),
+        .Date32(v) => .Some((v[row].to_i64(), -1i64)),
+        .DateTime64 { values, scale, .. } => .Some((values[row], scale.to_i64())),
+        .Decimal32 { values, scale, .. } => .Some((values[row].to_i64(), scale.to_i64())),
+        .Decimal64 { values, scale, .. } => .Some((values[row], scale.to_i64())),
+        .Enum8 { values, .. } => .Some((values[row].to_i64(), -1i64)),
+        .Enum16 { values, .. } => .Some((values[row].to_i64(), -1i64)),
+        .Interval { values, .. } => .Some((values[row], -1i64)),
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 { .None } else { bsn_col_signed_val(std.Box.view(inner), row) }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 { .None } else { bsn_col_signed_val(std.Box.view(lc.dict), di.to_u64()) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn bsn_col_float_val(col: bh_types.ColumnData, row: u64) -> Option<f64> {
+    match col {
+        .Float32(v) => {
+            let x = v[row].to_f64()
+            if std.f64.is_nan(x) { .None } else { .Some(x) }
+        }
+        .Float64(v) => {
+            let x = v[row]
+            if std.f64.is_nan(x) { .None } else { .Some(x) }
+        }
+        .Nullable { inner, nulls } => {
+            if nulls[row] != 0u8 { .None } else { bsn_col_float_val(std.Box.view(inner), row) }
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[row]
+            if lc.is_nullable && di == 0u32 { .None } else { bsn_col_float_val(std.Box.view(lc.dict), di.to_u64()) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn bsn_col_bytes_cmp_with(
+    cand_col: bh_types.ColumnData,
+    cand_row: u64,
+    root_col: bh_types.ColumnData,
+    root_row: u64
+) -> Option<Ordering> {
+    match cand_col {
+        .Nullable { inner, nulls } => {
+            if nulls[cand_row] != 0u8 {
+                return .None
+            }
+            return bsn_col_bytes_cmp_with(std.Box.view(inner), cand_row, root_col, root_row)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[cand_row]
+            if lc.is_nullable && di == 0u32 {
+                return .None
+            }
+            return bsn_col_bytes_cmp_with(std.Box.view(lc.dict), di.to_u64(), root_col, root_row)
+        }
+        _ => (),
+    }
+    match root_col {
+        .Nullable { inner, nulls } => {
+            if nulls[root_row] != 0u8 {
+                return .None
+            }
+            return bsn_col_bytes_cmp_with(cand_col, cand_row, std.Box.view(inner), root_row)
+        }
+        .LowCardinality(lc) => {
+            let di = lc.indices[root_row]
+            if lc.is_nullable && di == 0u32 {
+                return .None
+            }
+            return bsn_col_bytes_cmp_with(cand_col, cand_row, std.Box.view(lc.dict), di.to_u64())
+        }
+        _ => (),
+    }
+    match (cand_col, root_col) {
+        (.String(cs), .String(rs)) => .Some(std.bytes.cmp(cs.get_view(cand_row), rs.get_view(root_row))),
+        (.String(cs), .FixedString(rs)) => .Some(std.bytes.cmp(cs.get_view(cand_row), rs.get_view(root_row))),
+        (.FixedString(cs), .String(rs)) => .Some(std.bytes.cmp(cs.get_view(cand_row), rs.get_view(root_row))),
+        (.FixedString(cs), .FixedString(rs)) => .Some(std.bytes.cmp(cs.get_view(cand_row), rs.get_view(root_row))),
+        _ => .None,
+    }
+}
+
+priv fn bsn_col_primary_can_enter(
+    cand_col: bh_types.ColumnData,
+    cand_row: u64,
+    bound: BsnPrimaryBound,
+    root_col: bh_types.ColumnData,
+    root_row: u64,
+    desc: bool,
+    reject_ties: bool
+) -> bool {
+    match bound {
+        .None => true,
+        .Unsigned(bv) => match bsn_col_unsigned_val(cand_col, cand_row) {
+            .None => true,
+            .Some(cv) => {
+                if desc {
+                    if reject_ties { cv > bv } else { cv >= bv }
+                } else {
+                    if reject_ties { cv < bv } else { cv <= bv }
+                }
+            }
+        },
+        .Signed { val: bv, scale: bs } => match bsn_col_signed_val(cand_col, cand_row) {
+            .None => true,
+            .Some(pair) => {
+                let (cv, cs) = pair
+                if bs != cs {
+                    true
+                } else if desc {
+                    if reject_ties { cv > bv } else { cv >= bv }
+                } else {
+                    if reject_ties { cv < bv } else { cv <= bv }
+                }
+            }
+        },
+        .Float(bv) => match bsn_col_float_val(cand_col, cand_row) {
+            .None => true,
+            .Some(cv) => {
+                if desc {
+                    if reject_ties { cv > bv } else { cv >= bv }
+                } else {
+                    if reject_ties { cv < bv } else { cv <= bv }
+                }
+            }
+        },
+        .Bytes => match bsn_col_bytes_cmp_with(cand_col, cand_row, root_col, root_row) {
+            .None => true,
+            .Some(o) => {
+                if desc {
+                    if reject_ties { o == .Greater } else { o != .Less }
+                } else {
+                    if reject_ties { o == .Less } else { o != .Greater }
+                }
+            }
+        },
+    }
+}
+
+priv fn bsn_key_src_primary_can_enter(
+    ksrc: BsnOrderKeySource,
+    cand_row: u64,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    bound: BsnPrimaryBound,
+    root_col: bh_types.ColumnData,
+    root_row: u64,
+    desc: bool,
+    reject_ties: bool
+) -> bool {
+    match ksrc {
+        .ResultCol(ci) => bsn_col_primary_can_enter(
+            result_blk.columns[ci].data, cand_row, bound, root_col, root_row, desc, reject_ties
+        ),
+        .SourceCol(ci) => bsn_col_primary_can_enter(
+            source_blk.columns[ci].data, cand_row, bound, root_col, root_row, desc, reject_ties
+        ),
+        .Owned(col) => bsn_col_primary_can_enter(
+            col.data, cand_row, bound, root_col, root_row, desc, reject_ties
+        ),
+    }
+}
+
+priv fn bsn_key_src_cmp_pair(
+    ksrc: BsnOrderKeySource,
+    ra: u64,
+    rb: u64,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    desc: bool,
+    nf: bool
+) -> Ordering {
+    match ksrc {
+        .ResultCol(ci) => sort_cmp_col_rows(
+            result_blk.columns[ci].data, ra, result_blk.columns[ci].data, rb, desc, nf
+        ),
+        .SourceCol(ci) => sort_cmp_col_rows(
+            source_blk.columns[ci].data, ra, source_blk.columns[ci].data, rb, desc, nf
+        ),
+        .Owned(col) => sort_cmp_col_rows(
+            col.data, ra, col.data, rb, desc, nf
+        ),
+    }
+}
+
+priv fn bsn_key_src_cmp_slab(
+    ksrc: BsnOrderKeySource,
+    cand_row: u64,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    slab_col: bh_types.ColumnData,
+    slab_row: u64,
+    desc: bool,
+    nf: bool
+) -> Ordering {
+    match ksrc {
+        .ResultCol(ci) => sort_cmp_col_rows(
+            result_blk.columns[ci].data, cand_row, slab_col, slab_row, desc, nf
+        ),
+        .SourceCol(ci) => sort_cmp_col_rows(
+            source_blk.columns[ci].data, cand_row, slab_col, slab_row, desc, nf
+        ),
+        .Owned(col) => sort_cmp_col_rows(
+            col.data, cand_row, slab_col, slab_row, desc, nf
+        ),
+    }
+}
+
+priv fn bsn_key_src_take_col(
+    ksrc: BsnOrderKeySource,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    idxs: [u64]
+) -> bh_types.Column {
+    match ksrc {
+        .ResultCol(ci) => bh_types.Column {
+            name: result_blk.columns[ci].name.clone()
+            dtype: result_blk.columns[ci].dtype.clone()
+            data: bh_types.take_indices_view(result_blk.columns[ci].data, idxs)
+        },
+        .SourceCol(ci) => bh_types.Column {
+            name: source_blk.columns[ci].name.clone()
+            dtype: source_blk.columns[ci].dtype.clone()
+            data: bh_types.take_indices_view(source_blk.columns[ci].data, idxs)
+        },
+        .Owned(col) => bh_types.Column {
+            name: col.name.clone()
+            dtype: col.dtype.clone()
+            data: bh_types.take_indices_view(col.data, idxs)
+        },
+    }
+}
+
+priv fn bsn_topk_cmp_chunk_rows(
+    key_sources: [BsnOrderKeySource],
+    ra: u64,
+    rb: u64,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs: [bool],
+    nulls_firsts: [bool]
+) -> Ordering {
+    let nkeys = if key_sources.len() < descs.len() { key_sources.len() } else { descs.len() }
+    let ki = 0u64
+    while ki < nkeys {
+        let nf = if ki < nulls_firsts.len() { nulls_firsts[ki] } else { false }
+        let o = bsn_key_src_cmp_pair(
+            key_sources[ki], ra, rb, result_blk, source_blk, descs[ki], nf
+        )
+        if o != .Equal {
+            return o
+        }
+        ki += 1u64
+    }
+    ra.cmp(rb)
+}
+
+priv fn bsn_topk_cmp_row_vs_slab(
+    key_sources: [BsnOrderKeySource],
+    cand_row: u64,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    chunk_idx: u64,
+    row_ord: u64,
+    h: BsnColumnarTopKHeap,
+    slab_row: u64
+) -> Ordering {
+    let nkeys = if key_sources.len() < h.descs.len() { key_sources.len() } else { h.descs.len() }
+    let kcols = h.key_block.columns.len()
+    let kcount = if nkeys < kcols { nkeys } else { kcols }
+    let ki = 0u64
+    while ki < kcount {
+        let nf = if ki < h.nulls_firsts.len() { h.nulls_firsts[ki] } else { false }
+        let o = bsn_key_src_cmp_slab(
+            key_sources[ki], cand_row, result_blk, source_blk,
+            h.key_block.columns[ki].data, slab_row, h.descs[ki], nf
+        )
+        if o != .Equal {
+            return o
+        }
+        ki += 1u64
+    }
+    let co = chunk_idx.cmp(h.slot_chunk[slab_row])
+    if co != .Equal {
+        return co
+    }
+    row_ord.cmp(h.slot_row_ord[slab_row])
+}
+
+priv fn bsn_topk_cmp_slab(h: BsnColumnarTopKHeap, sa: u64, sb: u64) -> Ordering {
+    let nkeys = h.descs.len()
+    let ncols = h.key_block.columns.len()
+    let kcount = if nkeys < ncols { nkeys } else { ncols }
+    let ki = 0u64
+    while ki < kcount {
+        let nf = if ki < h.nulls_firsts.len() { h.nulls_firsts[ki] } else { false }
+        let o = sort_cmp_col_rows(
+            h.key_block.columns[ki].data, sa,
+            h.key_block.columns[ki].data, sb,
+            h.descs[ki], nf
+        )
+        if o != .Equal {
+            return o
+        }
+        ki += 1u64
+    }
+    let co = h.slot_chunk[sa].cmp(h.slot_chunk[sb])
+    if co != .Equal {
+        return co
+    }
+    h.slot_row_ord[sa].cmp(h.slot_row_ord[sb])
+}
+
+priv fn bsn_topk_sift_up(mut h: BsnColumnarTopKHeap, idx: u64) {
+    let i = idx
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if bsn_topk_cmp_slab(h, h.heap[i].to_u64(), h.heap[parent].to_u64()) == .Greater {
+            std.Vec.swap(mut h.heap, i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bsn_topk_sift_down(mut h: BsnColumnarTopKHeap, idx: u64, size: u64) {
+    let i = idx
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= size {
+            break
+        }
+        let r = l + 1u64
+        let worst = i
+        if bsn_topk_cmp_slab(h, h.heap[l].to_u64(), h.heap[worst].to_u64()) == .Greater {
+            worst = l
+        }
+        if r < size && bsn_topk_cmp_slab(h, h.heap[r].to_u64(), h.heap[worst].to_u64()) == .Greater {
+            worst = r
+        }
+        if worst == i {
+            break
+        }
+        std.Vec.swap(mut h.heap, i, worst)
+        i = worst
+    }
+}
+
+priv fn bsn_topk_cand_sift_down(
+    mut cand_rows: Vec<u64>,
+    idx: u64,
+    size: u64,
+    key_sources: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs: [bool],
+    nulls_firsts: [bool]
+) {
+    let i = idx
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= size {
+            break
+        }
+        let r = l + 1u64
+        let worst = i
+        if bsn_topk_cmp_chunk_rows(
+            key_sources, cand_rows[l], cand_rows[worst],
+            result_blk, source_blk, descs, nulls_firsts
+        ) == .Greater {
+            worst = l
+        }
+        if r < size && bsn_topk_cmp_chunk_rows(
+            key_sources, cand_rows[r], cand_rows[worst],
+            result_blk, source_blk, descs, nulls_firsts
+        ) == .Greater {
+            worst = r
+        }
+        if worst == i {
+            break
+        }
+        std.Vec.swap(mut cand_rows, i, worst)
+        i = worst
+    }
+}
+
+priv fn bsn_topk_append_block(mut dst: bh_types.Block, move src: bh_types.Block) {
+    if src.rows == 0u64 {
+        return ()
+    }
+    if dst.columns.len() == 0u64 && dst.rows == 0u64 {
+        dst = src
+        return ()
+    }
+    append_block_rows_in_place(mut dst, src)
+}
+
+priv fn bsn_topk_compact(mut h: BsnColumnarTopKHeap) {
+    let live = h.heap.len()
+    if live == 0u64 {
+        h.key_block = bh_types.Block.empty()
+        h.payload_block = bh_types.Block.empty()
+        h.slot_chunk = []
+        h.slot_row_ord = []
+        h.slot_lm_row = []
+        return ()
+    }
+    if live == h.key_block.rows {
+        return ()
+    }
+    let keep: Vec<u64> = Vec.with_capacity(live)
+    let new_chunk: Vec<u64> = Vec.with_capacity(live)
+    let new_row_ord: Vec<u64> = Vec.with_capacity(live)
+    let new_lm_row: Vec<u64> = Vec.with_capacity(live)
+    let i = 0u64
+    while i < live {
+        let old = h.heap[i].to_u64()
+        keep.push(old)
+        new_chunk.push(h.slot_chunk[old])
+        new_row_ord.push(h.slot_row_ord[old])
+        new_lm_row.push(h.slot_lm_row[old])
+        h.heap[i] = i.to_u32()
+        i += 1u64
+    }
+    let old_keys = std.mem.replace(mut h.key_block, bh_types.Block.empty())
+    let old_payload = std.mem.replace(mut h.payload_block, bh_types.Block.empty())
+    h.key_block = take_block(old_keys, keep.clone())
+    h.payload_block = take_block(old_payload, keep)
+    h.slot_chunk = new_chunk
+    h.slot_row_ord = new_row_ord
+    h.slot_lm_row = new_lm_row
+}
+
+priv fn bsn_topk_publish_root(topk: TopKPushdown, h: BsnColumnarTopKHeap) {
+    if topk.bound.kind != TOPK_BOUND_NONE
+        && h.cap > 0u64
+        && h.heap.len() == h.cap
+        && h.key_block.columns.len() > 0u64
+    {
+        topk.bound.note_column_value(
+            h.key_block.columns[0u64].data, h.heap[0u64].to_u64()
+        )
+    }
+}
+
+priv fn bsn_topk_phase1_u32(
+    v: [u32],
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    init_has_lim: bool,
+    init_lim: u32,
+    reject_ties_global: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let publish_bound = topk.bound.kind != TOPK_BOUND_NONE
+    let has_lim = init_has_lim
+    let lim = init_lim
+    let reject_ties_now = reject_ties_global
+    let cand_heapified = false
+    let r = 0u64
+    while r < rows {
+        let val = v[r]
+        if has_lim {
+            if primary_desc {
+                if reject_ties_now {
+                    if val <= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val < lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            } else {
+                if reject_ties_now {
+                    if val >= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val > lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if !cand_heapified {
+            if has_global && bsn_topk_cmp_row_vs_slab(
+                ks_view, r, result_blk, source_blk,
+                chunk_idx, row_ord_base + r, h, global_root
+            ) != .Less {
+                r += 1u64
+                continue
+            }
+            cand_rows.push(r)
+            if cand_rows.len() == cap {
+                let hi = cap / 2u64
+                while hi > 0u64 {
+                    hi -= 1u64
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, hi, cap, ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+                cand_heapified = true
+                has_lim = true
+                reject_ties_now = nkeys == 1u64
+                lim = v[cand_rows[0u64]]
+                if publish_bound {
+                    topk.bound.note_u64(lim.to_u64())
+                }
+            }
+        } else {
+            if nkeys == 1u64 || bsn_topk_cmp_chunk_rows(
+                ks_view, r, cand_rows[0u64],
+                result_blk, source_blk, descs_view, nulls_view
+            ) == .Less {
+                cand_rows[0u64] = r
+                bsn_topk_cand_sift_down(
+                    mut cand_rows, 0u64, cap, ks_view,
+                    result_blk, source_blk, descs_view, nulls_view
+                )
+                let new_lim = v[cand_rows[0u64]]
+                if new_lim != lim {
+                    lim = new_lim
+                    if publish_bound {
+                        topk.bound.note_u64(new_lim.to_u64())
+                    }
+                }
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn bsn_topk_phase1_u64(
+    v: [u64],
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    init_has_lim: bool,
+    init_lim: u64,
+    reject_ties_global: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let publish_bound = topk.bound.kind != TOPK_BOUND_NONE
+    let has_lim = init_has_lim
+    let lim = init_lim
+    let reject_ties_now = reject_ties_global
+    let cand_heapified = false
+    let r = 0u64
+    while r < rows {
+        let val = v[r]
+        if has_lim {
+            if primary_desc {
+                if reject_ties_now {
+                    if val <= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val < lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            } else {
+                if reject_ties_now {
+                    if val >= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val > lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if !cand_heapified {
+            if has_global && bsn_topk_cmp_row_vs_slab(
+                ks_view, r, result_blk, source_blk,
+                chunk_idx, row_ord_base + r, h, global_root
+            ) != .Less {
+                r += 1u64
+                continue
+            }
+            cand_rows.push(r)
+            if cand_rows.len() == cap {
+                let hi = cap / 2u64
+                while hi > 0u64 {
+                    hi -= 1u64
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, hi, cap, ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+                cand_heapified = true
+                has_lim = true
+                reject_ties_now = nkeys == 1u64
+                lim = v[cand_rows[0u64]]
+                if publish_bound {
+                    topk.bound.note_u64(lim)
+                }
+            }
+        } else {
+            if nkeys == 1u64 || bsn_topk_cmp_chunk_rows(
+                ks_view, r, cand_rows[0u64],
+                result_blk, source_blk, descs_view, nulls_view
+            ) == .Less {
+                cand_rows[0u64] = r
+                bsn_topk_cand_sift_down(
+                    mut cand_rows, 0u64, cap, ks_view,
+                    result_blk, source_blk, descs_view, nulls_view
+                )
+                let new_lim = v[cand_rows[0u64]]
+                if new_lim != lim {
+                    lim = new_lim
+                    if publish_bound {
+                        topk.bound.note_u64(new_lim)
+                    }
+                }
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn bsn_topk_phase1_i32(
+    v: [i32],
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    init_has_lim: bool,
+    init_lim: i32,
+    reject_ties_global: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let publish_bound = topk.bound.kind != TOPK_BOUND_NONE
+    let has_lim = init_has_lim
+    let lim = init_lim
+    let reject_ties_now = reject_ties_global
+    let cand_heapified = false
+    let r = 0u64
+    while r < rows {
+        let val = v[r]
+        if has_lim {
+            if primary_desc {
+                if reject_ties_now {
+                    if val <= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val < lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            } else {
+                if reject_ties_now {
+                    if val >= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val > lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if !cand_heapified {
+            if has_global && bsn_topk_cmp_row_vs_slab(
+                ks_view, r, result_blk, source_blk,
+                chunk_idx, row_ord_base + r, h, global_root
+            ) != .Less {
+                r += 1u64
+                continue
+            }
+            cand_rows.push(r)
+            if cand_rows.len() == cap {
+                let hi = cap / 2u64
+                while hi > 0u64 {
+                    hi -= 1u64
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, hi, cap, ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+                cand_heapified = true
+                has_lim = true
+                reject_ties_now = nkeys == 1u64
+                lim = v[cand_rows[0u64]]
+                if publish_bound {
+                    topk.bound.note_i64(lim.to_i64())
+                }
+            }
+        } else {
+            if nkeys == 1u64 || bsn_topk_cmp_chunk_rows(
+                ks_view, r, cand_rows[0u64],
+                result_blk, source_blk, descs_view, nulls_view
+            ) == .Less {
+                cand_rows[0u64] = r
+                bsn_topk_cand_sift_down(
+                    mut cand_rows, 0u64, cap, ks_view,
+                    result_blk, source_blk, descs_view, nulls_view
+                )
+                let new_lim = v[cand_rows[0u64]]
+                if new_lim != lim {
+                    lim = new_lim
+                    if publish_bound {
+                        topk.bound.note_i64(new_lim.to_i64())
+                    }
+                }
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn bsn_topk_phase1_i64(
+    v: [i64],
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    init_has_lim: bool,
+    init_lim: i64,
+    reject_ties_global: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let publish_bound = topk.bound.kind != TOPK_BOUND_NONE
+    let has_lim = init_has_lim
+    let lim = init_lim
+    let reject_ties_now = reject_ties_global
+    let cand_heapified = false
+    let r = 0u64
+    while r < rows {
+        let val = v[r]
+        if has_lim {
+            if primary_desc {
+                if reject_ties_now {
+                    if val <= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val < lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            } else {
+                if reject_ties_now {
+                    if val >= lim {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if val > lim {
+                        r += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if !cand_heapified {
+            if has_global && bsn_topk_cmp_row_vs_slab(
+                ks_view, r, result_blk, source_blk,
+                chunk_idx, row_ord_base + r, h, global_root
+            ) != .Less {
+                r += 1u64
+                continue
+            }
+            cand_rows.push(r)
+            if cand_rows.len() == cap {
+                let hi = cap / 2u64
+                while hi > 0u64 {
+                    hi -= 1u64
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, hi, cap, ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+                cand_heapified = true
+                has_lim = true
+                reject_ties_now = nkeys == 1u64
+                lim = v[cand_rows[0u64]]
+                if publish_bound {
+                    topk.bound.note_i64(lim)
+                }
+            }
+        } else {
+            if nkeys == 1u64 || bsn_topk_cmp_chunk_rows(
+                ks_view, r, cand_rows[0u64],
+                result_blk, source_blk, descs_view, nulls_view
+            ) == .Less {
+                cand_rows[0u64] = r
+                bsn_topk_cand_sift_down(
+                    mut cand_rows, 0u64, cap, ks_view,
+                    result_blk, source_blk, descs_view, nulls_view
+                )
+                let new_lim = v[cand_rows[0u64]]
+                if new_lim != lim {
+                    lim = new_lim
+                    if publish_bound {
+                        topk.bound.note_i64(new_lim)
+                    }
+                }
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn bsn_topk_phase1_str(
+    sc: bh_types.StringColumn,
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    has_global_key: bool,
+    allow_tie_reject: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let publish_bound = topk.bound.kind != TOPK_BOUND_NONE
+    let has_global_str = if has_global_key {
+        match h.key_block.columns[0u64].data {
+            .String(_) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    let global_bytes: [u8] = if has_global_str {
+        match h.key_block.columns[0u64].data {
+            .String(gsc) => gsc.get_view(global_root),
+            _ => [],
+        }
+    } else {
+        []
+    }
+    let lim_from_cand = false
+    let lim_cand_row = 0u64
+    let has_lim = has_global_str
+    let reject_ties_now = nkeys == 1u64 && allow_tie_reject
+    let cand_heapified = false
+    let r = 0u64
+    while r < rows {
+        if has_lim {
+            let lim_bytes = if lim_from_cand {
+                sc.get_view(lim_cand_row)
+            } else {
+                global_bytes
+            }
+            let o = std.bytes.cmp(sc.get_view(r), lim_bytes)
+            if primary_desc {
+                if reject_ties_now {
+                    if o != .Greater {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if o == .Less {
+                        r += 1u64
+                        continue
+                    }
+                }
+            } else {
+                if reject_ties_now {
+                    if o != .Less {
+                        r += 1u64
+                        continue
+                    }
+                } else {
+                    if o == .Greater {
+                        r += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if !cand_heapified {
+            if has_global && bsn_topk_cmp_row_vs_slab(
+                ks_view, r, result_blk, source_blk,
+                chunk_idx, row_ord_base + r, h, global_root
+            ) != .Less {
+                r += 1u64
+                continue
+            }
+            cand_rows.push(r)
+            if cand_rows.len() == cap {
+                let hi = cap / 2u64
+                while hi > 0u64 {
+                    hi -= 1u64
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, hi, cap, ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+                cand_heapified = true
+                has_lim = true
+                lim_from_cand = true
+                lim_cand_row = cand_rows[0u64]
+                reject_ties_now = nkeys == 1u64
+                if publish_bound {
+                    topk.bound.note_string(sc.get_view(lim_cand_row))
+                }
+            }
+        } else {
+            if nkeys == 1u64 || bsn_topk_cmp_chunk_rows(
+                ks_view, r, cand_rows[0u64],
+                result_blk, source_blk, descs_view, nulls_view
+            ) == .Less {
+                cand_rows[0u64] = r
+                bsn_topk_cand_sift_down(
+                    mut cand_rows, 0u64, cap, ks_view,
+                    result_blk, source_blk, descs_view, nulls_view
+                )
+                let new_root = cand_rows[0u64]
+                if new_root != lim_cand_row {
+                    lim_cand_row = new_root
+                    if publish_bound {
+                        topk.bound.note_string(sc.get_view(new_root))
+                    }
+                }
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn bsn_topk_phase1_generic(
+    pcol: bh_types.ColumnData,
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    has_global_key: bool,
+    allow_tie_reject: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let publish_bound = topk.bound.kind != TOPK_BOUND_NONE
+    let bound = if has_global_key {
+        bsn_read_primary_bound(h.key_block.columns[0u64].data, global_root)
+    } else {
+        BsnPrimaryBound.None
+    }
+    let has_bound = match bound { .None => false, _ => true }
+    let reject_ties_now = nkeys == 1u64 && allow_tie_reject
+    let cand_heapified = false
+    let cand_root_row = 0u64
+    let r = 0u64
+    while r < rows {
+        if cand_heapified {
+            if has_bound && !bsn_col_primary_can_enter(
+                pcol, r, bound, pcol, cand_root_row, primary_desc, reject_ties_now
+            ) {
+                r += 1u64
+                continue
+            }
+            if bsn_topk_cmp_chunk_rows(
+                ks_view, r, cand_root_row,
+                result_blk, source_blk, descs_view, nulls_view
+            ) == .Less {
+                cand_rows[0u64] = r
+                bsn_topk_cand_sift_down(
+                    mut cand_rows, 0u64, cap, ks_view,
+                    result_blk, source_blk, descs_view, nulls_view
+                )
+                cand_root_row = cand_rows[0u64]
+                bound = bsn_read_primary_bound(pcol, cand_root_row)
+                has_bound = match bound { .None => false, _ => true }
+                if publish_bound {
+                    topk.bound.note_column_value(pcol, cand_root_row)
+                }
+            }
+        } else {
+            if has_global {
+                if has_bound && has_global_key && !bsn_col_primary_can_enter(
+                    pcol, r, bound, h.key_block.columns[0u64].data, global_root,
+                    primary_desc, reject_ties_now
+                ) {
+                    r += 1u64
+                    continue
+                }
+                if bsn_topk_cmp_row_vs_slab(
+                    ks_view, r, result_blk, source_blk,
+                    chunk_idx, row_ord_base + r, h, global_root
+                ) != .Less {
+                    r += 1u64
+                    continue
+                }
+            }
+            cand_rows.push(r)
+            if cand_rows.len() == cap {
+                let hi = cap / 2u64
+                while hi > 0u64 {
+                    hi -= 1u64
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, hi, cap, ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+                cand_heapified = true
+                cand_root_row = cand_rows[0u64]
+                reject_ties_now = nkeys == 1u64
+                bound = bsn_read_primary_bound(pcol, cand_root_row)
+                has_bound = match bound { .None => false, _ => true }
+                if publish_bound {
+                    topk.bound.note_column_value(pcol, cand_root_row)
+                }
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn bsn_topk_phase1_dispatch(
+    pcol: bh_types.ColumnData,
+    rows: u64,
+    cap: u64,
+    nkeys: u64,
+    primary_desc: bool,
+    has_global: bool,
+    global_root: u64,
+    has_global_key: bool,
+    allow_tie_reject: bool,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    h: BsnColumnarTopKHeap,
+    ks_view: [BsnOrderKeySource],
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    descs_view: [bool],
+    nulls_view: [bool],
+    topk: TopKPushdown,
+    mut cand_rows: Vec<u64>
+) {
+    let reject_ties_global = nkeys == 1u64 && allow_tie_reject
+    match pcol {
+        .UInt32(v) => {
+            let (init_has_lim, init_lim): (bool, u32) = if has_global_key {
+                match bsn_col_unsigned_val(h.key_block.columns[0u64].data, global_root) {
+                    .Some(gu) => {
+                        if gu <= 4294967295u64 { (true, gu.to_u32()) } else { (false, 0u32) }
+                    }
+                    .None => (false, 0u32),
+                }
+            } else {
+                (false, 0u32)
+            }
+            bsn_topk_phase1_u32(
+                v.view_of(), rows, cap, nkeys, primary_desc,
+                has_global, global_root, init_has_lim, init_lim, reject_ties_global,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+        .DateTime(v) => {
+            let (init_has_lim, init_lim): (bool, u32) = if has_global_key {
+                match bsn_col_unsigned_val(h.key_block.columns[0u64].data, global_root) {
+                    .Some(gu) => {
+                        if gu <= 4294967295u64 { (true, gu.to_u32()) } else { (false, 0u32) }
+                    }
+                    .None => (false, 0u32),
+                }
+            } else {
+                (false, 0u32)
+            }
+            bsn_topk_phase1_u32(
+                v.view_of(), rows, cap, nkeys, primary_desc,
+                has_global, global_root, init_has_lim, init_lim, reject_ties_global,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+        .UInt64(v) => {
+            let (init_has_lim, init_lim): (bool, u64) = if has_global_key {
+                match bsn_col_unsigned_val(h.key_block.columns[0u64].data, global_root) {
+                    .Some(gu) => (true, gu),
+                    .None => (false, 0u64),
+                }
+            } else {
+                (false, 0u64)
+            }
+            bsn_topk_phase1_u64(
+                v.view_of(), rows, cap, nkeys, primary_desc,
+                has_global, global_root, init_has_lim, init_lim, reject_ties_global,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+        .Int32(v) => {
+            let (init_has_lim, init_lim): (bool, i32) = if has_global_key {
+                match bsn_col_signed_val(h.key_block.columns[0u64].data, global_root) {
+                    .Some(pair) => {
+                        let (gs, sc) = pair
+                        if sc == -1i64 && gs >= -2147483648i64 && gs <= 2147483647i64 {
+                            (true, gs.to_i32())
+                        } else {
+                            (false, 0i32)
+                        }
+                    }
+                    .None => (false, 0i32),
+                }
+            } else {
+                (false, 0i32)
+            }
+            bsn_topk_phase1_i32(
+                v.view_of(), rows, cap, nkeys, primary_desc,
+                has_global, global_root, init_has_lim, init_lim, reject_ties_global,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+        .Int64(v) => {
+            let (init_has_lim, init_lim): (bool, i64) = if has_global_key {
+                match bsn_col_signed_val(h.key_block.columns[0u64].data, global_root) {
+                    .Some(pair) => {
+                        let (gs, sc) = pair
+                        if sc == -1i64 { (true, gs) } else { (false, 0i64) }
+                    }
+                    .None => (false, 0i64),
+                }
+            } else {
+                (false, 0i64)
+            }
+            bsn_topk_phase1_i64(
+                v.view_of(), rows, cap, nkeys, primary_desc,
+                has_global, global_root, init_has_lim, init_lim, reject_ties_global,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+        .String(sc) => {
+            bsn_topk_phase1_str(
+                sc, rows, cap, nkeys, primary_desc,
+                has_global, global_root, has_global_key, allow_tie_reject,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+        _ => {
+            bsn_topk_phase1_generic(
+                pcol, rows, cap, nkeys, primary_desc,
+                has_global, global_root, has_global_key, allow_tie_reject,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            )
+        }
+    }
+}
+
+priv fn bsn_topk_feed_chunk_block(
+    mut h: BsnColumnarTopKHeap,
+    chunk_idx: u64,
+    row_ord_base: u64,
+    rows: u64,
+    mut key_sources: Vec<BsnOrderKeySource>,
+    result_blk: bh_types.Block,
+    source_blk: bh_types.Block,
+    payload_src: bh_types.Block,
+    raw_idxs: [u64],
+    base_row: u64,
+    store_lm_row: bool,
+    topk: TopKPushdown,
+    allow_tie_reject: bool
+) {
+    if h.cap == 0u64 || rows == 0u64 {
+        return ()
+    }
+    // Materialize any Sparse key source once per chunk so inner comparisons are dense.
+    let ki_m = 0u64
+    while ki_m < key_sources.len() {
+        let is_sp = match key_sources[ki_m] {
+            .ResultCol(ci) => result_blk.columns[ci].data.is_sparse(),
+            .SourceCol(ci) => source_blk.columns[ci].data.is_sparse(),
+            .Owned(col) => col.data.is_sparse(),
+        }
+        if is_sp {
+            let dense_col = match key_sources[ki_m] {
+                .ResultCol(ci) => bh_types.Column {
+                    name: result_blk.columns[ci].name.clone()
+                    dtype: result_blk.columns[ci].dtype.clone()
+                    data: result_blk.columns[ci].data.to_dense_ref()
+                },
+                .SourceCol(ci) => bh_types.Column {
+                    name: source_blk.columns[ci].name.clone()
+                    dtype: source_blk.columns[ci].dtype.clone()
+                    data: source_blk.columns[ci].data.to_dense_ref()
+                },
+                .Owned(col) => bh_types.Column {
+                    name: col.name.clone()
+                    dtype: col.dtype.clone()
+                    data: col.data.to_dense_ref()
+                },
+            }
+            key_sources[ki_m] = .Owned(dense_col)
+        }
+        ki_m += 1u64
+    }
+
+    // Phase 1: zero-copy scan keeping at most h.cap best rows via an in-chunk max-heap.
+    let nkeys = h.descs.len()
+    let has_global = h.heap.len() == h.cap
+    let global_root: u64 = if has_global { h.heap[0u64].to_u64() } else { 0u64 }
+    let has_global_key = has_global && h.key_block.columns.len() > 0u64
+    let primary_desc = if nkeys > 0u64 { h.descs[0u64] } else { false }
+    let cand_rows: Vec<u64> = []
+    let ks_view = key_sources.view_of()
+    let descs_view = h.descs.view_of()
+    let nulls_view = h.nulls_firsts.view_of()
+    if nkeys > 0u64 && ks_view.len() > 0u64 {
+        match ks_view[0u64] {
+            .ResultCol(ci) => bsn_topk_phase1_dispatch(
+                result_blk.columns[ci].data, rows, h.cap, nkeys, primary_desc,
+                has_global, global_root, has_global_key, allow_tie_reject,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            ),
+            .SourceCol(ci) => bsn_topk_phase1_dispatch(
+                source_blk.columns[ci].data, rows, h.cap, nkeys, primary_desc,
+                has_global, global_root, has_global_key, allow_tie_reject,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            ),
+            .Owned(col) => bsn_topk_phase1_dispatch(
+                col.data, rows, h.cap, nkeys, primary_desc,
+                has_global, global_root, has_global_key, allow_tie_reject,
+                chunk_idx, row_ord_base, h, ks_view, result_blk, source_blk,
+                descs_view, nulls_view, topk, mut cand_rows
+            ),
+        }
+    } else {
+        let cand_heapified = false
+        let r = 0u64
+        while r < rows {
+            if has_global && bsn_topk_cmp_row_vs_slab(
+                ks_view, r, result_blk, source_blk,
+                chunk_idx, row_ord_base + r, h, global_root
+            ) != .Less {
+                r += 1u64
+                continue
+            }
+            if cand_rows.len() < h.cap {
+                cand_rows.push(r)
+                if cand_rows.len() == h.cap {
+                    let hi = cand_rows.len() / 2u64
+                    while hi > 0u64 {
+                        hi -= 1u64
+                        bsn_topk_cand_sift_down(
+                            mut cand_rows, hi, h.cap, ks_view,
+                            result_blk, source_blk, descs_view, nulls_view
+                        )
+                    }
+                    cand_heapified = true
+                }
+            } else {
+                if !cand_heapified {
+                    let hi = cand_rows.len() / 2u64
+                    while hi > 0u64 {
+                        hi -= 1u64
+                        bsn_topk_cand_sift_down(
+                            mut cand_rows, hi, cand_rows.len(), ks_view,
+                            result_blk, source_blk, descs_view, nulls_view
+                        )
+                    }
+                    cand_heapified = true
+                }
+                if bsn_topk_cmp_chunk_rows(
+                    ks_view, r, cand_rows[0u64],
+                    result_blk, source_blk, descs_view, nulls_view
+                ) == .Less {
+                    cand_rows[0u64] = r
+                    bsn_topk_cand_sift_down(
+                        mut cand_rows, 0u64, cand_rows.len(), ks_view,
+                        result_blk, source_blk, descs_view, nulls_view
+                    )
+                }
+            }
+            r += 1u64
+        }
+    }
+
+    let cand_count = cand_rows.len()
+    if cand_count == 0u64 {
+        return ()
+    }
+
+    // Phase 2: single vectorized gather for <= cap candidate winners.
+    let ck_cols: Vec<bh_types.Column> = Vec.with_capacity(nkeys)
+    let ki = 0u64
+    while ki < nkeys && ki < key_sources.len() {
+        ck_cols.push(bsn_key_src_take_col(
+            key_sources[ki], result_blk, source_blk, cand_rows.view_of()
+        ))
+        ki += 1u64
+    }
+    let cand_keys_blk = bh_types.Block { columns: ck_cols, rows: cand_count }
+    let j0 = 0u64
+    while j0 < cand_count {
+        let cr = cand_rows[j0]
+        h.slot_chunk.push(chunk_idx)
+        h.slot_row_ord.push(row_ord_base + cr)
+        if store_lm_row {
+            let orig_in_block = if cr < raw_idxs.len() { raw_idxs[cr] } else { cr }
+            h.slot_lm_row.push(base_row + orig_in_block)
+        } else {
+            h.slot_lm_row.push(0u64)
+        }
+        j0 += 1u64
+    }
+    let cand_payload_blk = take_block(payload_src, cand_rows)
+    let slot_base = h.key_block.rows
+    bsn_topk_append_block(mut h.key_block, move cand_keys_blk)
+    bsn_topk_append_block(mut h.payload_block, move cand_payload_blk)
+
+    let j = 0u64
+    while j < cand_count {
+        let s = (slot_base + j).to_u32()
+        if h.heap.len() < h.cap {
+            let hi = h.heap.len()
+            h.heap.push(s)
+            bsn_topk_sift_up(mut h, hi)
+        } else if bsn_topk_cmp_slab(h, s.to_u64(), h.heap[0u64].to_u64()) == .Less {
+            h.heap[0u64] = s
+            bsn_topk_sift_down(mut h, 0u64, h.cap)
+        }
+        j += 1u64
+    }
+    let compact_limit = if h.cap * 2u64 > 256u64 { h.cap * 2u64 } else { 256u64 }
+    if h.key_block.rows > compact_limit {
+        bsn_topk_compact(mut h)
+    }
+    bsn_topk_publish_root(topk, h)
+}
+
+priv fn bsn_topk_merge_compacted(
+    mut dst: BsnColumnarTopKHeap,
+    move wr_keys: bh_types.Block,
+    move wr_payload: bh_types.Block,
+    move wr_chunk: Vec<u64>,
+    move wr_row_ord: Vec<u64>,
+    move wr_lm_row: Vec<u64>
+) {
+    let count = wr_keys.rows
+    if count == 0u64 || dst.cap == 0u64 {
+        return ()
+    }
+    let slot_base = dst.key_block.rows
+    bsn_topk_append_block(mut dst.key_block, move wr_keys)
+    bsn_topk_append_block(mut dst.payload_block, move wr_payload)
+    dst.slot_chunk.append_copy(wr_chunk)
+    dst.slot_row_ord.append_copy(wr_row_ord)
+    dst.slot_lm_row.append_copy(wr_lm_row)
+    let j = 0u64
+    while j < count {
+        let s = (slot_base + j).to_u32()
+        if dst.heap.len() < dst.cap {
+            let hi = dst.heap.len()
+            dst.heap.push(s)
+            bsn_topk_sift_up(mut dst, hi)
+        } else if bsn_topk_cmp_slab(dst, s.to_u64(), dst.heap[0u64].to_u64()) == .Less {
+            dst.heap[0u64] = s
+            bsn_topk_sift_down(mut dst, 0u64, dst.cap)
+        }
+        j += 1u64
+    }
+    let compact_limit = if dst.cap * 2u64 > 256u64 { dst.cap * 2u64 } else { 256u64 }
+    if dst.key_block.rows > compact_limit {
+        bsn_topk_compact(mut dst)
+    }
+}
+
+priv fn bsn_topk_into_sorted_winners(
+    move h: BsnColumnarTopKHeap,
+    offset: u64,
+    limit: Option<u64>
+) -> (bh_types.Block, Vec<u64>, Vec<u64>) {
+    let n = h.heap.len()
+    if n == 0u64 {
+        return (bh_types.Block.empty(), [], [])
+    }
+    let sorted_rev: Vec<u32> = Vec.with_capacity(n)
+    let sz = n
+    while sz > 0u64 {
+        sorted_rev.push(h.heap[0u64])
+        sz -= 1u64
+        if sz > 0u64 {
+            h.heap[0u64] = h.heap[sz]
+            bsn_topk_sift_down(mut h, 0u64, sz)
+        }
+    }
+    let start = if offset > n { n } else { offset }
+    let end = match limit {
+        .Some(l) => {
+            let remain = n - start
+            if l >= remain { n } else { start + l }
+        }
+        .None => n,
+    }
+    if start >= end {
+        return (bh_types.Block.empty(), [], [])
+    }
+    let count = end - start
+    let win_idxs: Vec<u64> = Vec.with_capacity(count)
+    let win_chunk: Vec<u64> = Vec.with_capacity(count)
+    let win_lm_row: Vec<u64> = Vec.with_capacity(count)
+    let p = start
+    while p < end {
+        let s = sorted_rev[n - 1u64 - p].to_u64()
+        win_idxs.push(s)
+        win_chunk.push(h.slot_chunk[s])
+        win_lm_row.push(h.slot_lm_row[s])
+        p += 1u64
+    }
+    let out_blk = take_block(h.payload_block, win_idxs)
+    (out_blk, win_chunk, win_lm_row)
+}
+
 priv fn bsn_late_mat_process_chunk_bound(
     prepared: PreparedScanPlan,
     chunk_idx: u64,
     chunk: bh_storage.ScanChunkRef,
     lm: BoundLateMatPlan,
     order_by: Vec<bh_plan.BoundOrderItem>,
-    mut heap: TopKHeap,
+    mut heap: BsnColumnarTopKHeap,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
     mut cols_seen: Vec<str>,
@@ -3557,82 +5825,38 @@ priv fn bsn_late_mat_process_chunk_bound(
     }
     add_unique_cols(mut cols_seen, sc.read_cols.clone())
     trace.rows_filtered += sc.rows
+    let empty_idxs: Vec<u64> = []
     let row_ord = 0u64
     let bi = 0u64
     while bi < sc.blocks.len() {
         let mut_work = std.mem.replace(mut sc.blocks[bi], bh_types.Block.empty())
-        let raw_idxs: Vec<u64> = if bi < sc.row_idxs.len() { sc.row_idxs[bi].clone() } else { [] }
-        let base_row = if bi < sc.base_rows.len() { sc.base_rows[bi] } else { 0u64 }
-        let work_orig: Vec<u64> = []
-        let oi = 0u64
-        while oi < mut_work.rows {
-            if oi < raw_idxs.len() {
-                work_orig.push(raw_idxs[oi])
+        let rows = mut_work.rows
+        if rows > 0u64 {
+            let base_row = if bi < sc.base_rows.len() { sc.base_rows[bi] } else { 0u64 }
+            let raw_idxs: [u64] = if bi < sc.row_idxs.len() {
+                sc.row_idxs[bi].view_of()
             } else {
-                work_orig.push(oi)
+                empty_idxs.view_of()
             }
-            oi += 1u64
-        }
-        if mut_work.rows > 0u64 {
             let tk_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
             let empty_result = bh_types.Block.empty()
-            let key_cols = bsn_eval_bound_order_key_columns(
-                order_by, empty_result, mut_work,
+            let key_sources = bsn_eval_order_key_sources(
+                order_by.view_of(), empty_result, mut_work,
                 mut stats, mut trace
             )?
-            let fast_primary = key_cols.len() > 0u64 && heap.descs.len() > 0u64
-            let primary_desc = if fast_primary { heap.descs[0u64] } else { false }
-            let reject_ties = key_cols.len() == 1u64 && allow_tie_reject
-            let bound = if fast_primary { topk_primary_bound(heap) } else { PrimaryTopKBound.None }
-            let r = 0u64
-            while r < mut_work.rows {
-                if fast_primary && primary_bound_active(bound)
-                    && !primary_row_can_enter(
-                        key_cols[0u64].data, r, bound, primary_desc, reject_ties
-                    )
-                {
-                    row_ord += 1u64
-                    r += 1u64
-                    continue
-                }
-                let key: Vec<bh_types.Field> = Vec.with_capacity(key_cols.len())
-                let ki = 0u64
-                while ki < key_cols.len() {
-                    key.push(bsn_bound_key_col_field(key_cols[ki], r))
-                    ki += 1u64
-                }
-                let tied_key = append_topk_tie_fields(key, chunk_idx, row_ord)
-                if heap.accepts(tied_key.clone()) {
-                    let single = bh_types.Block.slice_rows(mut_work, r, 1u64)
-                    let row_cols: Vec<bh_types.Column> = single.columns
-                    let orig_in_block = if r < work_orig.len() { work_orig[r] } else { r }
-                    row_cols.push(bh_types.Column {
-                        name: "__lm_chunk"
-                        dtype: .UInt64
-                        data: .UInt64([chunk_idx])
-                    })
-                    row_cols.push(bh_types.Column {
-                        name: "__lm_row"
-                        dtype: .UInt64
-                        data: .UInt64([base_row + orig_in_block])
-                    })
-                    let row_block = bh_types.Block { columns: row_cols, rows: 1u64 }
-                    heap.push_block(tied_key, row_block, row_ord)
-                    if fast_primary {
-                        bound = topk_primary_bound(heap)
-                    }
-                    topk_publish_shared_root(topk, heap)
-                }
-                row_ord += 1u64
-                r += 1u64
-            }
+            bsn_topk_feed_chunk_block(
+                mut heap, chunk_idx, row_ord, rows,
+                mut key_sources, empty_result, mut_work, mut_work,
+                raw_idxs, base_row, true, topk, allow_tie_reject
+            )
+            row_ord += rows
             if trace_on {
                 trace.topk_sort_ns += bh_trace.elapsed_since(tk_t0)
             }
         }
         bi += 1u64
     }
-    topk_publish_shared_root(topk, heap)
+    bsn_topk_publish_root(topk, heap)
 }
 
 priv fn bsn_parallel_late_worker_bound(
@@ -3641,22 +5865,22 @@ priv fn bsn_parallel_late_worker_bound(
     chunks: Vec<bh_storage.ScanChunkRef>,
     chunk_ids: Vec<u64>,
     cap: u64,
-    ext_descs: Vec<bool>,
-    ext_nulls: Vec<bool>,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>,
     prepared: PreparedScanPlan,
     order_by: Vec<bh_plan.BoundOrderItem>,
     lm: BoundLateMatPlan,
     topk: TopKPushdown,
     allow_tie_reject: bool,
     prof: Case2ProfileIds
-) -> ParallelTopKWorkerResult
+) -> BsnTopKWorkerResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     let wscope = bh_trace.WorkerScope.begin(bh_trace.QueryTracer.is_enabled())
     defer finish_worker_scope(wscope)
     let w_op_snap = op_perf_begin(if prof.scan_node_id > 0u64 || prof.sort_node_id > 0u64 { 1u64 } else { 0u64 })
     let ctx = bh_storage.WorkerReadCtx.new()
-    let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
+    let heap = bsn_topk_heap_new(cap, descs, nulls_firsts)
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
@@ -3680,9 +5904,14 @@ priv fn bsn_parallel_late_worker_bound(
             idx += 1u64
         }
     }
+    bsn_topk_compact(mut heap)
     let (w_scan_ns, w_proj_ns, w_sort_ns) = bsn_case2_record_worker(prof, w_op_snap, stats, trace, false)
-    ParallelTopKWorkerResult {
-        candidates: topk_heap_into_candidates(heap)
+    BsnTopKWorkerResult {
+        key_block: heap.key_block
+        payload_block: heap.payload_block
+        slot_chunk: heap.slot_chunk
+        slot_row_ord: heap.slot_row_ord
+        slot_lm_row: heap.slot_lm_row
         stats: stats
         trace: trace
         read_cols: read_cols
@@ -3694,8 +5923,8 @@ priv fn bsn_parallel_late_worker_bound(
 }
 
 /// Runs two-stage Late Materialization with a parallel morsel-stealing Stage 1
-/// TopKHeap and parallel Stage 2 late-column reads. Returns `None` when the
-/// plan does not meet the late-materialization eligibility rules.
+/// slab-backed TopKHeap and parallel block-based Stage 2 late-column reads.
+/// Returns `None` when the plan does not meet the late-materialization eligibility rules.
 pub fn try_exec_late_mat_topk_bound(
     prepared: PreparedScanPlan,
     raw_order_by: Vec<bh_plan.BoundOrderItem>,
@@ -3754,9 +5983,7 @@ pub fn try_exec_late_mat_topk_bound(
     // (chunk_idx, row_ord) order, so tie rejection is sound only there.
     let allow_tie_reject = topk_ids_increasing(scan_ids.clone())
     let threads = effective_threads()
-    let (ext_descs, ext_nulls) = extend_topk_tie_dirs(descs.clone(), nulls_firsts.clone())
-    let heap = TopKHeap.new(cap, ext_descs.clone(), ext_nulls.clone())
-    let seq = 0u64
+    let heap = bsn_topk_heap_new(cap, descs.clone(), nulls_firsts.clone())
     let ran_parallel = n_lm >= 2u64 && threads >= 2u64
     let max_w_scan_ns = 0u64
     let max_w_sort_ns = 0u64
@@ -3767,18 +5994,18 @@ pub fn try_exec_late_mat_topk_bound(
         let next_stripe = std.sync.Atomic.new<u64>(0u64)
         let chunks = scan_chunks.clone()
         let chunks_ids = scan_ids.clone()
-        let raw_results: Vec<std.Result<ParallelTopKWorkerResult, Error>> =
-            std.tasks.for_n_bounded<std.Result<ParallelTopKWorkerResult, Error>>(
+        let raw_results: Vec<std.Result<BsnTopKWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<BsnTopKWorkerResult, Error>>(
                 workers,
                 workers,
-                |_wi: u64| -> std.Result<ParallelTopKWorkerResult, Error> {
+                |_wi: u64| -> std.Result<BsnTopKWorkerResult, Error> {
                     try {
                         // Parallel morsel-stealing workers observe chunks out
                         // of order, so rejecting equal primary keys would break
                         // deterministic (chunk_idx, row_ord) tie ordering.
                         .Ok(bsn_parallel_late_worker_bound(
                             next_stripe, stripes, chunks, chunks_ids, cap,
-                            ext_descs, ext_nulls,
+                            descs, nulls_firsts,
                             prepared, order_by, lm,
                             topk_pushdown, false, prof
                         )?)
@@ -3787,7 +6014,7 @@ pub fn try_exec_late_mat_topk_bound(
                     }
                 }
             )
-        let worker_results: Vec<ParallelTopKWorkerResult> = []
+        let worker_results: Vec<BsnTopKWorkerResult> = []
         for raw in move raw_results {
             match raw {
                 .Ok(r) => worker_results.push(r),
@@ -3796,8 +6023,10 @@ pub fn try_exec_late_mat_topk_bound(
         }
         let merge_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
         for wr in move worker_results {
-            let ParallelTopKWorkerResult {
-                candidates, stats: ws, trace: wt, read_cols: wc, parts_seen: wp,
+            let BsnTopKWorkerResult {
+                key_block: wk, payload_block: wp_blk,
+                slot_chunk: wc_idx, slot_row_ord: wr_ord, slot_lm_row: wlm_row,
+                stats: ws, trace: wt, read_cols: wc, parts_seen: wp,
                 op_scan_ns, op_proj_ns: _, op_sort_ns
             } = move wr
             if op_scan_ns > max_w_scan_ns { max_w_scan_ns = op_scan_ns }
@@ -3806,7 +6035,9 @@ pub fn try_exec_late_mat_topk_bound(
             trace.accumulate(wt)
             add_unique_cols(mut cols_seen, wc)
             add_unique_parts(mut parts_seen, wp)
-            seq = push_topk_candidates(mut heap, move candidates, mut seq)
+            bsn_topk_merge_compacted(
+                mut heap, move wk, move wp_blk, move wc_idx, move wr_ord, move wlm_row
+            )
         }
         if trace_on {
             let mdt = bh_trace.elapsed_since(merge_t0)
@@ -3826,27 +6057,19 @@ pub fn try_exec_late_mat_topk_bound(
             pos += 1u64
         }
     }
+    let off = match offset {
+        .Some(o) => o,
+        .None => 0u64,
+    }
     let sort_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-    let sorted_blocks = heap.into_sorted_row_blocks()
+    let (stage1_block, win_chunk, win_row) = bsn_topk_into_sorted_winners(move heap, off, limit)
     if trace_on {
         let sdt = bh_trace.elapsed_since(sort_t0)
         trace.topk_sort_ns += sdt
         coord_sort_ns += sdt
     }
-    let total = sorted_blocks.len()
-    let off = match offset {
-        .Some(o) => o,
-        .None => 0u64,
-    }
-    let start = if off > total { total } else { off }
-    let end = match limit {
-        .Some(l) => {
-            let remain = total - start
-            if l >= remain { total } else { start + l }
-        }
-        .None => total,
-    }
-    if start >= end {
+    let winner_count = win_chunk.len()
+    if winner_count == 0u64 {
         stats.parts_read += parts_seen.len()
         trace.parts_read += parts_seen.len()
         trace.cols_read += cols_seen.len()
@@ -3864,53 +6087,18 @@ pub fn try_exec_late_mat_topk_bound(
         }
         return .Some(schema_block)
     }
-    let winner_count = end - start
-    let win_chunk: Vec<u64> = []
-    let win_row: Vec<u64> = []
-    let win_stage_fields: Vec<Vec<bh_types.Field>> = []
-    let wi0 = start
-    while wi0 < end {
-        let stage_fields: Vec<bh_types.Field> = []
-        let si = 0u64
-        while si < lm.stage1_cols.len() {
-            if si < sorted_blocks[wi0].columns.len() {
-                stage_fields.push(sorted_blocks[wi0].columns[si].data.get_field(0u64))
-            } else {
-                stage_fields.push(.Null)
-            }
-            si += 1u64
-        }
-        let meta_idx = lm.stage1_cols.len()
-        let cidx = match sorted_blocks[wi0].columns[meta_idx].data.get_field(0u64) {
-            .UInt64(v) => v,
-            _ => 0u64,
-        }
-        let rrow = match sorted_blocks[wi0].columns[meta_idx + 1u64].data.get_field(0u64) {
-            .UInt64(v) => v,
-            _ => 0u64,
-        }
-        win_chunk.push(cidx)
-        win_row.push(rrow)
-        win_stage_fields.push(stage_fields)
-        wi0 += 1u64
-    }
     let unique_chunks: Vec<u64> = []
     for ci in win_chunk.clone() {
         if !unique_chunks.contains(ci) {
             unique_chunks.push(ci)
         }
     }
-    let win_late_fields: Vec<Vec<bh_types.Field>> = []
-    let init_i = 0u64
-    while init_i < winner_count {
-        win_late_fields.push([])
-        init_i += 1u64
-    }
     let late_cols = lm.late_cols.clone()
+    let batches: Vec<LateReadBlockBatch> = []
     let late_read_t0: u64 = if op_on { bh_trace.now_ns() } else { 0u64 }
     if unique_chunks.len() >= 2u64 && threads >= 2u64 {
         let workers = min_u64(threads, unique_chunks.len())
-        let raw_reads = run_parallel_late_reads(
+        let raw_reads = run_parallel_late_read_blocks(
             workers,
             unique_chunks,
             lm_chunks,
@@ -3926,8 +6114,9 @@ pub fn try_exec_late_mat_topk_bound(
                     for rd in move reads {
                         stats_add(mut stats, rd.stats)
                         trace.accumulate(rd.trace)
-                        for m in move rd.matches {
-                            win_late_fields[m.winner_idx] = m.fields
+                        match rd.batch {
+                            .Some(b) => batches.push(move b),
+                            .None => (),
                         }
                     }
                 }
@@ -3940,44 +6129,116 @@ pub fn try_exec_late_mat_topk_bound(
         let ui = 0u64
         while ui < unique_chunks.len() {
             let cidx = unique_chunks[ui]
-            let matches = read_late_chunk_fields_with_ctx(
+            let bopt = read_late_chunk_block_with_ctx(
                 prepared.db, prepared.table, cidx,
                 lm_chunks[cidx], late_cols,
                 win_chunk, win_row, mut stats, mut trace, mut late_ctx
             )?
-            for m in move matches {
-                win_late_fields[m.winner_idx] = m.fields
+            match bopt {
+                .Some(b) => batches.push(move b),
+                .None => (),
             }
             ui += 1u64
         }
         add_unique_cols(mut cols_seen, late_cols.clone())
     }
     let coord_scan_ns: u64 = if op_on { bh_trace.elapsed_since(late_read_t0) } else { 0u64 }
-    let out_cols: Vec<bh_types.Column> = []
+    let late_block = if batches.len() == 0u64 {
+        bh_types.Block.empty()
+    } else if batches.len() == 1u64 {
+        let reorder: Vec<u64> = Vec.filled(winner_count, 0u64)
+        let is_ident = true
+        let k = 0u64
+        while k < batches[0u64].winner_idxs.len() {
+            let wi = batches[0u64].winner_idxs[k]
+            reorder[wi] = k
+            if wi != k {
+                is_ident = false
+            }
+            k += 1u64
+        }
+        let only_blk = std.mem.replace(mut batches[0u64].block, bh_types.Block.empty())
+        if is_ident && reorder.len() == only_blk.rows {
+            only_blk
+        } else {
+            take_block(only_blk, reorder)
+        }
+    } else {
+        let run_ids: Vec<u32> = Vec.filled(winner_count, 0u32)
+        let row_idxs: Vec<u32> = Vec.filled(winner_count, 0u32)
+        let gather_blks: Vec<bh_types.Block> = Vec.with_capacity(batches.len())
+        let bbi = 0u64
+        while bbi < batches.len() {
+            let b_idxs = batches[bbi].winner_idxs
+            let k = 0u64
+            while k < b_idxs.len() {
+                let wi = b_idxs[k]
+                run_ids[wi] = bbi.to_u32()
+                row_idxs[wi] = k.to_u32()
+                k += 1u64
+            }
+            let blk = std.mem.replace(mut batches[bbi].block, bh_types.Block.empty())
+            gather_blks.push(move blk)
+            bbi += 1u64
+        }
+        bh_types.Block.gather_rows(
+            gather_blks.view_of(), run_ids.view_of(), row_idxs.view_of()
+        )
+    }
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(prepared.projected.len())
     let pi = 0u64
     while pi < prepared.projected.len() {
         let cname = prepared.projected[pi].clone()
-        let dt = match spec_column_dtype(prepared.table_spec, cname) {
-            .Some(d) => d,
-            .None => fail Error { code: 43u32, msg: "projected column '$cname' missing from table spec" },
-        }
-        let data = bh_types.ColumnData.new_empty(dt.clone())
+        let has_dup = output_name_has_later_duplicate(prepared.projected, pi, cname)
         let st_idx = find_name_index(lm.stage1_cols, cname)
         let lt_idx = find_name_index(lm.late_cols, cname)
-        let j = 0u64
-        while j < winner_count {
-            match st_idx {
-                .Some(si) => data.push_field(win_stage_fields[j][si].clone_field()),
-                .None => {
-                    match lt_idx {
-                        .Some(li) => data.push_field(win_late_fields[j][li].clone_field()),
-                        .None => data.push_field(default_field(dt)),
+        match st_idx {
+            .Some(si) => {
+                if has_dup {
+                    out_cols.push(bh_types.Column {
+                        name: cname.clone()
+                        dtype: stage1_block.columns[si].dtype.clone()
+                        data: stage1_block.columns[si].data.clone_data()
+                    })
+                } else {
+                    let moved = std.mem.replace(
+                        mut stage1_block.columns[si],
+                        bh_types.Column { name: "", dtype: .UInt8, data: .UInt8([]) }
+                    )
+                    out_cols.push(bh_types.Column {
+                        name: cname
+                        dtype: moved.dtype
+                        data: moved.data
+                    })
+                }
+            }
+            .None => {
+                match lt_idx {
+                    .Some(li) => {
+                        if has_dup {
+                            out_cols.push(bh_types.Column {
+                                name: cname.clone()
+                                dtype: late_block.columns[li].dtype.clone()
+                                data: late_block.columns[li].data.clone_data()
+                            })
+                        } else {
+                            let moved = std.mem.replace(
+                                mut late_block.columns[li],
+                                bh_types.Column { name: "", dtype: .UInt8, data: .UInt8([]) }
+                            )
+                            out_cols.push(bh_types.Column {
+                                name: cname
+                                dtype: moved.dtype
+                                data: moved.data
+                            })
+                        }
+                    }
+                    .None => {
+                        fail Error { code: 43u32, msg: "projected column '$cname' missing from late materialization" }
                     }
                 }
             }
-            j += 1u64
         }
-        out_cols.push(bh_types.Column { name: cname, dtype: dt, data: data })
         pi += 1u64
     }
     let assembled = bh_types.Block { columns: out_cols, rows: winner_count }
@@ -4004,7 +6265,7 @@ pub fn try_exec_late_mat_topk_bound(
 }
 
 // ---------------------------------------------------------------------------
-// Parallel morsel-stealing TopKHeap scan over BoundExpr
+// Parallel morsel-stealing slab-backed TopKHeap scan over BoundExpr
 // ---------------------------------------------------------------------------
 
 priv fn bsn_bound_topk_process_chunk(
@@ -4013,7 +6274,7 @@ priv fn bsn_bound_topk_process_chunk(
     chunk: bh_storage.ScanChunkRef,
     order_by: Vec<bh_plan.BoundOrderItem>,
     proj_items: Vec<bh_plan.BoundProjectionItem>,
-    mut heap: TopKHeap,
+    mut heap: BsnColumnarTopKHeap,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
     mut cols_seen: Vec<str>,
@@ -4037,10 +6298,11 @@ priv fn bsn_bound_topk_process_chunk(
     }
     add_unique_cols(mut cols_seen, sc.read_cols.clone())
     trace.rows_filtered += sc.rows
+    let empty_idxs: Vec<u64> = []
     let row_ord = 0u64
     let bi = 0u64
     while bi < sc.blocks.len() {
-        let work = sc.blocks[bi]
+        let work = std.mem.replace(mut sc.blocks[bi], bh_types.Block.empty())
         if work.rows == 0u64 {
             bi += 1u64
             continue
@@ -4048,51 +6310,25 @@ priv fn bsn_bound_topk_process_chunk(
         let result_cols = bsn_eval_bound_projection_columns(
             proj_items, work, mut stats, mut trace
         )?
-        let result = bh_types.Block { columns: result_cols, rows: work.rows }
+        let rows = work.rows
+        let result = bh_types.Block { columns: result_cols, rows: rows }
         let tk_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-        let key_cols = bsn_eval_bound_order_key_columns(
-            order_by, result, work,
+        let key_sources = bsn_eval_order_key_sources(
+            order_by.view_of(), result, work,
             mut stats, mut trace
         )?
-        let fast_primary = key_cols.len() > 0u64 && heap.descs.len() > 0u64
-        let primary_desc = if fast_primary { heap.descs[0u64] } else { false }
-        let reject_ties = key_cols.len() == 1u64 && allow_tie_reject
-        let bound = if fast_primary { topk_primary_bound(heap) } else { PrimaryTopKBound.None }
-        let r = 0u64
-        while r < result.rows {
-            if fast_primary && primary_bound_active(bound)
-                && !primary_row_can_enter(
-                    key_cols[0u64].data, r, bound, primary_desc, reject_ties
-                )
-            {
-                row_ord += 1u64
-                r += 1u64
-                continue
-            }
-            let key: Vec<bh_types.Field> = Vec.with_capacity(key_cols.len())
-            let ki = 0u64
-            while ki < key_cols.len() {
-                key.push(bsn_bound_key_col_field(key_cols[ki], r))
-                ki += 1u64
-            }
-            let full_key = append_topk_tie_fields(key, chunk_idx, row_ord)
-            if heap.accepts(full_key.clone()) {
-                let row_block = bh_types.Block.slice(result, r, r + 1u64)
-                heap.push_block(full_key, row_block, row_ord)
-                if fast_primary {
-                    bound = topk_primary_bound(heap)
-                }
-                topk_publish_shared_root(topk, heap)
-            }
-            row_ord += 1u64
-            r += 1u64
-        }
+        bsn_topk_feed_chunk_block(
+            mut heap, chunk_idx, row_ord, rows,
+            mut key_sources, result, work, result,
+            empty_idxs.view_of(), 0u64, false, topk, allow_tie_reject
+        )
+        row_ord += rows
         if trace_on {
             trace.topk_sort_ns += bh_trace.elapsed_since(tk_t0)
         }
         bi += 1u64
     }
-    topk_publish_shared_root(topk, heap)
+    bsn_topk_publish_root(topk, heap)
 }
 
 priv fn bsn_parallel_stream_topk_worker_bound(
@@ -4101,22 +6337,22 @@ priv fn bsn_parallel_stream_topk_worker_bound(
     chunks: Vec<bh_storage.ScanChunkRef>,
     chunk_ids: Vec<u64>,
     cap: u64,
-    ext_descs: Vec<bool>,
-    ext_nulls: Vec<bool>,
+    descs: Vec<bool>,
+    nulls_firsts: Vec<bool>,
     prepared: PreparedScanPlan,
     order_by: Vec<bh_plan.BoundOrderItem>,
     proj_items: Vec<bh_plan.BoundProjectionItem>,
     topk: TopKPushdown,
     allow_tie_reject: bool,
     prof: Case2ProfileIds
-) -> ParallelTopKWorkerResult
+) -> BsnTopKWorkerResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     let wscope = bh_trace.WorkerScope.begin(bh_trace.QueryTracer.is_enabled())
     defer finish_worker_scope(wscope)
     let w_op_snap = op_perf_begin(if prof.scan_node_id > 0u64 || prof.sort_node_id > 0u64 { 1u64 } else { 0u64 })
     let ctx = bh_storage.WorkerReadCtx.new()
-    let heap = TopKHeap.new(cap, ext_descs, ext_nulls)
+    let heap = bsn_topk_heap_new(cap, descs, nulls_firsts)
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
@@ -4140,9 +6376,14 @@ priv fn bsn_parallel_stream_topk_worker_bound(
             idx += 1u64
         }
     }
+    bsn_topk_compact(mut heap)
     let (w_scan_ns, w_proj_ns, w_sort_ns) = bsn_case2_record_worker(prof, w_op_snap, stats, trace, true)
-    ParallelTopKWorkerResult {
-        candidates: topk_heap_into_candidates(heap)
+    BsnTopKWorkerResult {
+        key_block: heap.key_block
+        payload_block: heap.payload_block
+        slot_chunk: heap.slot_chunk
+        slot_row_ord: heap.slot_row_ord
+        slot_lm_row: heap.slot_lm_row
         stats: stats
         trace: trace
         read_cols: read_cols
@@ -4153,8 +6394,8 @@ priv fn bsn_parallel_stream_topk_worker_bound(
     }
 }
 
-/// Parallel morsel-stealing TopKHeap scan for `SortMode.TopKHeap(cap)` when
-/// Late Materialization does not apply.
+/// Parallel morsel-stealing slab-backed TopKHeap scan for `SortMode.TopKHeap(cap)`
+/// when Late Materialization does not apply.
 pub fn exec_parallel_topk_scan_bound(
     prepared: PreparedScanPlan,
     raw_order_by: Vec<bh_plan.BoundOrderItem>,
@@ -4199,9 +6440,7 @@ pub fn exec_parallel_topk_scan_bound(
     // Only the serial increasing-chunk path observes rows in increasing
     // (chunk_idx, row_ord) order, so tie rejection is sound only there.
     let allow_tie_reject = topk_ids_increasing(scan_ids.clone())
-    let (ext_descs, ext_nulls) = extend_topk_tie_dirs(descs, nulls_firsts)
-    let heap = TopKHeap.new(cap, ext_descs.clone(), ext_nulls.clone())
-    let seq = 0u64
+    let heap = bsn_topk_heap_new(cap, descs.clone(), nulls_firsts.clone())
     let threads = effective_threads()
     let ran_parallel = n_chunks >= 2u64 && threads >= 2u64
     let max_w_scan_ns = 0u64
@@ -4214,18 +6453,18 @@ pub fn exec_parallel_topk_scan_bound(
         let next_stripe = std.sync.Atomic.new<u64>(0u64)
         let chunks = scan_chunks.clone()
         let chunks_ids = scan_ids.clone()
-        let raw_results: Vec<std.Result<ParallelTopKWorkerResult, Error>> =
-            std.tasks.for_n_bounded<std.Result<ParallelTopKWorkerResult, Error>>(
+        let raw_results: Vec<std.Result<BsnTopKWorkerResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<BsnTopKWorkerResult, Error>>(
                 workers,
                 workers,
-                |_wi: u64| -> std.Result<ParallelTopKWorkerResult, Error> {
+                |_wi: u64| -> std.Result<BsnTopKWorkerResult, Error> {
                     try {
                         // Parallel morsel-stealing workers observe chunks out
                         // of order, so rejecting equal primary keys would break
                         // deterministic (chunk_idx, row_ord) tie ordering.
                         .Ok(bsn_parallel_stream_topk_worker_bound(
                             next_stripe, stripes, chunks, chunks_ids, cap,
-                            ext_descs, ext_nulls,
+                            descs, nulls_firsts,
                             prepared, order_by, proj_items,
                             topk_pushdown, false, prof
                         )?)
@@ -4234,7 +6473,7 @@ pub fn exec_parallel_topk_scan_bound(
                     }
                 }
             )
-        let worker_results: Vec<ParallelTopKWorkerResult> = []
+        let worker_results: Vec<BsnTopKWorkerResult> = []
         for raw in move raw_results {
             match raw {
                 .Ok(r) => worker_results.push(r),
@@ -4243,8 +6482,10 @@ pub fn exec_parallel_topk_scan_bound(
         }
         let merge_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
         for wr in move worker_results {
-            let ParallelTopKWorkerResult {
-                candidates, stats: ws, trace: wt, read_cols: wc, parts_seen: wp,
+            let BsnTopKWorkerResult {
+                key_block: wk, payload_block: wp_blk,
+                slot_chunk: wc_idx, slot_row_ord: wr_ord, slot_lm_row: wlm_row,
+                stats: ws, trace: wt, read_cols: wc, parts_seen: wp,
                 op_scan_ns, op_proj_ns, op_sort_ns
             } = move wr
             if op_scan_ns > max_w_scan_ns { max_w_scan_ns = op_scan_ns }
@@ -4254,7 +6495,9 @@ pub fn exec_parallel_topk_scan_bound(
             trace.accumulate(wt)
             add_unique_cols(mut cols_seen, wc)
             add_unique_parts(mut parts_seen, wp)
-            seq = push_topk_candidates(mut heap, move candidates, mut seq)
+            bsn_topk_merge_compacted(
+                mut heap, move wk, move wp_blk, move wc_idx, move wr_ord, move wlm_row
+            )
         }
         if trace_on {
             let mdt = bh_trace.elapsed_since(merge_t0)
@@ -4276,15 +6519,13 @@ pub fn exec_parallel_topk_scan_bound(
         }
     }
     let sort_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-    let sorted_rows = heap.into_sorted_row_blocks()
+    let (out, win_chunk, _) = bsn_topk_into_sorted_winners(move heap, offset, .None)
     if trace_on {
         let sdt = bh_trace.elapsed_since(sort_t0)
         trace.topk_sort_ns += sdt
         coord_sort_ns += sdt
     }
-    let total = sorted_rows.len()
-    let start = if offset > total { total } else { offset }
-    if start >= total {
+    if win_chunk.len() == 0u64 {
         stats.parts_read += parts_seen.len()
         trace.parts_read += parts_seen.len()
         trace.cols_read += cols_seen.len()
@@ -4302,17 +6543,6 @@ pub fn exec_parallel_topk_scan_bound(
             )
         }
         return empty_out
-    }
-    let out = if start == 0u64 {
-        bh_types.Block.concat_many_owned(move sorted_rows)
-    } else {
-        let tail: Vec<bh_types.Block> = Vec.with_capacity(total - start)
-        let fi = start
-        while fi < total {
-            tail.push(std.mem.replace(mut sorted_rows[fi], bh_types.Block.empty()))
-            fi += 1u64
-        }
-        bh_types.Block.concat_many_owned(move tail)
     }
     stats.parts_read += parts_seen.len()
     trace.parts_read += parts_seen.len()

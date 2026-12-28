@@ -646,7 +646,7 @@ priv fn ln_table_spec() -> bh_storage.TableSpec {
 priv fn ln_prepare_table(
     state: view std.sync.Shared<std.sync.Mutex<LnState>>,
     projected: Vec<str>
-) -> PreparedScanPlan needs { bh_storage.TableStore, bh_funcs.Functions, bh_trace.QueryTracer } fails { Error } {
+) -> PreparedScanPlan needs { bh_storage.TableStore, bh_funcs.Functions, bh_trace.QueryTracer, ExecGuard } fails { Error } {
     ln_store_create_table(state, ln_table_spec())?
     ln_store_insert(state, "default", "ln_t", ln_table_block(0u64))?
     ln_store_insert(state, "default", "ln_t", ln_table_block(32u64))?
@@ -1515,5 +1515,585 @@ test "lanes: empty_output scalar COUNT(*) filter skips output column materializa
             let cnt_name = ln_def_name(plan, c_count)
             assert ln_field_u64(res.block, cnt_name, 0u64) == 28u64
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused parallel Scan -> Join* -> [Filter/Project] -> Agg tests (Job J4-core)
+// ---------------------------------------------------------------------------
+
+priv fn ln_j_empty_schema_like(b: bh_types.Block) -> bh_types.Block {
+    bh_types.Block.slice_rows(b, 0u64, 0u64)
+}
+
+priv fn ln_j_block(cols: Vec<bh_types.Column>, rows: u64) -> bh_types.Block {
+    bh_types.Block { columns: cols.clone(), rows: rows }
+}
+
+priv fn ln_j_key_col(b: bh_types.Block, ci: u64) -> Vec<bh_types.Column> {
+    [clone_column(b.columns[ci])]
+}
+
+priv fn ln_j_field_key_str(f: bh_types.Field) -> str {
+    match f {
+        .UInt64(v) => "u:$v",
+        .Int64(v) => "i:$v",
+        .Null => "null",
+        _ => "other",
+    }
+}
+
+priv fn ln_j_sorted_rows(b: bh_types.Block) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(b.rows)
+    let r = 0u64
+    while r < b.rows {
+        let s = ""
+        let c = 0u64
+        while c < b.columns.len() {
+            if c > 0u64 {
+                std.text.push(mut s, "|")
+            }
+            std.text.push(mut s, ln_j_field_key_str(b.columns[c].data.get_field(r)))
+            c += 1u64
+        }
+        out.push(s)
+        r += 1u64
+    }
+    // Insertion sort for deterministic row comparison.
+    let i = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && std.text.cmp(out[j - 1u64], cur) is .Greater {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+priv fn ln_j_assert_blocks_equal(a: bh_types.Block, b: bh_types.Block) {
+    assert a.columns.len() == b.columns.len()
+    let c = 0u64
+    while c < a.columns.len() {
+        assert a.columns[c].name == b.columns[c].name
+        c += 1u64
+    }
+    assert a.rows == b.rows
+    let ra = ln_j_sorted_rows(a)
+    let rb = ln_j_sorted_rows(b)
+    let i = 0u64
+    while i < ra.len() {
+        assert ra[i] == rb[i]
+        i += 1u64
+    }
+}
+
+priv fn ln_j_fact_spec(name: str) -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: name.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "fk", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "val", dtype: .UInt64, codec: "" }
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+}
+
+priv fn ln_j_fact_block(base: u64) -> bh_types.Block {
+    let ids: Vec<u64> = Vec.with_capacity(32u64)
+    let fks: Vec<u64> = Vec.with_capacity(32u64)
+    let vals: Vec<u64> = Vec.with_capacity(32u64)
+    let j = 0u64
+    while j < 32u64 {
+        let id = base + j
+        ids.push(id)
+        fks.push(id % 20u64)
+        vals.push(id + 1u64)
+        j += 1u64
+    }
+    ln_j_block([
+        ln_u64_col("id", ids)
+        ln_u64_col("fk", fks)
+        ln_u64_col("val", vals)
+    ], 32u64)
+}
+
+priv fn ln_j_prepare_scan(
+    table: str,
+    projected: Vec<str>
+) -> PreparedScanPlan needs { bh_storage.TableStore, bh_funcs.Functions, bh_trace.QueryTracer, ExecGuard } fails { Error } {
+    let ss = bh_plan.ScanSpec {
+        database: "default"
+        table: table.clone()
+        engine: .MergeTree
+        projected_columns: projected.clone()
+        prewhere_expr: .None
+        prewhere_cols: []
+        late_mat_cols: []
+        residual_filter: .None
+        size_subcols: []
+        scan_req: bh_storage.ScanRequest {
+            projected_columns: projected.clone()
+            key_bounds: []
+            in_sets: []
+            key_or_branches: []
+            limit: .None
+            partition_ids: .None
+        }
+        pruning_description: ""
+        partition_pruning_description: ""
+    }
+    let trace = bh_trace.TraceMetrics.zero()
+    prepare_bound_scan_plan(ss, [], projected, "default", mut trace)?
+}
+
+priv fn ln_j_push_stage(
+    mut stages: Vec<FrozenJoinStage>,
+    kind: bh_ast.JoinKind,
+    build_block: bh_types.Block,
+    build_key_idx: u64,
+    probe_sample: bh_types.Block,
+    probe_key_expr: bh_plan.BoundExpr,
+    probe_prefix: str,
+    post_ops: Vec<StatelessOp>,
+    join_node_id: u64
+) -> bh_types.Block
+    needs { bh_funcs.Functions, ExecRuntime, ExecGuard, std.tasks.Tasks, bh_trace.QueryTracer }
+    fails { Error } {
+    let keys_only = kind is .LeftSemi || kind is .LeftAnti
+    let track_build = kind is .Right || kind is .Full
+    let ht = JoinHashTable.build(
+        build_block, ln_j_key_col(build_block, build_key_idx),
+        [.UInt64], [0u8], keys_only, false, join_node_id
+    )?
+    let build_rows = ht.build_rows
+    let left_sample = ln_j_empty_schema_like(probe_sample)
+    let right_sample = ln_j_empty_schema_like(build_block)
+    let out_cols = htj_build_output_schema(
+        kind, left_sample, right_sample, [], false, false
+    )
+    let out_sample_cols: Vec<bh_types.Column> = Vec.with_capacity(out_cols.len())
+    let oi = 0u64
+    while oi < out_cols.len() {
+        out_sample_cols.push(bh_types.Column {
+            name: out_cols[oi].name.clone()
+            dtype: out_cols[oi].dtype.clone()
+            data: bh_types.ColumnData.new_empty(out_cols[oi].dtype)
+        })
+        oi += 1u64
+    }
+    let out_sample = bh_types.Block { columns: out_sample_cols, rows: 0u64 }
+    let spec = HashJoinProbeSpec {
+        kind: kind
+        strictness: .All
+        build_is_left: false
+        using_keys: []
+        out_cols: out_cols
+        residuals: []
+        join_use_nulls: false
+        left_coerced_using_idxs: []
+    }
+    let shared_ht = std.sync.Shared.new<JoinHashTable>(move ht)
+    let stage = FrozenJoinStage {
+        shared_ht: move shared_ht
+        probe_spec: spec
+        probe_key_exprs: [probe_key_expr.clone()]
+        probe_prefix: probe_prefix.clone()
+        post_ops: post_ops.clone()
+        track_build_matched: track_build
+        build_rows: build_rows
+        left_sample: left_sample
+        right_sample: right_sample
+        join_node_id: join_node_id
+        build_delta: bh_trace.OperatorDelta.zero(join_node_id)
+    }
+    Vec.push_linear(mut stages, move stage)
+    out_sample
+}
+
+priv fn ln_j_run_2way(
+    sh: view std.sync.Shared<std.sync.Mutex<LnState>>,
+    table: str,
+    kind: bh_ast.JoinKind,
+    dim: bh_types.Block,
+    threads: u64,
+    with_dw: bool
+) -> (bh_types.Block, BoundAggPlan, bh_plan.BoundExpr, bh_plan.BoundExpr, Option<bh_plan.BoundExpr>)
+    needs { std.tasks.Tasks }
+    fails { Error } {
+    let sh_local = sh.share()
+    defer std.sync.Shared.release_mutex(move sh_local)
+    provide {
+        LnStore(sh_local)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: threads })
+        NoopExecGuard
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+    } {
+        provide { std.sys.MemFs } {
+            let prepared = ln_j_prepare_scan(table, ["fk", "val"])?
+            let c_cnt = ln_agg("count", [], .UInt64)
+            let c_val = ln_agg("sum", [ln_col("fact.val", .UInt64)], .UInt64)
+            let aggs: Vec<bh_plan.BoundExpr> = [c_cnt.clone(), c_val.clone()]
+            let c_dw_opt: Option<bh_plan.BoundExpr> = if with_dw {
+                let cdw = ln_agg("sum", [ln_col("dim.dw", .UInt64)], .UInt64)
+                aggs.push(cdw.clone())
+                .Some(cdw)
+            } else {
+                .None
+            }
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let plan = build_bound_agg_plan(ln_agg_spec([], aggs), mut stats, mut trace)?
+            let probe_sample = ln_j_block([
+                ln_u64_col("fact.fk", [])
+                ln_u64_col("fact.val", [])
+            ], 0u64)
+            let stages: Vec<FrozenJoinStage> = Vec.new_linear<FrozenJoinStage>()
+            let build_err: Option<Error> = try {
+                let _out_s = ln_j_push_stage(
+                    mut stages, kind, dim, 0u64, probe_sample,
+                    ln_col("fact.fk", .UInt64), "fact", [], 10u64
+                )?
+                .None
+            } catch {
+                Error { code, msg } => .Some(Error { code: code, msg: msg }),
+            }
+            match build_err {
+                .Some(e) => {
+                    release_frozen_join_stages(move stages)
+                    fail e
+                }
+                .None => (),
+            }
+            let res = exec_parallel_scan_join_to_agg(
+                prepared, 1u64, [], move stages, plan.clone(), 20u64, .None,
+                mut stats, mut trace
+            )?
+            (res.block, plan, c_cnt, c_val, c_dw_opt)
+        }
+    }
+}
+
+test "lanes join-to-agg: 2-way INNER/LEFT/RIGHT/FULL/SEMI/ANTI and empty probe" {
+    let state = ln_new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        LnStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { std.sys.MemFs } {
+            ln_store_create_table(state, ln_j_fact_spec("ln_jf"))?
+            ln_store_insert(state, "default", "ln_jf", ln_j_fact_block(0u64))?
+            ln_store_insert(state, "default", "ln_jf", ln_j_fact_block(32u64))?
+            ln_store_insert(state, "default", "ln_jf", ln_j_fact_block(64u64))?
+            ln_store_insert(state, "default", "ln_jf", ln_j_fact_block(96u64))?
+            ln_store_create_table(state, ln_j_fact_spec("ln_jf_empty"))?
+        }
+    }
+    let dim = ln_j_block([
+        ln_u64_col("dim.dk", [0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 25u64, 30u64])
+        ln_u64_col("dim.dw", [10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64, 80u64])
+    ], 8u64)
+
+    let cases: Vec<(bh_ast.JoinKind, u64, u64, u64, bool)> = [
+        (.Inner, 40u64, 2512u64, 1360u64, true)
+        (.Left, 128u64, 8256u64, 1360u64, true)
+        (.Right, 42u64, 2512u64, 1510u64, true)
+        (.Full, 130u64, 8256u64, 1510u64, true)
+        (.LeftSemi, 40u64, 2512u64, 0u64, false)
+        (.LeftAnti, 88u64, 5744u64, 0u64, false)
+    ]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for c in cases {
+            let (kind, exp_cnt, exp_val, exp_dw, with_dw) = c
+            let (b4, p4, cc4, cv4, cd4) = ln_j_run_2way(sh, "ln_jf", kind, dim, 4u64, with_dw)?
+            let (b1, _p1, _cc1, _cv1, _cd1) = ln_j_run_2way(sh, "ln_jf", kind, dim, 1u64, with_dw)?
+            assert b4.rows == 1u64
+            assert ln_field_u64(b4, ln_def_name(p4, cc4), 0u64) == exp_cnt
+            assert ln_field_u64(b4, ln_def_name(p4, cv4), 0u64) == exp_val
+            match cd4 {
+                .Some(cdw) => {
+                    assert ln_field_u64(b4, ln_def_name(p4, cdw), 0u64) == exp_dw
+                }
+                .None => (),
+            }
+            ln_j_assert_blocks_equal(b4, b1)
+        }
+
+        // Empty probe scan with RIGHT / FULL must emit full build tail.
+        let empty_kinds: Vec<bh_ast.JoinKind> = [.Right, .Full]
+        for ek in empty_kinds {
+            let (eb4, ep4, ecc4, ecv4, ecd4) = ln_j_run_2way(sh, "ln_jf_empty", ek, dim, 4u64, true)?
+            let (eb1, _ep1, _ecc1, _ecv1, _ecd1) = ln_j_run_2way(sh, "ln_jf_empty", ek, dim, 1u64, true)?
+            assert eb4.rows == 1u64
+            assert ln_field_u64(eb4, ln_def_name(ep4, ecc4), 0u64) == 8u64
+            assert ln_field_u64(eb4, ln_def_name(ep4, ecv4), 0u64) == 0u64
+            match ecd4 {
+                .Some(cdw) => {
+                    assert ln_field_u64(eb4, ln_def_name(ep4, cdw), 0u64) == 360u64
+                }
+                .None => assert false,
+            }
+            ln_j_assert_blocks_equal(eb4, eb1)
+        }
+    }
+}
+
+priv fn ln_j_star_spec() -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: "ln_jstar"
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "k1", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "k2", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "k3", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "v", dtype: .UInt64, codec: "" }
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 4u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+}
+
+priv fn ln_j_star_block(base: u64) -> bh_types.Block {
+    let ids: Vec<u64> = Vec.with_capacity(32u64)
+    let k1s: Vec<u64> = Vec.with_capacity(32u64)
+    let k2s: Vec<u64> = Vec.with_capacity(32u64)
+    let k3s: Vec<u64> = Vec.with_capacity(32u64)
+    let vs: Vec<u64> = Vec.with_capacity(32u64)
+    let j = 0u64
+    while j < 32u64 {
+        let id = base + j
+        ids.push(id)
+        k1s.push(id % 8u64)
+        k2s.push((id / 2u64) % 12u64)
+        k3s.push(id % 5u64)
+        vs.push(id + 1u64)
+        j += 1u64
+    }
+    ln_j_block([
+        ln_u64_col("id", ids)
+        ln_u64_col("k1", k1s)
+        ln_u64_col("k2", k2s)
+        ln_u64_col("k3", k3s)
+        ln_u64_col("v", vs)
+    ], 32u64)
+}
+
+priv fn ln_j_run_star(
+    sh: view std.sync.Shared<std.sync.Mutex<LnState>>,
+    include_d3: bool,
+    threads: u64
+) -> (bh_types.Block, BoundAggPlan, bh_plan.BoundExpr, bh_plan.BoundExpr)
+    needs { std.tasks.Tasks }
+    fails { Error } {
+    let sh_local = sh.share()
+    defer std.sync.Shared.release_mutex(move sh_local)
+    provide {
+        LnStore(sh_local)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: threads })
+        NoopExecGuard
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+    } {
+        provide { std.sys.MemFs } {
+            let prepared = ln_j_prepare_scan("ln_jstar", ["k1", "k2", "k3", "v"])?
+            let d1 = ln_j_block([
+                ln_u64_col("d1.k1", [0u64, 1u64, 2u64, 3u64, 4u64, 5u64])
+                ln_u64_col("d1.w1", [1u64, 2u64, 3u64, 4u64, 5u64, 6u64])
+            ], 6u64)
+            let d2_k: Vec<u64> = []
+            let d2_reg: Vec<u64> = []
+            let d2_w: Vec<u64> = []
+            let ri = 0u64
+            while ri < 12u64 {
+                d2_k.push(ri)
+                d2_reg.push(ri)
+                d2_w.push(ri * 3u64)
+                ri += 1u64
+            }
+            let d2 = ln_j_block([
+                ln_u64_col("d2.k2", d2_k)
+                ln_u64_col("d2.region", d2_reg)
+                ln_u64_col("d2.w2", d2_w)
+            ], 12u64)
+            let d3 = ln_j_block([
+                ln_u64_col("d3.k3", [0u64, 1u64, 2u64])
+                ln_u64_col("d3.tier", [100u64, 101u64, 102u64])
+                ln_u64_col("d3.w3", [10u64, 20u64, 30u64])
+            ], 3u64)
+
+            let fact_sample = ln_j_block([
+                ln_u64_col("fact.k1", [])
+                ln_u64_col("fact.k2", [])
+                ln_u64_col("fact.k3", [])
+                ln_u64_col("fact.v", [])
+            ], 0u64)
+            let keys: Vec<bh_plan.BoundExpr> = []
+            let c_cnt = ln_agg("count", [], .UInt64)
+            let c_v = ln_agg("sum", [ln_col("fact.v", .UInt64)], .UInt64)
+            let aggs: Vec<bh_plan.BoundExpr> = [
+                c_cnt.clone()
+                c_v.clone()
+                ln_agg("sum", [ln_col("d1.w1", .UInt64)], .UInt64)
+                ln_agg("sum", [ln_col("d2.w2", .UInt64)], .UInt64)
+            ]
+            if include_d3 {
+                keys.push(ln_col("d3.tier", .UInt64))
+                keys.push(ln_col("d2.region", .UInt64))
+                aggs.push(ln_agg("sum", [ln_col("d3.w3", .UInt64)], .UInt64))
+            } else {
+                keys.push(ln_col("d2.region", .UInt64))
+            }
+
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let plan = build_bound_agg_plan(ln_agg_spec(keys, aggs), mut stats, mut trace)?
+            let stages: Vec<FrozenJoinStage> = Vec.new_linear<FrozenJoinStage>()
+            let build_err: Option<Error> = try {
+                let out0 = ln_j_push_stage(
+                    mut stages, .Inner, d1, 0u64, fact_sample,
+                    ln_col("fact.k1", .UInt64), "fact", [], 10u64
+                )?
+                let d2_filter = StatelessOp.Filter {
+                    predicate: ln_bin(
+                        .Lt, ln_col("d2.region", .UInt64),
+                        ln_const_u64(10u64), .Bool
+                    )
+                    node_id: 12u64
+                }
+                let out1 = ln_j_push_stage(
+                    mut stages, .Inner, d2, 0u64, out0,
+                    ln_col("fact.k2", .UInt64), "", [d2_filter], 11u64
+                )?
+                if include_d3 {
+                    let _out2 = ln_j_push_stage(
+                        mut stages, .Left, d3, 0u64, out1,
+                        ln_col("fact.k3", .UInt64), "", [], 13u64
+                    )?
+                }
+                .None
+            } catch {
+                Error { code, msg } => .Some(Error { code: code, msg: msg }),
+            }
+            match build_err {
+                .Some(e) => {
+                    release_frozen_join_stages(move stages)
+                    fail e
+                }
+                .None => (),
+            }
+            let res = exec_parallel_scan_join_to_agg(
+                prepared, 1u64, [], move stages, plan.clone(), 20u64, .None,
+                mut stats, mut trace
+            )?
+            (res.block, plan, c_cnt, c_v)
+        }
+    }
+}
+
+test "lanes join-to-agg: 3-way and 4-way star schema with inter-join filter matches threads=1" {
+    let state = ln_new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    provide {
+        LnStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 1u64 })
+        NoopExecGuard
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { std.sys.MemFs } {
+            ln_store_create_table(state, ln_j_star_spec())?
+            ln_store_insert(state, "default", "ln_jstar", ln_j_star_block(0u64))?
+            ln_store_insert(state, "default", "ln_jstar", ln_j_star_block(32u64))?
+            ln_store_insert(state, "default", "ln_jstar", ln_j_star_block(64u64))?
+            ln_store_insert(state, "default", "ln_jstar", ln_j_star_block(96u64))?
+        }
+    }
+
+    // Reference totals computed directly over id = 0..127.
+    let exp_rows = 0u64
+    let exp_sum_v = 0u64
+    let id = 0u64
+    while id < 128u64 {
+        let k1 = id % 8u64
+        let k2 = (id / 2u64) % 12u64
+        if k1 < 6u64 && k2 < 10u64 {
+            exp_rows += 1u64
+            exp_sum_v += id + 1u64
+        }
+        id += 1u64
+    }
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 3-way: fact INNER d1 INNER d2 FILTER(d2.region < 10) GROUP BY d2.region
+        let (b3_4, p3_4, cc3, cv3) = ln_j_run_star(sh, false, 4u64)?
+        let (b3_1, _p3_1, _cc3_1, _cv3_1) = ln_j_run_star(sh, false, 1u64)?
+        assert b3_4.rows > 0u64
+        ln_j_assert_blocks_equal(b3_4, b3_1)
+        let cnt3_name = ln_def_name(p3_4, cc3)
+        let v3_name = ln_def_name(p3_4, cv3)
+        let got3_rows = 0u64
+        let got3_v = 0u64
+        let r3 = 0u64
+        while r3 < b3_4.rows {
+            got3_rows += ln_field_u64(b3_4, cnt3_name, r3)
+            got3_v += ln_field_u64(b3_4, v3_name, r3)
+            r3 += 1u64
+        }
+        assert got3_rows == exp_rows
+        assert got3_v == exp_sum_v
+
+        // 4-way: fact INNER d1 INNER d2 FILTER(d2.region < 10) LEFT d3 GROUP BY d3.tier, d2.region
+        let (b4_4, p4_4, cc4, cv4) = ln_j_run_star(sh, true, 4u64)?
+        let (b4_1, _p4_1, _cc4_1, _cv4_1) = ln_j_run_star(sh, true, 1u64)?
+        assert b4_4.rows > b3_4.rows
+        ln_j_assert_blocks_equal(b4_4, b4_1)
+        let cnt4_name = ln_def_name(p4_4, cc4)
+        let v4_name = ln_def_name(p4_4, cv4)
+        let got4_rows = 0u64
+        let got4_v = 0u64
+        let r4 = 0u64
+        while r4 < b4_4.rows {
+            got4_rows += ln_field_u64(b4_4, cnt4_name, r4)
+            got4_v += ln_field_u64(b4_4, v4_name, r4)
+            r4 += 1u64
+        }
+        assert got4_rows == exp_rows
+        assert got4_v == exp_sum_v
     }
 }

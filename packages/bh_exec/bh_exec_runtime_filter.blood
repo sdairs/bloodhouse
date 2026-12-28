@@ -1,0 +1,2161 @@
+// Runtime Filter (Bloom / Bitset / DenseRange / SpillMinMax) for Hash Join pushdown.
+namespace bh_exec
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const RF_MAX_BUILD_ROWS: u64 = 2_000_000u64
+pub const RF_MAX_BITSET_SPAN: u64 = 4_194_304u64
+pub const RF_BLOOM_BITS_PER_KEY: u64 = 16u64
+pub const RF_BLOOM_MIN_BLOCKS: u64 = 64u64
+pub const RF_BLOOM_MAX_BLOCKS: u64 = 65_536u64
+
+// 8 distinct odd 64-bit multiplicative salts for 64-byte split-block Bloom filters.
+pub const RF_SALT0: u64 = 0x9e37_79b9_7f4a_7c15u64
+pub const RF_SALT1: u64 = 0xbf58_476d_1ce4_e5b9u64
+pub const RF_SALT2: u64 = 0x94d0_49bb_1331_11ebu64
+pub const RF_SALT3: u64 = 0xd6e8_feb8_6659_fd93u64
+pub const RF_SALT4: u64 = 0xa076_1d64_78bd_642fu64
+pub const RF_SALT5: u64 = 0xe703_7ed1_a0b4_28dbu64
+pub const RF_SALT6: u64 = 0x8ebc_6af0_9c88_c6e3u64
+pub const RF_SALT7: u64 = 0x5899_65cc_7537_4cc3u64
+
+// ---------------------------------------------------------------------------
+// Core types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RfKeyDomain {
+    Unsigned64
+    Signed64
+    Float32Bits
+    Float64Bits
+    StringBytes
+}
+
+pub enum RuntimeFilterKind {
+    Empty
+    PassAll
+    DenseRangeU64 { min_val: u64, max_val: u64 }
+    DenseRangeI64 { min_val: i64, max_val: i64 }
+    BitsetU64 { min_val: u64, max_val: u64, words: Vec<u64>, set_bits: u64 }
+    BitsetI64 { min_val: i64, max_val: i64, words: Vec<u64>, set_bits: u64 }
+    BlockedBloom {
+        domain: RfKeyDomain
+        has_minmax_u64: bool
+        min_u64: u64
+        max_u64: u64
+        has_minmax_i64: bool
+        min_i64: i64
+        max_i64: i64
+        num_blocks: u64
+        block_mask: u64
+        blocks: Vec<u64>
+        distinct_approx: u64
+    }
+}
+
+pub struct RuntimeFilter {
+    pub filter_id: u64
+    pub target_type: bh_types.DataType
+    pub allows_null: bool
+    pub build_has_null: bool
+    pub build_rows: u64
+    pub build_is_selective: bool
+    pub kind: RuntimeFilterKind
+}
+
+// ---------------------------------------------------------------------------
+// Helper utilities
+// ---------------------------------------------------------------------------
+
+priv fn rf_unwrap_dtype(dt: bh_types.DataType) -> bh_types.DataType {
+    match dt {
+        .Nullable(inner) => rf_unwrap_dtype(inner.get())
+        .LowCardinality(inner) => rf_unwrap_dtype(inner.get())
+        _ => dt
+    }
+}
+
+priv fn rf_domain_of_dtype(dt: bh_types.DataType) -> Option<RfKeyDomain> {
+    match rf_unwrap_dtype(dt) {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Bool | .Date | .DateTime | .IPv4 =>
+            .Some(.Unsigned64)
+        .Int8 | .Int16 | .Int32 | .Int64 | .Date32 | .DateTime64 { .. } |
+        .Decimal32 { .. } | .Decimal64 { .. } | .Enum8(_) | .Enum16(_) =>
+            .Some(.Signed64)
+        .Float32 => .Some(.Float32Bits)
+        .Float64 => .Some(.Float64Bits)
+        .String | .FixedString(_) | .UUID => .Some(.StringBytes)
+        _ => .None
+    }
+}
+
+priv fn rf_domain_of_data(data: bh_types.ColumnData) -> Option<RfKeyDomain> {
+    match data {
+        .Nullable { inner, .. } => rf_domain_of_data(std.Box.view(inner))
+        .LowCardinality(lc) => rf_domain_of_data(std.Box.view(lc.dict))
+        .Sparse(sp) => rf_domain_of_data(std.Box.view(sp.values))
+        .UInt8(_) | .UInt16(_) | .UInt32(_) | .UInt64(_) |
+        .Bool(_) | .Date(_) | .DateTime(_) | .IPv4(_) => .Some(.Unsigned64)
+        .Int8(_) | .Int16(_) | .Int32(_) | .Int64(_) |
+        .Date32(_) | .DateTime64 { .. } | .Decimal32 { .. } | .Decimal64 { .. } |
+        .Enum8 { .. } | .Enum16 { .. } => .Some(.Signed64)
+        .Float32(_) => .Some(.Float32Bits)
+        .Float64(_) => .Some(.Float64Bits)
+        .String(_) | .FixedString(_) | .UUID(_) => .Some(.StringBytes)
+        _ => .None
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rf_signed_span(min_val: i64, max_val: i64) -> u64 {
+    max_val.to_u64() - min_val.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn rf_signed_offset(val: i64, min_val: i64) -> u64 {
+    val.to_u64() - min_val.to_u64()
+}
+
+@inline
+priv fn rf_hash_u128(x: uint.U128) -> u64 {
+    bh_hash.fast_hash_u64_pair(x.limbs[0u64], x.limbs[1u64])
+}
+
+priv fn rf_bloom_num_blocks(row_count: u64) -> u64 {
+    let min_bits = row_count * RF_BLOOM_BITS_PER_KEY
+    let need_blocks = (min_bits + 511u64) / 512u64
+    let b = RF_BLOOM_MIN_BLOCKS
+    while b < need_blocks && b < RF_BLOOM_MAX_BLOCKS {
+        b = b * 2u64
+    }
+    b
+}
+
+@inline
+@overflow(wrap)
+priv fn rf_bloom_insert(mut blocks: Vec<u64>, block_mask: u64, h: u64) {
+    let base = (h & block_mask) * 8u64
+    blocks[base + 0u64] = blocks[base + 0u64] | (1u64 << ((h * RF_SALT0) >> 58u64))
+    blocks[base + 1u64] = blocks[base + 1u64] | (1u64 << ((h * RF_SALT1) >> 58u64))
+    blocks[base + 2u64] = blocks[base + 2u64] | (1u64 << ((h * RF_SALT2) >> 58u64))
+    blocks[base + 3u64] = blocks[base + 3u64] | (1u64 << ((h * RF_SALT3) >> 58u64))
+    blocks[base + 4u64] = blocks[base + 4u64] | (1u64 << ((h * RF_SALT4) >> 58u64))
+    blocks[base + 5u64] = blocks[base + 5u64] | (1u64 << ((h * RF_SALT5) >> 58u64))
+    blocks[base + 6u64] = blocks[base + 6u64] | (1u64 << ((h * RF_SALT6) >> 58u64))
+    blocks[base + 7u64] = blocks[base + 7u64] | (1u64 << ((h * RF_SALT7) >> 58u64))
+}
+
+@inline
+@overflow(wrap)
+priv fn rf_bloom_contains(blocks: [u64], block_mask: u64, h: u64) -> bool {
+    let base = (h & block_mask) * 8u64
+    if (blocks[base + 0u64] & (1u64 << ((h * RF_SALT0) >> 58u64))) == 0u64 { return false }
+    if (blocks[base + 1u64] & (1u64 << ((h * RF_SALT1) >> 58u64))) == 0u64 { return false }
+    if (blocks[base + 2u64] & (1u64 << ((h * RF_SALT2) >> 58u64))) == 0u64 { return false }
+    if (blocks[base + 3u64] & (1u64 << ((h * RF_SALT3) >> 58u64))) == 0u64 { return false }
+    if (blocks[base + 4u64] & (1u64 << ((h * RF_SALT4) >> 58u64))) == 0u64 { return false }
+    if (blocks[base + 5u64] & (1u64 << ((h * RF_SALT5) >> 58u64))) == 0u64 { return false }
+    if (blocks[base + 6u64] & (1u64 << ((h * RF_SALT6) >> 58u64))) == 0u64 { return false }
+    (blocks[base + 7u64] & (1u64 << ((h * RF_SALT7) >> 58u64))) != 0u64
+}
+
+priv fn rf_make_filter(
+    spec: bh_plan.RuntimeFilterSpec,
+    build_has_null: bool,
+    build_rows: u64,
+    move kind: RuntimeFilterKind
+) -> RuntimeFilter {
+    RuntimeFilter {
+        filter_id: spec.filter_id
+        target_type: spec.probe_dtype.clone()
+        allows_null: spec.allows_null
+        build_has_null: build_has_null
+        build_rows: build_rows
+        build_is_selective: spec.build_is_selective
+        kind: move kind
+    }
+}
+
+priv fn rf_empty_or_pass_all(
+    spec: bh_plan.RuntimeFilterSpec,
+    build_has_null: bool,
+    build_rows: u64
+) -> RuntimeFilter {
+    let kind: RuntimeFilterKind = if !spec.allows_null || !build_has_null {
+        .Empty
+    } else {
+        .PassAll
+    }
+    rf_make_filter(spec, build_has_null, build_rows, move kind)
+}
+
+priv fn rf_pass_all(spec: bh_plan.RuntimeFilterSpec, build_rows: u64) -> RuntimeFilter {
+    rf_make_filter(spec, false, build_rows, .PassAll)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar readers for unwrapped dense columns
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn rf_read_u64_unwrapped(data: bh_types.ColumnData, row: u64) -> u64 {
+    match data {
+        .UInt8(v) => v[row].to_u64()
+        .UInt16(v) => v[row].to_u64()
+        .UInt32(v) => v[row].to_u64()
+        .UInt64(v) => v[row]
+        .Bool(v) => if v[row] != 0u8 { 1u64 } else { 0u64 }
+        .Date(v) => v[row].to_u64()
+        .DateTime(v) => v[row].to_u64()
+        .IPv4(v) => v[row].to_u64()
+        _ => 0u64
+    }
+}
+
+@inline
+priv fn rf_read_i64_unwrapped(data: bh_types.ColumnData, row: u64) -> i64 {
+    match data {
+        .Int8(v) => v[row].to_i64()
+        .Int16(v) => v[row].to_i64()
+        .Int32(v) => v[row].to_i64()
+        .Int64(v) => v[row]
+        .Date32(v) => v[row].to_i64()
+        .DateTime64 { values, .. } => values[row]
+        .Decimal32 { values, .. } => values[row].to_i64()
+        .Decimal64 { values, .. } => values[row]
+        .Enum8 { values, .. } => values[row].to_i64()
+        .Enum16 { values, .. } => values[row].to_i64()
+        _ => 0i64
+    }
+}
+
+@inline
+priv fn rf_hash_float_unwrapped(data: bh_types.ColumnData, row: u64, domain: RfKeyDomain) -> u64 {
+    match domain {
+        .Float32Bits => {
+            match data {
+                .Float32(v) => bh_hash.fast_hash_u64(rh_canon_f32_bits(v[row]))
+                _ => 0u64
+            }
+        }
+        .Float64Bits => {
+            match data {
+                .Float64(v) => bh_hash.fast_hash_u64(rh_canon_f64_bits(v[row]))
+                _ => 0u64
+            }
+        }
+        _ => 0u64
+    }
+}
+
+@inline
+priv fn rf_hash_string_unwrapped(data: bh_types.ColumnData, row: u64) -> u64 {
+    match data {
+        .String(sc) => bh_hash.fast_hash_bytes(sc.get_view(row))
+        .FixedString(fc) => bh_hash.fast_hash_bytes(fc.get_view(row))
+        .UUID(v) => rf_hash_u128(v[row])
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unwrapping helpers for build (handles Sparse, Nullable, LowCardinality)
+// ---------------------------------------------------------------------------
+
+priv fn rf_build_unsigned_stats(
+    data: bh_types.ColumnData,
+    rows: u64
+) -> (u64, u64, u64, bool) {
+    let count = 0u64
+    let min_v = std.u64.MAX
+    let max_v = 0u64
+    let has_null = false
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] != 0u8 {
+                    has_null = true
+                } else {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if lc.is_nullable && di == 0u64 {
+                                has_null = true
+                            } else {
+                                let v = rf_read_u64_unwrapped(std.Box.view(lc.dict), di)
+                                if count == 0u64 {
+                                    min_v = v
+                                    max_v = v
+                                } else {
+                                    if v < min_v { min_v = v }
+                                    if v > max_v { max_v = v }
+                                }
+                                count += 1u64
+                            }
+                        }
+                        _ => {
+                            let v = rf_read_u64_unwrapped(iv, r)
+                            if count == 0u64 {
+                                min_v = v
+                                max_v = v
+                            } else {
+                                if v < min_v { min_v = v }
+                                if v > max_v { max_v = v }
+                            }
+                            count += 1u64
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if lc.is_nullable && di == 0u64 {
+                    has_null = true
+                } else {
+                    let v = rf_read_u64_unwrapped(dict, di)
+                    if count == 0u64 {
+                        min_v = v
+                        max_v = v
+                    } else {
+                        if v < min_v { min_v = v }
+                        if v > max_v { max_v = v }
+                    }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let v = rf_read_u64_unwrapped(data, r)
+                if count == 0u64 {
+                    min_v = v
+                    max_v = v
+                } else {
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                count += 1u64
+                r += 1u64
+            }
+        }
+    }
+    (count, min_v, max_v, has_null)
+}
+
+priv fn rf_build_signed_stats(
+    data: bh_types.ColumnData,
+    rows: u64
+) -> (u64, i64, i64, bool) {
+    let count = 0u64
+    let min_v = std.i64.MAX
+    let max_v = std.i64.MIN
+    let has_null = false
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] != 0u8 {
+                    has_null = true
+                } else {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if lc.is_nullable && di == 0u64 {
+                                has_null = true
+                            } else {
+                                let v = rf_read_i64_unwrapped(std.Box.view(lc.dict), di)
+                                if count == 0u64 {
+                                    min_v = v
+                                    max_v = v
+                                } else {
+                                    if v < min_v { min_v = v }
+                                    if v > max_v { max_v = v }
+                                }
+                                count += 1u64
+                            }
+                        }
+                        _ => {
+                            let v = rf_read_i64_unwrapped(iv, r)
+                            if count == 0u64 {
+                                min_v = v
+                                max_v = v
+                            } else {
+                                if v < min_v { min_v = v }
+                                if v > max_v { max_v = v }
+                            }
+                            count += 1u64
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if lc.is_nullable && di == 0u64 {
+                    has_null = true
+                } else {
+                    let v = rf_read_i64_unwrapped(dict, di)
+                    if count == 0u64 {
+                        min_v = v
+                        max_v = v
+                    } else {
+                        if v < min_v { min_v = v }
+                        if v > max_v { max_v = v }
+                    }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let v = rf_read_i64_unwrapped(data, r)
+                if count == 0u64 {
+                    min_v = v
+                    max_v = v
+                } else {
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                count += 1u64
+                r += 1u64
+            }
+        }
+    }
+    (count, min_v, max_v, has_null)
+}
+
+priv fn rf_fill_u64_bitset(
+    data: bh_types.ColumnData,
+    rows: u64,
+    min_v: u64,
+    mut words: Vec<u64>
+) -> u64 {
+    let set_bits = 0u64
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] == 0u8 {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if !(lc.is_nullable && di == 0u64) {
+                                let off = rf_read_u64_unwrapped(std.Box.view(lc.dict), di) - min_v
+                                let w = off >> 6u64
+                                let bit = 1u64 << (off & 63u64)
+                                if (words[w] & bit) == 0u64 {
+                                    words[w] = words[w] | bit
+                                    set_bits += 1u64
+                                }
+                            }
+                        }
+                        _ => {
+                            let off = rf_read_u64_unwrapped(iv, r) - min_v
+                            let w = off >> 6u64
+                            let bit = 1u64 << (off & 63u64)
+                            if (words[w] & bit) == 0u64 {
+                                words[w] = words[w] | bit
+                                set_bits += 1u64
+                            }
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if !(lc.is_nullable && di == 0u64) {
+                    let off = rf_read_u64_unwrapped(dict, di) - min_v
+                    let w = off >> 6u64
+                    let bit = 1u64 << (off & 63u64)
+                    if (words[w] & bit) == 0u64 {
+                        words[w] = words[w] | bit
+                        set_bits += 1u64
+                    }
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let off = rf_read_u64_unwrapped(data, r) - min_v
+                let w = off >> 6u64
+                let bit = 1u64 << (off & 63u64)
+                if (words[w] & bit) == 0u64 {
+                    words[w] = words[w] | bit
+                    set_bits += 1u64
+                }
+                r += 1u64
+            }
+        }
+    }
+    set_bits
+}
+
+priv fn rf_fill_i64_bitset(
+    data: bh_types.ColumnData,
+    rows: u64,
+    min_v: i64,
+    mut words: Vec<u64>
+) -> u64 {
+    let set_bits = 0u64
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] == 0u8 {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if !(lc.is_nullable && di == 0u64) {
+                                let off = rf_signed_offset(
+                                    rf_read_i64_unwrapped(std.Box.view(lc.dict), di),
+                                    min_v
+                                )
+                                let w = off >> 6u64
+                                let bit = 1u64 << (off & 63u64)
+                                if (words[w] & bit) == 0u64 {
+                                    words[w] = words[w] | bit
+                                    set_bits += 1u64
+                                }
+                            }
+                        }
+                        _ => {
+                            let off = rf_signed_offset(rf_read_i64_unwrapped(iv, r), min_v)
+                            let w = off >> 6u64
+                            let bit = 1u64 << (off & 63u64)
+                            if (words[w] & bit) == 0u64 {
+                                words[w] = words[w] | bit
+                                set_bits += 1u64
+                            }
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if !(lc.is_nullable && di == 0u64) {
+                    let off = rf_signed_offset(rf_read_i64_unwrapped(dict, di), min_v)
+                    let w = off >> 6u64
+                    let bit = 1u64 << (off & 63u64)
+                    if (words[w] & bit) == 0u64 {
+                        words[w] = words[w] | bit
+                        set_bits += 1u64
+                    }
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let off = rf_signed_offset(rf_read_i64_unwrapped(data, r), min_v)
+                let w = off >> 6u64
+                let bit = 1u64 << (off & 63u64)
+                if (words[w] & bit) == 0u64 {
+                    words[w] = words[w] | bit
+                    set_bits += 1u64
+                }
+                r += 1u64
+            }
+        }
+    }
+    set_bits
+}
+
+priv fn rf_fill_bloom_u64(
+    data: bh_types.ColumnData,
+    rows: u64,
+    block_mask: u64,
+    mut blocks: Vec<u64>
+) {
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] == 0u8 {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if !(lc.is_nullable && di == 0u64) {
+                                let h = bh_hash.fast_hash_u64(
+                                    rf_read_u64_unwrapped(std.Box.view(lc.dict), di)
+                                )
+                                rf_bloom_insert(mut blocks, block_mask, h)
+                            }
+                        }
+                        _ => {
+                            let h = bh_hash.fast_hash_u64(rf_read_u64_unwrapped(iv, r))
+                            rf_bloom_insert(mut blocks, block_mask, h)
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if !(lc.is_nullable && di == 0u64) {
+                    let h = bh_hash.fast_hash_u64(rf_read_u64_unwrapped(dict, di))
+                    rf_bloom_insert(mut blocks, block_mask, h)
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let h = bh_hash.fast_hash_u64(rf_read_u64_unwrapped(data, r))
+                rf_bloom_insert(mut blocks, block_mask, h)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn rf_fill_bloom_i64(
+    data: bh_types.ColumnData,
+    rows: u64,
+    block_mask: u64,
+    mut blocks: Vec<u64>
+) {
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] == 0u8 {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if !(lc.is_nullable && di == 0u64) {
+                                let h = bh_hash.fast_hash_u64(
+                                    rf_read_i64_unwrapped(std.Box.view(lc.dict), di).to_u64()
+                                )
+                                rf_bloom_insert(mut blocks, block_mask, h)
+                            }
+                        }
+                        _ => {
+                            let h = bh_hash.fast_hash_u64(rf_read_i64_unwrapped(iv, r).to_u64())
+                            rf_bloom_insert(mut blocks, block_mask, h)
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if !(lc.is_nullable && di == 0u64) {
+                    let h = bh_hash.fast_hash_u64(rf_read_i64_unwrapped(dict, di).to_u64())
+                    rf_bloom_insert(mut blocks, block_mask, h)
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let h = bh_hash.fast_hash_u64(rf_read_i64_unwrapped(data, r).to_u64())
+                rf_bloom_insert(mut blocks, block_mask, h)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn rf_count_and_fill_bloom_float(
+    data: bh_types.ColumnData,
+    rows: u64,
+    domain: RfKeyDomain,
+    block_mask: u64,
+    mut blocks: Vec<u64>
+) -> (u64, bool) {
+    let count = 0u64
+    let has_null = false
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] != 0u8 {
+                    has_null = true
+                } else {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if lc.is_nullable && di == 0u64 {
+                                has_null = true
+                            } else {
+                                let h = rf_hash_float_unwrapped(std.Box.view(lc.dict), di, domain)
+                                rf_bloom_insert(mut blocks, block_mask, h)
+                                count += 1u64
+                            }
+                        }
+                        _ => {
+                            let h = rf_hash_float_unwrapped(iv, r, domain)
+                            rf_bloom_insert(mut blocks, block_mask, h)
+                            count += 1u64
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if lc.is_nullable && di == 0u64 {
+                    has_null = true
+                } else {
+                    let h = rf_hash_float_unwrapped(dict, di, domain)
+                    rf_bloom_insert(mut blocks, block_mask, h)
+                    count += 1u64
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let h = rf_hash_float_unwrapped(data, r, domain)
+                rf_bloom_insert(mut blocks, block_mask, h)
+                count += 1u64
+                r += 1u64
+            }
+        }
+    }
+    (count, has_null)
+}
+
+priv fn rf_count_and_fill_bloom_string(
+    data: bh_types.ColumnData,
+    rows: u64,
+    block_mask: u64,
+    mut blocks: Vec<u64>
+) -> (u64, bool) {
+    let count = 0u64
+    let has_null = false
+    match data {
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            let r = 0u64
+            while r < rows {
+                if nulls[r] != 0u8 {
+                    has_null = true
+                } else {
+                    match iv {
+                        .LowCardinality(lc) => {
+                            let di = lc.indices[r].to_u64()
+                            if lc.is_nullable && di == 0u64 {
+                                has_null = true
+                            } else {
+                                let h = rf_hash_string_unwrapped(std.Box.view(lc.dict), di)
+                                rf_bloom_insert(mut blocks, block_mask, h)
+                                count += 1u64
+                            }
+                        }
+                        _ => {
+                            let h = rf_hash_string_unwrapped(iv, r)
+                            rf_bloom_insert(mut blocks, block_mask, h)
+                            count += 1u64
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            let dict = std.Box.view(lc.dict)
+            let r = 0u64
+            while r < rows {
+                let di = lc.indices[r].to_u64()
+                if lc.is_nullable && di == 0u64 {
+                    has_null = true
+                } else {
+                    let h = rf_hash_string_unwrapped(dict, di)
+                    rf_bloom_insert(mut blocks, block_mask, h)
+                    count += 1u64
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                let h = rf_hash_string_unwrapped(data, r)
+                rf_bloom_insert(mut blocks, block_mask, h)
+                count += 1u64
+                r += 1u64
+            }
+        }
+    }
+    (count, has_null)
+}
+
+priv fn rf_build_from_data(
+    data: bh_types.ColumnData,
+    spec: bh_plan.RuntimeFilterSpec
+) -> RuntimeFilter {
+    match data {
+        .Sparse(sp) => {
+            let dense = bh_types.SparseColumn.to_dense(sp)
+            return rf_build_from_data(dense, spec)
+        }
+        _ => ()
+    }
+    let rows = data.len()
+    if rows > RF_MAX_BUILD_ROWS {
+        return rf_pass_all(spec, rows)
+    }
+    if rows == 0u64 {
+        return rf_empty_or_pass_all(spec, false, 0u64)
+    }
+    let domain = match rf_domain_of_data(data) {
+        .Some(d) => d
+        .None => return rf_pass_all(spec, rows)
+    }
+    match domain {
+        .Unsigned64 => {
+            let (nn, min_v, max_v, has_null) = rf_build_unsigned_stats(data, rows)
+            if nn == 0u64 {
+                return rf_empty_or_pass_all(spec, has_null, rows)
+            }
+            let span = max_v - min_v
+            if span <= RF_MAX_BITSET_SPAN {
+                let total = span + 1u64
+                let num_words = (total + 63u64) / 64u64
+                let words = Vec.filled<u64>(num_words, 0u64)
+                let set_bits = rf_fill_u64_bitset(data, rows, min_v, mut words)
+                if set_bits == total {
+                    rf_make_filter(spec, has_null, rows, .DenseRangeU64 { min_val: min_v, max_val: max_v })
+                } else {
+                    rf_make_filter(
+                        spec,
+                        has_null,
+                        rows,
+                        .BitsetU64 { min_val: min_v, max_val: max_v, words: words, set_bits: set_bits }
+                    )
+                }
+            } else {
+                let num_blocks = rf_bloom_num_blocks(nn)
+                let block_mask = num_blocks - 1u64
+                let blocks = Vec.filled<u64>(num_blocks * 8u64, 0u64)
+                rf_fill_bloom_u64(data, rows, block_mask, mut blocks)
+                rf_make_filter(
+                    spec,
+                    has_null,
+                    rows,
+                    .BlockedBloom {
+                        domain: .Unsigned64
+                        has_minmax_u64: true
+                        min_u64: min_v
+                        max_u64: max_v
+                        has_minmax_i64: false
+                        min_i64: 0i64
+                        max_i64: 0i64
+                        num_blocks: num_blocks
+                        block_mask: block_mask
+                        blocks: blocks
+                        distinct_approx: nn
+                    }
+                )
+            }
+        }
+        .Signed64 => {
+            let (nn, min_v, max_v, has_null) = rf_build_signed_stats(data, rows)
+            if nn == 0u64 {
+                return rf_empty_or_pass_all(spec, has_null, rows)
+            }
+            let span = rf_signed_span(min_v, max_v)
+            if span <= RF_MAX_BITSET_SPAN {
+                let total = span + 1u64
+                let num_words = (total + 63u64) / 64u64
+                let words = Vec.filled<u64>(num_words, 0u64)
+                let set_bits = rf_fill_i64_bitset(data, rows, min_v, mut words)
+                if set_bits == total {
+                    rf_make_filter(spec, has_null, rows, .DenseRangeI64 { min_val: min_v, max_val: max_v })
+                } else {
+                    rf_make_filter(
+                        spec,
+                        has_null,
+                        rows,
+                        .BitsetI64 { min_val: min_v, max_val: max_v, words: words, set_bits: set_bits }
+                    )
+                }
+            } else {
+                let num_blocks = rf_bloom_num_blocks(nn)
+                let block_mask = num_blocks - 1u64
+                let blocks = Vec.filled<u64>(num_blocks * 8u64, 0u64)
+                rf_fill_bloom_i64(data, rows, block_mask, mut blocks)
+                rf_make_filter(
+                    spec,
+                    has_null,
+                    rows,
+                    .BlockedBloom {
+                        domain: .Signed64
+                        has_minmax_u64: false
+                        min_u64: 0u64
+                        max_u64: 0u64
+                        has_minmax_i64: true
+                        min_i64: min_v
+                        max_i64: max_v
+                        num_blocks: num_blocks
+                        block_mask: block_mask
+                        blocks: blocks
+                        distinct_approx: nn
+                    }
+                )
+            }
+        }
+        .Float32Bits | .Float64Bits => {
+            let num_blocks = rf_bloom_num_blocks(rows)
+            let block_mask = num_blocks - 1u64
+            let blocks = Vec.filled<u64>(num_blocks * 8u64, 0u64)
+            let (nn, has_null) = rf_count_and_fill_bloom_float(data, rows, domain, block_mask, mut blocks)
+            if nn == 0u64 {
+                return rf_empty_or_pass_all(spec, has_null, rows)
+            }
+            rf_make_filter(
+                spec,
+                has_null,
+                rows,
+                .BlockedBloom {
+                    domain: domain
+                    has_minmax_u64: false
+                    min_u64: 0u64
+                    max_u64: 0u64
+                    has_minmax_i64: false
+                    min_i64: 0i64
+                    max_i64: 0i64
+                    num_blocks: num_blocks
+                    block_mask: block_mask
+                    blocks: blocks
+                    distinct_approx: nn
+                }
+            )
+        }
+        .StringBytes => {
+            let num_blocks = rf_bloom_num_blocks(rows)
+            let block_mask = num_blocks - 1u64
+            let blocks = Vec.filled<u64>(num_blocks * 8u64, 0u64)
+            let (nn, has_null) = rf_count_and_fill_bloom_string(data, rows, block_mask, mut blocks)
+            if nn == 0u64 {
+                return rf_empty_or_pass_all(spec, has_null, rows)
+            }
+            rf_make_filter(
+                spec,
+                has_null,
+                rows,
+                .BlockedBloom {
+                    domain: .StringBytes
+                    has_minmax_u64: false
+                    min_u64: 0u64
+                    max_u64: 0u64
+                    has_minmax_i64: false
+                    min_i64: 0i64
+                    max_i64: 0i64
+                    num_blocks: num_blocks
+                    block_mask: block_mask
+                    blocks: blocks
+                    distinct_approx: nn
+                }
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public methods on RuntimeFilter
+// ---------------------------------------------------------------------------
+
+pub fn RuntimeFilter.is_empty(rf: RuntimeFilter) -> bool {
+    match rf.kind {
+        .Empty => true
+        _ => false
+    }
+}
+
+pub fn RuntimeFilter.is_pass_all(rf: RuntimeFilter) -> bool {
+    match rf.kind {
+        .PassAll => true
+        _ => false
+    }
+}
+
+priv fn rf_dtype_domain_size(dt: bh_types.DataType) -> Option<u64> {
+    match rf_unwrap_dtype(dt) {
+        .Bool => .Some(2u64)
+        .UInt8 | .Int8 | .Enum8(_) => .Some(256u64)
+        .UInt16 | .Int16 | .Date | .Enum16(_) => .Some(65_536u64)
+        .UInt32 | .Int32 | .Date32 | .DateTime | .Decimal32 { .. } | .IPv4 =>
+            .Some(4_294_967_296u64)
+        _ => .None
+    }
+}
+
+priv fn rf_ppm_for_count(count: u64, dt: bh_types.DataType, is_selective: bool) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    match rf_dtype_domain_size(dt) {
+        .Some(dom) => {
+            if count >= dom {
+                1_000_000u64
+            } else {
+                let ppm = (count.to_f64() * 1_000_000.0f64 / dom.to_f64()).to_u64()
+                if ppm == 0u64 { 1u64 } else if ppm > 1_000_000u64 { 1_000_000u64 } else { ppm }
+            }
+        }
+        .None => {
+            if is_selective {
+                100_000u64
+            } else {
+                500_000u64
+            }
+        }
+    }
+}
+
+pub fn RuntimeFilter.est_selectivity_ppm(rf: RuntimeFilter) -> u64 {
+    match rf.kind {
+        .Empty => 0u64
+        .PassAll => 1_000_000u64
+        .DenseRangeU64 { min_val, max_val } => {
+            let span = max_val - min_val
+            let count = if span == std.u64.MAX { std.u64.MAX } else { span + 1u64 }
+            rf_ppm_for_count(count, rf.target_type, rf.build_is_selective)
+        }
+        .DenseRangeI64 { min_val, max_val } => {
+            let span = rf_signed_span(min_val, max_val)
+            let count = if span == std.u64.MAX { std.u64.MAX } else { span + 1u64 }
+            rf_ppm_for_count(count, rf.target_type, rf.build_is_selective)
+        }
+        .BitsetU64 { set_bits, .. } => {
+            rf_ppm_for_count(set_bits, rf.target_type, rf.build_is_selective)
+        }
+        .BitsetI64 { set_bits, .. } => {
+            rf_ppm_for_count(set_bits, rf.target_type, rf.build_is_selective)
+        }
+        .BlockedBloom { distinct_approx, .. } => {
+            rf_ppm_for_count(distinct_approx, rf.target_type, rf.build_is_selective)
+        }
+    }
+}
+
+pub fn RuntimeFilter.build_from_column(
+    col: bh_types.Column,
+    spec: bh_plan.RuntimeFilterSpec
+) -> RuntimeFilter {
+    rf_build_from_data(col.data, spec)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar probe helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn rf_probe_u64(rf: RuntimeFilter, v: u64) -> bool {
+    match rf.kind {
+        .Empty => false
+        .PassAll => true
+        .DenseRangeU64 { min_val, max_val } => v >= min_val && v <= max_val
+        .BitsetU64 { min_val, max_val, words, .. } => {
+            if v < min_val || v > max_val {
+                return false
+            }
+            let off = v - min_val
+            (words[off >> 6u64] & (1u64 << (off & 63u64))) != 0u64
+        }
+        .DenseRangeI64 { min_val, max_val } => {
+            if max_val < 0i64 || v > std.i64.MAX.to_u64() {
+                return false
+            }
+            let sv = v.to_i64()
+            sv >= min_val && sv <= max_val
+        }
+        .BitsetI64 { min_val, max_val, words, .. } => {
+            if max_val < 0i64 || v > std.i64.MAX.to_u64() {
+                return false
+            }
+            let sv = v.to_i64()
+            if sv < min_val || sv > max_val {
+                return false
+            }
+            let off = rf_signed_offset(sv, min_val)
+            (words[off >> 6u64] & (1u64 << (off & 63u64))) != 0u64
+        }
+        .BlockedBloom { domain, has_minmax_u64, min_u64, max_u64, has_minmax_i64, min_i64, max_i64, block_mask, blocks, .. } => {
+            match domain {
+                .Unsigned64 => {
+                    if has_minmax_u64 && (v < min_u64 || v > max_u64) {
+                        return false
+                    }
+                    rf_bloom_contains(blocks.view_of(), block_mask, bh_hash.fast_hash_u64(v))
+                }
+                .Signed64 => {
+                    if v > std.i64.MAX.to_u64() {
+                        return false
+                    }
+                    let sv = v.to_i64()
+                    if has_minmax_i64 && (sv < min_i64 || sv > max_i64) {
+                        return false
+                    }
+                    rf_bloom_contains(blocks.view_of(), block_mask, bh_hash.fast_hash_u64(sv.to_u64()))
+                }
+                _ => true
+            }
+        }
+    }
+}
+
+@inline
+priv fn rf_probe_i64(rf: RuntimeFilter, v: i64) -> bool {
+    match rf.kind {
+        .Empty => false
+        .PassAll => true
+        .DenseRangeI64 { min_val, max_val } => v >= min_val && v <= max_val
+        .BitsetI64 { min_val, max_val, words, .. } => {
+            if v < min_val || v > max_val {
+                return false
+            }
+            let off = rf_signed_offset(v, min_val)
+            (words[off >> 6u64] & (1u64 << (off & 63u64))) != 0u64
+        }
+        .DenseRangeU64 { min_val, max_val } => {
+            if v < 0i64 {
+                return false
+            }
+            let uv = v.to_u64()
+            uv >= min_val && uv <= max_val
+        }
+        .BitsetU64 { min_val, max_val, words, .. } => {
+            if v < 0i64 {
+                return false
+            }
+            let uv = v.to_u64()
+            if uv < min_val || uv > max_val {
+                return false
+            }
+            let off = uv - min_val
+            (words[off >> 6u64] & (1u64 << (off & 63u64))) != 0u64
+        }
+        .BlockedBloom { domain, has_minmax_u64, min_u64, max_u64, has_minmax_i64, min_i64, max_i64, block_mask, blocks, .. } => {
+            match domain {
+                .Signed64 => {
+                    if has_minmax_i64 && (v < min_i64 || v > max_i64) {
+                        return false
+                    }
+                    rf_bloom_contains(blocks.view_of(), block_mask, bh_hash.fast_hash_u64(v.to_u64()))
+                }
+                .Unsigned64 => {
+                    if v < 0i64 {
+                        return false
+                    }
+                    let uv = v.to_u64()
+                    if has_minmax_u64 && (uv < min_u64 || uv > max_u64) {
+                        return false
+                    }
+                    rf_bloom_contains(blocks.view_of(), block_mask, bh_hash.fast_hash_u64(uv))
+                }
+                _ => true
+            }
+        }
+    }
+}
+
+@inline
+priv fn rf_probe_hash_for_domain(rf: RuntimeFilter, expected: RfKeyDomain, h: u64) -> bool {
+    match rf.kind {
+        .Empty => false
+        .PassAll => true
+        .BlockedBloom { domain, block_mask, blocks, .. } => {
+            if domain == expected {
+                rf_bloom_contains(blocks.view_of(), block_mask, h)
+            } else {
+                true
+            }
+        }
+        _ => true
+    }
+}
+
+priv fn rf_push_all_ones(active_mask: [u8], rows: u64, mut out_mask: Vec<u8>) -> u64 {
+    let has_active = active_mask.len() > 0u64
+    let kept = 0u64
+    let r = 0u64
+    if !has_active {
+        while r < rows {
+            out_mask.push(1u8)
+            r += 1u64
+        }
+        return rows
+    }
+    while r < rows {
+        if active_mask[r] != 0u8 {
+            out_mask.push(1u8)
+            kept += 1u64
+        } else {
+            out_mask.push(0u8)
+        }
+        r += 1u64
+    }
+    kept
+}
+
+priv fn rf_push_all_zeros(rows: u64, mut out_mask: Vec<u8>) -> u64 {
+    let r = 0u64
+    while r < rows {
+        out_mask.push(0u8)
+        r += 1u64
+    }
+    0u64
+}
+
+@inline
+priv fn rf_row_is_null(has_nulls: bool, nulls_opt: Option<[u8]>, row: u64) -> bool {
+    if !has_nulls {
+        return false
+    }
+    match nulls_opt {
+        .Some(ns) => ns[row] != 0u8
+        .None => false
+    }
+}
+
+// Evaluates a dense non-nullable, non-LC, non-sparse column into `out_mask`.
+priv fn rf_eval_dense(
+    rf: RuntimeFilter,
+    data: bh_types.ColumnData,
+    nulls_opt: Option<[u8]>,
+    active_mask: [u8],
+    rows: u64,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    let null_pass: u8 = if rf.allows_null && rf.build_has_null { 1u8 } else { 0u8 }
+    let has_active = active_mask.len() > 0u64
+    let has_nulls = match nulls_opt {
+        .Some(ns) => ns.len() > 0u64
+        .None => false
+    }
+    let kept = 0u64
+    match data {
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, v[r].to_u64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .UInt16(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, v[r].to_u64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, v[r].to_u64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, v[r]) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, if v[r] != 0u8 { 1u64 } else { 0u64 }) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, v[r].to_u64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .DateTime(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_u64(rf, v[r].to_u64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r].to_i64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Enum8 { values: v, .. } => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r].to_i64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r].to_i64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Enum16 { values: v, .. } => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r].to_i64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r].to_i64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Decimal32 { values: v, .. } => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r].to_i64()) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r]) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .DateTime64 { values: v, .. } => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r]) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Decimal64 { values: v, .. } => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_i64(rf, v[r]) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Float32(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_hash_for_domain(rf, .Float32Bits, bh_hash.fast_hash_u64(rh_canon_f32_bits(v[r]))) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .Float64(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_hash_for_domain(rf, .Float64Bits, bh_hash.fast_hash_u64(rh_canon_f64_bits(v[r]))) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .String(sc) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_hash_for_domain(rf, .StringBytes, bh_hash.fast_hash_bytes(sc.get_view(r))) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .FixedString(fc) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_hash_for_domain(rf, .StringBytes, bh_hash.fast_hash_bytes(fc.get_view(r))) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        .UUID(v) => {
+            let r = 0u64
+            while r < rows {
+                if has_active && active_mask[r] == 0u8 {
+                    out_mask.push(0u8)
+                } else if rf_row_is_null(has_nulls, nulls_opt, r) {
+                    out_mask.push(null_pass)
+                    if null_pass != 0u8 { kept += 1u64 }
+                } else if rf_probe_hash_for_domain(rf, .StringBytes, rf_hash_u128(v[r])) {
+                    out_mask.push(1u8)
+                    kept += 1u64
+                } else {
+                    out_mask.push(0u8)
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            return rf_push_all_ones(active_mask, rows, mut out_mask)
+        }
+    }
+    kept
+}
+
+priv fn rf_eval_low_card(
+    rf: RuntimeFilter,
+    lc: bh_types.LowCardinalityColumn,
+    outer_nulls: Option<[u8]>,
+    active_mask: [u8],
+    rows: u64,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    let dict = std.Box.view(lc.dict)
+    let dict_len = dict.len()
+    let null_pass: u8 = if rf.allows_null && rf.build_has_null { 1u8 } else { 0u8 }
+    let no_active: [u8] = []
+    let dict_pass: Vec<u8> = Vec.with_capacity(dict_len)
+    let _ = rf_eval_data(rf, dict, no_active, dict_len, mut dict_pass)
+    if lc.is_nullable && dict_len > 0u64 {
+        dict_pass[0u64] = null_pass
+    }
+    let has_active = active_mask.len() > 0u64
+    let has_outer_nulls = match outer_nulls {
+        .Some(ns) => ns.len() > 0u64
+        .None => false
+    }
+    let kept = 0u64
+    let r = 0u64
+    while r < rows {
+        if has_active && active_mask[r] == 0u8 {
+            out_mask.push(0u8)
+        } else if rf_row_is_null(has_outer_nulls, outer_nulls, r) {
+            out_mask.push(null_pass)
+            if null_pass != 0u8 { kept += 1u64 }
+        } else {
+            let di = lc.indices[r].to_u64()
+            let pass: u8 = if di < dict_pass.len() { dict_pass[di] } else { 1u8 }
+            out_mask.push(pass)
+            if pass != 0u8 { kept += 1u64 }
+        }
+        r += 1u64
+    }
+    kept
+}
+
+priv fn rf_eval_data(
+    rf: RuntimeFilter,
+    data: bh_types.ColumnData,
+    active_mask: [u8],
+    rows: u64,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    match data {
+        .Sparse(sp) => {
+            let dense = bh_types.SparseColumn.to_dense(sp)
+            rf_eval_data(rf, dense, active_mask, rows, mut out_mask)
+        }
+        .LowCardinality(lc) => {
+            rf_eval_low_card(rf, lc, .None, active_mask, rows, mut out_mask)
+        }
+        .Nullable { inner, nulls } => {
+            let iv = std.Box.view(inner)
+            match iv {
+                .LowCardinality(lc) => {
+                    rf_eval_low_card(rf, lc, .Some(nulls.view_of()), active_mask, rows, mut out_mask)
+                }
+                _ => {
+                    rf_eval_dense(rf, iv, .Some(nulls.view_of()), active_mask, rows, mut out_mask)
+                }
+            }
+        }
+        _ => rf_eval_dense(rf, data, .None, active_mask, rows, mut out_mask)
+    }
+}
+
+pub fn RuntimeFilter.eval_into_mask(
+    rf: RuntimeFilter,
+    col: bh_types.Column,
+    active_mask: [u8],
+    rows: u64,
+    mut out_mask: Vec<u8>
+) -> u64 {
+    if rows == 0u64 {
+        return 0u64
+    }
+    out_mask.reserve(rows)
+    match rf.kind {
+        .Empty => rf_push_all_zeros(rows, mut out_mask)
+        .PassAll => rf_push_all_ones(active_mask, rows, mut out_mask)
+        _ => rf_eval_data(rf, col.data, active_mask, rows, mut out_mask)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary-key min/max range bound extraction
+// ---------------------------------------------------------------------------
+
+priv fn rf_field_for_u64_probe(v: u64, probe_base: bh_types.DataType) -> Option<bh_types.Field> {
+    match probe_base {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => .Some(.UInt64(v))
+        .Bool => .Some(.Bool(v != 0u64))
+        .Date => .Some(.Date(v.to_u16()))
+        .DateTime => .Some(.DateTime(v.to_u32()))
+        .IPv4 => .Some(.IPv4(v.to_u32()))
+        .Int8 | .Int16 | .Int32 | .Int64 => .Some(.Int64(v.to_i64()))
+        .Date32 => .Some(.Date32(v.to_i64().to_i32()))
+        .DateTime64 { scale, .. } => .Some(.DateTime64 { ticks: v.to_i64(), scale: scale })
+        .Decimal32 { scale, .. } => .Some(.Decimal32 { val: v.to_i64().to_i32(), scale: scale })
+        .Decimal64 { scale, .. } => .Some(.Decimal64 { val: v.to_i64(), scale: scale })
+        .Enum8(_) => .Some(.Enum8(v.to_i64().to_i8()))
+        .Enum16(_) => .Some(.Enum16(v.to_i64().to_i16()))
+        _ => .None
+    }
+}
+
+priv fn rf_field_for_i64_probe(v: i64, probe_base: bh_types.DataType) -> Option<bh_types.Field> {
+    match probe_base {
+        .Int8 | .Int16 | .Int32 | .Int64 => .Some(.Int64(v))
+        .Date32 => .Some(.Date32(v.to_i32()))
+        .DateTime64 { scale, .. } => .Some(.DateTime64 { ticks: v, scale: scale })
+        .Decimal32 { scale, .. } => .Some(.Decimal32 { val: v.to_i32(), scale: scale })
+        .Decimal64 { scale, .. } => .Some(.Decimal64 { val: v, scale: scale })
+        .Enum8(_) => .Some(.Enum8(v.to_i8()))
+        .Enum16(_) => .Some(.Enum16(v.to_i16()))
+        _ => .None
+    }
+}
+
+priv fn rf_minmax_bounds_u64(
+    min_v: u64,
+    max_v: u64,
+    col_name: str,
+    probe_base: bh_types.DataType
+) -> (bool, Vec<bh_storage.KeyBound>) {
+    let dom_max: u64 = match probe_base {
+        .Bool => 1u64
+        .UInt8 => 255u64
+        .UInt16 | .Date => 65_535u64
+        .UInt32 | .DateTime | .IPv4 => 4_294_967_295u64
+        .UInt64 => std.u64.MAX
+        .Int8 | .Enum8(_) => 127u64
+        .Int16 | .Enum16(_) => 32_767u64
+        .Int32 | .Date32 | .Decimal32 { .. } => 2_147_483_647u64
+        .Int64 | .DateTime64 { .. } | .Decimal64 { .. } => std.i64.MAX.to_u64()
+        _ => return (false, [])
+    }
+    if min_v > dom_max {
+        return (true, [])
+    }
+    let lo = min_v
+    let hi = if max_v < dom_max { max_v } else { dom_max }
+    match (rf_field_for_u64_probe(lo, probe_base), rf_field_for_u64_probe(hi, probe_base)) {
+        (.Some(lo_f), .Some(hi_f)) => {
+            let bounds: Vec<bh_storage.KeyBound> = [
+                bh_storage.KeyBound { column: col_name.clone(), op: .Ge, value: lo_f }
+                bh_storage.KeyBound { column: col_name.clone(), op: .Le, value: hi_f }
+            ]
+            (false, bounds)
+        }
+        _ => (false, [])
+    }
+}
+
+priv fn rf_minmax_bounds_i64(
+    min_v: i64,
+    max_v: i64,
+    col_name: str,
+    probe_base: bh_types.DataType
+) -> (bool, Vec<bh_storage.KeyBound>) {
+    match probe_base {
+        .Bool | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime | .IPv4 => {
+            if max_v < 0i64 {
+                return (true, [])
+            }
+            let u_lo = if min_v < 0i64 { 0u64 } else { min_v.to_u64() }
+            let u_hi = max_v.to_u64()
+            return rf_minmax_bounds_u64(u_lo, u_hi, col_name, probe_base)
+        }
+        _ => ()
+    }
+    let (dom_min, dom_max): (i64, i64) = match probe_base {
+        .Int8 | .Enum8(_) => (-128i64, 127i64)
+        .Int16 | .Enum16(_) => (-32_768i64, 32_767i64)
+        .Int32 | .Date32 | .Decimal32 { .. } => (-2_147_483_648i64, 2_147_483_647i64)
+        .Int64 | .DateTime64 { .. } | .Decimal64 { .. } => (std.i64.MIN, std.i64.MAX)
+        _ => return (false, [])
+    }
+    if max_v < dom_min || min_v > dom_max {
+        return (true, [])
+    }
+    let lo = if min_v > dom_min { min_v } else { dom_min }
+    let hi = if max_v < dom_max { max_v } else { dom_max }
+    match (rf_field_for_i64_probe(lo, probe_base), rf_field_for_i64_probe(hi, probe_base)) {
+        (.Some(lo_f), .Some(hi_f)) => {
+            let bounds: Vec<bh_storage.KeyBound> = [
+                bh_storage.KeyBound { column: col_name.clone(), op: .Ge, value: lo_f }
+                bh_storage.KeyBound { column: col_name.clone(), op: .Le, value: hi_f }
+            ]
+            (false, bounds)
+        }
+        _ => (false, [])
+    }
+}
+
+pub fn RuntimeFilter.minmax_key_bounds(
+    rf: RuntimeFilter,
+    col_name: str,
+    probe_dtype: bh_types.DataType
+) -> (bool, Vec<bh_storage.KeyBound>) {
+    match rf.kind {
+        .Empty => (true, [])
+        .PassAll => (false, [])
+        _ => {
+            if rf.allows_null && rf.build_has_null {
+                return (false, [])
+            }
+            let probe_base = rf_unwrap_dtype(probe_dtype)
+            match rf.kind {
+                .DenseRangeU64 { min_val, max_val } =>
+                    rf_minmax_bounds_u64(min_val, max_val, col_name, probe_base)
+                .BitsetU64 { min_val, max_val, .. } =>
+                    rf_minmax_bounds_u64(min_val, max_val, col_name, probe_base)
+                .DenseRangeI64 { min_val, max_val } =>
+                    rf_minmax_bounds_i64(min_val, max_val, col_name, probe_base)
+                .BitsetI64 { min_val, max_val, .. } =>
+                    rf_minmax_bounds_i64(min_val, max_val, col_name, probe_base)
+                .BlockedBloom { has_minmax_u64, min_u64, max_u64, has_minmax_i64, min_i64, max_i64, .. } => {
+                    if has_minmax_u64 {
+                        rf_minmax_bounds_u64(min_u64, max_u64, col_name, probe_base)
+                    } else if has_minmax_i64 {
+                        rf_minmax_bounds_i64(min_i64, max_i64, col_name, probe_base)
+                    } else {
+                        (false, [])
+                    }
+                }
+                _ => (false, [])
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spill-safe zero-alloc incremental min/max tracker
+// ---------------------------------------------------------------------------
+
+pub struct RfSpillMinMax {
+    pub filter_id: u64
+    pub target_type: bh_types.DataType
+    pub allows_null: bool
+    pub build_is_selective: bool
+    pub domain: Option<RfKeyDomain>
+    pub non_null_rows: u64
+    pub has_null: bool
+    pub min_u64: u64
+    pub max_u64: u64
+    pub min_i64: i64
+    pub max_i64: i64
+}
+
+pub fn RfSpillMinMax.new(spec: bh_plan.RuntimeFilterSpec) -> RfSpillMinMax {
+    let dom: Option<RfKeyDomain> = match rf_domain_of_dtype(spec.build_dtype) {
+        .Some(.Unsigned64) => .Some(.Unsigned64)
+        .Some(.Signed64) => .Some(.Signed64)
+        _ => .None
+    }
+    RfSpillMinMax {
+        filter_id: spec.filter_id
+        target_type: spec.probe_dtype.clone()
+        allows_null: spec.allows_null
+        build_is_selective: spec.build_is_selective
+        domain: dom
+        non_null_rows: 0u64
+        has_null: false
+        min_u64: std.u64.MAX
+        max_u64: 0u64
+        min_i64: std.i64.MAX
+        max_i64: std.i64.MIN
+    }
+}
+
+priv fn rf_spill_update_u64(mut t: RfSpillMinMax, v: u64) {
+    if t.non_null_rows == 0u64 {
+        t.min_u64 = v
+        t.max_u64 = v
+    } else {
+        if v < t.min_u64 { t.min_u64 = v }
+        if v > t.max_u64 { t.max_u64 = v }
+    }
+    t.non_null_rows += 1u64
+}
+
+priv fn rf_spill_update_i64(mut t: RfSpillMinMax, v: i64) {
+    if t.non_null_rows == 0u64 {
+        t.min_i64 = v
+        t.max_i64 = v
+    } else {
+        if v < t.min_i64 { t.min_i64 = v }
+        if v > t.max_i64 { t.max_i64 = v }
+    }
+    t.non_null_rows += 1u64
+}
+
+priv fn rf_spill_feed_data(mut t: RfSpillMinMax, dom: RfKeyDomain, data: bh_types.ColumnData) {
+    match data {
+        .Sparse(sp) => {
+            let vals = std.Box.view(sp.values)
+            rf_spill_feed_data(mut t, dom, vals)
+            if sp.indices.len() < sp.total_rows {
+                match dom {
+                    .Unsigned64 => rf_spill_update_u64(mut t, 0u64)
+                    .Signed64 => rf_spill_update_i64(mut t, 0i64)
+                    _ => ()
+                }
+            }
+        }
+        _ => {
+            let rows = data.len()
+            if rows == 0u64 {
+                return
+            }
+            match dom {
+                .Unsigned64 => {
+                    let (nn, mn, mx, hn) = rf_build_unsigned_stats(data, rows)
+                    if hn { t.has_null = true }
+                    if nn > 0u64 {
+                        if t.non_null_rows == 0u64 {
+                            t.min_u64 = mn
+                            t.max_u64 = mx
+                        } else {
+                            if mn < t.min_u64 { t.min_u64 = mn }
+                            if mx > t.max_u64 { t.max_u64 = mx }
+                        }
+                        t.non_null_rows += nn
+                    }
+                }
+                .Signed64 => {
+                    let (nn, mn, mx, hn) = rf_build_signed_stats(data, rows)
+                    if hn { t.has_null = true }
+                    if nn > 0u64 {
+                        if t.non_null_rows == 0u64 {
+                            t.min_i64 = mn
+                            t.max_i64 = mx
+                        } else {
+                            if mn < t.min_i64 { t.min_i64 = mn }
+                            if mx > t.max_i64 { t.max_i64 = mx }
+                        }
+                        t.non_null_rows += nn
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+pub fn RfSpillMinMax.feed_column(mut t: RfSpillMinMax, col: bh_types.Column) {
+    match t.domain {
+        .Some(dom) => rf_spill_feed_data(mut t, dom, col.data)
+        .None => ()
+    }
+}
+
+pub fn RfSpillMinMax.finish(t: RfSpillMinMax) -> RuntimeFilter {
+    let kind: RuntimeFilterKind = match t.domain {
+        .None => .PassAll
+        .Some(dom) => {
+            if t.non_null_rows == 0u64 {
+                if !t.allows_null || !t.has_null {
+                    .Empty
+                } else {
+                    .PassAll
+                }
+            } else {
+                match dom {
+                    .Unsigned64 => .DenseRangeU64 { min_val: t.min_u64, max_val: t.max_u64 }
+                    .Signed64 => .DenseRangeI64 { min_val: t.min_i64, max_val: t.max_i64 }
+                    _ => .PassAll
+                }
+            }
+        }
+    }
+    RuntimeFilter {
+        filter_id: t.filter_id
+        target_type: t.target_type.clone()
+        allows_null: t.allows_null
+        build_has_null: t.has_null
+        build_rows: t.non_null_rows
+        build_is_selective: t.build_is_selective
+        kind: kind
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-query RuntimeFilterRegistry (linear entries owning Shared<RuntimeFilter>)
+// ---------------------------------------------------------------------------
+
+pub struct RuntimeFilterEntry {
+    pub scope_id: u64
+    pub filter_id: u64
+    pub filter: std.sync.Shared<RuntimeFilter>
+}
+
+pub struct RuntimeFilterRegistry {
+    pub next_scope: u64
+    pub entries: Vec<RuntimeFilterEntry>
+}
+
+pub fn RuntimeFilterRegistry.new() -> RuntimeFilterRegistry {
+    RuntimeFilterRegistry {
+        next_scope: 1u64
+        entries: Vec.new_linear<RuntimeFilterEntry>()
+    }
+}
+
+pub fn RuntimeFilterRegistry.alloc_scope(mut reg: RuntimeFilterRegistry) -> u64 {
+    let id = reg.next_scope
+    reg.next_scope += 1u64
+    id
+}
+
+priv fn rf_release_entry(move entry: RuntimeFilterEntry) {
+    let RuntimeFilterEntry { scope_id: _, filter_id: _, filter } = entry
+    std.sync.Shared.release<RuntimeFilter>(move filter)
+}
+
+priv fn rf_find_entry_idx(reg: RuntimeFilterRegistry, scope_id: u64, filter_id: u64) -> Option<u64> {
+    let view = reg.entries.view_linear()
+    let i = 0u64
+    while i < view.len() {
+        if view[i].scope_id == scope_id && view[i].filter_id == filter_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rf_remove_entry_at(mut reg: RuntimeFilterRegistry, idx: u64) -> Option<RuntimeFilterEntry> {
+    try {
+        .Some(std.Vec.remove<RuntimeFilterEntry>(mut reg.entries, idx)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn RuntimeFilterRegistry.put(
+    mut reg: RuntimeFilterRegistry,
+    scope_id: u64,
+    filter_id: u64,
+    move rf: std.sync.Shared<RuntimeFilter>
+) -> () {
+    match rf_find_entry_idx(reg, scope_id, filter_id) {
+        .Some(idx) => {
+            let removed = rf_remove_entry_at(mut reg, idx)
+            match move removed {
+                .Some(old) => rf_release_entry(move old)
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    reg.entries.push_linear(RuntimeFilterEntry {
+        scope_id: scope_id
+        filter_id: filter_id
+        filter: move rf
+    })
+}
+
+pub fn RuntimeFilterRegistry.get(
+    reg: RuntimeFilterRegistry,
+    scope_id: u64,
+    filter_id: u64
+) -> Option<std.sync.Shared<RuntimeFilter>> {
+    let view = reg.entries.view_linear()
+    let i = 0u64
+    while i < view.len() {
+        if view[i].scope_id == scope_id && view[i].filter_id == filter_id {
+            return .Some(view[i].filter.share())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn RuntimeFilterRegistry.clear_scope(mut reg: RuntimeFilterRegistry, scope_id: u64) -> () {
+    let i = reg.entries.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let matches_scope = reg.entries.view_linear()[idx].scope_id == scope_id
+        if matches_scope {
+            let removed = rf_remove_entry_at(mut reg, idx)
+            match move removed {
+                .Some(entry) => rf_release_entry(move entry)
+                .None => ()
+            }
+        }
+        i = idx
+    }
+}
+
+pub fn RuntimeFilterRegistry.release(move reg: RuntimeFilterRegistry) {
+    let RuntimeFilterRegistry { next_scope: _, entries } = reg
+    Vec.drain_with<RuntimeFilterEntry>(move entries, |move entry: RuntimeFilterEntry| {
+        rf_release_entry(move entry)
+    })
+}
+
+pub fn release_runtime_filter_registry(
+    move reg: std.sync.Shared<std.sync.Mutex<RuntimeFilterRegistry>>
+) {
+    std.sync.Shared.release_mutex_with<RuntimeFilterRegistry>(
+        move reg,
+        |move r: RuntimeFilterRegistry| {
+            RuntimeFilterRegistry.release(move r)
+        },
+    )
+}

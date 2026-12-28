@@ -399,8 +399,45 @@ pub fn JoinMatchBitset.merge_or(mut dst: JoinMatchBitset, src: JoinMatchBitset) 
 // Single-build shared partitioned hash table
 // ---------------------------------------------------------------------------
 
+priv const PERFECT_HASH_MAX_RANGE: u64 = 4_194_304u64
+
+/// Dense-integer direct-mapped array for single-column integer/temporal/decimal/
+/// enum/IPv4/bool join keys (excludes Float32/Float64).
+pub struct JoinPerfectHash {
+    pub is_signed: bool
+    pub min_bits: u64
+    pub range_len: u64
+    pub slots: Vec<u32>
+    pub has_duplicates: bool
+    pub next_row: Vec<u32>
+}
+
+/// Compact 16-byte inline Robin Hood bucket for single-column U64/I64 join keys.
+@derive(Copy)
+@repr(C)
+pub struct JoinInlineU64Bucket {
+    pub key: u64
+    pub head: u32
+    pub psl: u8
+    pub pad0: u8
+    pub pad1: u16
+}
+
+/// Open-addressed 50%-load Robin Hood table storing `(key, head, psl)` inline.
+/// When `!has_duplicates`, `bucket.head` is `global_build_row` directly.
+/// When `has_duplicates`, `bucket.head` is the first slot in `shard_rows`/`shard_next`.
+pub struct JoinInlineU64Table {
+    pub cap: u64
+    pub len: u64
+    pub buckets: Vec<JoinInlineU64Bucket>
+    pub has_duplicates: bool
+    pub shard_rows: Vec<u32>
+    pub shard_next: Vec<u32>
+}
+
 pub struct JoinHashShard {
     pub key_table: RobinHoodKeyTable
+    pub inline_u64: Option<JoinInlineU64Table>
     // head[key_id] = first slot in shard_rows/shard_next (u32.MAX if none)
     pub head: Vec<u32>
     // shard_rows[slot] = global build row index; shard_next[slot] = next slot.
@@ -412,6 +449,7 @@ pub struct JoinHashTable {
     pub key_kind: RHKeyKind
     pub common_types: Vec<bh_types.DataType>
     pub null_matches: Vec<u8>
+    pub perfect_hash: Option<JoinPerfectHash> = .None
     pub shards: Vec<JoinHashShard>
     pub build_block: bh_types.Block
     pub build_rows: u64
@@ -420,10 +458,983 @@ pub struct JoinHashTable {
     pub single_match_per_key: bool
 }
 
+@inline
+priv fn htj_max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn htj_wrap_sub(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@inline
+@overflow(wrap)
+priv fn htj_span_m1_i64(max_v: i64, min_v: i64) -> u64 {
+    max_v.to_u64() - min_v.to_u64()
+}
+
 priv fn htj_valid_at(valid_opt: Option<[u8]>, row: u64) -> bool {
     match valid_opt {
         .Some(v) => v[row] != 0u8,
         .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dense-integer Perfect Hash Array helpers
+// ---------------------------------------------------------------------------
+
+priv fn htj_is_perfect_hash_dtype(dt: bh_types.DataType) -> bool {
+    match dt {
+        .Nullable(inner) => htj_is_perfect_hash_dtype(inner.get().clone()),
+        .UInt8 | .UInt16 | .UInt32 | .UInt64
+        | .Bool | .Date | .DateTime | .IPv4
+        | .Int8 | .Int16 | .Int32 | .Int64
+        | .Date32 | .DateTime64
+        | .Decimal32 | .Decimal64
+        | .Enum8(_) | .Enum16(_) | .Interval(_) => true,
+        _ => false,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn htj_perfect_hash_slot(ph: JoinPerfectHash, key_bits: u64) -> u32 {
+    let diff: u64 = key_bits - ph.min_bits
+    if diff < ph.range_len { ph.slots[diff] } else { std.u32.MAX }
+}
+
+pub fn JoinPerfectHash.estimated_bytes(ph: JoinPerfectHash) -> u64 {
+    ph.slots.cap() * 4u64 + ph.next_row.cap() * 4u64
+}
+
+priv fn htj_ph_scan_u64(
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    mut min_v: u64,
+    mut max_v: u64,
+    mut count: u64
+) -> bool {
+    match cd {
+        .Sparse(sp) => {
+            htj_ph_scan_u64(
+                bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                mut min_v, mut max_v, mut count
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_ph_scan_u64(
+                std.Box.view(inner), rows, valid_opt,
+                mut min_v, mut max_v, mut count
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r].to_u64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r].to_u64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r].to_u64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r]
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn htj_ph_scan_i64(
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    mut min_v: i64,
+    mut max_v: i64,
+    mut count: u64
+) -> bool {
+    match cd {
+        .Sparse(sp) => {
+            htj_ph_scan_i64(
+                bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                mut min_v, mut max_v, mut count
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_ph_scan_i64(
+                std.Box.view(inner), rows, valid_opt,
+                mut min_v, mut max_v, mut count
+            )
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r].to_i64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r].to_i64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r].to_i64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = v[r]
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = values[r]
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = values[r].to_i64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = values[r].to_i64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = values[r].to_i64()
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                    count += 1u64
+                }
+                r += 1u64
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+@inline
+priv fn htj_ph_put_row(
+    key_bits: u64,
+    min_bits: u64,
+    row: u64,
+    build_rows: u64,
+    single_match_per_key: bool,
+    mut slots: Vec<u32>,
+    mut has_duplicates: bool,
+    mut next_row: Vec<u32>,
+    mut tail_row: Vec<u32>
+) {
+    let diff = htj_wrap_sub(key_bits, min_bits)
+    let cur = slots[diff]
+    let r32 = row.to_u32()
+    if cur == std.u32.MAX {
+        slots[diff] = r32
+        if has_duplicates {
+            tail_row[diff] = r32
+        }
+    } else if !single_match_per_key {
+        if !has_duplicates {
+            has_duplicates = true
+            next_row = Vec.filled<u32>(build_rows, std.u32.MAX)
+            tail_row = slots.clone()
+        }
+        let prev = tail_row[diff].to_u64()
+        next_row[prev] = r32
+        tail_row[diff] = r32
+    }
+}
+
+priv fn htj_ph_insert_col(
+    cd: bh_types.ColumnData,
+    rows: u64,
+    min_bits: u64,
+    valid_opt: Option<[u8]>,
+    single_match_per_key: bool,
+    mut slots: Vec<u32>,
+    mut has_duplicates: bool,
+    mut next_row: Vec<u32>,
+    mut tail_row: Vec<u32>
+) {
+    match cd {
+        .Sparse(sp) => {
+            htj_ph_insert_col(
+                bh_types.SparseColumn.to_dense(sp), rows, min_bits, valid_opt,
+                single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_ph_insert_col(
+                std.Box.view(inner), rows, min_bits, valid_opt,
+                single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r], min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let x = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    htj_ph_put_row(x, min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_i64().to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_i64().to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_i64().to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(v[r].to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(values[r].to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(values[r].to_i64().to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(values[r].to_i64().to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_ph_put_row(values[r].to_i64().to_u64(), min_bits, r, rows, single_match_per_key, mut slots, mut has_duplicates, mut next_row, mut tail_row)
+                }
+                r += 1u64
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn htj_try_build_perfect_hash(
+    key_col: bh_types.ColumnData,
+    common_dt: bh_types.DataType,
+    key_kind: RHKeyKind,
+    build_rows: u64,
+    valid_opt: Option<[u8]>,
+    single_match_per_key: bool
+) -> Option<JoinPerfectHash> {
+    if build_rows == 0u64 || build_rows > std.u32.MAX.to_u64() {
+        return .None
+    }
+    if !(key_kind is .U64 || key_kind is .I64) {
+        return .None
+    }
+    if !htj_is_perfect_hash_dtype(common_dt) {
+        return .None
+    }
+    let is_signed = key_kind is .I64
+    let min_bits = 0u64
+    let span_m1 = 0u64
+    let valid_count = 0u64
+    if is_signed {
+        let min_i = std.i64.MAX
+        let max_i = std.i64.MIN
+        let ok = htj_ph_scan_i64(key_col, build_rows, valid_opt, mut min_i, mut max_i, mut valid_count)
+        if !ok || valid_count == 0u64 {
+            return .None
+        }
+        min_bits = min_i.to_u64()
+        span_m1 = htj_span_m1_i64(max_i, min_i)
+    } else {
+        let min_u = std.u64.MAX
+        let max_u = 0u64
+        let ok = htj_ph_scan_u64(key_col, build_rows, valid_opt, mut min_u, mut max_u, mut valid_count)
+        if !ok || valid_count == 0u64 {
+            return .None
+        }
+        min_bits = min_u
+        span_m1 = htj_wrap_sub(max_u, min_u)
+    }
+    if span_m1 >= PERFECT_HASH_MAX_RANGE {
+        return .None
+    }
+    let range_len = span_m1 + 1u64
+    let dense = if valid_count >= PERFECT_HASH_MAX_RANGE / 4u64 {
+        true
+    } else {
+        range_len <= htj_max_u64(4_096u64, valid_count * 4u64)
+    }
+    if !dense {
+        return .None
+    }
+    let slots: Vec<u32> = Vec.filled<u32>(range_len, std.u32.MAX)
+    let has_duplicates = false
+    let next_row: Vec<u32> = []
+    let tail_row: Vec<u32> = []
+    htj_ph_insert_col(
+        key_col, build_rows, min_bits, valid_opt, single_match_per_key,
+        mut slots, mut has_duplicates, mut next_row, mut tail_row
+    )
+    .Some(JoinPerfectHash {
+        is_signed: is_signed
+        min_bits: min_bits
+        range_len: range_len
+        slots: slots
+        has_duplicates: has_duplicates
+        next_row: next_row
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Compact inline (key, head, psl) Robin Hood table
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn htj_inline_empty_bucket() -> JoinInlineU64Bucket {
+    JoinInlineU64Bucket {
+        key: 0u64
+        head: std.u32.MAX
+        psl: 0u8
+        pad0: 0u8
+        pad1: 0u16
+    }
+}
+
+@overflow(wrap)
+priv fn htj_inline_cap_for(expected_keys: u64) -> u64 {
+    if expected_keys == 0u64 {
+        return 0u64
+    }
+    let cap = 16u64
+    while expected_keys * 2u64 > cap {
+        cap *= 2u64
+    }
+    cap
+}
+
+pub fn JoinInlineU64Table.with_capacity(expected_keys: u64) -> JoinInlineU64Table {
+    let cap = htj_inline_cap_for(expected_keys)
+    let empty = htj_inline_empty_bucket()
+    let buckets: Vec<JoinInlineU64Bucket> = if cap == 0u64 {
+        []
+    } else {
+        Vec.filled<JoinInlineU64Bucket>(cap, empty)
+    }
+    JoinInlineU64Table {
+        cap: cap
+        len: 0u64
+        buckets: buckets
+        has_duplicates: false
+        shard_rows: []
+        shard_next: []
+    }
+}
+
+pub fn JoinInlineU64Table.estimated_bytes(t: JoinInlineU64Table) -> u64 {
+    t.buckets.cap() * 16u64
+        + t.shard_rows.cap() * 4u64
+        + t.shard_next.cap() * 4u64
+}
+
+@inline
+@overflow(wrap)
+pub fn JoinInlineU64Table.find_with_hash(t: JoinInlineU64Table, key_bits: u64, h: u64) -> u32 {
+    if t.cap == 0u64 {
+        return std.u32.MAX
+    }
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let dist = 1u8
+    loop {
+        let cur = t.buckets[idx]
+        if cur.psl == 0u8 || dist > cur.psl {
+            return std.u32.MAX
+        }
+        if cur.psl == dist && cur.key == key_bits {
+            return cur.head
+        }
+        idx = (idx + 1u64) & mask
+        dist += 1u8
+    }
+}
+
+@overflow(wrap)
+priv fn htj_inline_u64_grow(mut t: JoinInlineU64Table, new_cap: u64) {
+    let empty = htj_inline_empty_bucket()
+    let new_buckets: Vec<JoinInlineU64Bucket> = Vec.filled<JoinInlineU64Bucket>(new_cap, empty)
+    let mask = new_cap - 1u64
+    let old_cap = t.cap
+    let i = 0u64
+    while i < old_cap {
+        let b = t.buckets[i]
+        if b.psl != 0u8 {
+            let h = bh_hash.fast_hash_u64(b.key)
+            let idx = h & mask
+            let ins_key = b.key
+            let ins_head = b.head
+            let ins_psl = 1u64
+            loop {
+                let cur = new_buckets[idx]
+                if cur.psl == 0u8 {
+                    new_buckets[idx] = JoinInlineU64Bucket {
+                        key: ins_key
+                        head: ins_head
+                        psl: ins_psl.to_u8()
+                        pad0: 0u8
+                        pad1: 0u16
+                    }
+                    break
+                }
+                if ins_psl > cur.psl.to_u64() {
+                    new_buckets[idx] = JoinInlineU64Bucket {
+                        key: ins_key
+                        head: ins_head
+                        psl: ins_psl.to_u8()
+                        pad0: 0u8
+                        pad1: 0u16
+                    }
+                    ins_key = cur.key
+                    ins_head = cur.head
+                    ins_psl = cur.psl.to_u64()
+                }
+                idx = (idx + 1u64) & mask
+                ins_psl += 1u64
+            }
+        }
+        i += 1u64
+    }
+    t.buckets = new_buckets
+    t.cap = new_cap
+}
+
+@overflow(wrap)
+priv fn htj_inline_u64_insert(
+    mut t: JoinInlineU64Table,
+    mut tails: Vec<u32>,
+    key_bits: u64,
+    global_row: u32,
+    single_match_per_key: bool
+) {
+    let h = bh_hash.fast_hash_u64(key_bits)
+    if t.cap == 0u64 || (t.len + 1u64) * 2u64 > t.cap {
+        let new_cap = if t.cap == 0u64 { 16u64 } else { t.cap * 2u64 }
+        htj_inline_u64_grow(mut t, new_cap)
+    }
+    let mask = t.cap - 1u64
+    let idx = h & mask
+    let dist = 1u64
+    loop {
+        if dist >= 250u64 {
+            htj_inline_u64_grow(mut t, t.cap * 2u64)
+            mask = t.cap - 1u64
+            idx = h & mask
+            dist = 1u64
+            continue
+        }
+        let cur = t.buckets[idx]
+        if cur.psl == 0u8 || dist > cur.psl.to_u64() {
+            break
+        }
+        if cur.psl.to_u64() == dist && cur.key == key_bits {
+            if single_match_per_key {
+                return
+            }
+            if !t.has_duplicates {
+                t.has_duplicates = true
+                let est = htj_max_u64(16u64, t.len * 2u64)
+                t.shard_rows = Vec.with_capacity(est)
+                t.shard_next = Vec.with_capacity(est)
+                tails = Vec.with_capacity(est)
+                let bi = 0u64
+                while bi < t.cap {
+                    if t.buckets[bi].psl != 0u8 {
+                        let slot = t.shard_rows.len().to_u32()
+                        t.shard_rows.push(t.buckets[bi].head)
+                        t.shard_next.push(std.u32.MAX)
+                        tails.push(slot)
+                        t.buckets[bi].head = slot
+                    }
+                    bi += 1u64
+                }
+            }
+            let hs = t.buckets[idx].head.to_u64()
+            let prev_tail = tails[hs].to_u64()
+            let new_slot = t.shard_rows.len().to_u32()
+            t.shard_rows.push(global_row)
+            t.shard_next.push(std.u32.MAX)
+            tails.push(new_slot)
+            t.shard_next[prev_tail] = new_slot
+            tails[hs] = new_slot
+            return
+        }
+        idx = (idx + 1u64) & mask
+        dist += 1u64
+    }
+
+    let ins_head = if t.has_duplicates {
+        let new_slot = t.shard_rows.len().to_u32()
+        t.shard_rows.push(global_row)
+        t.shard_next.push(std.u32.MAX)
+        tails.push(new_slot)
+        new_slot
+    } else {
+        global_row
+    }
+    t.len += 1u64
+    let cur = t.buckets[idx]
+    if cur.psl == 0u8 {
+        t.buckets[idx] = JoinInlineU64Bucket {
+            key: key_bits
+            head: ins_head
+            psl: dist.to_u8()
+            pad0: 0u8
+            pad1: 0u16
+        }
+        return
+    }
+    t.buckets[idx] = JoinInlineU64Bucket {
+        key: key_bits
+        head: ins_head
+        psl: dist.to_u8()
+        pad0: 0u8
+        pad1: 0u16
+    }
+    let ins_key = cur.key
+    ins_head = cur.head
+    let ins_psl = cur.psl.to_u64() + 1u64
+    idx = (idx + 1u64) & mask
+    loop {
+        if ins_psl >= 250u64 {
+            htj_inline_u64_grow(mut t, t.cap * 2u64)
+            mask = t.cap - 1u64
+            idx = bh_hash.fast_hash_u64(ins_key) & mask
+            ins_psl = 1u64
+            continue
+        }
+        let occ = t.buckets[idx]
+        if occ.psl == 0u8 {
+            t.buckets[idx] = JoinInlineU64Bucket {
+                key: ins_key
+                head: ins_head
+                psl: ins_psl.to_u8()
+                pad0: 0u8
+                pad1: 0u16
+            }
+            break
+        }
+        if ins_psl > occ.psl.to_u64() {
+            t.buckets[idx] = JoinInlineU64Bucket {
+                key: ins_key
+                head: ins_head
+                psl: ins_psl.to_u8()
+                pad0: 0u8
+                pad1: 0u16
+            }
+            ins_key = occ.key
+            ins_head = occ.head
+            ins_psl = occ.psl.to_u64()
+        }
+        idx = (idx + 1u64) & mask
+        ins_psl += 1u64
+    }
+}
+
+priv fn htj_inline_u64_insert_col(
+    cd: bh_types.ColumnData,
+    row_count: u64,
+    valid_opt: Option<[u8]>,
+    global_rows: [u64],
+    single_match_per_key: bool,
+    mut t: JoinInlineU64Table,
+    mut tails: Vec<u32>
+) {
+    let has_global = global_rows.len() > 0u64
+    match cd {
+        .Sparse(sp) => {
+            htj_inline_u64_insert_col(
+                bh_types.SparseColumn.to_dense(sp), row_count, valid_opt,
+                global_rows, single_match_per_key, mut t, mut tails
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_inline_u64_insert_col(
+                std.Box.view(inner), row_count, valid_opt,
+                global_rows, single_match_per_key, mut t, mut tails
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r], gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_i64().to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_i64().to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_i64().to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, v[r].to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Float32(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, rh_canon_f32_bits(v[r]), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Float64(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, rh_canon_f64_bits(v[r]), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    let kb = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    htj_inline_u64_insert(mut t, mut tails, kb, gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, values[r].to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, values[r].to_i64().to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, values[r].to_i64().to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < row_count {
+                if htj_valid_at(valid_opt, r) {
+                    let gr = if has_global { global_rows[r] } else { r }
+                    htj_inline_u64_insert(mut t, mut tails, values[r].to_i64().to_u64(), gr.to_u32(), single_match_per_key)
+                }
+                r += 1u64
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn htj_build_inline_u64_shard(
+    kind: RHKeyKind,
+    key_col: bh_types.ColumnData,
+    row_count: u64,
+    valid_opt: Option<[u8]>,
+    global_rows: [u64],
+    single_match_per_key: bool
+) -> JoinHashShard {
+    let tbl = JoinInlineU64Table.with_capacity(row_count)
+    let tails: Vec<u32> = []
+    htj_inline_u64_insert_col(
+        key_col, row_count, valid_opt, global_rows, single_match_per_key,
+        mut tbl, mut tails
+    )
+    JoinHashShard {
+        key_table: RobinHoodKeyTable.new(kind)
+        inline_u64: .Some(tbl)
+        head: []
+        shard_rows: []
+        shard_next: []
     }
 }
 
@@ -435,6 +1446,11 @@ priv fn htj_build_shard_from_rows(
     global_rows: [u64],
     single_match_per_key: bool
 ) -> JoinHashShard {
+    if (kind is .U64 || kind is .I64) && key_cols.len() == 1u64 {
+        return htj_build_inline_u64_shard(
+            kind, key_cols[0u64], row_count, valid_opt, global_rows, single_match_per_key
+        )
+    }
     let key_table = RobinHoodKeyTable.with_capacity(kind, row_count)
     let ids: Vec<u32> = []
     let flags: Vec<u8> = []
@@ -472,15 +1488,19 @@ priv fn htj_build_shard_from_rows(
     }
     JoinHashShard {
         key_table: key_table
+        inline_u64: .None
         head: head
         shard_rows: shard_rows
         shard_next: shard_next
     }
 }
 
-pub fn JoinHashTable.build(
-    build_block: bh_types.Block,
-    raw_build_keys: Vec<bh_types.Column>,
+/// Builds a `JoinHashTable` taking ownership of `build_block` and `raw_build_keys`.
+/// Moves `build_block` directly into `stored_build` when `!keys_only` and avoids
+/// cloning key columns whose dtype already matches `common_types[ki]`.
+pub fn JoinHashTable.build_owned(
+    move build_block: bh_types.Block,
+    move raw_build_keys: Vec<bh_types.Column>,
     common_types: Vec<bh_types.DataType>,
     null_matches: Vec<u8>,
     keys_only: bool,
@@ -494,10 +1514,14 @@ pub fn JoinHashTable.build(
     let key_count = raw_build_keys.len()
     let key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(key_count)
     let ki = 0u64
-    while ki < key_count {
+    for kcol in move raw_build_keys {
         let common = common_types[ki].clone()
-        let coerced = coerce_column_to(clone_column(raw_build_keys[ki]), common)?
-        key_datas.push(coerced.data)
+        if kcol.dtype == common {
+            key_datas.push(kcol.data)
+        } else {
+            let coerced = coerce_column_to(move kcol, common)?
+            key_datas.push(coerced.data)
+        }
         ki += 1u64
     }
     let key_kind = rh_select_join_key_kind(common_types.view_of(), null_matches.view_of())
@@ -510,81 +1534,94 @@ pub fn JoinHashTable.build(
     }
     let valid_opt: Option<[u8]> = if has_mask { .Some(mask_vec.view_of()) } else { .None }
 
-    let threads = effective_threads()
-    let use_multi = build_rows >= 65_536u64 && threads > 1u64
-    let num_shards = if use_multi { 16u64 } else { 1u64 }
-    let shards: Vec<JoinHashShard> = Vec.with_capacity(num_shards)
-
-    if !use_multi {
-        let empty_globals: Vec<u64> = []
-        let shard = htj_build_shard_from_rows(
-            key_kind, key_datas.view_of(), build_rows, valid_opt,
-            empty_globals.view_of(), single_match_per_key
+    let perfect_hash: Option<JoinPerfectHash> = if key_count == 1u64 && build_rows > 0u64 {
+        htj_try_build_perfect_hash(
+            key_datas[0u64], common_types[0u64], key_kind,
+            build_rows, valid_opt, single_match_per_key
         )
-        shards.push(shard)
     } else {
-        let parts = rh_compute_join_partitions(
-            key_kind, key_datas.view_of(), build_rows, valid_opt, num_shards, 0u64
-        )
-        let row_lists: Vec<Vec<u64>> = htj_empty_row_lists(num_shards)
-        let r = 0u64
-        while r < build_rows {
-            if htj_valid_at(valid_opt, r) {
-                let p = parts[r].to_u64()
-                if p < num_shards {
-                    row_lists[p].push(r)
-                }
-            }
-            r += 1u64
-        }
-        let shard_keys: Vec<Vec<bh_types.ColumnData>> = Vec.with_capacity(num_shards)
-        let p = 0u64
-        while p < num_shards {
-            let idxs = row_lists[p].view_of()
-            let kcols: Vec<bh_types.ColumnData> = Vec.with_capacity(key_datas.len())
-            let kc = 0u64
-            while kc < key_datas.len() {
-                kcols.push(key_datas[kc].take_indices(idxs))
-                kc += 1u64
-            }
-            shard_keys.push(kcols)
-            p += 1u64
-        }
+        .None
+    }
 
-        let workers = min_u64(threads, num_shards)
-        let par_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-        let raw_results: Vec<(JoinHashShard, OpWorkerPerf)> =
-            std.tasks.for_n_bounded<(JoinHashShard, OpWorkerPerf)>(
-                num_shards,
-                workers,
-                |wi: u64| -> (JoinHashShard, OpWorkerPerf) {
-                    let wscope = bh_trace.WorkerScope.begin(trace_on)
-                    defer finish_worker_scope_stage(wscope, "join")
-                    let w_op_snap = op_perf_begin(join_node_id)
-                    let kcols = shard_keys[wi].clone()
-                    let grows = row_lists[wi].clone()
-                    let rows = grows.len()
-                    let none_valid: Option<[u8]> = .None
-                    let sh = htj_build_shard_from_rows(
-                        key_kind, kcols.view_of(), rows, none_valid,
-                        grows.view_of(), single_match_per_key
-                    )
-                    (sh, op_perf_finish_worker(w_op_snap))
-                }
+    let shards: Vec<JoinHashShard> = []
+    let num_shards = 1u64
+    if perfect_hash is .None {
+        let threads = effective_threads()
+        let use_multi = build_rows >= 65_536u64 && threads > 1u64
+        num_shards = if use_multi { 16u64 } else { 1u64 }
+        shards = Vec.with_capacity(num_shards)
+
+        if !use_multi {
+            let empty_globals: Vec<u64> = []
+            let shard = htj_build_shard_from_rows(
+                key_kind, key_datas.view_of(), build_rows, valid_opt,
+                empty_globals.view_of(), single_match_per_key
             )
-        if trace_on {
-            par_wait_ns += bh_trace.elapsed_since(par_t0)
-        }
-        let worker_perfs: Vec<OpWorkerPerf> = if join_node_id > 0u64 { Vec.with_capacity(num_shards) } else { [] }
-        for pair in move raw_results {
-            let (sh, wp) = move pair
-            if join_node_id > 0u64 {
-                worker_perfs.push(wp)
+            shards.push(shard)
+        } else {
+            let parts = rh_compute_join_partitions(
+                key_kind, key_datas.view_of(), build_rows, valid_opt, num_shards, 0u64
+            )
+            let row_lists: Vec<Vec<u64>> = htj_empty_row_lists(num_shards)
+            let r = 0u64
+            while r < build_rows {
+                if htj_valid_at(valid_opt, r) {
+                    let p = parts[r].to_u64()
+                    if p < num_shards {
+                        row_lists[p].push(r)
+                    }
+                }
+                r += 1u64
             }
-            shards.push(move sh)
-        }
-        if join_node_id > 0u64 {
-            op_record_parallel_dispatch(join_node_id, workers, worker_perfs.view_of())
+            let shard_keys: Vec<Vec<bh_types.ColumnData>> = Vec.with_capacity(num_shards)
+            let p = 0u64
+            while p < num_shards {
+                let idxs = row_lists[p].view_of()
+                let kcols: Vec<bh_types.ColumnData> = Vec.with_capacity(key_datas.len())
+                let kc = 0u64
+                while kc < key_datas.len() {
+                    kcols.push(key_datas[kc].take_indices(idxs))
+                    kc += 1u64
+                }
+                shard_keys.push(kcols)
+                p += 1u64
+            }
+
+            let workers = min_u64(threads, num_shards)
+            let par_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let raw_results: Vec<(JoinHashShard, OpWorkerPerf)> =
+                std.tasks.for_n_bounded<(JoinHashShard, OpWorkerPerf)>(
+                    num_shards,
+                    workers,
+                    |wi: u64| -> (JoinHashShard, OpWorkerPerf) {
+                        let wscope = bh_trace.WorkerScope.begin(trace_on)
+                        defer finish_worker_scope_stage(wscope, "join")
+                        let w_op_snap = op_perf_begin(join_node_id)
+                        let kcols = shard_keys[wi].clone()
+                        let grows = row_lists[wi].clone()
+                        let rows = grows.len()
+                        let none_valid: Option<[u8]> = .None
+                        let sh = htj_build_shard_from_rows(
+                            key_kind, kcols.view_of(), rows, none_valid,
+                            grows.view_of(), single_match_per_key
+                        )
+                        (sh, op_perf_finish_worker(w_op_snap))
+                    }
+                )
+            if trace_on {
+                par_wait_ns += bh_trace.elapsed_since(par_t0)
+            }
+            let worker_perfs: Vec<OpWorkerPerf> = if join_node_id > 0u64 { Vec.with_capacity(num_shards) } else { [] }
+            for pair in move raw_results {
+                let (sh, wp) = move pair
+                if join_node_id > 0u64 {
+                    worker_perfs.push(wp)
+                }
+                shards.push(move sh)
+            }
+            if join_node_id > 0u64 {
+                op_record_parallel_dispatch(join_node_id, workers, worker_perfs.view_of())
+            }
         }
     }
 
@@ -602,7 +1639,7 @@ pub fn JoinHashTable.build(
         }
         bh_types.Block { columns: cols, rows: 0u64 }
     } else {
-        build_block.clone_block()
+        build_block
     }
 
     if trace_on {
@@ -615,6 +1652,7 @@ pub fn JoinHashTable.build(
         key_kind: key_kind
         common_types: common_types.clone()
         null_matches: null_matches.clone()
+        perfect_hash: perfect_hash
         shards: shards
         build_block: stored_build
         build_rows: build_rows
@@ -622,6 +1660,32 @@ pub fn JoinHashTable.build(
         keys_only: keys_only
         single_match_per_key: single_match_per_key
     }
+}
+
+pub fn JoinHashTable.build(
+    build_block: bh_types.Block,
+    raw_build_keys: Vec<bh_types.Column>,
+    common_types: Vec<bh_types.DataType>,
+    null_matches: Vec<u8>,
+    keys_only: bool,
+    single_match_per_key: bool,
+    join_node_id: u64 = 0u64
+) -> JoinHashTable needs { bh_funcs.Functions, ExecRuntime, ExecGuard, std.tasks.Tasks, bh_trace.QueryTracer } fails { Error } {
+    let keys_owned: Vec<bh_types.Column> = Vec.with_capacity(raw_build_keys.len())
+    let ki = 0u64
+    while ki < raw_build_keys.len() {
+        keys_owned.push(clone_column(raw_build_keys[ki]))
+        ki += 1u64
+    }
+    JoinHashTable.build_owned(
+        build_block.clone_block(),
+        move keys_owned,
+        common_types,
+        null_matches,
+        keys_only,
+        single_match_per_key,
+        join_node_id
+    )?
 }
 
 priv fn htj_empty_row_lists(n: u64) -> Vec<Vec<u64>> {
@@ -637,6 +1701,12 @@ priv fn htj_empty_row_lists(n: u64) -> Vec<Vec<u64>> {
 
 pub fn JoinHashTable.estimated_bytes(ht: JoinHashTable) -> u64 {
     let total = bh_types.Block.approx_bytes(ht.build_block)
+    match ht.perfect_hash {
+        .Some(ph) => {
+            total += JoinPerfectHash.estimated_bytes(ph)
+        }
+        .None => ()
+    }
     let p = 0u64
     while p < ht.shards.len() {
         let sh = ht.shards[p]
@@ -645,6 +1715,12 @@ pub fn JoinHashTable.estimated_bytes(ht: JoinHashTable) -> u64 {
             + sh.head.cap() * 4u64
             + sh.shard_rows.cap() * 4u64
             + sh.shard_next.cap() * 4u64
+        match sh.inline_u64 {
+            .Some(it) => {
+                total += JoinInlineU64Table.estimated_bytes(it)
+            }
+            .None => ()
+        }
         p += 1u64
     }
     total
@@ -691,74 +1767,683 @@ priv fn htj_any_dedupe_by_build(spec: HashJoinProbeSpec) -> bool {
     }
 }
 
-priv fn htj_lookup_probe_keys(
+// ---------------------------------------------------------------------------
+// Zero-copy probe key sources and validity mask
+// ---------------------------------------------------------------------------
+
+priv enum JoinKeySource {
+    BlockCol(u64)
+    Owned(bh_types.ColumnData)
+}
+
+priv fn htj_col_mark_invalid(cd: bh_types.ColumnData, rows: u64, mut valid: Vec<u8>) {
+    match cd {
+        .Nullable { nulls, .. } => {
+            let r = 0u64
+            while r < rows {
+                if nulls[r] != 0u8 {
+                    valid[r] = 0u8
+                }
+                r += 1u64
+            }
+        }
+        .LowCardinality(lc) => {
+            if lc.is_nullable {
+                let r = 0u64
+                while r < rows {
+                    if lc.indices[r] == 0u32 {
+                        valid[r] = 0u8
+                    }
+                    r += 1u64
+                }
+            }
+        }
+        .Nothing(_) => {
+            let r = 0u64
+            while r < rows {
+                valid[r] = 0u8
+                r += 1u64
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn htj_col_can_be_null(cd: bh_types.ColumnData) -> bool {
+    match cd {
+        .Nullable => true,
+        .LowCardinality(lc) => lc.is_nullable,
+        .Nothing(_) => true,
+        _ => false,
+    }
+}
+
+priv fn htj_compute_valid_mask_sources(
+    probe_block: bh_types.Block,
+    key_sources: [JoinKeySource],
+    rows: u64,
+    null_matches: [u8]
+) -> Option<Vec<u8>> {
+    let any_possible = false
+    let ci = 0u64
+    while ci < key_sources.len() {
+        let matches_null = ci < null_matches.len() && null_matches[ci] != 0u8
+        if !matches_null {
+            let can = match key_sources[ci] {
+                .BlockCol(bi) => htj_col_can_be_null(probe_block.columns[bi].data),
+                .Owned(cd) => htj_col_can_be_null(cd),
+            }
+            if can {
+                any_possible = true
+                break
+            }
+        }
+        ci += 1u64
+    }
+    if !any_possible {
+        return .None
+    }
+    let valid: Vec<u8> = Vec.filled<u8>(rows, 1u8)
+    ci = 0u64
+    while ci < key_sources.len() {
+        let matches_null = ci < null_matches.len() && null_matches[ci] != 0u8
+        if !matches_null {
+            match key_sources[ci] {
+                .BlockCol(bi) => htj_col_mark_invalid(probe_block.columns[bi].data, rows, mut valid),
+                .Owned(cd) => htj_col_mark_invalid(cd, rows, mut valid),
+            }
+        }
+        ci += 1u64
+    }
+    .Some(valid)
+}
+
+priv fn htj_probe_has_sentinels(spec: HashJoinProbeSpec) -> (bool, bool) {
+    let can_emit_probe_only = htj_probe_outer_preserved(spec) || htj_probe_semi_preserved(spec)
+    if !can_emit_probe_only {
+        (false, false)
+    } else if spec.build_is_left {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass sharded probe key lookup
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn htj_lookup_inline_one(
     ht: JoinHashTable,
-    probe_key_datas: [bh_types.ColumnData],
+    key_bits: u64,
+    single_shard: bool,
+    shard_mask: u64,
+    mut probe_shard: Vec<u32>,
+    mut probe_key_ids: Vec<u32>
+) {
+    let h = bh_hash.fast_hash_u64(key_bits)
+    let sid = if single_shard { 0u64 } else { (h >> 58u64) & shard_mask }
+    let head = match ht.shards[sid].inline_u64 {
+        .Some(it) => it.find_with_hash(key_bits, h),
+        .None => std.u32.MAX,
+    }
+    probe_shard.push(sid.to_u32())
+    probe_key_ids.push(head)
+}
+
+priv fn htj_lookup_ph_col(
+    ph: JoinPerfectHash,
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    mut probe_shard: Vec<u32>,
+    mut probe_key_ids: Vec<u32>
+) {
+    match cd {
+        .Sparse(sp) => {
+            htj_lookup_ph_col(
+                ph, bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                mut probe_shard, mut probe_key_ids
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_lookup_ph_col(
+                ph, std.Box.view(inner), rows, valid_opt,
+                mut probe_shard, mut probe_key_ids
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r]) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                if htj_valid_at(valid_opt, r) {
+                    let kb = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    probe_key_ids.push(htj_perfect_hash_slot(ph, kb))
+                } else {
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_i64().to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_i64().to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_i64().to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_i64().to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_i64().to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_i64().to_u64()) } else { std.u32.MAX })
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(std.u32.MAX)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn htj_lookup_inline_col(
+    ht: JoinHashTable,
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    mut probe_shard: Vec<u32>,
+    mut probe_key_ids: Vec<u32>
+) {
+    let single_shard = ht.num_shards <= 1u64 || ht.shards.len() <= 1u64
+    let shard_mask = if single_shard { 0u64 } else { ht.num_shards - 1u64 }
+    match cd {
+        .Sparse(sp) => {
+            htj_lookup_inline_col(
+                ht, bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                mut probe_shard, mut probe_key_ids
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_lookup_inline_col(
+                ht, std.Box.view(inner), rows, valid_opt,
+                mut probe_shard, mut probe_key_ids
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r], single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_i64().to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_i64().to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_i64().to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, v[r].to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Float32(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, rh_canon_f32_bits(v[r]), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Float64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, rh_canon_f64_bits(v[r]), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let kb = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    htj_lookup_inline_one(ht, kb, single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, values[r].to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, values[r].to_i64().to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, values[r].to_i64().to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_lookup_inline_one(ht, values[r].to_i64().to_u64(), single_shard, shard_mask, mut probe_shard, mut probe_key_ids)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(std.u32.MAX)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn htj_lookup_string_col(
+    ht: JoinHashTable,
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    mut probe_shard: Vec<u32>,
+    mut probe_key_ids: Vec<u32>
+) {
+    let single_shard = ht.num_shards <= 1u64 || ht.shards.len() <= 1u64
+    let shard_mask = if single_shard { 0u64 } else { ht.num_shards - 1u64 }
+    match cd {
+        .Sparse(sp) => {
+            htj_lookup_string_col(
+                ht, bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                mut probe_shard, mut probe_key_ids
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_lookup_string_col(
+                ht, std.Box.view(inner), rows, valid_opt,
+                mut probe_shard, mut probe_key_ids
+            )
+        }
+        .String(sc) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let view = sc.get_view(r)
+                    let h = bh_hash.fast_hash_bytes(view)
+                    let sid = if single_shard { 0u64 } else { (h >> 58u64) & shard_mask }
+                    let kid = match ht.shards[sid].key_table.find_bytes_with_hash(view, h) {
+                        .Some(id) => id,
+                        .None => std.u32.MAX,
+                    }
+                    probe_shard.push(sid.to_u32())
+                    probe_key_ids.push(kid)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                probe_shard.push(0u32)
+                probe_key_ids.push(std.u32.MAX)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn htj_lookup_pair_cols(
+    ht: JoinHashTable,
+    cd0: bh_types.ColumnData,
+    cd1: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    mut probe_shard: Vec<u32>,
+    mut probe_key_ids: Vec<u32>
+) {
+    let single_shard = ht.num_shards <= 1u64 || ht.shards.len() <= 1u64
+    let shard_mask = if single_shard { 0u64 } else { ht.num_shards - 1u64 }
+    let v0 = rh_extract_scalar_u64_col(cd0, rows)
+    let v1 = rh_extract_scalar_u64_col(cd1, rows)
+    let r = 0u64
+    while r < rows {
+        if htj_valid_at(valid_opt, r) {
+            let k0 = v0[r]
+            let k1 = v1[r]
+            let h = bh_hash.fast_hash_u64_pair(k0, k1)
+            let sid = if single_shard { 0u64 } else { (h >> 58u64) & shard_mask }
+            let kid = match ht.shards[sid].key_table.find_pair_u64_with_hash(k0, k1, h) {
+                .Some(id) => id,
+                .None => std.u32.MAX,
+            }
+            probe_shard.push(sid.to_u32())
+            probe_key_ids.push(kid)
+        } else {
+            probe_shard.push(0u32)
+            probe_key_ids.push(std.u32.MAX)
+        }
+        r += 1u64
+    }
+}
+
+priv fn htj_lookup_probe_keys_sources(
+    ht: JoinHashTable,
+    probe_block: bh_types.Block,
+    key_sources: [JoinKeySource],
     probe_rows: u64,
     valid_opt: Option<[u8]>,
     mut probe_shard: Vec<u32>,
     mut probe_key_ids: Vec<u32>
 ) {
+    probe_shard.clear()
+    probe_key_ids.clear()
     if probe_rows == 0u64 {
         return
     }
-    if ht.num_shards <= 1u64 || ht.shards.len() <= 1u64 {
-        let scratch = std.bytes.Bytes.new()
-        ht.shards[0u64].key_table.probe_block_with_valid(
-            probe_key_datas, probe_rows, valid_opt, mut scratch, mut probe_key_ids
-        )
-        return
+    if probe_shard.cap() < probe_rows {
+        probe_shard.reserve(probe_rows - probe_shard.cap())
     }
-    probe_shard.clear()
-    probe_key_ids.clear()
-    let r0 = 0u64
-    while r0 < probe_rows {
-        probe_shard.push(0u32)
-        probe_key_ids.push(std.u32.MAX)
-        r0 += 1u64
+    if probe_key_ids.cap() < probe_rows {
+        probe_key_ids.reserve(probe_rows - probe_key_ids.cap())
     }
-    let num_shards = ht.num_shards
-    let parts = rh_compute_join_partitions(
-        ht.key_kind, probe_key_datas, probe_rows, valid_opt, num_shards, 0u64
-    )
-    let buckets = htj_empty_row_lists(num_shards)
-    let r = 0u64
-    while r < probe_rows {
-        if htj_valid_at(valid_opt, r) {
-            let p = parts[r].to_u64()
-            if p < num_shards {
-                buckets[p].push(r)
-            }
-        }
-        r += 1u64
-    }
-    let p = 0u64
-    while p < num_shards {
-        let rows = buckets[p].view_of()
-        if rows.len() > 0u64 {
-            let shard_keys: Vec<bh_types.ColumnData> = Vec.with_capacity(probe_key_datas.len())
-            let kc = 0u64
-            while kc < probe_key_datas.len() {
-                shard_keys.push(probe_key_datas[kc].take_indices(rows))
-                kc += 1u64
-            }
-            let sub_ids: Vec<u32> = []
-            let scratch = std.bytes.Bytes.new()
-            let none_valid: Option<[u8]> = .None
-            ht.shards[p].key_table.probe_block_with_valid(
-                shard_keys.view_of(), rows.len(), none_valid, mut scratch, mut sub_ids
-            )
-            let t = 0u64
-            while t < rows.len() {
-                let gr = rows[t]
-                if t < sub_ids.len() {
-                    probe_shard[gr] = p.to_u32()
-                    probe_key_ids[gr] = sub_ids[t]
+    match ht.perfect_hash {
+        .Some(ph) => {
+            match key_sources[0u64] {
+                .BlockCol(bi) => {
+                    htj_lookup_ph_col(ph, probe_block.columns[bi].data, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
                 }
-                t += 1u64
+                .Owned(cd) => {
+                    htj_lookup_ph_col(ph, cd, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+            }
+            return
+        }
+        .None => ()
+    }
+    match ht.key_kind {
+        .U64 | .I64 => {
+            match key_sources[0u64] {
+                .BlockCol(bi) => {
+                    htj_lookup_inline_col(ht, probe_block.columns[bi].data, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+                .Owned(cd) => {
+                    htj_lookup_inline_col(ht, cd, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
             }
         }
-        p += 1u64
+        .PairU64 => {
+            match (key_sources[0u64], key_sources[1u64]) {
+                (.BlockCol(b0), .BlockCol(b1)) => {
+                    htj_lookup_pair_cols(ht, probe_block.columns[b0].data, probe_block.columns[b1].data, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+                (.BlockCol(b0), .Owned(c1)) => {
+                    htj_lookup_pair_cols(ht, probe_block.columns[b0].data, c1, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+                (.Owned(c0), .BlockCol(b1)) => {
+                    htj_lookup_pair_cols(ht, c0, probe_block.columns[b1].data, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+                (.Owned(c0), .Owned(c1)) => {
+                    htj_lookup_pair_cols(ht, c0, c1, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+            }
+        }
+        .String => {
+            match key_sources[0u64] {
+                .BlockCol(bi) => {
+                    htj_lookup_string_col(ht, probe_block.columns[bi].data, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+                .Owned(cd) => {
+                    htj_lookup_string_col(ht, cd, probe_rows, valid_opt, mut probe_shard, mut probe_key_ids)
+                }
+            }
+        }
+        .Binary => {
+            let single_shard = ht.num_shards <= 1u64 || ht.shards.len() <= 1u64
+            let shard_mask = if single_shard { 0u64 } else { ht.num_shards - 1u64 }
+            let scratch = std.bytes.Bytes.new()
+            let r = 0u64
+            while r < probe_rows {
+                if htj_valid_at(valid_opt, r) {
+                    scratch.clear()
+                    let kc = 0u64
+                    while kc < key_sources.len() {
+                        match key_sources[kc] {
+                            .BlockCol(bi) => rh_encode_col_row(probe_block.columns[bi].data, r, mut scratch),
+                            .Owned(cd) => rh_encode_col_row(cd, r, mut scratch),
+                        }
+                        kc += 1u64
+                    }
+                    let view = scratch.view_of()
+                    let h = bh_hash.fast_hash_bytes(view)
+                    let sid = if single_shard { 0u64 } else { (h >> 58u64) & shard_mask }
+                    let kid = match ht.shards[sid].key_table.find_bytes_with_hash(view, h) {
+                        .Some(id) => id,
+                        .None => std.u32.MAX,
+                    }
+                    probe_shard.push(sid.to_u32())
+                    probe_key_ids.push(kid)
+                } else {
+                    probe_shard.push(0u32)
+                    probe_key_ids.push(std.u32.MAX)
+                }
+                r += 1u64
+            }
+        }
     }
 }
 
@@ -790,6 +2475,21 @@ priv fn htj_out_new(build_rows: u64, track: bool, need_meta: bool) -> HtjOut {
     }
 }
 
+priv fn htj_out_new_reserved(build_rows: u64, track: bool, need_meta: bool, est_rows: u64) -> HtjOut {
+    let mb: Vec<u32> = if need_meta { Vec.with_capacity(est_rows) } else { [] }
+    let mp: Vec<u32> = if need_meta { Vec.with_capacity(est_rows) } else { [] }
+    HtjOut {
+        left_idxs: Vec.with_capacity(est_rows)
+        right_idxs: Vec.with_capacity(est_rows)
+        matched: if track { JoinMatchBitset.new(build_rows) } else { JoinMatchBitset { bits: [], num_rows: 0u64 } }
+        track: track
+        need_meta: need_meta
+        meta_build: mb
+        meta_probe: mp
+    }
+}
+
+@inline
 priv fn htj_push_out_pair(
     mut out: HtjOut,
     spec: HashJoinProbeSpec,
@@ -809,6 +2509,7 @@ priv fn htj_push_out_pair(
     }
 }
 
+@inline
 priv fn htj_push_probe_only(mut out: HtjOut, spec: HashJoinProbeSpec, probe_row: u64) {
     let lr = if spec.build_is_left { std.u64.MAX } else { probe_row }
     let rr = if spec.build_is_left { probe_row } else { std.u64.MAX }
@@ -817,72 +2518,6 @@ priv fn htj_push_probe_only(mut out: HtjOut, spec: HashJoinProbeSpec, probe_row:
     if out.need_meta {
         out.meta_build.push(std.u32.MAX)
         out.meta_probe.push(probe_row.to_u32())
-    }
-}
-
-priv struct HtjKeySeen {
-    bits: Vec<u64>
-    offsets: Vec<u64>
-}
-
-priv fn htj_key_seen_new(ht: JoinHashTable) -> HtjKeySeen {
-    let offsets: Vec<u64> = Vec.with_capacity(ht.shards.len() + 1u64)
-    let total = 0u64
-    offsets.push(0u64)
-    let i = 0u64
-    while i < ht.shards.len() {
-        total += ht.shards[i].key_table.len
-        offsets.push(total)
-        i += 1u64
-    }
-    let words = (total + 63u64) / 64u64
-    let bits: Vec<u64> = Vec.filled<u64>(words, 0u64)
-    HtjKeySeen { bits: bits, offsets: offsets }
-}
-
-priv fn htj_key_seen_mark(mut ks: HtjKeySeen, shard_id: u64, key_id: u32) -> bool {
-    if shard_id + 1u64 >= ks.offsets.len() {
-        return false
-    }
-    let bit = ks.offsets[shard_id] + key_id.to_u64()
-    let w = bit / 64u64
-    if w >= ks.bits.len() {
-        return false
-    }
-    let mask = 1u64 << (bit % 64u64)
-    if (ks.bits[w] & mask) != 0u64 {
-        return false
-    }
-    ks.bits[w] = ks.bits[w] | mask
-    true
-}
-
-priv fn htj_mark_build_rows_for_key(
-    ht: JoinHashTable,
-    shard_id: u64,
-    key_id: u32,
-    mut key_seen: HtjKeySeen,
-    mut out: HtjOut
-) {
-    if !out.track || key_id == std.u32.MAX || shard_id >= ht.num_shards {
-        return
-    }
-    if !htj_key_seen_mark(mut key_seen, shard_id, key_id) {
-        return
-    }
-    let sh = ht.shards[shard_id]
-    let kid = key_id.to_u64()
-    if kid >= sh.head.len() {
-        return
-    }
-    let slot = sh.head[kid]
-    while slot != std.u32.MAX {
-        let su = slot.to_u64()
-        if su >= sh.shard_rows.len() {
-            break
-        }
-        out.matched.set(sh.shard_rows[su].to_u64())
-        slot = sh.shard_next[su]
     }
 }
 
@@ -911,18 +2546,18 @@ priv fn htj_unwrap_nullable(dt: bh_types.DataType) -> (bh_types.DataType, bool) 
     }
 }
 
-/// Vectorized output gather for a chunk described by `(left_idxs, right_idxs)`.
-/// `std.u64.MAX` marks a missing side. No per-row Field boxing.
-pub fn htj_materialize_chunk(
+/// Zero-clone vectorized output gather with explicit sentinel flags so INNER joins
+/// can skip the linear sentinel scan over `left_idxs` / `right_idxs`.
+pub fn htj_materialize_chunk_flags(
     left_block: bh_types.Block,
     right_block: bh_types.Block,
     out_cols: Vec<HashJoinOutCol>,
     left_idxs: [u64],
-    right_idxs: [u64]
+    right_idxs: [u64],
+    has_left_sentinel: bool,
+    has_right_sentinel: bool
 ) -> bh_types.Block needs { bh_funcs.Functions } fails { Error } {
     let rows = left_idxs.len()
-    let left_missing = htj_idxs_have_sentinel(left_idxs)
-    let right_missing = htj_idxs_have_sentinel(right_idxs)
     let cols: Vec<bh_types.Column> = Vec.with_capacity(out_cols.len())
     let ci = 0u64
     while ci < out_cols.len() {
@@ -932,18 +2567,36 @@ pub fn htj_materialize_chunk(
             if oc.left_idx >= left_block.columns.len() || oc.right_idx >= right_block.columns.len() {
                 fail Error { code: 47u32, msg: "join materialize: USING column index out of range" }
             }
-            let lsrc = clone_column(left_block.columns[oc.left_idx])
-            let rsrc = clone_column(right_block.columns[oc.right_idx])
-            let lsrc_nullable = dtype_is_nullable(lsrc.dtype)
-            let rsrc_nullable = dtype_is_nullable(rsrc.dtype)
+            let lcol = left_block.columns[oc.left_idx]
+            let rcol = right_block.columns[oc.right_idx]
+            let lsrc_nullable = dtype_is_nullable(lcol.dtype)
+            let rsrc_nullable = dtype_is_nullable(rcol.dtype)
             let out_nullable = dtype_is_nullable(out_dt)
             let wrap_common = out_nullable && !lsrc_nullable && !rsrc_nullable
             let target_dt = if wrap_common { htj_unwrap_nullable(out_dt).0 } else { out_dt.clone() }
-            let lc = coerce_column_to(lsrc, target_dt)?
-            let rc = coerce_column_to(rsrc, target_dt)?
-            let data = bh_types.take_coalesced_indices(
-                lc.data, rc.data, left_idxs, right_idxs, std.u64.MAX, wrap_common
-            )
+            let l_same = lcol.dtype == target_dt
+            let r_same = rcol.dtype == target_dt
+            let data = if l_same && r_same {
+                bh_types.take_coalesced_indices(
+                    lcol.data, rcol.data, left_idxs, right_idxs, std.u64.MAX, wrap_common
+                )
+            } else if l_same {
+                let rc = coerce_column_to(clone_column(rcol), target_dt)?
+                bh_types.take_coalesced_indices(
+                    lcol.data, rc.data, left_idxs, right_idxs, std.u64.MAX, wrap_common
+                )
+            } else if r_same {
+                let lc = coerce_column_to(clone_column(lcol), target_dt)?
+                bh_types.take_coalesced_indices(
+                    lc.data, rcol.data, left_idxs, right_idxs, std.u64.MAX, wrap_common
+                )
+            } else {
+                let lc = coerce_column_to(clone_column(lcol), target_dt)?
+                let rc = coerce_column_to(clone_column(rcol), target_dt)?
+                bh_types.take_coalesced_indices(
+                    lc.data, rc.data, left_idxs, right_idxs, std.u64.MAX, wrap_common
+                )
+            }
             cols.push(bh_types.Column {
                 name: oc.name.clone()
                 dtype: out_dt
@@ -953,10 +2606,10 @@ pub fn htj_materialize_chunk(
             if oc.left_idx >= left_block.columns.len() {
                 fail Error { code: 47u32, msg: "join materialize: left column index out of range" }
             }
-            let src = clone_column(left_block.columns[oc.left_idx])
+            let src = left_block.columns[oc.left_idx]
             let src_nullable = dtype_is_nullable(src.dtype)
             let wrap = dtype_is_nullable(out_dt) && !src_nullable
-            let gathered = if left_missing || wrap {
+            let gathered = if has_left_sentinel || wrap {
                 src.data.take_indices_nullable(left_idxs, std.u64.MAX, wrap)
             } else {
                 src.data.take_indices(left_idxs)
@@ -970,17 +2623,17 @@ pub fn htj_materialize_chunk(
                     dtype: gathered_dt
                     data: gathered
                 }
-                coerce_column_to(tmp, out_dt)?
+                coerce_column_to(move tmp, out_dt)?
             }
             cols.push(col)
         } else {
             if oc.right_idx >= right_block.columns.len() {
                 fail Error { code: 47u32, msg: "join materialize: right column index out of range" }
             }
-            let src = clone_column(right_block.columns[oc.right_idx])
+            let src = right_block.columns[oc.right_idx]
             let src_nullable = dtype_is_nullable(src.dtype)
             let wrap = dtype_is_nullable(out_dt) && !src_nullable
-            let gathered = if right_missing || wrap {
+            let gathered = if has_right_sentinel || wrap {
                 src.data.take_indices_nullable(right_idxs, std.u64.MAX, wrap)
             } else {
                 src.data.take_indices(right_idxs)
@@ -994,13 +2647,30 @@ pub fn htj_materialize_chunk(
                     dtype: gathered_dt
                     data: gathered
                 }
-                coerce_column_to(tmp, out_dt)?
+                coerce_column_to(move tmp, out_dt)?
             }
             cols.push(col)
         }
         ci += 1u64
     }
     bh_types.Block { columns: cols, rows: rows }
+}
+
+/// Vectorized output gather for a chunk described by `(left_idxs, right_idxs)`.
+/// `std.u64.MAX` marks a missing side. No per-row Field boxing or source column cloning.
+pub fn htj_materialize_chunk(
+    left_block: bh_types.Block,
+    right_block: bh_types.Block,
+    out_cols: Vec<HashJoinOutCol>,
+    left_idxs: [u64],
+    right_idxs: [u64]
+) -> bh_types.Block needs { bh_funcs.Functions } fails { Error } {
+    let left_missing = htj_idxs_have_sentinel(left_idxs)
+    let right_missing = htj_idxs_have_sentinel(right_idxs)
+    htj_materialize_chunk_flags(
+        left_block, right_block, out_cols, left_idxs, right_idxs,
+        left_missing, right_missing
+    )?
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,10 +2817,621 @@ priv fn htj_process_candidate_batch(
     }
 }
 
-priv fn htj_probe_chunk_core(
+@inline
+priv fn htj_fused_ph_emit_one(
+    ph: JoinPerfectHash,
+    head_br: u32,
+    r: u64,
+    spec: HashJoinProbeSpec,
+    is_semi: bool,
+    is_anti: bool,
+    probe_semi_preserved: bool,
+    probe_outer_preserved: bool,
+    any_by_probe: bool,
+    track_build_matched: bool,
+    mut out: HtjOut
+) {
+    let has = head_br != std.u32.MAX
+    if is_semi || is_anti {
+        if probe_semi_preserved {
+            let emit = if is_anti { !has } else { has }
+            if emit {
+                htj_push_probe_only(mut out, spec, r)
+            }
+        }
+        if has && track_build_matched {
+            let hbr = head_br.to_u64()
+            if !out.matched.get(hbr) {
+                if !ph.has_duplicates {
+                    out.matched.set(hbr)
+                } else {
+                    let br = head_br
+                    while br != std.u32.MAX {
+                        let bru = br.to_u64()
+                        out.matched.set(bru)
+                        br = ph.next_row[bru]
+                    }
+                }
+            }
+        }
+        return
+    }
+    if has {
+        if any_by_probe || !ph.has_duplicates {
+            htj_push_out_pair(mut out, spec, r, head_br.to_u64())
+        } else {
+            let br = head_br
+            while br != std.u32.MAX {
+                let bru = br.to_u64()
+                htj_push_out_pair(mut out, spec, r, bru)
+                br = ph.next_row[bru]
+            }
+        }
+    } else if probe_outer_preserved {
+        htj_push_probe_only(mut out, spec, r)
+    }
+}
+
+priv fn htj_fused_ph_col(
+    ph: JoinPerfectHash,
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    spec: HashJoinProbeSpec,
+    is_semi: bool,
+    is_anti: bool,
+    probe_semi_preserved: bool,
+    probe_outer_preserved: bool,
+    any_by_probe: bool,
+    track_build_matched: bool,
+    mut out: HtjOut
+) {
+    match cd {
+        .Sparse(sp) => {
+            htj_fused_ph_col(
+                ph, bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                any_by_probe, track_build_matched, mut out
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_fused_ph_col(
+                ph, std.Box.view(inner), rows, valid_opt,
+                spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                any_by_probe, track_build_matched, mut out
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r]) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) {
+                    let kb = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    htj_perfect_hash_slot(ph, kb)
+                } else {
+                    std.u32.MAX
+                }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_i64().to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_i64().to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_i64().to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, v[r].to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_i64().to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_i64().to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                let head = if htj_valid_at(valid_opt, r) { htj_perfect_hash_slot(ph, values[r].to_i64().to_u64()) } else { std.u32.MAX }
+                htj_fused_ph_emit_one(ph, head, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                htj_fused_ph_emit_one(ph, std.u32.MAX, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                r += 1u64
+            }
+        }
+    }
+}
+
+@inline
+priv fn htj_fused_inline_emit_table(
+    it: JoinInlineU64Table,
+    head: u32,
+    r: u64,
+    spec: HashJoinProbeSpec,
+    is_semi: bool,
+    is_anti: bool,
+    probe_semi_preserved: bool,
+    probe_outer_preserved: bool,
+    any_by_probe: bool,
+    track_build_matched: bool,
+    mut out: HtjOut
+) {
+    let has = head != std.u32.MAX
+    if is_semi || is_anti {
+        if probe_semi_preserved {
+            let emit = if is_anti { !has } else { has }
+            if emit {
+                htj_push_probe_only(mut out, spec, r)
+            }
+        }
+        if has && track_build_matched {
+            if !it.has_duplicates {
+                let hbr = head.to_u64()
+                if !out.matched.get(hbr) {
+                    out.matched.set(hbr)
+                }
+            } else {
+                let first_br = it.shard_rows[head.to_u64()].to_u64()
+                if !out.matched.get(first_br) {
+                    let slot = head
+                    while slot != std.u32.MAX {
+                        let su = slot.to_u64()
+                        out.matched.set(it.shard_rows[su].to_u64())
+                        slot = it.shard_next[su]
+                    }
+                }
+            }
+        }
+        return
+    }
+    if has {
+        if !it.has_duplicates {
+            htj_push_out_pair(mut out, spec, r, head.to_u64())
+        } else if any_by_probe {
+            let br = it.shard_rows[head.to_u64()].to_u64()
+            htj_push_out_pair(mut out, spec, r, br)
+        } else {
+            let slot = head
+            while slot != std.u32.MAX {
+                let su = slot.to_u64()
+                let br = it.shard_rows[su].to_u64()
+                htj_push_out_pair(mut out, spec, r, br)
+                slot = it.shard_next[su]
+            }
+        }
+    } else if probe_outer_preserved {
+        htj_push_probe_only(mut out, spec, r)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn htj_fused_inline_emit_one(
+    ht: JoinHashTable,
+    key_bits: u64,
+    single_shard: bool,
+    shard_mask: u64,
+    r: u64,
+    spec: HashJoinProbeSpec,
+    is_semi: bool,
+    is_anti: bool,
+    probe_semi_preserved: bool,
+    probe_outer_preserved: bool,
+    any_by_probe: bool,
+    track_build_matched: bool,
+    mut out: HtjOut
+) {
+    let h = bh_hash.fast_hash_u64(key_bits)
+    let sid = if single_shard { 0u64 } else { (h >> 58u64) & shard_mask }
+    match ht.shards[sid].inline_u64 {
+        .Some(it) => {
+            let head = it.find_with_hash(key_bits, h)
+            htj_fused_inline_emit_table(
+                it, head, r, spec, is_semi, is_anti,
+                probe_semi_preserved, probe_outer_preserved,
+                any_by_probe, track_build_matched, mut out
+            )
+        }
+        .None => {
+            if is_semi || is_anti {
+                if probe_semi_preserved && is_anti {
+                    htj_push_probe_only(mut out, spec, r)
+                }
+            } else if probe_outer_preserved {
+                htj_push_probe_only(mut out, spec, r)
+            }
+        }
+    }
+}
+
+priv fn htj_fused_inline_miss_row(
+    r: u64,
+    spec: HashJoinProbeSpec,
+    is_semi: bool,
+    is_anti: bool,
+    probe_semi_preserved: bool,
+    probe_outer_preserved: bool,
+    mut out: HtjOut
+) {
+    if is_semi || is_anti {
+        if probe_semi_preserved && is_anti {
+            htj_push_probe_only(mut out, spec, r)
+        }
+    } else if probe_outer_preserved {
+        htj_push_probe_only(mut out, spec, r)
+    }
+}
+
+priv fn htj_fused_inline_col(
+    ht: JoinHashTable,
+    cd: bh_types.ColumnData,
+    rows: u64,
+    valid_opt: Option<[u8]>,
+    spec: HashJoinProbeSpec,
+    is_semi: bool,
+    is_anti: bool,
+    probe_semi_preserved: bool,
+    probe_outer_preserved: bool,
+    any_by_probe: bool,
+    track_build_matched: bool,
+    mut out: HtjOut
+) {
+    let single_shard = ht.num_shards <= 1u64 || ht.shards.len() <= 1u64
+    let shard_mask = if single_shard { 0u64 } else { ht.num_shards - 1u64 }
+    match cd {
+        .Sparse(sp) => {
+            htj_fused_inline_col(
+                ht, bh_types.SparseColumn.to_dense(sp), rows, valid_opt,
+                spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                any_by_probe, track_build_matched, mut out
+            )
+        }
+        .Nullable { inner, .. } => {
+            htj_fused_inline_col(
+                ht, std.Box.view(inner), rows, valid_opt,
+                spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                any_by_probe, track_build_matched, mut out
+            )
+        }
+        .UInt8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .UInt16(v) | .Date(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .UInt32(v) | .DateTime(v) | .IPv4(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .UInt64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r], single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Int8(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_i64().to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Int16(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_i64().to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Int32(v) | .Date32(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_i64().to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Int64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, v[r].to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Float32(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, rh_canon_f32_bits(v[r]), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Float64(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, rh_canon_f64_bits(v[r]), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Bool(v) => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    let kb = if v[r] != 0u8 { 1u64 } else { 0u64 }
+                    htj_fused_inline_emit_one(ht, kb, single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .DateTime64 { values, .. }
+        | .Decimal64 { values, .. }
+        | .Interval { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, values[r].to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Decimal32 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, values[r].to_i64().to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Enum8 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, values[r].to_i64().to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        .Enum16 { values, .. } => {
+            let r = 0u64
+            while r < rows {
+                if htj_valid_at(valid_opt, r) {
+                    htj_fused_inline_emit_one(ht, values[r].to_i64().to_u64(), single_shard, shard_mask, r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, any_by_probe, track_build_matched, mut out)
+                } else {
+                    htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                }
+                r += 1u64
+            }
+        }
+        _ => {
+            let r = 0u64
+            while r < rows {
+                htj_fused_inline_miss_row(r, spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved, mut out)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn htj_mark_key_build_rows_direct(
+    ht: JoinHashTable,
+    shard_id: u64,
+    key_id: u32,
+    mut out: HtjOut
+) {
+    if !out.track || key_id == std.u32.MAX {
+        return
+    }
+    match ht.perfect_hash {
+        .Some(ph) => {
+            let hbr = key_id.to_u64()
+            if !out.matched.get(hbr) {
+                if !ph.has_duplicates {
+                    out.matched.set(hbr)
+                } else {
+                    let br = key_id
+                    while br != std.u32.MAX {
+                        let bru = br.to_u64()
+                        out.matched.set(bru)
+                        br = ph.next_row[bru]
+                    }
+                }
+            }
+            return
+        }
+        .None => ()
+    }
+    if shard_id >= ht.shards.len() {
+        return
+    }
+    let sh = ht.shards[shard_id]
+    match sh.inline_u64 {
+        .Some(it) => {
+            if !it.has_duplicates {
+                let hbr = key_id.to_u64()
+                if !out.matched.get(hbr) {
+                    out.matched.set(hbr)
+                }
+            } else {
+                let first_br = it.shard_rows[key_id.to_u64()].to_u64()
+                if !out.matched.get(first_br) {
+                    let slot = key_id
+                    while slot != std.u32.MAX {
+                        let su = slot.to_u64()
+                        out.matched.set(it.shard_rows[su].to_u64())
+                        slot = it.shard_next[su]
+                    }
+                }
+            }
+            return
+        }
+        .None => ()
+    }
+    let kid = key_id.to_u64()
+    if kid >= sh.head.len() {
+        return
+    }
+    let head_slot = sh.head[kid]
+    if head_slot == std.u32.MAX {
+        return
+    }
+    let first_br = sh.shard_rows[head_slot.to_u64()].to_u64()
+    if out.matched.get(first_br) {
+        return
+    }
+    let slot = head_slot
+    while slot != std.u32.MAX {
+        let su = slot.to_u64()
+        if su >= sh.shard_rows.len() {
+            break
+        }
+        out.matched.set(sh.shard_rows[su].to_u64())
+        slot = sh.shard_next[su]
+    }
+}
+
+priv fn htj_probe_chunk_core_sources(
     ht: JoinHashTable,
     probe_block: bh_types.Block,
-    raw_probe_keys: Vec<bh_types.Column>,
+    key_sources: [JoinKeySource],
     spec: HashJoinProbeSpec,
     track_build_matched: bool,
     left_block: bh_types.Block,
@@ -1163,18 +3444,8 @@ priv fn htj_probe_chunk_core(
 } fails { Error } {
     ExecGuard.check_cancelled_or_timeout()?
     let probe_rows = probe_block.rows
-    let key_count = ht.common_types.len()
-    let probe_key_datas: Vec<bh_types.ColumnData> = Vec.with_capacity(key_count)
-    let ki = 0u64
-    while ki < key_count {
-        let common = ht.common_types[ki].clone()
-        let coerced = coerce_column_to(clone_column(raw_probe_keys[ki]), common)?
-        probe_key_datas.push(coerced.data)
-        ki += 1u64
-    }
-
-    let mask_opt = rh_compute_valid_mask(
-        probe_key_datas.view_of(), probe_rows, ht.null_matches.view_of()
+    let mask_opt = htj_compute_valid_mask_sources(
+        probe_block, key_sources, probe_rows, ht.null_matches.view_of()
     )
     let has_mask = mask_opt.is_some()
     let mask_vec: Vec<u8> = match mask_opt {
@@ -1182,13 +3453,6 @@ priv fn htj_probe_chunk_core(
         .None => []
     }
     let valid_opt: Option<[u8]> = if has_mask { .Some(mask_vec.view_of()) } else { .None }
-
-    let probe_shard: Vec<u32> = []
-    let probe_key_ids: Vec<u32> = []
-    htj_lookup_probe_keys(
-        ht, probe_key_datas.view_of(), probe_rows, valid_opt,
-        mut probe_shard, mut probe_key_ids
-    )
 
     let is_semi = match spec.kind {
         .LeftSemi | .RightSemi => true,
@@ -1205,10 +3469,71 @@ priv fn htj_probe_chunk_core(
     let probe_semi_preserved = htj_probe_semi_preserved(spec)
     let probe_outer_preserved = htj_probe_outer_preserved(spec)
     let need_meta = any_by_build
-    let out = htj_out_new(ht.build_rows, track_build_matched, need_meta)
+    let no_residuals = spec.residuals.len() == 0u64
 
-    if spec.residuals.len() == 0u64 && (is_semi || is_anti) {
-        let key_seen = htj_key_seen_new(ht)
+    // Fused single-pass fast path (no probe_shard/probe_key_ids arrays, no HtjKeySeen).
+    if no_residuals && !any_by_build {
+        let out = htj_out_new_reserved(ht.build_rows, track_build_matched, false, probe_rows)
+        if probe_rows == 0u64 {
+            return out
+        }
+        match ht.perfect_hash {
+            .Some(ph) => {
+                match key_sources[0u64] {
+                    .BlockCol(bi) => {
+                        htj_fused_ph_col(
+                            ph, probe_block.columns[bi].data, probe_rows, valid_opt,
+                            spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                            any_by_probe, track_build_matched, mut out
+                        )
+                    }
+                    .Owned(cd) => {
+                        htj_fused_ph_col(
+                            ph, cd, probe_rows, valid_opt,
+                            spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                            any_by_probe, track_build_matched, mut out
+                        )
+                    }
+                }
+                return out
+            }
+            .None => ()
+        }
+        if (ht.key_kind is .U64 || ht.key_kind is .I64) && ht.shards.len() > 0u64 {
+            match key_sources[0u64] {
+                .BlockCol(bi) => {
+                    htj_fused_inline_col(
+                        ht, probe_block.columns[bi].data, probe_rows, valid_opt,
+                        spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                        any_by_probe, track_build_matched, mut out
+                    )
+                }
+                .Owned(cd) => {
+                    htj_fused_inline_col(
+                        ht, cd, probe_rows, valid_opt,
+                        spec, is_semi, is_anti, probe_semi_preserved, probe_outer_preserved,
+                        any_by_probe, track_build_matched, mut out
+                    )
+                }
+            }
+            return out
+        }
+    }
+
+    let probe_shard: Vec<u32> = []
+    let probe_key_ids: Vec<u32> = []
+    htj_lookup_probe_keys_sources(
+        ht, probe_block, key_sources, probe_rows, valid_opt,
+        mut probe_shard, mut probe_key_ids
+    )
+
+    let out = if no_residuals {
+        htj_out_new_reserved(ht.build_rows, track_build_matched, need_meta, probe_rows)
+    } else {
+        htj_out_new(ht.build_rows, track_build_matched, need_meta)
+    }
+
+    if no_residuals && (is_semi || is_anti) {
         if probe_semi_preserved {
             let r = 0u64
             while r < probe_rows {
@@ -1220,22 +3545,17 @@ priv fn htj_probe_chunk_core(
                 }
                 if has && track_build_matched {
                     let sid = if ht.num_shards <= 1u64 { 0u64 } else { probe_shard[r].to_u64() }
-                    htj_mark_build_rows_for_key(
-                        ht, sid, kid, mut key_seen, mut out
-                    )
+                    htj_mark_key_build_rows_direct(ht, sid, kid, mut out)
                 }
                 r += 1u64
             }
         } else if track_build_matched {
-            // Build-preserved SEMI/ANTI: mark every build row whose key appears in probe.
             let r = 0u64
             while r < probe_rows {
                 let kid = probe_key_ids[r]
                 if kid != std.u32.MAX {
                     let sid = if ht.num_shards <= 1u64 { 0u64 } else { probe_shard[r].to_u64() }
-                    htj_mark_build_rows_for_key(
-                        ht, sid, kid, mut key_seen, mut out
-                    )
+                    htj_mark_key_build_rows_direct(ht, sid, kid, mut out)
                 }
                 r += 1u64
             }
@@ -1243,7 +3563,7 @@ priv fn htj_probe_chunk_core(
         return out
     }
 
-    if spec.residuals.len() == 0u64 {
+    if no_residuals {
         let seen_build = if any_by_build {
             JoinMatchBitset.new(ht.build_rows)
         } else {
@@ -1254,47 +3574,122 @@ priv fn htj_probe_chunk_core(
             let kid = probe_key_ids[r]
             let matched_this = false
             if kid != std.u32.MAX {
-                let sid = if ht.num_shards <= 1u64 { 0u64 } else { probe_shard[r].to_u64() }
-                if sid < ht.shards.len() && kid.to_u64() < ht.shards[sid].head.len() {
-                    let sh = ht.shards[sid]
-                    let head_slot = sh.head[kid.to_u64()]
-                    if any_by_probe {
-                        if head_slot != std.u32.MAX {
-                            let su = head_slot.to_u64()
-                            if su < sh.shard_rows.len() {
-                                let br = sh.shard_rows[su].to_u64()
-                                htj_push_out_pair(mut out, spec, r, br)
-                                matched_this = true
-                            }
-                        }
-                    } else {
-                        let slot = head_slot
-                        while slot != std.u32.MAX {
-                            let su = slot.to_u64()
-                            if su >= sh.shard_rows.len() {
-                                break
-                            }
-                            let br = sh.shard_rows[su].to_u64()
+                match ht.perfect_hash {
+                    .Some(ph) => {
+                        if any_by_probe || !ph.has_duplicates {
+                            let br = kid.to_u64()
                             let take = true
                             if any_by_build {
-                                if seen_build.get(br) {
-                                    take = false
-                                } else {
-                                    seen_build.set(br)
-                                }
+                                if seen_build.get(br) { take = false } else { seen_build.set(br) }
                             }
                             if take {
                                 htj_push_out_pair(mut out, spec, r, br)
                                 matched_this = true
-                                if any_by_build && spec.kind is .Inner {
-                                    break
+                            }
+                        } else {
+                            let br32 = kid
+                            while br32 != std.u32.MAX {
+                                let br = br32.to_u64()
+                                let take = true
+                                if any_by_build {
+                                    if seen_build.get(br) { take = false } else { seen_build.set(br) }
+                                }
+                                if take {
+                                    htj_push_out_pair(mut out, spec, r, br)
+                                    matched_this = true
+                                    if any_by_build && spec.kind is .Inner {
+                                        break
+                                    }
+                                }
+                                br32 = ph.next_row[br]
+                            }
+                        }
+                    }
+                    .None => {
+                        let sid = if ht.num_shards <= 1u64 { 0u64 } else { probe_shard[r].to_u64() }
+                        if sid < ht.shards.len() {
+                            let sh = ht.shards[sid]
+                            match sh.inline_u64 {
+                                .Some(it) => {
+                                    if !it.has_duplicates {
+                                        let br = kid.to_u64()
+                                        let take = true
+                                        if any_by_build {
+                                            if seen_build.get(br) { take = false } else { seen_build.set(br) }
+                                        }
+                                        if take {
+                                            htj_push_out_pair(mut out, spec, r, br)
+                                            matched_this = true
+                                        }
+                                    } else if any_by_probe {
+                                        let br = it.shard_rows[kid.to_u64()].to_u64()
+                                        htj_push_out_pair(mut out, spec, r, br)
+                                        matched_this = true
+                                    } else {
+                                        let slot = kid
+                                        while slot != std.u32.MAX {
+                                            let su = slot.to_u64()
+                                            let br = it.shard_rows[su].to_u64()
+                                            let take = true
+                                            if any_by_build {
+                                                if seen_build.get(br) { take = false } else { seen_build.set(br) }
+                                            }
+                                            if take {
+                                                htj_push_out_pair(mut out, spec, r, br)
+                                                matched_this = true
+                                                if any_by_build && spec.kind is .Inner {
+                                                    break
+                                                }
+                                            }
+                                            slot = it.shard_next[su]
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    if kid.to_u64() < sh.head.len() {
+                                        let head_slot = sh.head[kid.to_u64()]
+                                        if any_by_probe {
+                                            if head_slot != std.u32.MAX {
+                                                let su = head_slot.to_u64()
+                                                if su < sh.shard_rows.len() {
+                                                    let br = sh.shard_rows[su].to_u64()
+                                                    htj_push_out_pair(mut out, spec, r, br)
+                                                    matched_this = true
+                                                }
+                                            }
+                                        } else {
+                                            let slot = head_slot
+                                            while slot != std.u32.MAX {
+                                                let su = slot.to_u64()
+                                                if su >= sh.shard_rows.len() {
+                                                    break
+                                                }
+                                                let br = sh.shard_rows[su].to_u64()
+                                                let take = true
+                                                if any_by_build {
+                                                    if seen_build.get(br) {
+                                                        take = false
+                                                    } else {
+                                                        seen_build.set(br)
+                                                    }
+                                                }
+                                                if take {
+                                                    htj_push_out_pair(mut out, spec, r, br)
+                                                    matched_this = true
+                                                    if any_by_build && spec.kind is .Inner {
+                                                        break
+                                                    }
+                                                }
+                                                let next = sh.shard_next[su]
+                                                if next == slot {
+                                                    break
+                                                }
+                                                slot = next
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            let next = sh.shard_next[su]
-                            if next == slot {
-                                break
-                            }
-                            slot = next
                         }
                     }
                 }
@@ -1322,34 +3717,117 @@ priv fn htj_probe_chunk_core(
     while r < probe_rows {
         let kid = probe_key_ids[r]
         if kid != std.u32.MAX {
-            let sid = if ht.num_shards <= 1u64 { 0u64 } else { probe_shard[r].to_u64() }
-            if sid < ht.shards.len() && kid.to_u64() < ht.shards[sid].head.len() {
-                let sh = ht.shards[sid]
-                let slot = sh.head[kid.to_u64()]
-                while slot != std.u32.MAX {
-                    let su = slot.to_u64()
-                    if su >= sh.shard_rows.len() {
-                        break
+            match ht.perfect_hash {
+                .Some(ph) => {
+                    if !ph.has_duplicates {
+                        cand_probe.push(r)
+                        cand_build.push(kid.to_u64())
+                        if cand_probe.len() >= batch_max {
+                            htj_process_candidate_batch(
+                                spec.residuals, left_block, right_block,
+                                cand_probe.view_of(), cand_build.view_of(), spec,
+                                is_semi, is_anti, probe_semi_preserved,
+                                any_by_probe, any_by_build,
+                                mut out, mut probe_sel, mut seen_build, mut stats, mut trace
+                            )?
+                            cand_probe.clear()
+                            cand_build.clear()
+                        }
+                    } else {
+                        let br32 = kid
+                        while br32 != std.u32.MAX {
+                            let br = br32.to_u64()
+                            cand_probe.push(r)
+                            cand_build.push(br)
+                            if cand_probe.len() >= batch_max {
+                                htj_process_candidate_batch(
+                                    spec.residuals, left_block, right_block,
+                                    cand_probe.view_of(), cand_build.view_of(), spec,
+                                    is_semi, is_anti, probe_semi_preserved,
+                                    any_by_probe, any_by_build,
+                                    mut out, mut probe_sel, mut seen_build, mut stats, mut trace
+                                )?
+                                cand_probe.clear()
+                                cand_build.clear()
+                            }
+                            br32 = ph.next_row[br]
+                        }
                     }
-                    let br = sh.shard_rows[su].to_u64()
-                    cand_probe.push(r)
-                    cand_build.push(br)
-                    if cand_probe.len() >= batch_max {
-                        htj_process_candidate_batch(
-                            spec.residuals, left_block, right_block,
-                            cand_probe.view_of(), cand_build.view_of(), spec,
-                            is_semi, is_anti, probe_semi_preserved,
-                            any_by_probe, any_by_build,
-                            mut out, mut probe_sel, mut seen_build, mut stats, mut trace
-                        )?
-                        cand_probe.clear()
-                        cand_build.clear()
+                }
+                .None => {
+                    let sid = if ht.num_shards <= 1u64 { 0u64 } else { probe_shard[r].to_u64() }
+                    if sid < ht.shards.len() {
+                        let sh = ht.shards[sid]
+                        match sh.inline_u64 {
+                            .Some(it) => {
+                                if !it.has_duplicates {
+                                    cand_probe.push(r)
+                                    cand_build.push(kid.to_u64())
+                                    if cand_probe.len() >= batch_max {
+                                        htj_process_candidate_batch(
+                                            spec.residuals, left_block, right_block,
+                                            cand_probe.view_of(), cand_build.view_of(), spec,
+                                            is_semi, is_anti, probe_semi_preserved,
+                                            any_by_probe, any_by_build,
+                                            mut out, mut probe_sel, mut seen_build, mut stats, mut trace
+                                        )?
+                                        cand_probe.clear()
+                                        cand_build.clear()
+                                    }
+                                } else {
+                                    let slot = kid
+                                    while slot != std.u32.MAX {
+                                        let su = slot.to_u64()
+                                        let br = it.shard_rows[su].to_u64()
+                                        cand_probe.push(r)
+                                        cand_build.push(br)
+                                        if cand_probe.len() >= batch_max {
+                                            htj_process_candidate_batch(
+                                                spec.residuals, left_block, right_block,
+                                                cand_probe.view_of(), cand_build.view_of(), spec,
+                                                is_semi, is_anti, probe_semi_preserved,
+                                                any_by_probe, any_by_build,
+                                                mut out, mut probe_sel, mut seen_build, mut stats, mut trace
+                                            )?
+                                            cand_probe.clear()
+                                            cand_build.clear()
+                                        }
+                                        slot = it.shard_next[su]
+                                    }
+                                }
+                            }
+                            .None => {
+                                if kid.to_u64() < sh.head.len() {
+                                    let slot = sh.head[kid.to_u64()]
+                                    while slot != std.u32.MAX {
+                                        let su = slot.to_u64()
+                                        if su >= sh.shard_rows.len() {
+                                            break
+                                        }
+                                        let br = sh.shard_rows[su].to_u64()
+                                        cand_probe.push(r)
+                                        cand_build.push(br)
+                                        if cand_probe.len() >= batch_max {
+                                            htj_process_candidate_batch(
+                                                spec.residuals, left_block, right_block,
+                                                cand_probe.view_of(), cand_build.view_of(), spec,
+                                                is_semi, is_anti, probe_semi_preserved,
+                                                any_by_probe, any_by_build,
+                                                mut out, mut probe_sel, mut seen_build, mut stats, mut trace
+                                            )?
+                                            cand_probe.clear()
+                                            cand_build.clear()
+                                        }
+                                        let next = sh.shard_next[su]
+                                        if next == slot {
+                                            break
+                                        }
+                                        slot = next
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let next = sh.shard_next[su]
-                    if next == slot {
-                        break
-                    }
-                    slot = next
                 }
             }
         }
@@ -1391,6 +3869,103 @@ priv fn htj_probe_chunk_core(
     out
 }
 
+priv fn htj_prepare_probe_keys_from_cols(
+    raw_probe_keys: Vec<bh_types.Column>,
+    common_types: [bh_types.DataType]
+) -> Vec<JoinKeySource> needs { bh_funcs.Functions } fails { Error } {
+    let key_count = common_types.len()
+    let out: Vec<JoinKeySource> = Vec.with_capacity(key_count)
+    let ki = 0u64
+    while ki < key_count {
+        let common = common_types[ki].clone()
+        if raw_probe_keys[ki].dtype == common {
+            out.push(.Owned(raw_probe_keys[ki].data.clone_data()))
+        } else {
+            let coerced = coerce_column_to(clone_column(raw_probe_keys[ki]), common)?
+            out.push(.Owned(coerced.data))
+        }
+        ki += 1u64
+    }
+    out
+}
+
+priv fn htj_resolve_probe_keys_from_exprs(
+    probe_block: bh_types.Block,
+    probe_key_exprs: [bh_plan.BoundExpr],
+    common_types: [bh_types.DataType],
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> Vec<JoinKeySource> needs {
+    bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles,
+    ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry, bh_trace.QueryTracer
+} fails { Error } {
+    let n = common_types.len()
+    let out: Vec<JoinKeySource> = Vec.with_capacity(n)
+    let ki = 0u64
+    while ki < n {
+        let common = common_types[ki].clone()
+        let expr = probe_key_exprs[ki]
+        let borrowed = false
+        match expr {
+            .Column { cref, .. } => {
+                match resolve_bound_col_idx(probe_block, cref) {
+                    .Some((ci, parts)) => {
+                        if parts.len() == 0u64 && probe_block.columns[ci].dtype == common {
+                            out.push(.BlockCol(ci))
+                            borrowed = true
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            _ => ()
+        }
+        if !borrowed {
+            let col = eval_bound_expr(
+                expr.clone(), probe_block, probe_block.rows, mut stats, mut trace
+            )?
+            if col.dtype == common {
+                out.push(.Owned(col.data))
+            } else {
+                let coerced = coerce_column_to(move col, common)?
+                out.push(.Owned(coerced.data))
+            }
+        }
+        ki += 1u64
+    }
+    out
+}
+
+priv fn htj_probe_chunk_core(
+    ht: JoinHashTable,
+    probe_block: bh_types.Block,
+    raw_probe_keys: Vec<bh_types.Column>,
+    spec: HashJoinProbeSpec,
+    track_build_matched: bool,
+    left_block: bh_types.Block,
+    right_block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> HtjOut needs {
+    bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles,
+    ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry, bh_trace.QueryTracer
+} fails { Error } {
+    let key_sources = htj_prepare_probe_keys_from_cols(
+        raw_probe_keys, ht.common_types.view_of()
+    )?
+    htj_probe_chunk_core_sources(
+        ht, probe_block, key_sources.view_of(), spec, track_build_matched,
+        left_block, right_block, mut stats, mut trace
+    )?
+}
+
+priv fn htj_merge_matched_grow(mut dst: JoinMatchBitset, src: JoinMatchBitset) {
+    while dst.bits.len() < src.bits.len() {
+        dst.bits.push(0u64)
+    }
+    dst.merge_or(src)
+}
+
 /// Probes one probe chunk read-only against the shared build table.
 pub fn htj_probe_chunk(
     ht: JoinHashTable,
@@ -1404,34 +3979,144 @@ pub fn htj_probe_chunk(
     bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles,
     ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry, bh_trace.QueryTracer
 } fails { Error } {
+    let (has_l_sent, has_r_sent) = htj_probe_has_sentinels(spec)
     let merged = if spec.build_is_left {
         let out = htj_probe_chunk_core(
             ht, probe_block, raw_probe_keys, spec, track_build_matched,
             ht.build_block, probe_block, mut stats, mut trace
         )?
-        let block = htj_materialize_chunk(
+        let block = htj_materialize_chunk_flags(
             ht.build_block, probe_block, spec.out_cols,
-            out.left_idxs.view_of(), out.right_idxs.view_of()
+            out.left_idxs.view_of(), out.right_idxs.view_of(),
+            has_l_sent, has_r_sent
         )?
-        let res_block = block
-        stats.rows_read += res_block.rows
-        trace.rows_read += res_block.rows
-        (res_block, out.matched)
+        stats.rows_read += block.rows
+        trace.rows_read += block.rows
+        (block, out.matched)
     } else {
         let out = htj_probe_chunk_core(
             ht, probe_block, raw_probe_keys, spec, track_build_matched,
             probe_block, ht.build_block, mut stats, mut trace
         )?
-        let block = htj_materialize_chunk(
+        let block = htj_materialize_chunk_flags(
             probe_block, ht.build_block, spec.out_cols,
-            out.left_idxs.view_of(), out.right_idxs.view_of()
+            out.left_idxs.view_of(), out.right_idxs.view_of(),
+            has_l_sent, has_r_sent
         )?
-        let res_block = block
-        stats.rows_read += res_block.rows
-        trace.rows_read += res_block.rows
-        (res_block, out.matched)
+        stats.rows_read += block.rows
+        trace.rows_read += block.rows
+        (block, out.matched)
     }
     merged
+}
+
+/// Probes one probe chunk using bound key expressions, borrowing matching
+/// `probe_block` columns directly with zero clones.
+pub fn htj_probe_chunk_with_exprs(
+    ht: JoinHashTable,
+    probe_block: bh_types.Block,
+    probe_key_exprs: [bh_plan.BoundExpr],
+    spec: HashJoinProbeSpec,
+    track_build_matched: bool,
+    mut out_matched: JoinMatchBitset,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs {
+    bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles,
+    ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry, bh_trace.QueryTracer
+} fails { Error } {
+    let key_sources = htj_resolve_probe_keys_from_exprs(
+        probe_block, probe_key_exprs, ht.common_types.view_of(), mut stats, mut trace
+    )?
+    let (has_l_sent, has_r_sent) = htj_probe_has_sentinels(spec)
+    if spec.build_is_left {
+        let out = htj_probe_chunk_core_sources(
+            ht, probe_block, key_sources.view_of(), spec, track_build_matched,
+            ht.build_block, probe_block, mut stats, mut trace
+        )?
+        if track_build_matched {
+            htj_merge_matched_grow(mut out_matched, out.matched)
+        }
+        let block = htj_materialize_chunk_flags(
+            ht.build_block, probe_block, spec.out_cols,
+            out.left_idxs.view_of(), out.right_idxs.view_of(),
+            has_l_sent, has_r_sent
+        )?
+        stats.rows_read += block.rows
+        trace.rows_read += block.rows
+        block
+    } else {
+        let out = htj_probe_chunk_core_sources(
+            ht, probe_block, key_sources.view_of(), spec, track_build_matched,
+            probe_block, ht.build_block, mut stats, mut trace
+        )?
+        if track_build_matched {
+            htj_merge_matched_grow(mut out_matched, out.matched)
+        }
+        let block = htj_materialize_chunk_flags(
+            probe_block, ht.build_block, spec.out_cols,
+            out.left_idxs.view_of(), out.right_idxs.view_of(),
+            has_l_sent, has_r_sent
+        )?
+        stats.rows_read += block.rows
+        trace.rows_read += block.rows
+        block
+    }
+}
+
+/// Probes one probe chunk against a `std.sync.Shared<JoinHashTable>` using
+/// zero-copy bound key expression resolution.
+pub fn htj_probe_chunk_shared_with_exprs(
+    shared_ht: std.sync.Shared<JoinHashTable>,
+    probe_block: bh_types.Block,
+    probe_key_exprs: [bh_plan.BoundExpr],
+    spec: HashJoinProbeSpec,
+    track_build_matched: bool,
+    mut out_matched: JoinMatchBitset,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block needs {
+    bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles,
+    ExecRuntime, ExecGuard, std.tasks.Tasks, std.sys.Fs, QueryRegistry, bh_trace.QueryTracer
+} fails { Error } {
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let p_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let res: std.Result<(bh_types.Block, JoinMatchBitset, bh_storage.ScanStats, bh_trace.TraceMetrics), Error> =
+        std.sync.Shared.with<JoinHashTable, std.Result<(bh_types.Block, JoinMatchBitset, bh_storage.ScanStats, bh_trace.TraceMetrics), Error>>(
+            shared_ht,
+            |ht: JoinHashTable| -> std.Result<(bh_types.Block, JoinMatchBitset, bh_storage.ScanStats, bh_trace.TraceMetrics), Error> {
+                let wstats = bh_storage.ScanStats.zero()
+                let wtrace = bh_trace.TraceMetrics.zero()
+                let wmatched = if track_build_matched {
+                    JoinMatchBitset.new(ht.build_rows)
+                } else {
+                    JoinMatchBitset { bits: [], num_rows: 0u64 }
+                }
+                try {
+                    let blk = htj_probe_chunk_with_exprs(
+                        ht, probe_block, probe_key_exprs, spec, track_build_matched,
+                        mut wmatched, mut wstats, mut wtrace
+                    )?
+                    .Ok((blk, wmatched, wstats, wtrace))
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    if trace_on {
+        trace.join_ns += bh_trace.elapsed_since(p_t0)
+    }
+    match res {
+        .Ok((blk, wm, ws, wt)) => {
+            if track_build_matched {
+                htj_merge_matched_grow(mut out_matched, wm)
+            }
+            stats_add(mut stats, ws)
+            trace.accumulate(wt)
+            blk
+        }
+        .Err(e) => fail e,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1682,20 +4367,23 @@ pub fn htj_probe_block_parallel(
     let merged = htj_merge_probe_outs(
         parts, spec, track_build_matched, probe_rows, build_rows
     )
+    let (has_l_sent, has_r_sent) = htj_probe_has_sentinels(spec)
     let res: std.Result<bh_types.Block, Error> =
         std.sync.Shared.with<JoinHashTable, std.Result<bh_types.Block, Error>>(
             shared_ht,
             |ht: JoinHashTable| -> std.Result<bh_types.Block, Error> {
                 try {
                     let blk = if spec.build_is_left {
-                        htj_materialize_chunk(
+                        htj_materialize_chunk_flags(
                             ht.build_block, probe_block, spec.out_cols,
-                            merged.left_idxs.view_of(), merged.right_idxs.view_of()
+                            merged.left_idxs.view_of(), merged.right_idxs.view_of(),
+                            has_l_sent, has_r_sent
                         )?
                     } else {
-                        htj_materialize_chunk(
+                        htj_materialize_chunk_flags(
                             probe_block, ht.build_block, spec.out_cols,
-                            merged.left_idxs.view_of(), merged.right_idxs.view_of()
+                            merged.left_idxs.view_of(), merged.right_idxs.view_of(),
+                            has_l_sent, has_r_sent
                         )?
                     }
                     .Ok(blk)

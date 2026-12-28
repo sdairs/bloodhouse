@@ -402,6 +402,20 @@ priv fn SpillBlockWriter.write_frame(
     ()
 }
 
+/// Writes one pre-encoded `Native` block payload as a spill frame. Empty-row blocks are skipped.
+pub fn SpillBlockWriter.write_encoded_block(
+    mut w: SpillBlockWriter,
+    encoded: [u8],
+    rows: u64
+) -> () needs { std.sys.Fs } fails { Error } {
+    if rows == 0u64 {
+        return ()
+    }
+    w.write_frame(encoded, SPILL_KIND_BLOCK)?
+    w.rows += rows
+    ()
+}
+
 /// Encodes one `Native` block as a spill frame. Empty-row blocks are skipped.
 pub fn SpillBlockWriter.write_block(
     mut w: SpillBlockWriter,
@@ -1205,5 +1219,162 @@ pub fn SpillPartitionRouter.flush_all(
     r.open_order.clear()
     r.total_rows_written = rows
     r.total_disk_bytes = disk
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Shared parallel partition spill writers
+// ---------------------------------------------------------------------------
+
+/// Releases a linear vector of shared mutex-guarded spill writers.
+pub fn release_shared_spill_writers(
+    move ws: Vec<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>>
+) {
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>>(
+        move ws,
+        |move w: std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>| {
+            std.sync.Shared.release_mutex<SpillBlockWriter>(move w)
+        },
+    )
+}
+
+/// Set of `num_parts` mutex-guarded partition spill writers safe for concurrent scatter.
+pub linear struct SharedPartitionSpillWriters {
+    pub writers: Vec<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>>
+    pub paths: Vec<str>
+    pub num_parts: u64
+}
+
+/// Allocates `num_parts` spill paths in `arena` and wraps each lazy writer in a shared mutex.
+pub fn SharedPartitionSpillWriters.new(
+    mut arena: SpillArena,
+    prefix: str,
+    num_parts: u64
+) -> SharedPartitionSpillWriters needs { std.sys.Fs } fails { Error } {
+    let writers: Vec<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>> =
+        Vec.new_linear<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>>()
+    let paths: Vec<str> = []
+    let p = 0u64
+    let err_opt: Option<Error> = .None
+    while p < num_parts {
+        let path_res: std.Result<str, Error> = try {
+            .Ok(arena.alloc_path("${prefix}_p${p}")?)
+        } catch {
+            e => .Err(e),
+        }
+        match path_res {
+            .Ok(path) => {
+                paths.push(path.clone())
+                let w = SpillBlockWriter.new(path)
+                let sh = std.sync.Shared.new_mutex<SpillBlockWriter>(move w)
+                Vec.push_linear(mut writers, move sh)
+                p += 1u64
+            }
+            .Err(e) => {
+                err_opt = .Some(e)
+                break
+            }
+        }
+    }
+    match err_opt {
+        .Some(e) => {
+            let spw = SharedPartitionSpillWriters {
+                writers: move writers
+                paths
+                num_parts: p
+            }
+            spw.close_and_release_all()
+            fail e
+        }
+        .None => SharedPartitionSpillWriters {
+            writers: move writers
+            paths
+            num_parts
+        },
+    }
+}
+
+/// Returns a cloned linear vector of shared writer handles for one worker task.
+pub fn SharedPartitionSpillWriters.share_writers(
+    spw: SharedPartitionSpillWriters
+) -> Vec<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>> {
+    let out: Vec<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>> =
+        Vec.new_linear<std.sync.Shared<std.sync.Mutex<SpillBlockWriter>>>()
+    let view = spw.writers.view_linear()
+    let i = 0u64
+    while i < view.len() {
+        Vec.push_linear(mut out, view[i].share())
+        i += 1u64
+    }
+    out
+}
+
+/// Flushes and closes every writer, releases all shared handles, and returns
+/// `(paths, frame_counts, total_disk_bytes, total_rows)`.
+pub fn SharedPartitionSpillWriters.finish_all(
+    move spw: SharedPartitionSpillWriters
+) -> (Vec<str>, Vec<u64>, u64, u64) needs { std.sys.Fs } fails { Error } {
+    let SharedPartitionSpillWriters { writers, paths, num_parts: _ } = spw
+    let frame_counts: Vec<u64> = Vec.with_capacity(paths.len())
+    let total_disk_bytes = 0u64
+    let total_rows = 0u64
+    let first_err: Option<Error> = .None
+    let view = writers.view_linear()
+    let i = 0u64
+    while i < view.len() {
+        let res: std.Result<(u64, u64, u64), Error> =
+            std.sync.Shared.with_mutex<SpillBlockWriter, std.Result<(u64, u64, u64), Error>>(
+                view[i],
+                { mut w: SpillBlockWriter => try {
+                    w.finish()?
+                    let m = w.meta()
+                    .Ok((m.frames, m.disk_bytes, m.rows))
+                } catch {
+                    e => {
+                        w.close()
+                        .Err(e)
+                    }
+                } },
+            )
+        match res {
+            .Ok((frames, disk, rows)) => {
+                frame_counts.push(frames)
+                total_disk_bytes += disk
+                total_rows += rows
+            }
+            .Err(e) => {
+                if first_err is .None {
+                    first_err = .Some(e)
+                }
+                frame_counts.push(0u64)
+            }
+        }
+        i += 1u64
+    }
+    release_shared_spill_writers(move writers)
+    match first_err {
+        .Some(e) => fail e
+        .None => (paths, frame_counts, total_disk_bytes, total_rows),
+    }
+}
+
+/// Best-effort close and release of every writer for error/defer cleanup paths.
+pub fn SharedPartitionSpillWriters.close_and_release_all(
+    move spw: SharedPartitionSpillWriters
+) -> () needs { std.sys.Fs } {
+    let SharedPartitionSpillWriters { writers, paths: _, num_parts: _ } = spw
+    let view = writers.view_linear()
+    let i = 0u64
+    while i < view.len() {
+        std.sync.Shared.with_mutex<SpillBlockWriter, ()>(
+            view[i],
+            { mut w: SpillBlockWriter => {
+                w.close()
+                ()
+            } },
+        )
+        i += 1u64
+    }
+    release_shared_spill_writers(move writers)
     ()
 }
