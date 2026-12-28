@@ -1,0 +1,2168 @@
+// Wave 3A-2 (Phase 16.12): Merge & Sound Bucket Top-K pruning engine for
+// worker-side L2-bounded adaptive aggregation (Wave 3A-1).
+namespace bh_agg
+
+// --- Compact per-bucket heavy-hitter carrier ---
+
+pub enum AdaptiveHHBucketData {
+    Empty
+    I32(Vec<SlotI32Count>)
+    U32(Vec<SlotU32Count>)
+    I64(Vec<SlotI64Count>)
+    U64(Vec<SlotU64Count>)
+    Pair { fixed128: bool, entries: Vec<SlotPairCount> }
+    Fixed256(Vec<SlotFixed256Count>)
+    Str {
+        bytes: Vec<u8>
+        hashes: Vec<u64>
+        lens: Vec<u32>
+        counts: Vec<u64>
+    }
+    IntStr {
+        has_hi: bool
+        los: Vec<u64>
+        his: Vec<u64>
+        hashes: Vec<u64>
+        lens: Vec<u32>
+        counts: Vec<u64>
+        bytes: Vec<u8>
+    }
+    FixedRows {
+        entries: Vec<FixedAggRow>
+        hashes: Vec<u64>
+    }
+}
+
+pub struct AdaptiveHHBucket {
+    pub bucket_idx: u64
+    pub max_primary: u64
+    pub data: AdaptiveHHBucketData
+}
+
+pub struct AdaptiveCoarseJob {
+    pub coarse_idx: u64
+    pub upper_bound: u64
+    pub fine_ub: Vec<u64>
+    pub hh_subs: Vec<AdaptiveHHBucketData>
+    pub spill_slices: Vec<AdaptiveSpillSlice>
+    pub slabs: Vec<Vec<Vec<u8>>>
+}
+
+pub struct AdaptiveMergePrep {
+    pub kind: AdaptiveKind
+    pub seed_threshold: u64
+    pub pruning_enabled: bool
+    pub pre_pruned_buckets: u64
+    pub jobs: Vec<Option<AdaptiveCoarseJob>>
+}
+
+@inline
+@overflow(wrap)
+priv fn am_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    if s < a { std.u64.MAX } else { s }
+}
+
+// --- 1. Reused L2 merge table clear & empty clone ---
+
+pub fn aos_clear_for_reuse(mut t: AosTable) {
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut t, dummy)
+    t = match move owned {
+        .SlotI32Count(st) => {
+            slot_i32_count_clear_for_reuse(mut st)
+            .SlotI32Count(st)
+        }
+        .SlotU32Count(st) => {
+            slot_u32_count_clear_for_reuse(mut st)
+            .SlotU32Count(st)
+        }
+        .SlotI64Count(st) => {
+            slot_i64_count_clear_for_reuse(mut st)
+            .SlotI64Count(st)
+        }
+        .SlotU64Count(st) => {
+            slot_u64_count_clear_for_reuse(mut st)
+            .SlotU64Count(st)
+        }
+        .SlotPairCount(st) => {
+            slot_pair_count_clear_for_reuse(mut st)
+            .SlotPairCount(st)
+        }
+        .SlotFixed256Count(st) => {
+            slot_fixed256_count_clear_for_reuse(mut st)
+            .SlotFixed256Count(st)
+        }
+        .FixedRows(ft) => {
+            fixed_row_clear_for_reuse(mut ft)
+            .FixedRows(ft)
+        }
+        .StrCount(m) => {
+            StrCountMap.clear_for_reuse(mut m)
+            .StrCount(m)
+        }
+        .IntStrCount(m) => {
+            IntStrCountMap.clear_for_reuse(mut m)
+            .IntStrCount(m)
+        }
+        .DirectCount(td) => {
+            let i = 0u64
+            while i < td.counts.len() {
+                td.counts[i] = 0u64
+                i += 1u64
+            }
+            td.order.clear()
+            td.groups = 0u64
+            td.min_seen = u64.MAX
+            td.max_seen = 0u64
+            .DirectCount(td)
+        }
+        .DirectGid(tg) => {
+            let i = 0u64
+            while i < tg.slot_to_gid.len() {
+                tg.slot_to_gid[i] = 0u32
+                i += 1u64
+            }
+            tg.keys.clear()
+            tg.groups = 0u64
+            tg.states = []
+            .DirectGid(tg)
+        }
+    }
+}
+
+pub fn adaptive_new_empty_aos_for_kind(kind: AdaptiveKind) -> AosTable {
+    match kind {
+        .I32Count => .SlotI32Count(slot_i32_count_new()),
+        .U32Count => .SlotU32Count(slot_u32_count_new()),
+        .I64Count => .SlotI64Count(slot_i64_count_new()),
+        .U64Count => .SlotU64Count(slot_u64_count_new()),
+        .StrCount => .StrCount(StrCountMap.new()),
+        .IntStrCount { has_hi, .. } => {
+            let m = IntStrCountMap.new()
+            m.has_hi = has_hi
+            .IntStrCount(m)
+        }
+        .FixedRow { key_kind, plans, .. } => .FixedRows(FixedRowTable {
+            key_kind: key_kind
+            plans: plans.clone()
+            dir: []
+            dir32: []
+            rows: []
+        }),
+        .PairCount { fixed128 } => .SlotPairCount(slot_pair_count_new(fixed128)),
+        .Fixed256Count => .SlotFixed256Count(slot_fixed256_count_new()),
+    }
+}
+
+// --- 2. Drain packed fine bucket bytes & spill slices into reused AosTable ---
+
+@overflow(wrap)
+priv fn am_drain_i32_into_i64(data: [u8], start_pos: u64, mut t: SlotI64CountTable) {
+    let len = data.len()
+    let pos = start_pos
+    while pos + 8u64 <= len {
+        let key = as_read_u32(data, pos).to_i32().to_i64()
+        let cnt = as_read_u32(data, pos + 4u64).to_u64()
+        pos += 8u64
+        if cnt > 0u64 {
+            slot_i64_count_add_h(mut t, key, key_hash_i64(key), cnt)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn am_drain_u32_into_u64(data: [u8], start_pos: u64, mut t: SlotU64CountTable) {
+    let len = data.len()
+    let pos = start_pos
+    while pos + 8u64 <= len {
+        let key = as_read_u32(data, pos).to_u64()
+        let cnt = as_read_u32(data, pos + 4u64).to_u64()
+        pos += 8u64
+        if cnt > 0u64 {
+            slot_u64_count_add_h(mut t, key, key_hash_u64(key), cnt)
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn am_drain_fixed_q32_i16(data: [u8], mut ft: FixedRowTable) {
+    let len = data.len()
+    let pos = 0u64
+    while pos + 16u64 <= len {
+        let k0 = as_read_u64(data, pos)
+        let k1 = as_read_u32(data, pos + 8u64).to_i32().to_i64().to_u64()
+        let a0 = as_read_u16(data, pos + 12u64).to_i16().to_i64().to_u64()
+        let a1 = as_read_u16(data, pos + 14u64).to_i16().to_i64().to_u64()
+        let h = key_hash_pair_i64(k0, k1)
+        fixed_row_insert_with_hash(mut ft, k0, k1, h, a0, a1, 0u64, 0u64)
+        pos += 16u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn am_drain_fixed_q30_i16(data: [u8], mut ft: FixedRowTable) {
+    let len = data.len()
+    let pos = 0u64
+    while pos + 10u64 <= len {
+        let k0 = as_read_u16(data, pos).to_i16().to_i64().to_u64()
+        let k1 = as_read_u32(data, pos + 2u64).to_i32().to_i64().to_u64()
+        let a0 = as_read_u16(data, pos + 6u64).to_i16().to_i64().to_u64()
+        let a1 = as_read_u16(data, pos + 8u64).to_i16().to_i64().to_u64()
+        let h = key_hash_pair_i64(k0, k1)
+        fixed_row_insert_with_hash(mut ft, k0, k1, h, a0, a1, 0u64, 0u64)
+        pos += 10u64
+    }
+}
+
+@overflow(wrap)
+pub fn adaptive_drain_fine_bytes_into_aos(
+    kind: AdaptiveKind,
+    data: [u8],
+    mut dst: AosTable
+) {
+    let len = data.len()
+    if len == 0u64 {
+        return
+    }
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut dst, dummy)
+    let next_aos: AosTable = match kind {
+        .I32Count => match move owned {
+            .SlotI32Count(t) => {
+                let pos = 0u64
+                let overflow_at = u64.MAX
+                while pos + 8u64 <= len {
+                    let key = as_read_u32(data, pos).to_i32()
+                    let cnt = as_read_u32(data, pos + 4u64)
+                    if cnt > 0u32 {
+                        let h = key_hash_i64(key.to_i64())
+                        if !slot_i32_count_add_h(mut t, key, h, cnt) {
+                            overflow_at = pos
+                            break
+                        }
+                    }
+                    pos += 8u64
+                }
+                if overflow_at != u64.MAX {
+                    let wide = slot_i32_to_i64(move t)
+                    am_drain_i32_into_i64(data, overflow_at, mut wide)
+                    .SlotI64Count(wide)
+                } else {
+                    .SlotI32Count(t)
+                }
+            }
+            .SlotI64Count(t) => {
+                am_drain_i32_into_i64(data, 0u64, mut t)
+                .SlotI64Count(t)
+            }
+            other => other,
+        },
+        .U32Count => match move owned {
+            .SlotU32Count(t) => {
+                let pos = 0u64
+                let overflow_at = u64.MAX
+                while pos + 8u64 <= len {
+                    let key = as_read_u32(data, pos)
+                    let cnt = as_read_u32(data, pos + 4u64)
+                    if cnt > 0u32 {
+                        let h = key_hash_u64(key.to_u64())
+                        if !slot_u32_count_add_h(mut t, key, h, cnt) {
+                            overflow_at = pos
+                            break
+                        }
+                    }
+                    pos += 8u64
+                }
+                if overflow_at != u64.MAX {
+                    let wide = slot_u32_to_u64(move t)
+                    am_drain_u32_into_u64(data, overflow_at, mut wide)
+                    .SlotU64Count(wide)
+                } else {
+                    .SlotU32Count(t)
+                }
+            }
+            .SlotU64Count(t) => {
+                am_drain_u32_into_u64(data, 0u64, mut t)
+                .SlotU64Count(t)
+            }
+            other => other,
+        },
+        .I64Count => match move owned {
+            .SlotI64Count(t) => {
+                let pos = 0u64
+                while pos + 12u64 <= len {
+                    let key = as_read_u64(data, pos).to_i64()
+                    let cnt = as_read_u32(data, pos + 8u64).to_u64()
+                    pos += 12u64
+                    if cnt > 0u64 {
+                        slot_i64_count_add_h(mut t, key, key_hash_i64(key), cnt)
+                    }
+                }
+                .SlotI64Count(t)
+            }
+            other => other,
+        },
+        .U64Count => match move owned {
+            .SlotU64Count(t) => {
+                let pos = 0u64
+                while pos + 12u64 <= len {
+                    let key = as_read_u64(data, pos)
+                    let cnt = as_read_u32(data, pos + 8u64).to_u64()
+                    pos += 12u64
+                    if cnt > 0u64 {
+                        slot_u64_count_add_h(mut t, key, key_hash_u64(key), cnt)
+                    }
+                }
+                .SlotU64Count(t)
+            }
+            other => other,
+        },
+        .StrCount => match move owned {
+            .StrCount(m) => {
+                let pos = 0u64
+                while pos + 16u64 <= len {
+                    let h = as_read_u64(data, pos)
+                    let cnt = as_read_u32(data, pos + 8u64)
+                    let slen = as_read_u32(data, pos + 12u64).to_u64()
+                    pos += 16u64
+                    if pos + slen > len {
+                        break
+                    }
+                    let slice = data[pos..pos + slen]
+                    pos += slen
+                    if cnt > 0u32 {
+                        StrCountMap.add_slice_with_hash(mut m, slice, h, cnt.to_u64())
+                    }
+                }
+                .StrCount(m)
+            }
+            other => other,
+        },
+        .IntStrCount { lo_width, has_hi, hi_width, .. } => match move owned {
+            .IntStrCount(m) => {
+                if IntStrCountMap.groups_count(m) == 0u64 {
+                    m.has_hi = has_hi
+                }
+                let lw = lo_width.to_u64()
+                let hw = if has_hi { hi_width.to_u64() } else { 0u64 }
+                let base_hdr = lw + hw
+                let empty_rec = base_hdr + 4u64
+                let unit_hdr = base_hdr + 4u64
+                let nonempty_hdr = base_hdr + 8u64
+                let pos = 0u64
+                while pos + empty_rec <= len {
+                    let lo = as_read_width_zext_le(data, pos, lo_width)
+                    let hi = if has_hi {
+                        as_read_width_zext_le(data, pos + lw, hi_width)
+                    } else {
+                        0u64
+                    }
+                    let tag = as_read_u32(data, pos + base_hdr)
+                    if (tag & 0x8000_0000u32) != 0u32 {
+                        let cnt = (tag & 0x7fff_ffffu32).to_u64()
+                        pos += empty_rec
+                        if cnt > 0u64 {
+                            let h = hash_int_str_key(lo, hi, has_hi, [])
+                            IntStrCountMap.add_with_hash(mut m, lo, hi, [], h, cnt)
+                        }
+                    } else if (tag & 0x4000_0000u32) != 0u32 {
+                        let slen = (tag & 0x3fff_ffffu32).to_u64()
+                        pos += unit_hdr
+                        if pos + slen > len {
+                            break
+                        }
+                        let slice = data[pos..pos + slen]
+                        pos += slen
+                        let h = hash_int_str_key(lo, hi, has_hi, slice)
+                        IntStrCountMap.add_with_hash(mut m, lo, hi, slice, h, 1u64)
+                    } else {
+                        if pos + nonempty_hdr > len {
+                            break
+                        }
+                        let slen = (tag & 0x3fff_ffffu32).to_u64()
+                        let cnt = as_read_u32(data, pos + base_hdr + 4u64).to_u64()
+                        pos += nonempty_hdr
+                        if pos + slen > len {
+                            break
+                        }
+                        let slice = data[pos..pos + slen]
+                        pos += slen
+                        if cnt > 0u64 {
+                            let h = hash_int_str_key(lo, hi, has_hi, slice)
+                            IntStrCountMap.add_with_hash(mut m, lo, hi, slice, h, cnt)
+                        }
+                    }
+                }
+                .IntStrCount(m)
+            }
+            other => other,
+        },
+        .FixedRow {
+            key_kind, k0_width, k0_signed, k1_width, k1_signed,
+            arg_count, arg_widths, arg_signed, ..
+        } => match move owned {
+            .FixedRows(ft) => {
+                if key_kind == .Pair
+                    && k0_width == 8u8 && k0_signed
+                    && k1_width == 4u8 && k1_signed
+                    && arg_count == 2u8
+                    && arg_widths[0u64] == 2u8 && arg_signed[0u64]
+                    && arg_widths[1u64] == 2u8 && arg_signed[1u64]
+                {
+                    am_drain_fixed_q32_i16(data, mut ft)
+                    .FixedRows(ft)
+                } else if key_kind == .Pair
+                    && k0_width == 2u8 && k0_signed
+                    && k1_width == 4u8 && k1_signed
+                    && arg_count == 2u8
+                    && arg_widths[0u64] == 2u8 && arg_signed[0u64]
+                    && arg_widths[1u64] == 2u8 && arg_signed[1u64]
+                {
+                    am_drain_fixed_q30_i16(data, mut ft)
+                    .FixedRows(ft)
+                } else {
+                    let ac = arg_count.to_u64()
+                    let k0w = k0_width.to_u64()
+                    let k1w = k1_width.to_u64()
+                    let rec_bytes = k0w + k1w
+                    let ai = 0u64
+                    while ai < ac {
+                        rec_bytes += arg_widths[ai].to_u64()
+                        ai += 1u64
+                    }
+                    let pos = 0u64
+                    while pos + rec_bytes <= len {
+                        let k0 = as_read_width_le(data, pos, k0_width, k0_signed)
+                        let p = pos + k0w
+                        let k1 = if k1w > 0u64 {
+                            let v = as_read_width_le(data, p, k1_width, k1_signed)
+                            p += k1w
+                            v
+                        } else {
+                            0u64
+                        }
+                        let a0 = 0u64
+                        let a1 = 0u64
+                        let a2 = 0u64
+                        let a3 = 0u64
+                        if ac > 0u64 {
+                            let w0 = arg_widths[0u64]
+                            a0 = as_read_width_le(data, p, w0, arg_signed[0u64])
+                            p += w0.to_u64()
+                        }
+                        if ac > 1u64 {
+                            let w1 = arg_widths[1u64]
+                            a1 = as_read_width_le(data, p, w1, arg_signed[1u64])
+                            p += w1.to_u64()
+                        }
+                        if ac > 2u64 {
+                            let w2 = arg_widths[2u64]
+                            a2 = as_read_width_le(data, p, w2, arg_signed[2u64])
+                            p += w2.to_u64()
+                        }
+                        if ac > 3u64 {
+                            let w3 = arg_widths[3u64]
+                            a3 = as_read_width_le(data, p, w3, arg_signed[3u64])
+                        }
+                        let h = fixed_row_hash(key_kind, k0, k1)
+                        fixed_row_insert_with_hash(mut ft, k0, k1, h, a0, a1, a2, a3)
+                        pos += rec_bytes
+                    }
+                    .FixedRows(ft)
+                }
+            }
+            other => other,
+        },
+        .PairCount { fixed128 } => match move owned {
+            .SlotPairCount(t) => {
+                let pos = 0u64
+                while pos + 16u64 <= len {
+                    let k0 = as_read_u64(data, pos)
+                    let k1 = as_read_u64(data, pos + 8u64)
+                    pos += 16u64
+                    let h = if fixed128 {
+                        key_hash_fixed128(k0, k1)
+                    } else {
+                        key_hash_pair_i64(k0, k1)
+                    }
+                    slot_pair_count_add_h(mut t, k0, k1, h, 1u64)
+                }
+                .SlotPairCount(t)
+            }
+            other => other,
+        },
+        .Fixed256Count => match move owned {
+            .SlotFixed256Count(t) => {
+                let pos = 0u64
+                while pos + 32u64 <= len {
+                    let k0 = as_read_u64(data, pos)
+                    let k1 = as_read_u64(data, pos + 8u64)
+                    let k2 = as_read_u64(data, pos + 16u64)
+                    let k3 = as_read_u64(data, pos + 24u64)
+                    pos += 32u64
+                    let h = key_hash_fixed256(k0, k1, k2, k3)
+                    slot_fixed256_count_add_h(mut t, k0, k1, k2, k3, h, 1u64)
+                }
+                .SlotFixed256Count(t)
+            }
+            other => other,
+        },
+    }
+    dst = next_aos
+}
+
+@overflow(wrap)
+priv fn am_single_bit_index(mask: u32) -> u64 {
+    let idx = 0u64
+    let m = mask
+    while (m & 1u32) == 0u32 && idx < ADAPTIVE_SUB_PER_COARSE {
+        m = m >> 1u32
+        idx += 1u64
+    }
+    idx
+}
+
+@overflow(wrap)
+pub fn adaptive_count_coarse_buf(
+    kind: AdaptiveKind,
+    data: [u8],
+    surviving_mask: u32,
+    mut need: Vec<u64>
+) {
+    let len = data.len()
+    if len == 0u64 || surviving_mask == 0u32 {
+        return
+    }
+    let single = (surviving_mask & (surviving_mask - 1u32)) == 0u32
+    let target_sub = if single { am_single_bit_index(surviving_mask) } else { 0u64 }
+    let pos = 0u64
+    match kind {
+        .I32Count | .U32Count | .I64Count | .U64Count | .PairCount { .. } | .Fixed256Count | .FixedRow { .. } => {
+            let rec_len = as_kind_fixed_rec_bytes(kind)
+            let step = 1u64 + rec_len
+            if single {
+                while pos + step <= len {
+                    let sub = data[pos].to_u64()
+                    pos += 1u64
+                    if sub == target_sub {
+                        need[target_sub] += rec_len
+                    }
+                    pos += rec_len
+                }
+            } else {
+                while pos + step <= len {
+                    let sub = data[pos].to_u64()
+                    pos += 1u64
+                    if sub < ADAPTIVE_SUB_PER_COARSE && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+                        need[sub] += rec_len
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+        .StrCount => {
+            if single {
+                while pos + 17u64 <= len {
+                    let sub = data[pos].to_u64()
+                    let slen = std.bytes.load_u32_le(data, pos + 13u64).to_u64()
+                    let rec_len = 16u64 + slen
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub == target_sub {
+                        need[target_sub] += rec_len
+                    }
+                    pos += rec_len
+                }
+            } else {
+                while pos + 17u64 <= len {
+                    let sub = data[pos].to_u64()
+                    let slen = std.bytes.load_u32_le(data, pos + 13u64).to_u64()
+                    let rec_len = 16u64 + slen
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub < ADAPTIVE_SUB_PER_COARSE && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+                        need[sub] += rec_len
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+        .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+            let base_hdr = lo_width.to_u64()
+                + (if has_hi { hi_width.to_u64() } else { 0u64 })
+            let empty_rec = base_hdr + 4u64
+            let unit_hdr = base_hdr + 4u64
+            let nonempty_hdr = base_hdr + 8u64
+            if single {
+                while pos + 1u64 + empty_rec <= len {
+                    let sub = data[pos].to_u64()
+                    let tag = std.bytes.load_u32_le(data, pos + 1u64 + base_hdr)
+                    let rec_len = if (tag & 0x8000_0000u32) != 0u32 {
+                        empty_rec
+                    } else if (tag & 0x4000_0000u32) != 0u32 {
+                        unit_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    } else {
+                        nonempty_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    }
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub == target_sub {
+                        need[target_sub] += rec_len
+                    }
+                    pos += rec_len
+                }
+            } else {
+                while pos + 1u64 + empty_rec <= len {
+                    let sub = data[pos].to_u64()
+                    let tag = std.bytes.load_u32_le(data, pos + 1u64 + base_hdr)
+                    let rec_len = if (tag & 0x8000_0000u32) != 0u32 {
+                        empty_rec
+                    } else if (tag & 0x4000_0000u32) != 0u32 {
+                        unit_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    } else {
+                        nonempty_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    }
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub < ADAPTIVE_SUB_PER_COARSE && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+                        need[sub] += rec_len
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn adaptive_demux_coarse_buf(
+    kind: AdaptiveKind,
+    data: [u8],
+    surviving_mask: u32,
+    mut demux_bufs: Vec<Vec<u8>>
+) {
+    let len = data.len()
+    if len == 0u64 || surviving_mask == 0u32 {
+        return
+    }
+    let single = (surviving_mask & (surviving_mask - 1u32)) == 0u32
+    let target_sub = if single { am_single_bit_index(surviving_mask) } else { 0u64 }
+    let pos = 0u64
+    match kind {
+        .I32Count | .U32Count | .I64Count | .U64Count | .PairCount { .. } | .Fixed256Count | .FixedRow { .. } => {
+            let rec_len = as_kind_fixed_rec_bytes(kind)
+            let step = 1u64 + rec_len
+            if single {
+                while pos + step <= len {
+                    let sub = data[pos].to_u64()
+                    pos += 1u64
+                    if sub == target_sub {
+                        demux_bufs[target_sub].push_bytes(data[pos..pos + rec_len])
+                    }
+                    pos += rec_len
+                }
+            } else {
+                while pos + step <= len {
+                    let sub = data[pos].to_u64()
+                    pos += 1u64
+                    if sub < ADAPTIVE_SUB_PER_COARSE && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+                        demux_bufs[sub].push_bytes(data[pos..pos + rec_len])
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+        .StrCount => {
+            if single {
+                while pos + 17u64 <= len {
+                    let sub = data[pos].to_u64()
+                    let slen = std.bytes.load_u32_le(data, pos + 13u64).to_u64()
+                    let rec_len = 16u64 + slen
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub == target_sub {
+                        demux_bufs[target_sub].push_bytes(data[pos..pos + rec_len])
+                    }
+                    pos += rec_len
+                }
+            } else {
+                while pos + 17u64 <= len {
+                    let sub = data[pos].to_u64()
+                    let slen = std.bytes.load_u32_le(data, pos + 13u64).to_u64()
+                    let rec_len = 16u64 + slen
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub < ADAPTIVE_SUB_PER_COARSE && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+                        demux_bufs[sub].push_bytes(data[pos..pos + rec_len])
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+        .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+            let base_hdr = lo_width.to_u64()
+                + (if has_hi { hi_width.to_u64() } else { 0u64 })
+            let empty_rec = base_hdr + 4u64
+            let unit_hdr = base_hdr + 4u64
+            let nonempty_hdr = base_hdr + 8u64
+            if single {
+                while pos + 1u64 + empty_rec <= len {
+                    let sub = data[pos].to_u64()
+                    let tag = std.bytes.load_u32_le(data, pos + 1u64 + base_hdr)
+                    let rec_len = if (tag & 0x8000_0000u32) != 0u32 {
+                        empty_rec
+                    } else if (tag & 0x4000_0000u32) != 0u32 {
+                        unit_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    } else {
+                        nonempty_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    }
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub == target_sub {
+                        demux_bufs[target_sub].push_bytes(data[pos..pos + rec_len])
+                    }
+                    pos += rec_len
+                }
+            } else {
+                while pos + 1u64 + empty_rec <= len {
+                    let sub = data[pos].to_u64()
+                    let tag = std.bytes.load_u32_le(data, pos + 1u64 + base_hdr)
+                    let rec_len = if (tag & 0x8000_0000u32) != 0u32 {
+                        empty_rec
+                    } else if (tag & 0x4000_0000u32) != 0u32 {
+                        unit_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    } else {
+                        nonempty_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                    }
+                    if pos + 1u64 + rec_len > len {
+                        break
+                    }
+                    pos += 1u64
+                    if sub < ADAPTIVE_SUB_PER_COARSE && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+                        demux_bufs[sub].push_bytes(data[pos..pos + rec_len])
+                    }
+                    pos += rec_len
+                }
+            }
+        }
+    }
+}
+
+pub fn adaptive_demux_spill_slice(
+    kind: AdaptiveKind,
+    sl: AdaptiveSpillSlice,
+    pool: Option<WaveFilePool>,
+    mut raw_buf: Vec<u8>,
+    mut decomp_buf: Vec<u8>,
+    surviving_mask: u32,
+    mut demux_bufs: Vec<Vec<u8>>
+) needs { std.sys.Fs } fails { Error } {
+    if sl.len == 0u64 || surviving_mask == 0u32 {
+        return
+    }
+    match pool {
+        .Some(p) => {
+            let rb = std.mem.replace(mut raw_buf, [])
+            let b = std.bytes.Bytes.from_vec(move rb)
+            let res = try {
+                p.read_slice_into(sl.path, sl.offset, sl.len, mut b)?
+                std.Result<(), Error>.Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            raw_buf = std.bytes.Bytes.into_vec(move b)
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail e,
+            }
+        }
+        .None => {
+            raw_buf = fs_read_spill_slice(sl.path, sl.offset, sl.len)?
+        }
+    }
+    let payload = raw_buf.view_of()[0u64..sl.len]
+    if sl.compressed {
+        if decomp_buf.len() < sl.raw_len {
+            decomp_buf.resize_u8(sl.raw_len, 0u8)
+        }
+        let n = try {
+            lz4.decompress_block_slice(
+                payload,
+                mut decomp_buf.slice_mut(0u64, sl.raw_len)
+            )?
+        } catch {
+            _ => fail Error { msg: "adaptive spill lz4 decompression failed" },
+        }
+        if n != sl.raw_len {
+            fail Error { msg: "adaptive spill lz4 size mismatch" }
+        }
+        adaptive_demux_coarse_buf(
+            kind,
+            decomp_buf.view_of()[0u64..sl.raw_len],
+            surviving_mask,
+            mut demux_bufs
+        )
+    } else {
+        adaptive_demux_coarse_buf(kind, payload, surviving_mask, mut demux_bufs)
+    }
+}
+
+// --- 3. Heavy-hitter merge, 2,048-bucket partitioning & Sound Bucket Top-K ---
+
+@inline
+@overflow(wrap)
+pub fn hh_primary_value_of_fixed_row(
+    row: FixedAggRow,
+    plans: [FixedAggPlan],
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool
+) -> u64 {
+    if ub_agg_idx < 0i64 {
+        let i = 0u64
+        while i < plans.len() {
+            if plans[i].kind == .Count {
+                return fixed_row_get_slot(row, plans[i].s0)
+            }
+            i += 1u64
+        }
+        return 0u64
+    }
+    let idx = ub_agg_idx.to_u64()
+    if idx >= plans.len() {
+        return 0u64
+    }
+    let p = plans[idx]
+    match p.kind {
+        .Count | .SumU => fixed_row_get_slot(row, p.s0),
+        .SumI => {
+            let v = fixed_row_get_slot(row, p.s0)
+            if ub_is_signed_sum && v.to_i64() < 0i64 {
+                0u64
+            } else {
+                v
+            }
+        }
+        _ => 0u64,
+    }
+}
+
+@overflow(wrap)
+pub fn adaptive_seed_hh_bucket_into_aos(
+    hh: AdaptiveHHBucketData,
+    mut dst: AosTable
+) {
+    match hh {
+        .Empty => return,
+        _ => {}
+    }
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut dst, dummy)
+    let next_aos: AosTable = match hh {
+        .Empty => owned,
+        .I32(entries) => match move owned {
+            .SlotI32Count(t) => {
+                let n = entries.len()
+                let i = 0u64
+                let overflow_at = u64.MAX
+                while i < n {
+                    let e = entries[i]
+                    let h = key_hash_i64(e.key.to_i64())
+                    if !slot_i32_count_add_h(mut t, e.key, h, e.count) {
+                        overflow_at = i
+                        break
+                    }
+                    i += 1u64
+                }
+                if overflow_at != u64.MAX {
+                    let wide = slot_i32_to_i64(move t)
+                    let j = overflow_at
+                    while j < n {
+                        let e = entries[j]
+                        let k = e.key.to_i64()
+                        slot_i64_count_add_h(mut wide, k, key_hash_i64(k), e.count.to_u64())
+                        j += 1u64
+                    }
+                    .SlotI64Count(wide)
+                } else {
+                    .SlotI32Count(t)
+                }
+            }
+            .SlotI64Count(t) => {
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    let k = e.key.to_i64()
+                    slot_i64_count_add_h(mut t, k, key_hash_i64(k), e.count.to_u64())
+                    i += 1u64
+                }
+                .SlotI64Count(t)
+            }
+            other => other,
+        },
+        .U32(entries) => match move owned {
+            .SlotU32Count(t) => {
+                let n = entries.len()
+                let i = 0u64
+                let overflow_at = u64.MAX
+                while i < n {
+                    let e = entries[i]
+                    let h = key_hash_u64(e.key.to_u64())
+                    if !slot_u32_count_add_h(mut t, e.key, h, e.count) {
+                        overflow_at = i
+                        break
+                    }
+                    i += 1u64
+                }
+                if overflow_at != u64.MAX {
+                    let wide = slot_u32_to_u64(move t)
+                    let j = overflow_at
+                    while j < n {
+                        let e = entries[j]
+                        let k = e.key.to_u64()
+                        slot_u64_count_add_h(mut wide, k, key_hash_u64(k), e.count.to_u64())
+                        j += 1u64
+                    }
+                    .SlotU64Count(wide)
+                } else {
+                    .SlotU32Count(t)
+                }
+            }
+            .SlotU64Count(t) => {
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    let k = e.key.to_u64()
+                    slot_u64_count_add_h(mut t, k, key_hash_u64(k), e.count.to_u64())
+                    i += 1u64
+                }
+                .SlotU64Count(t)
+            }
+            other => other,
+        },
+        .I64(entries) => match move owned {
+            .SlotI64Count(t) => {
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    slot_i64_count_add_h(mut t, e.key, key_hash_i64(e.key), e.count)
+                    i += 1u64
+                }
+                .SlotI64Count(t)
+            }
+            .SlotI32Count(t) => {
+                let wide = slot_i32_to_i64(move t)
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    slot_i64_count_add_h(mut wide, e.key, key_hash_i64(e.key), e.count)
+                    i += 1u64
+                }
+                .SlotI64Count(wide)
+            }
+            other => other,
+        },
+        .U64(entries) => match move owned {
+            .SlotU64Count(t) => {
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    slot_u64_count_add_h(mut t, e.key, key_hash_u64(e.key), e.count)
+                    i += 1u64
+                }
+                .SlotU64Count(t)
+            }
+            .SlotU32Count(t) => {
+                let wide = slot_u32_to_u64(move t)
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    slot_u64_count_add_h(mut wide, e.key, key_hash_u64(e.key), e.count)
+                    i += 1u64
+                }
+                .SlotU64Count(wide)
+            }
+            other => other,
+        },
+        .Pair { fixed128, entries } => match move owned {
+            .SlotPairCount(t) => {
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    let h = if fixed128 {
+                        key_hash_fixed128(e.k0, e.k1)
+                    } else {
+                        key_hash_pair_i64(e.k0, e.k1)
+                    }
+                    slot_pair_count_add_h(mut t, e.k0, e.k1, h, e.count)
+                    i += 1u64
+                }
+                .SlotPairCount(t)
+            }
+            other => other,
+        },
+        .Fixed256(entries) => match move owned {
+            .SlotFixed256Count(t) => {
+                let i = 0u64
+                while i < entries.len() {
+                    let e = entries[i]
+                    let h = key_hash_fixed256(e.k0, e.k1, e.k2, e.k3)
+                    slot_fixed256_count_add_h(mut t, e.k0, e.k1, e.k2, e.k3, h, e.count)
+                    i += 1u64
+                }
+                .SlotFixed256Count(t)
+            }
+            other => other,
+        },
+        .Str { bytes, hashes, lens, counts } => match move owned {
+            .StrCount(m) => {
+                let bv = bytes.view_of()
+                let pos = 0u64
+                let i = 0u64
+                let n = counts.len()
+                while i < n {
+                    let slen = lens[i].to_u64()
+                    let slice = bv[pos..pos + slen]
+                    pos += slen
+                    StrCountMap.add_slice_with_hash(mut m, slice, hashes[i], counts[i])
+                    i += 1u64
+                }
+                .StrCount(m)
+            }
+            other => other,
+        },
+        .IntStr { has_hi, los, his, hashes, lens, counts, bytes } => match move owned {
+            .IntStrCount(m) => {
+                if IntStrCountMap.groups_count(m) == 0u64 {
+                    m.has_hi = has_hi
+                }
+                let bv = bytes.view_of()
+                let pos = 0u64
+                let i = 0u64
+                let n = counts.len()
+                while i < n {
+                    let slen = lens[i].to_u64()
+                    let slice = bv[pos..pos + slen]
+                    pos += slen
+                    IntStrCountMap.add_with_hash(
+                        mut m,
+                        los[i],
+                        his[i],
+                        slice,
+                        hashes[i],
+                        counts[i]
+                    )
+                    i += 1u64
+                }
+                .IntStrCount(m)
+            }
+            other => other,
+        },
+        .FixedRows { entries, hashes } => match move owned {
+            .FixedRows(ft) => {
+                let i = 0u64
+                let n = entries.len()
+                while i < n {
+                    fixed_row_merge_row_with_hash(mut ft, entries[i], hashes[i])
+                    i += 1u64
+                }
+                .FixedRows(ft)
+            }
+            other => other,
+        },
+    }
+    dst = next_aos
+}
+
+priv fn am_clone_kind(kind: AdaptiveKind) -> AdaptiveKind {
+    match kind {
+        .I32Count => .I32Count,
+        .U32Count => .U32Count,
+        .I64Count => .I64Count,
+        .U64Count => .U64Count,
+        .StrCount => .StrCount,
+        .IntStrCount { lo_width, lo_signed, has_hi, hi_width, hi_signed } => {
+            .IntStrCount {
+                lo_width: lo_width
+                lo_signed: lo_signed
+                has_hi: has_hi
+                hi_width: hi_width
+                hi_signed: hi_signed
+            }
+        }
+        .FixedRow {
+            key_kind, k0_width, k0_signed, k1_width, k1_signed,
+            arg_count, arg_widths, arg_signed, plans, ub_arg_idx, ub_is_signed_sum
+        } => {
+            .FixedRow {
+                key_kind: key_kind
+                k0_width: k0_width
+                k0_signed: k0_signed
+                k1_width: k1_width
+                k1_signed: k1_signed
+                arg_count: arg_count
+                arg_widths: arg_widths
+                arg_signed: arg_signed
+                plans: plans.clone()
+                ub_arg_idx: ub_arg_idx
+                ub_is_signed_sum: ub_is_signed_sum
+            }
+        }
+        .PairCount { fixed128 } => .PairCount { fixed128: fixed128 },
+        .Fixed256Count => .Fixed256Count,
+    }
+}
+
+priv fn am_merge_hh_aos(move dst: AosTable, move src: AosTable) -> AosTable {
+    match move dst {
+        .SlotI32Count(d) => match move src {
+            .SlotI32Count(s) => slot_i32_count_merge_from(move d, move s),
+            .SlotI64Count(s) => {
+                let dw = slot_i32_to_i64(move d)
+                .SlotI64Count(slot_i64_count_merge_from(move dw, move s))
+            }
+            _ => .SlotI32Count(d),
+        },
+        .SlotI64Count(d) => match move src {
+            .SlotI64Count(s) => .SlotI64Count(slot_i64_count_merge_from(move d, move s)),
+            .SlotI32Count(s) => .SlotI64Count(slot_i32_into_i64_merge_from(move d, move s)),
+            _ => .SlotI64Count(d),
+        },
+        .SlotU32Count(d) => match move src {
+            .SlotU32Count(s) => slot_u32_count_merge_from(move d, move s),
+            .SlotU64Count(s) => {
+                let dw = slot_u32_to_u64(move d)
+                .SlotU64Count(slot_u64_count_merge_from(move dw, move s))
+            }
+            _ => .SlotU32Count(d),
+        },
+        .SlotU64Count(d) => match move src {
+            .SlotU64Count(s) => .SlotU64Count(slot_u64_count_merge_from(move d, move s)),
+            .SlotU32Count(s) => .SlotU64Count(slot_u32_into_u64_merge_from(move d, move s)),
+            _ => .SlotU64Count(d),
+        },
+        .SlotPairCount(d) => match move src {
+            .SlotPairCount(s) => .SlotPairCount(slot_pair_count_merge_from(move d, move s)),
+            _ => .SlotPairCount(d),
+        },
+        .SlotFixed256Count(d) => match move src {
+            .SlotFixed256Count(s) => .SlotFixed256Count(slot_fixed256_count_merge_from(move d, move s)),
+            _ => .SlotFixed256Count(d),
+        },
+        .StrCount(d) => match move src {
+            .StrCount(s) => {
+                StrCountMap.merge_from_owned(mut d, move s)
+                .StrCount(d)
+            }
+            _ => .StrCount(d),
+        },
+        .IntStrCount(d) => match move src {
+            .IntStrCount(s) => {
+                IntStrCountMap.merge_from_owned(mut d, move s)
+                .IntStrCount(d)
+            }
+            _ => .IntStrCount(d),
+        },
+        .FixedRows(d) => match move src {
+            .FixedRows(s) => .FixedRows(fixed_row_merge_from(move d, move s)),
+            _ => .FixedRows(d),
+        },
+        other => other,
+    }
+}
+
+priv fn am_ub_plan_compatible(
+    kind: AdaptiveKind,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool
+) -> bool {
+    match kind {
+        .FixedRow { plans, ub_arg_idx, ub_is_signed_sum: kind_signed, .. } => {
+            if ub_agg_idx < 0i64 {
+                ub_arg_idx < 0i8
+            } else {
+                let ui = ub_agg_idx.to_u64()
+                if ui >= plans.len() {
+                    false
+                } else {
+                    match plans[ui].kind {
+                        .Count => ub_arg_idx < 0i8,
+                        .SumU => ub_arg_idx >= 0i8 && !kind_signed,
+                        .SumI => ub_arg_idx >= 0i8 && kind_signed == ub_is_signed_sum,
+                        _ => false,
+                    }
+                }
+            }
+        }
+        _ => true,
+    }
+}
+
+@derive(Copy)
+priv struct AmJobSortKey {
+    job_idx: u64
+    ub: u64
+    work: u64
+}
+
+priv fn am_scan_hh_bounds(
+    hh_merged: AosTable,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool
+) -> (Vec<u64>, Vec<bool>, Vec<u64>) {
+    let hh_bucket_max: Vec<u64> = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
+    let hh_present: Vec<bool> = Vec.filled(ADAPTIVE_FINE_BUCKETS, false)
+    let primary_vals: Vec<u64> = []
+    match hh_merged {
+        .SlotI32Count(t) => {
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u32 {
+                    let bk = adaptive_bucket_of_hash(key_hash_i64(s.key.to_i64()))
+                    let v = s.count.to_u64()
+                    hh_present[bk] = true
+                    if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    primary_vals.push(v)
+                }
+                i += 1u64
+            }
+        }
+        .SlotU32Count(t) => {
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u32 {
+                    let bk = adaptive_bucket_of_hash(key_hash_u64(s.key.to_u64()))
+                    let v = s.count.to_u64()
+                    hh_present[bk] = true
+                    if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    primary_vals.push(v)
+                }
+                i += 1u64
+            }
+        }
+        .SlotI64Count(t) => {
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let bk = adaptive_bucket_of_hash(key_hash_i64(s.key))
+                    let v = s.count
+                    hh_present[bk] = true
+                    if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    primary_vals.push(v)
+                }
+                i += 1u64
+            }
+        }
+        .SlotU64Count(t) => {
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let bk = adaptive_bucket_of_hash(key_hash_u64(s.key))
+                    let v = s.count
+                    hh_present[bk] = true
+                    if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    primary_vals.push(v)
+                }
+                i += 1u64
+            }
+        }
+        .SlotPairCount(t) => {
+            let f128 = t.fixed128
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let h = if f128 {
+                        key_hash_fixed128(s.k0, s.k1)
+                    } else {
+                        key_hash_pair_i64(s.k0, s.k1)
+                    }
+                    let bk = adaptive_bucket_of_hash(h)
+                    let v = s.count
+                    hh_present[bk] = true
+                    if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    primary_vals.push(v)
+                }
+                i += 1u64
+            }
+        }
+        .SlotFixed256Count(t) => {
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let bk = adaptive_bucket_of_hash(key_hash_fixed256(s.k0, s.k1, s.k2, s.k3))
+                    let v = s.count
+                    hh_present[bk] = true
+                    if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    primary_vals.push(v)
+                }
+                i += 1u64
+            }
+        }
+        .StrCount(m) => {
+            StrCountMap.for_each_entry(m, { _, h, cnt => {
+                let bk = adaptive_bucket_of_hash(h)
+                hh_present[bk] = true
+                if cnt > hh_bucket_max[bk] { hh_bucket_max[bk] = cnt }
+                primary_vals.push(cnt)
+            } })
+        }
+        .IntStrCount(m) => {
+            IntStrCountMap.for_each_entry(m, { _, _, _, h, cnt => {
+                let bk = adaptive_bucket_of_hash(h)
+                hh_present[bk] = true
+                if cnt > hh_bucket_max[bk] { hh_bucket_max[bk] = cnt }
+                primary_vals.push(cnt)
+            } })
+        }
+        .FixedRows(ft) => {
+            let plans_v = ft.plans.view_of()
+            let rv = ft.rows.view_of()
+            let i = 0u64
+            while i < rv.len() {
+                let r = rv[i]
+                let bk = adaptive_bucket_of_hash(fixed_row_hash(ft.key_kind, r.k0, r.k1))
+                let pv = hh_primary_value_of_fixed_row(
+                    r, plans_v, ub_agg_idx, ub_is_signed_sum
+                )
+                hh_present[bk] = true
+                if pv > hh_bucket_max[bk] { hh_bucket_max[bk] = pv }
+                primary_vals.push(pv)
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    (hh_bucket_max, hh_present, primary_vals)
+}
+
+priv fn am_partition_hh_merged(
+    move hh_merged: AosTable,
+    skip_pruned: bool,
+    seed_threshold: u64,
+    staged_ub: [u64],
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool,
+    mut hh_bucket_max: Vec<u64>,
+    mut hh_present: Vec<bool>
+) -> (Vec<i32>, Vec<AdaptiveHHBucketData>) {
+    let hh_idx: Vec<i32> = Vec.filled(ADAPTIVE_FINE_BUCKETS, -1i32)
+    let out: Vec<AdaptiveHHBucketData> = []
+    let keep: Vec<bool> = if skip_pruned {
+        let kv: Vec<bool> = Vec.with_capacity(ADAPTIVE_FINE_BUCKETS)
+        let bk_i = 0u64
+        while bk_i < ADAPTIVE_FINE_BUCKETS {
+            kv.push(am_sat_add(hh_bucket_max[bk_i], staged_ub[bk_i]) >= seed_threshold)
+            bk_i += 1u64
+        }
+        kv
+    } else {
+        []
+    }
+    match move hh_merged {
+        .SlotI32Count(t) => {
+            let parts: Vec<Vec<SlotI32Count>> = []
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u32 {
+                    let h = key_hash_i64(s.key.to_i64())
+                    let bk = adaptive_bucket_of_hash(h)
+                    if skip_pruned && !keep[bk] {
+                        i += 1u64
+                        continue
+                    }
+                    if !skip_pruned {
+                        let v = s.count.to_u64()
+                        hh_present[bk] = true
+                        if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    }
+                    let pi = hh_idx[bk]
+                    if pi < 0i32 {
+                        pi = parts.len().to_i32()
+                        hh_idx[bk] = pi
+                        parts.push([])
+                    }
+                    parts[pi.to_u64()].push(s)
+                }
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < parts.len() {
+                out.push(.I32(std.mem.replace(mut parts[p_i], [])))
+                p_i += 1u64
+            }
+        }
+        .SlotU32Count(t) => {
+            let parts: Vec<Vec<SlotU32Count>> = []
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u32 {
+                    let h = key_hash_u64(s.key.to_u64())
+                    let bk = adaptive_bucket_of_hash(h)
+                    if skip_pruned && !keep[bk] {
+                        i += 1u64
+                        continue
+                    }
+                    if !skip_pruned {
+                        let v = s.count.to_u64()
+                        hh_present[bk] = true
+                        if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    }
+                    let pi = hh_idx[bk]
+                    if pi < 0i32 {
+                        pi = parts.len().to_i32()
+                        hh_idx[bk] = pi
+                        parts.push([])
+                    }
+                    parts[pi.to_u64()].push(s)
+                }
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < parts.len() {
+                out.push(.U32(std.mem.replace(mut parts[p_i], [])))
+                p_i += 1u64
+            }
+        }
+        .SlotI64Count(t) => {
+            let parts: Vec<Vec<SlotI64Count>> = []
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let h = key_hash_i64(s.key)
+                    let bk = adaptive_bucket_of_hash(h)
+                    if skip_pruned && !keep[bk] {
+                        i += 1u64
+                        continue
+                    }
+                    if !skip_pruned {
+                        let v = s.count
+                        hh_present[bk] = true
+                        if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    }
+                    let pi = hh_idx[bk]
+                    if pi < 0i32 {
+                        pi = parts.len().to_i32()
+                        hh_idx[bk] = pi
+                        parts.push([])
+                    }
+                    parts[pi.to_u64()].push(s)
+                }
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < parts.len() {
+                out.push(.I64(std.mem.replace(mut parts[p_i], [])))
+                p_i += 1u64
+            }
+        }
+        .SlotU64Count(t) => {
+            let parts: Vec<Vec<SlotU64Count>> = []
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let h = key_hash_u64(s.key)
+                    let bk = adaptive_bucket_of_hash(h)
+                    if skip_pruned && !keep[bk] {
+                        i += 1u64
+                        continue
+                    }
+                    if !skip_pruned {
+                        let v = s.count
+                        hh_present[bk] = true
+                        if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    }
+                    let pi = hh_idx[bk]
+                    if pi < 0i32 {
+                        pi = parts.len().to_i32()
+                        hh_idx[bk] = pi
+                        parts.push([])
+                    }
+                    parts[pi.to_u64()].push(s)
+                }
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < parts.len() {
+                out.push(.U64(std.mem.replace(mut parts[p_i], [])))
+                p_i += 1u64
+            }
+        }
+        .SlotPairCount(t) => {
+            let f128 = t.fixed128
+            let parts: Vec<Vec<SlotPairCount>> = []
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let h = if f128 {
+                        key_hash_fixed128(s.k0, s.k1)
+                    } else {
+                        key_hash_pair_i64(s.k0, s.k1)
+                    }
+                    let bk = adaptive_bucket_of_hash(h)
+                    if skip_pruned && !keep[bk] {
+                        i += 1u64
+                        continue
+                    }
+                    if !skip_pruned {
+                        let v = s.count
+                        hh_present[bk] = true
+                        if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    }
+                    let pi = hh_idx[bk]
+                    if pi < 0i32 {
+                        pi = parts.len().to_i32()
+                        hh_idx[bk] = pi
+                        parts.push([])
+                    }
+                    parts[pi.to_u64()].push(s)
+                }
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < parts.len() {
+                out.push(.Pair { fixed128: f128, entries: std.mem.replace(mut parts[p_i], []) })
+                p_i += 1u64
+            }
+        }
+        .SlotFixed256Count(t) => {
+            let parts: Vec<Vec<SlotFixed256Count>> = []
+            let ss = t.slots.view_of()
+            let i = 0u64
+            while i < ss.len() {
+                let s = ss[i]
+                if s.count != 0u64 {
+                    let h = key_hash_fixed256(s.k0, s.k1, s.k2, s.k3)
+                    let bk = adaptive_bucket_of_hash(h)
+                    if skip_pruned && !keep[bk] {
+                        i += 1u64
+                        continue
+                    }
+                    if !skip_pruned {
+                        let v = s.count
+                        hh_present[bk] = true
+                        if v > hh_bucket_max[bk] { hh_bucket_max[bk] = v }
+                    }
+                    let pi = hh_idx[bk]
+                    if pi < 0i32 {
+                        pi = parts.len().to_i32()
+                        hh_idx[bk] = pi
+                        parts.push([])
+                    }
+                    parts[pi.to_u64()].push(s)
+                }
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < parts.len() {
+                out.push(.Fixed256(std.mem.replace(mut parts[p_i], [])))
+                p_i += 1u64
+            }
+        }
+        .StrCount(m) => {
+            let bytes_parts: Vec<Vec<u8>> = []
+            let hash_parts: Vec<Vec<u64>> = []
+            let len_parts: Vec<Vec<u32>> = []
+            let cnt_parts: Vec<Vec<u64>> = []
+            StrCountMap.for_each_entry(m, { key, h, cnt => {
+                let bk = adaptive_bucket_of_hash(h)
+                if skip_pruned && !keep[bk] {
+                    return
+                }
+                if !skip_pruned {
+                    hh_present[bk] = true
+                    if cnt > hh_bucket_max[bk] { hh_bucket_max[bk] = cnt }
+                }
+                let pi = hh_idx[bk]
+                if pi < 0i32 {
+                    pi = cnt_parts.len().to_i32()
+                    hh_idx[bk] = pi
+                    bytes_parts.push([])
+                    hash_parts.push([])
+                    len_parts.push([])
+                    cnt_parts.push([])
+                }
+                let pu = pi.to_u64()
+                if key.len() > 0u64 {
+                    bytes_parts[pu].push_bytes(key)
+                }
+                hash_parts[pu].push(h)
+                len_parts[pu].push(key.len().to_u32())
+                cnt_parts[pu].push(cnt)
+            } })
+            let p_i = 0u64
+            while p_i < cnt_parts.len() {
+                out.push(.Str {
+                    bytes: std.mem.replace(mut bytes_parts[p_i], [])
+                    hashes: std.mem.replace(mut hash_parts[p_i], [])
+                    lens: std.mem.replace(mut len_parts[p_i], [])
+                    counts: std.mem.replace(mut cnt_parts[p_i], [])
+                })
+                p_i += 1u64
+            }
+        }
+        .IntStrCount(m) => {
+            let hh = m.has_hi
+            let lo_parts: Vec<Vec<u64>> = []
+            let hi_parts: Vec<Vec<u64>> = []
+            let hash_parts: Vec<Vec<u64>> = []
+            let len_parts: Vec<Vec<u32>> = []
+            let cnt_parts: Vec<Vec<u64>> = []
+            let bytes_parts: Vec<Vec<u8>> = []
+            IntStrCountMap.for_each_entry(m, { lo, hi, key, h, cnt => {
+                let bk = adaptive_bucket_of_hash(h)
+                if skip_pruned && !keep[bk] {
+                    return
+                }
+                if !skip_pruned {
+                    hh_present[bk] = true
+                    if cnt > hh_bucket_max[bk] { hh_bucket_max[bk] = cnt }
+                }
+                let pi = hh_idx[bk]
+                if pi < 0i32 {
+                    pi = cnt_parts.len().to_i32()
+                    hh_idx[bk] = pi
+                    lo_parts.push([])
+                    hi_parts.push([])
+                    hash_parts.push([])
+                    len_parts.push([])
+                    cnt_parts.push([])
+                    bytes_parts.push([])
+                }
+                let pu = pi.to_u64()
+                lo_parts[pu].push(lo)
+                hi_parts[pu].push(hi)
+                hash_parts[pu].push(h)
+                len_parts[pu].push(key.len().to_u32())
+                cnt_parts[pu].push(cnt)
+                if key.len() > 0u64 {
+                    bytes_parts[pu].push_bytes(key)
+                }
+            } })
+            let p_i = 0u64
+            while p_i < cnt_parts.len() {
+                out.push(.IntStr {
+                    has_hi: hh
+                    los: std.mem.replace(mut lo_parts[p_i], [])
+                    his: std.mem.replace(mut hi_parts[p_i], [])
+                    hashes: std.mem.replace(mut hash_parts[p_i], [])
+                    lens: std.mem.replace(mut len_parts[p_i], [])
+                    counts: std.mem.replace(mut cnt_parts[p_i], [])
+                    bytes: std.mem.replace(mut bytes_parts[p_i], [])
+                })
+                p_i += 1u64
+            }
+        }
+        .FixedRows(ft) => {
+            let row_parts: Vec<Vec<FixedAggRow>> = []
+            let hash_parts: Vec<Vec<u64>> = []
+            let plans_v = ft.plans.view_of()
+            let rv = ft.rows.view_of()
+            let i = 0u64
+            while i < rv.len() {
+                let r = rv[i]
+                let h = fixed_row_hash(ft.key_kind, r.k0, r.k1)
+                let bk = adaptive_bucket_of_hash(h)
+                if skip_pruned && !keep[bk] {
+                    i += 1u64
+                    continue
+                }
+                if !skip_pruned {
+                    let pv = hh_primary_value_of_fixed_row(
+                        r, plans_v, ub_agg_idx, ub_is_signed_sum
+                    )
+                    hh_present[bk] = true
+                    if pv > hh_bucket_max[bk] { hh_bucket_max[bk] = pv }
+                }
+                let pi = hh_idx[bk]
+                if pi < 0i32 {
+                    pi = row_parts.len().to_i32()
+                    hh_idx[bk] = pi
+                    row_parts.push([])
+                    hash_parts.push([])
+                }
+                let pu = pi.to_u64()
+                row_parts[pu].push(r)
+                hash_parts[pu].push(h)
+                i += 1u64
+            }
+            let p_i = 0u64
+            while p_i < row_parts.len() {
+                out.push(.FixedRows {
+                    entries: std.mem.replace(mut row_parts[p_i], [])
+                    hashes: std.mem.replace(mut hash_parts[p_i], [])
+                })
+                p_i += 1u64
+            }
+        }
+        _ => {}
+    }
+    (hh_idx, out)
+}
+
+priv fn am_hh_data_work(hh: AdaptiveHHBucketData) -> u64 {
+    match hh {
+        .Empty => 0u64,
+        .I32(v) => v.len() * 8u64,
+        .U32(v) => v.len() * 8u64,
+        .I64(v) => v.len() * 16u64,
+        .U64(v) => v.len() * 16u64,
+        .Pair { entries, .. } => entries.len() * 24u64,
+        .Fixed256(v) => v.len() * 40u64,
+        .Str { bytes, counts, .. } => bytes.len() + counts.len() * 24u64,
+        .IntStr { bytes, counts, .. } => bytes.len() + counts.len() * 40u64,
+        .FixedRows { entries, .. } => entries.len() * 48u64,
+    }
+}
+
+priv fn am_tree_merge_hh(
+    kind: AdaptiveKind,
+    move hh_tables: Vec<AosTable>
+) -> AosTable {
+    let nh = hh_tables.len()
+    if nh == 0u64 {
+        return adaptive_new_empty_aos_for_kind(kind)
+    }
+    if nh == 1u64 {
+        let d: AosTable = .SlotU64Count(slot_u64_count_new())
+        return std.mem.replace(mut hh_tables[0u64], d)
+    }
+    let cur = hh_tables
+    while cur.len() > 1u64 {
+        let n = cur.len()
+        let next: Vec<AosTable> = Vec.with_capacity((n + 1u64) / 2u64)
+        let i = 0u64
+        while i + 1u64 < n {
+            let d0: AosTable = .SlotU64Count(slot_u64_count_new())
+            let d1: AosTable = .SlotU64Count(slot_u64_count_new())
+            let a = std.mem.replace(mut cur[i], d0)
+            let b = std.mem.replace(mut cur[i + 1u64], d1)
+            next.push(am_merge_hh_aos(move a, move b))
+            i += 2u64
+        }
+        if i < n {
+            let dl: AosTable = .SlotU64Count(slot_u64_count_new())
+            next.push(std.mem.replace(mut cur[i], dl))
+        }
+        cur = next
+    }
+    let df: AosTable = .SlotU64Count(slot_u64_count_new())
+    std.mem.replace(mut cur[0u64], df)
+}
+
+priv fn am_parallel_merge_hh(
+    kind: AdaptiveKind,
+    move hh_tables: Vec<AosTable>
+) -> AosTable needs { std.tasks.Tasks } {
+    let nh = hh_tables.len()
+    if nh < 4u64 {
+        return am_tree_merge_hh(kind, move hh_tables)
+    }
+    let g = nh / 2u64
+    if g > 6u64 { g = 6u64 }
+    let groups: Vec<Vec<AosTable>> = Vec.with_capacity(g)
+    let gi = 0u64
+    while gi < g {
+        groups.push([])
+        gi += 1u64
+    }
+    let hi = 0u64
+    while hi < nh {
+        let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+        let src = std.mem.replace(mut hh_tables[hi], dummy)
+        groups[hi % g].push(src)
+        hi += 1u64
+    }
+    let shared_groups = std.sync.Shared.new_mutex(groups)
+    let partials: Vec<AosTable> = std.tasks.for_n_bounded<AosTable>(
+        g,
+        g,
+        |idx: u64| -> AosTable {
+            let chunk = std.sync.Shared.with_mutex(shared_groups, { mut slots => {
+                std.mem.replace(mut slots[idx], [])
+            } })
+            if chunk.len() == 0u64 {
+                return .SlotU64Count(slot_u64_count_new())
+            }
+            let d0: AosTable = .SlotU64Count(slot_u64_count_new())
+            let acc = std.mem.replace(mut chunk[0u64], d0)
+            let ci = 1u64
+            while ci < chunk.len() {
+                let di: AosTable = .SlotU64Count(slot_u64_count_new())
+                let s = std.mem.replace(mut chunk[ci], di)
+                acc = am_merge_hh_aos(move acc, move s)
+                ci += 1u64
+            }
+            acc
+        }
+    )
+    match std.sync.Shared.try_unwrap_mutex(move shared_groups) {
+        .Ok(_recovered) => ()
+        .Err(s2) => {
+            std.sync.Shared.release_mutex(move s2)
+        }
+    }
+    am_tree_merge_hh(kind, move partials)
+}
+
+@overflow(wrap)
+priv fn am_finalize_prepare_merge(
+    kind: AdaptiveKind,
+    move hh_merged: AosTable,
+    move stages: Vec<AdaptiveStage>,
+    move spill_by_coarse: Vec<Vec<AdaptiveSpillSlice>>,
+    any_negative: bool,
+    any_spill: bool,
+    enable_bucket_topk: bool,
+    k_eff: u64,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool
+) -> AdaptiveMergePrep {
+    let nw = stages.len()
+    let staged_ub: Vec<u64> = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
+    let uw = 0u64
+    while uw < nw {
+        let ub_v = stages[uw].bucket_ub.view_of()
+        let bi = 0u64
+        while bi < ADAPTIVE_FINE_BUCKETS {
+            staged_ub[bi] = am_sat_add(staged_ub[bi], ub_v[bi])
+            bi += 1u64
+        }
+        uw += 1u64
+    }
+    let hh_groups = aos_groups(hh_merged)
+    let plan_ok = am_ub_plan_compatible(kind, ub_agg_idx, ub_is_signed_sum)
+    let can_prune = enable_bucket_topk && !any_negative && plan_ok && k_eff > 0u64 && hh_groups >= k_eff
+    let seed_threshold = 0u64
+    let pruning_enabled = false
+    let hh_bucket_max: Vec<u64> = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
+    let hh_present: Vec<bool> = Vec.filled(ADAPTIVE_FINE_BUCKETS, false)
+    if can_prune {
+        let (bm, hp, primary_vals) = am_scan_hh_bounds(hh_merged, ub_agg_idx, ub_is_signed_sum)
+        hh_bucket_max = bm
+        hh_present = hp
+        if primary_vals.len() >= k_eff {
+            primary_vals.sort_by { a, b =>
+                if a > b {
+                    .Less
+                } else if a < b {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            seed_threshold = primary_vals[k_eff - 1u64]
+            pruning_enabled = true
+        }
+    }
+    let (hh_idx, hh_buckets) = am_partition_hh_merged(
+        move hh_merged,
+        pruning_enabled,
+        seed_threshold,
+        staged_ub.view_of(),
+        ub_agg_idx,
+        ub_is_signed_sum,
+        mut hh_bucket_max,
+        mut hh_present
+    )
+    let raw_jobs: Vec<Option<AdaptiveCoarseJob>> = []
+    let sort_keys: Vec<AmJobSortKey> = []
+    let pre_pruned = 0u64
+    let c = 0u64
+    while c < ADAPTIVE_COARSE_BUCKETS {
+        let base = c << 5u64
+        let fine_ub: Vec<u64> = Vec.with_capacity(ADAPTIVE_SUB_PER_COARSE)
+        let coarse_ub = 0u64
+        let has_hh = false
+        let sub = 0u64
+        while sub < ADAPTIVE_SUB_PER_COARSE {
+            let b = base | sub
+            let sub_has_hh = hh_present[b]
+            if sub_has_hh {
+                has_hh = true
+            }
+            let sub_staged_ub = staged_ub[b]
+            let ub = am_sat_add(hh_bucket_max[b], sub_staged_ub)
+            if (sub_has_hh || sub_staged_ub > 0u64) && pruning_enabled && ub < seed_threshold {
+                pre_pruned += 1u64
+            }
+            fine_ub.push(ub)
+            if ub > coarse_ub {
+                coarse_ub = ub
+            }
+            sub += 1u64
+        }
+        let slab_work = 0u64
+        let has_slabs = false
+        let wk = 0u64
+        while wk < nw {
+            if c < stages[wk].coarse_slabs.len() {
+                let slen = stages[wk].coarse_slabs[c].len()
+                if slen > 0u64 {
+                    has_slabs = true
+                    let si = 0u64
+                    while si < slen {
+                        slab_work = am_sat_add(slab_work, stages[wk].coarse_slabs[c][si].len())
+                        si += 1u64
+                    }
+                }
+            }
+            wk += 1u64
+        }
+        let has_spill = any_spill && spill_by_coarse[c].len() > 0u64
+        if !has_hh && !has_slabs && !has_spill {
+            c += 1u64
+            continue
+        }
+        if pruning_enabled && coarse_ub < seed_threshold {
+            // Drop pruned coarse slabs immediately before Stage 2 starts.
+            let dw = 0u64
+            while dw < nw {
+                if c < stages[dw].coarse_slabs.len() {
+                    stages[dw].coarse_slabs[c] = []
+                }
+                dw += 1u64
+            }
+            if has_spill {
+                spill_by_coarse[c] = []
+            }
+            c += 1u64
+            continue
+        }
+        let job_slabs: Vec<Vec<Vec<u8>>> = []
+        let swk = 0u64
+        while swk < nw {
+            if c < stages[swk].coarse_slabs.len() && stages[swk].coarse_slabs[c].len() > 0u64 {
+                job_slabs.push(std.mem.replace(mut stages[swk].coarse_slabs[c], []))
+            }
+            swk += 1u64
+        }
+        let hh_subs: Vec<AdaptiveHHBucketData> = Vec.with_capacity(ADAPTIVE_SUB_PER_COARSE)
+        let work = slab_work
+        let s_i = 0u64
+        while s_i < ADAPTIVE_SUB_PER_COARSE {
+            let b = base | s_i
+            let hsi = hh_idx[b]
+            let hd: AdaptiveHHBucketData = if hsi < 0i32 {
+                .Empty
+            } else {
+                std.mem.replace(mut hh_buckets[hsi.to_u64()], .Empty)
+            }
+            work = am_sat_add(work, am_hh_data_work(hd))
+            hh_subs.push(hd)
+            s_i += 1u64
+        }
+        let spill_slices: Vec<AdaptiveSpillSlice> = if has_spill {
+            let sps = std.mem.replace(mut spill_by_coarse[c], [])
+            let spi = 0u64
+            while spi < sps.len() {
+                work = am_sat_add(work, sps[spi].raw_len)
+                spi += 1u64
+            }
+            sps
+        } else {
+            []
+        }
+        let jidx = raw_jobs.len()
+        raw_jobs.push(.Some(AdaptiveCoarseJob {
+            coarse_idx: c
+            upper_bound: coarse_ub
+            fine_ub: fine_ub
+            hh_subs: hh_subs
+            spill_slices: spill_slices
+            slabs: job_slabs
+        }))
+        sort_keys.push(AmJobSortKey {
+            job_idx: jidx
+            ub: coarse_ub
+            work: work
+        })
+        c += 1u64
+    }
+    if pruning_enabled {
+        sort_keys.sort_by { a, c_key =>
+            if a.ub > c_key.ub {
+                .Less
+            } else if a.ub < c_key.ub {
+                .Greater
+            } else if a.work > c_key.work {
+                .Less
+            } else if a.work < c_key.work {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    } else {
+        sort_keys.sort_by { a, c_key =>
+            if a.work > c_key.work {
+                .Less
+            } else if a.work < c_key.work {
+                .Greater
+            } else if a.ub > c_key.ub {
+                .Less
+            } else if a.ub < c_key.ub {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    let jobs: Vec<Option<AdaptiveCoarseJob>> = Vec.with_capacity(sort_keys.len())
+    let oi = 0u64
+    while oi < sort_keys.len() {
+        let j = std.mem.replace(mut raw_jobs[sort_keys[oi].job_idx], .None)
+        jobs.push(j)
+        oi += 1u64
+    }
+    AdaptiveMergePrep {
+        kind: am_clone_kind(kind)
+        seed_threshold: seed_threshold
+        pruning_enabled: pruning_enabled
+        pre_pruned_buckets: pre_pruned
+        jobs: jobs
+    }
+}
+
+priv fn am_flush_stages_collect_spills(
+    mut stages: Vec<AdaptiveStage>
+) -> (bool, bool, Vec<Vec<AdaptiveSpillSlice>>) {
+    let any_negative = false
+    let any_spill = false
+    let nw = stages.len()
+    let w = 0u64
+    while w < nw {
+        stages[w].flush_all()
+        if stages[w].has_negative_sum_arg {
+            any_negative = true
+        }
+        if stages[w].coarse_spills.len() > 0u64 {
+            any_spill = true
+        }
+        w += 1u64
+    }
+    let spill_by_coarse: Vec<Vec<AdaptiveSpillSlice>> = []
+    if any_spill {
+        let sc = 0u64
+        while sc < ADAPTIVE_COARSE_BUCKETS {
+            spill_by_coarse.push([])
+            sc += 1u64
+        }
+        let sw = 0u64
+        while sw < nw {
+            let entries = std.mem.replace(mut stages[sw].coarse_spills, [])
+            let ei = 0u64
+            while ei < entries.len() {
+                let cg = entries[ei].coarse.to_u64()
+                if cg < ADAPTIVE_COARSE_BUCKETS {
+                    spill_by_coarse[cg].push(entries[ei].slice.clone())
+                }
+                ei += 1u64
+            }
+            sw += 1u64
+        }
+    }
+    (any_negative, any_spill, spill_by_coarse)
+}
+
+@overflow(wrap)
+pub fn adaptive_prepare_merge(
+    kind: AdaptiveKind,
+    move hh_tables: Vec<AosTable>,
+    move stages: Vec<AdaptiveStage>,
+    enable_bucket_topk: bool,
+    k_eff: u64,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool
+) -> AdaptiveMergePrep {
+    let (any_negative, any_spill, spill_by_coarse) = am_flush_stages_collect_spills(mut stages)
+    let hh_merged = am_tree_merge_hh(kind, move hh_tables)
+    am_finalize_prepare_merge(
+        kind,
+        move hh_merged,
+        move stages,
+        move spill_by_coarse,
+        any_negative,
+        any_spill,
+        enable_bucket_topk,
+        k_eff,
+        ub_agg_idx,
+        ub_is_signed_sum
+    )
+}
+
+@overflow(wrap)
+pub fn adaptive_prepare_merge_par(
+    kind: AdaptiveKind,
+    move hh_tables: Vec<AosTable>,
+    move stages: Vec<AdaptiveStage>,
+    enable_bucket_topk: bool,
+    k_eff: u64,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool
+) -> AdaptiveMergePrep needs { std.tasks.Tasks } {
+    let (any_negative, any_spill, spill_by_coarse) = am_flush_stages_collect_spills(mut stages)
+    let hh_merged = am_parallel_merge_hh(kind, move hh_tables)
+    am_finalize_prepare_merge(
+        kind,
+        move hh_merged,
+        move stages,
+        move spill_by_coarse,
+        any_negative,
+        any_spill,
+        enable_bucket_topk,
+        k_eff,
+        ub_agg_idx,
+        ub_is_signed_sum
+    )
+}
+
+pub fn adaptive_merge_sub_into_aos(
+    kind: AdaptiveKind,
+    move hh_data: AdaptiveHHBucketData,
+    fine_bytes: [u8],
+    mut dst: AosTable
+) {
+    aos_clear_for_reuse(mut dst)
+    adaptive_seed_hh_bucket_into_aos(hh_data, mut dst)
+    if fine_bytes.len() > 0u64 {
+        adaptive_drain_fine_bytes_into_aos(kind, fine_bytes, mut dst)
+    }
+}

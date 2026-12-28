@@ -49,6 +49,7 @@ pub struct BoundAggPlan {
     pub in_order_prefix_len: u64
     pub scalar_fast_count: bool
     pub topk_order: Option<bh_agg.TopKKeyOrder>
+    pub bucket_topk: Option<bh_agg.AggBucketTopKConfig> = .None
     pub having_prefilter: Option<bh_plan.HavingPrefilterSpec> = .None
     pub having_scalar_preds: Vec<bh_agg.HavingScalarPred> = []
     pub having_prefilter_all_scalar: bool = false
@@ -1473,6 +1474,40 @@ priv fn ban_build_having_prefilter(
     )
 }
 
+priv fn ban_translate_bucket_topk_spec(
+    spec_opt: Option<bh_plan.BucketTopKSpec>,
+    agg_exprs: Vec<bh_plan.BoundExpr>,
+    defs: Vec<BoundAggDef>
+) -> Option<bh_agg.AggBucketTopKConfig> {
+    let btk = match spec_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if btk.primary_agg_idx >= agg_exprs.len() {
+        return .None
+    }
+    let primary_expr = ban_strip_alias(agg_exprs[btk.primary_agg_idx].clone())
+    let def_idx = match ban_find_def_index(defs, primary_expr) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let (is_sum, is_signed_sum) = match btk.monotone_kind {
+        .SumUnsigned => (true, false),
+        .SumSignedChecked => (true, true),
+        _ => (false, false),
+    }
+    let k_eff = btk.limit + btk.offset
+    if k_eff == 0u64 {
+        return .None
+    }
+    .Some(bh_agg.AggBucketTopKConfig {
+        k_eff: k_eff
+        primary_agg_idx: def_idx
+        is_sum: is_sum
+        is_signed_sum: is_signed_sum
+    })
+}
+
 pub fn build_bound_agg_plan(
     agg_spec: bh_plan.AggSpec,
     mut stats: bh_storage.ScanStats,
@@ -1578,6 +1613,11 @@ pub fn build_bound_agg_plan(
         key_slots.clone(),
         dyn_key_types.clone()
     )
+    let bucket_topk = ban_translate_bucket_topk_spec(
+        agg_spec.bucket_topk,
+        agg_spec.aggs.clone(),
+        defs.clone()
+    )
 
     let eval_exprs: Vec<bh_plan.BoundExpr> = []
     let key_eval_idxs: Vec<u64> = []
@@ -1624,6 +1664,7 @@ pub fn build_bound_agg_plan(
         in_order_prefix_len: agg_spec.in_order_prefix_len
         scalar_fast_count: agg_spec.scalar_fast_count
         topk_order: topk_order
+        bucket_topk: bucket_topk
         having_prefilter: having_pf
         having_scalar_preds: having_scalar_preds
         having_prefilter_all_scalar: having_all_scalar
@@ -2377,6 +2418,9 @@ pub fn new_bound_agg_instance(
         spill_prefix: cfg.spill_prefix.clone()
         topk: plan.topk_order.clone()
         trace_enabled: cfg.trace_enabled
+        enable_radix_uniq: cfg.enable_radix_uniq
+        bucket_topk: plan.bucket_topk
+        enable_adaptive_stage: cfg.enable_adaptive_stage
     }
     let specs: Vec<bh_agg.AggSpec> = Vec.with_capacity(plan.defs.len())
     for d in plan.defs {
@@ -3905,7 +3949,8 @@ priv fn ban_feed_block_to_topk(
     mut heap: TopKHeap,
     seq_in: u64,
     mut stats: bh_storage.ScanStats,
-    mut trace: bh_trace.TraceMetrics
+    mut trace: bh_trace.TraceMetrics,
+    allow_local_reject_ties: bool = true
 ) -> u64
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
@@ -3952,7 +3997,7 @@ priv fn ban_feed_block_to_topk(
         } else {
             TopKBoundSnapshot.inactive(TOPK_BOUND_NONE, primary_desc)
         }
-        let local_reject_ties = key_count == 1u64 && orig_row_ords.len() == 0u64
+        let local_reject_ties = allow_local_reject_ties && key_count == 1u64 && orig_row_ords.len() == 0u64
         let no_nulls: Vec<u8> = []
         match key_cols[0u64] {
             .BlockCol(ci) => ban_feed_rows_with_pcol(
@@ -5617,6 +5662,906 @@ priv fn ban_release_agg_tracked(
 }
 
 // ---------------------------------------------------------------------------
+// Adaptive L2-bounded parallel merge & dynamic atomic Bucket Top-K pruning
+// ---------------------------------------------------------------------------
+
+priv fn ban_atomic_fetch_max_u64(a: std.sync.Atomic<u64>, val: u64) {
+    let cur = a.load(.Relaxed)
+    loop {
+        if val <= cur {
+            return
+        }
+        let (actual, won): (u64, bool) = a.compare_exchange(
+            cur, val, .Release, .Relaxed
+        )
+        if won {
+            return
+        }
+        cur = actual
+    }
+}
+
+priv fn ban_adaptive_btk_eligible(
+    plan: BoundAggPlan,
+    f: BoundPostAggFusion
+) -> bool {
+    if f.cap == 0u64 || f.cap > 100_000u64 {
+        return false
+    }
+    if plan.having_prefilter.is_some() || f.having.is_some() {
+        return false
+    }
+    let btk = match plan.bucket_topk {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if f.order_by.len() == 0u64 {
+        return false
+    }
+    let primary = f.order_by[0u64]
+    let nf = match primary.nulls_first {
+        .Some(v) => v,
+        .None => false,
+    }
+    if !primary.desc || nf {
+        return false
+    }
+    let rw = ban_strip_alias(rewrite_bound_expr_for_agg(primary.expr.clone(), plan))
+    match rw {
+        .Column { cref, .. } => {
+            match ban_parse_prefixed_u64(cref.name, "__ag") {
+                .Some(a) => a == btk.primary_agg_idx,
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn ban_adaptive_root_primary_u64(
+    heap: TopKHeap,
+    key_idx: u64,
+    is_signed_sum: bool
+) -> Option<u64> {
+    match ban_heap_local_root_opt(heap, key_idx) {
+        .Some(f) => match f {
+            .UInt64(v) => .Some(v),
+            .Int64(v) => if is_signed_sum && v >= 0i64 { .Some(v.to_u64()) } else { .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ban_seed_adaptive_shared_bound(
+    shared_bound: SharedTopKBound,
+    primary_dt: bh_types.DataType,
+    seed_threshold: u64,
+    is_signed_sum: bool
+) {
+    if shared_bound.kind == TOPK_BOUND_NONE || seed_threshold == 0u64 {
+        return
+    }
+    match primary_dt {
+        .UInt64 | .UInt32 | .UInt16 | .UInt8 => shared_bound.note_u64(seed_threshold),
+        .Int64 | .Int32 | .Int16 | .Int8 => {
+            if is_signed_sum && seed_threshold <= std.i64.MAX.to_u64() {
+                shared_bound.note_i64(seed_threshold.to_i64())
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn ban_score_heap_push(mut h: Vec<u64>, cap: u64, score: u64) -> u64 {
+    if cap == 0u64 {
+        return 0u64
+    }
+    if h.len() < cap {
+        h.push(score)
+        let i = h.len() - 1u64
+        while i > 0u64 {
+            let p = (i - 1u64) / 2u64
+            if h[i] < h[p] {
+                let tmp = h[i]
+                h[i] = h[p]
+                h[p] = tmp
+                i = p
+            } else {
+                break
+            }
+        }
+    } else if score > h[0u64] {
+        h[0u64] = score
+        let n = h.len()
+        let i = 0u64
+        loop {
+            let l = i * 2u64 + 1u64
+            if l >= n {
+                break
+            }
+            let r = l + 1u64
+            let sm = if r < n && h[r] < h[l] { r } else { l }
+            if h[sm] < h[i] {
+                let tmp = h[i]
+                h[i] = h[sm]
+                h[sm] = tmp
+                i = sm
+            } else {
+                break
+            }
+        }
+    }
+    if h.len() == cap { h[0u64] } else { 0u64 }
+}
+
+priv fn ban_update_global_top_u64(
+    col: view bh_types.ColumnData,
+    rows: u64,
+    is_signed_sum: bool,
+    k_eff: u64,
+    shared_t: std.sync.Atomic<u64>,
+    global_top: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    shared_bound: SharedTopKBound
+) {
+    if k_eff == 0u64 || rows == 0u64 {
+        return
+    }
+    let cur_t = shared_t.load(.Relaxed)
+    let first_idx = rows
+    let is_u64 = false
+    match col {
+        .UInt64(xs) => {
+            is_u64 = true
+            let lim = min_u64(rows, xs.len())
+            let r = 0u64
+            while r < lim {
+                if xs[r] > cur_t {
+                    first_idx = r
+                    break
+                }
+                r += 1u64
+            }
+        }
+        .Int64(xs) => {
+            if !is_signed_sum {
+                return
+            }
+            let lim = min_u64(rows, xs.len())
+            let r = 0u64
+            while r < lim {
+                let v = xs[r]
+                if v >= 0i64 && v.to_u64() > cur_t {
+                    first_idx = r
+                    break
+                }
+                r += 1u64
+            }
+        }
+        _ => return,
+    }
+    if first_idx >= rows {
+        return
+    }
+    let new_root = std.sync.Shared.with_mutex(global_top, { mut h =>
+        let t_in = shared_t.load(.Relaxed)
+        let root = 0u64
+        match col {
+            .UInt64(xs) => {
+                let lim = min_u64(rows, xs.len())
+                let r = first_idx
+                while r < lim {
+                    let s = xs[r]
+                    if s > t_in {
+                        let cand = ban_score_heap_push(mut h, k_eff, s)
+                        if cand > root {
+                            root = cand
+                        }
+                    }
+                    r += 1u64
+                }
+            }
+            .Int64(xs) => {
+                let lim = min_u64(rows, xs.len())
+                let r = first_idx
+                while r < lim {
+                    let v = xs[r]
+                    if v >= 0i64 {
+                        let s = v.to_u64()
+                        if s > t_in {
+                            let cand = ban_score_heap_push(mut h, k_eff, s)
+                            if cand > root {
+                                root = cand
+                            }
+                        }
+                    }
+                    r += 1u64
+                }
+            }
+            _ => ()
+        }
+        root
+    })
+    if new_root > 0u64 {
+        ban_atomic_fetch_max_u64(shared_t, new_root)
+        if shared_bound.kind != TOPK_BOUND_NONE {
+            if is_u64 {
+                shared_bound.note_u64(new_root)
+            } else if is_signed_sum && new_root <= std.i64.MAX.to_u64() {
+                shared_bound.note_i64(new_root.to_i64())
+            }
+        }
+    }
+}
+
+priv fn ban_prepare_coarse_demux(
+    mut ws: bh_agg.AdaptiveWorkerState,
+    move job_slabs: Vec<Vec<Vec<u8>>>,
+    spill_slices: [bh_agg.AdaptiveSpillSlice],
+    surviving_mask: u32,
+    has_wave_pool: bool,
+    wave_pool_sh: view std.sync.Shared<bh_agg.WaveFilePool>
+) needs { std.sys.Fs } fails { Error } {
+    let pool_opt: Option<bh_agg.WaveFilePool> = if has_wave_pool && spill_slices.len() > 0u64 {
+        std.sync.Shared.with<bh_agg.WaveFilePool, Option<bh_agg.WaveFilePool>>(
+            wave_pool_sh,
+            |wp: bh_agg.WaveFilePool| -> Option<bh_agg.WaveFilePool> {
+                .Some(wp.clone())
+            }
+        )
+    } else {
+        Option<bh_agg.WaveFilePool>.None
+    }
+    try {
+        bh_agg.adaptive_prepare_coarse_demux(
+            mut ws, move job_slabs, spill_slices,
+            surviving_mask, pool_opt
+        )?
+    } catch {
+        bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+    }
+}
+
+priv fn ban_apply_having_prefilter_preds(
+    plan: BoundAggPlan,
+    move block: bh_types.Block,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> bh_types.Block
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let cur = block
+    match plan.having_prefilter.clone() {
+        .Some(hp) => {
+            for pred in hp.predicates {
+                if cur.rows == 0u64 {
+                    return cur
+                }
+                cur = ban_apply_having(plan, .Some(pred.clone()), move cur, mut stats, mut trace)?
+            }
+        }
+        .None => ()
+    }
+    cur
+}
+
+priv fn ban_adaptive_bucket_topk_worker(
+    wi: u64,
+    next_job: std.sync.Atomic<u64>,
+    n_jobs: u64,
+    job_ubs: [u64],
+    shared_jobs: view std.sync.Shared<std.sync.Mutex<Vec<Option<bh_agg.AdaptiveCoarseJob>>>>,
+    shared_ws: view std.sync.Shared<std.sync.Mutex<Vec<Option<bh_agg.AdaptiveWorkerState>>>>,
+    shared_global_top: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    shared_t: std.sync.Atomic<u64>,
+    pruning_enabled: bool,
+    k_eff: u64,
+    is_signed_sum: bool,
+    plan: BoundAggPlan,
+    fusion: BoundPostAggFusion,
+    pmat_opt: Option<BanPreMatPlan>,
+    shared_bound: SharedTopKBound,
+    having_pf_opt: Option<Vec<bh_agg.HavingScalarPred>>,
+    full_having_applied: bool,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    has_wave_pool: bool,
+    wave_pool_sh: view std.sync.Shared<bh_agg.WaveFilePool>
+) -> BanParallelBucketTopKResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let wscope = bh_trace.WorkerScope.begin(trace_on)
+    defer finish_worker_scope(wscope)
+    let ws_opt = std.sync.Shared.with_mutex(shared_ws, { mut wss =>
+        if wi < wss.len() {
+            std.mem.replace(mut wss[wi], Option<bh_agg.AdaptiveWorkerState>.None)
+        } else {
+            Option<bh_agg.AdaptiveWorkerState>.None
+        }
+    })
+    let .Some(ws) = ws_opt else {
+        fail Error { code: 43u32, msg: "missing adaptive merge worker state" }
+    }
+    let (descs, nulls) = ban_fusion_sort_dirs(plan, fusion)
+    let heap = TopKHeap.new(fusion.cap, descs, nulls)
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let seq = 0u64
+    let groups = 0u64
+    let empty_ords: Vec<u64> = []
+    let primary_agg_col: u64 = match plan.bucket_topk {
+        .Some(btk) => plan.key_slots.len() + btk.primary_agg_idx,
+        .None => std.u64.MAX,
+    }
+    let sub_order: Vec<u64> = Vec.with_capacity(bh_agg.ADAPTIVE_SUB_PER_COARSE)
+    let eff_having_pf_opt: Option<Vec<bh_agg.HavingScalarPred>> =
+        if pruning_enabled {
+            having_pf_opt.clone()
+        } else {
+            Option<Vec<bh_agg.HavingScalarPred>>.None
+        }
+    let eff_full_having_applied = eff_having_pf_opt.is_some() && full_having_applied
+    loop {
+        let idx = next_job.fetch_add(1u64, .Relaxed)
+        if idx >= n_jobs {
+            break
+        }
+        if pruning_enabled && idx < job_ubs.len() && job_ubs[idx] < shared_t.load(.Acquire) {
+            break
+        }
+        let job_opt = std.sync.Shared.with_mutex(shared_jobs, { mut jobs =>
+            std.mem.replace(mut jobs[idx], Option<bh_agg.AdaptiveCoarseJob>.None)
+        })
+        let .Some(job) = job_opt else {
+            continue
+        }
+        let cur_t = shared_t.load(.Acquire)
+        if pruning_enabled && job.upper_bound < cur_t {
+            break
+        }
+        let surviving_mask = 0u32
+        sub_order.clear()
+        let sub_i = 0u64
+        while sub_i < bh_agg.ADAPTIVE_SUB_PER_COARSE {
+            if !pruning_enabled || job.fine_ub[sub_i] >= cur_t {
+                surviving_mask = surviving_mask | (1u32 << sub_i.to_u32())
+                sub_order.push(sub_i)
+            }
+            sub_i += 1u64
+        }
+        if surviving_mask == 0u32 {
+            continue
+        }
+        let job_slabs = std.mem.replace(mut job.slabs, [])
+        let c_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        ban_prepare_coarse_demux(
+            mut ws, move job_slabs, job.spill_slices.view_of(),
+            surviving_mask, has_wave_pool, wave_pool_sh
+        )?
+        if trace_on {
+            trace.aggregate_ns += bh_trace.elapsed_since(c_t0)
+        }
+        if pruning_enabled {
+            sub_order.sort_by { a, b =>
+                if job.fine_ub[a] > job.fine_ub[b] {
+                    .Less
+                } else if job.fine_ub[a] < job.fine_ub[b] {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+        }
+        let oi = 0u64
+        while oi < sub_order.len() {
+            let sub = sub_order[oi]
+            oi += 1u64
+            if pruning_enabled && job.fine_ub[sub] < shared_t.load(.Acquire) {
+                break
+            }
+            let b_idx = (job.coarse_idx << 5u64) | sub
+            let hh_sub = std.mem.replace(mut job.hh_subs[sub], bh_agg.AdaptiveHHBucketData.Empty)
+            let premat_opt: Option<bh_agg.PreMatTopKSpec> = match pmat_opt {
+                .Some(pm) => {
+                    let primary_desc = pm.spec.order_by[0u64].desc
+                    let primary_nf = pm.spec.order_by[0u64].nulls_first
+                    let sh_snap = if shared_bound.kind != TOPK_BOUND_NONE {
+                        shared_bound.snapshot()
+                    } else {
+                        TopKBoundSnapshot.inactive(TOPK_BOUND_NONE, primary_desc)
+                    }
+                    let loc_root = ban_heap_local_root_opt(heap, pm.primary_heap_idx)
+                    let ext_bound = topk_combine_premat_bound(
+                        loc_root, sh_snap, pm.primary_dt,
+                        TopKPreMatBoundOptions {
+                            desc: primary_desc
+                            nulls_first: primary_nf
+                            local_reject_ties: false
+                        }
+                    )
+                    .Some(bh_agg.PreMatTopKSpec {
+                        cap: pm.spec.cap
+                        order_by: pm.spec.order_by.clone()
+                        ext_bound: ext_bound
+                    })
+                }
+                .None => .None,
+            }
+            let f_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let (blk, blk_groups) = try {
+                bh_agg.adaptive_merge_and_finalize_sub(
+                    mut ws, sub, move hh_sub, key_names, agg_names, premat_opt, eff_having_pf_opt
+                )?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            if trace_on {
+                trace.aggregate_ns += bh_trace.elapsed_since(f_t0)
+            }
+            groups += blk_groups
+            if blk.rows == 0u64 {
+                continue
+            }
+            let restored = ban_restore_agg_block(plan, move blk)?
+            let filtered = if eff_full_having_applied {
+                restored
+            } else if fusion.having.is_some() {
+                ban_apply_having(plan, fusion.having, move restored, mut stats, mut trace)?
+            } else if plan.having_prefilter.is_some() {
+                ban_apply_having_prefilter_preds(plan, move restored, mut stats, mut trace)?
+            } else {
+                restored
+            }
+            if filtered.rows == 0u64 {
+                continue
+            }
+            if pruning_enabled && k_eff > 0u64 && primary_agg_col < filtered.columns.len() {
+                ban_update_global_top_u64(
+                    filtered.columns[primary_agg_col].data,
+                    filtered.rows,
+                    is_signed_sum,
+                    k_eff,
+                    shared_t,
+                    shared_global_top,
+                    shared_bound
+                )
+            }
+            let sb_feed = pmat_opt.is_none() && shared_bound.kind != TOPK_BOUND_NONE
+            seq = ban_feed_block_to_topk(
+                plan, fusion, b_idx, filtered, empty_ords.view_of(),
+                shared_bound, sb_feed, mut heap, seq, mut stats, mut trace, false
+            )?
+            let primary_heap_idx = match pmat_opt {
+                .Some(pm) => pm.primary_heap_idx,
+                .None => 0u64,
+            }
+            if pruning_enabled && heap.len() == k_eff {
+                match ban_adaptive_root_primary_u64(heap, primary_heap_idx, is_signed_sum) {
+                    .Some(root_u64) => ban_atomic_fetch_max_u64(shared_t, root_u64),
+                    .None => ()
+                }
+            }
+            if shared_bound.kind != TOPK_BOUND_NONE {
+                match ban_heap_local_root_opt(heap, primary_heap_idx) {
+                    .Some(root_f) => shared_bound.note_field(root_f),
+                    .None => ()
+                }
+            }
+        }
+    }
+    BanParallelBucketTopKResult {
+        candidates: ban_heap_into_candidates(move heap)
+        stats: stats
+        trace: trace
+        groups: groups
+    }
+}
+
+priv fn ban_adaptive_full_bucket_worker(
+    wi: u64,
+    next_job: std.sync.Atomic<u64>,
+    n_jobs: u64,
+    shared_jobs: view std.sync.Shared<std.sync.Mutex<Vec<Option<bh_agg.AdaptiveCoarseJob>>>>,
+    shared_ws: view std.sync.Shared<std.sync.Mutex<Vec<Option<bh_agg.AdaptiveWorkerState>>>>,
+    plan: BoundAggPlan,
+    having: Option<bh_plan.BoundExpr>,
+    having_pf_opt: Option<Vec<bh_agg.HavingScalarPred>>,
+    full_having_applied: bool,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    has_wave_pool: bool,
+    wave_pool_sh: view std.sync.Shared<bh_agg.WaveFilePool>
+) -> BanParallelBucketFinalResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let wscope = bh_trace.WorkerScope.begin(trace_on)
+    defer finish_worker_scope(wscope)
+    let ws_opt = std.sync.Shared.with_mutex(shared_ws, { mut wss =>
+        if wi < wss.len() {
+            std.mem.replace(mut wss[wi], Option<bh_agg.AdaptiveWorkerState>.None)
+        } else {
+            Option<bh_agg.AdaptiveWorkerState>.None
+        }
+    })
+    let .Some(ws) = ws_opt else {
+        fail Error { code: 43u32, msg: "missing adaptive merge worker state" }
+    }
+    let blocks: Vec<(u64, bh_types.Block)> = []
+    let stats = bh_storage.ScanStats.zero()
+    let trace = bh_trace.TraceMetrics.zero()
+    let groups = 0u64
+    loop {
+        let idx = next_job.fetch_add(1u64, .Relaxed)
+        if idx >= n_jobs {
+            break
+        }
+        let job_opt = std.sync.Shared.with_mutex(shared_jobs, { mut jobs =>
+            std.mem.replace(mut jobs[idx], Option<bh_agg.AdaptiveCoarseJob>.None)
+        })
+        let .Some(job) = job_opt else {
+            continue
+        }
+        let job_slabs = std.mem.replace(mut job.slabs, [])
+        let c_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        ban_prepare_coarse_demux(
+            mut ws, move job_slabs, job.spill_slices.view_of(),
+            0xffff_ffffu32, has_wave_pool, wave_pool_sh
+        )?
+        if trace_on {
+            trace.aggregate_ns += bh_trace.elapsed_since(c_t0)
+        }
+        let sub = 0u64
+        while sub < bh_agg.ADAPTIVE_SUB_PER_COARSE {
+            let b_idx = (job.coarse_idx << 5u64) | sub
+            let hh_sub = std.mem.replace(mut job.hh_subs[sub], bh_agg.AdaptiveHHBucketData.Empty)
+            let f_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+            let (blk, blk_groups) = try {
+                bh_agg.adaptive_merge_and_finalize_sub(
+                    mut ws, sub, move hh_sub, key_names, agg_names,
+                    Option<bh_agg.PreMatTopKSpec>.None,
+                    Option<Vec<bh_agg.HavingScalarPred>>.None
+                )?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            if trace_on {
+                trace.aggregate_ns += bh_trace.elapsed_since(f_t0)
+            }
+            groups += blk_groups
+            if blk.rows == 0u64 {
+                sub += 1u64
+                continue
+            }
+            let restored = ban_restore_agg_block(plan, move blk)?
+            let filtered = if having.is_some() {
+                ban_apply_having(plan, having, move restored, mut stats, mut trace)?
+            } else if plan.having_prefilter.is_some() {
+                ban_apply_having_prefilter_preds(plan, move restored, mut stats, mut trace)?
+            } else {
+                restored
+            }
+            if filtered.rows > 0u64 {
+                blocks.push((b_idx, filtered))
+            }
+            sub += 1u64
+        }
+    }
+    BanParallelBucketFinalResult {
+        blocks: blocks
+        stats: stats
+        trace: trace
+        groups: groups
+    }
+}
+
+priv fn ban_finalize_adaptive(
+    plan: BoundAggPlan,
+    mut aggs: Vec<bh_agg.Aggregator>,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    fusion: Option<BoundPostAggFusion>,
+    any_spilled: bool,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> BoundAggFinalizeResult
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let trace_on = bh_trace.QueryTracer.is_enabled()
+    let threads = effective_threads()
+    let all_wave_files: Vec<str> = []
+    let wpi = 0u64
+    while wpi < aggs.len() {
+        let ws = aggs[wpi].spill_wave_files_list()
+        for p in ws {
+            all_wave_files.push(p.clone())
+        }
+        aggs[wpi].defer_spill_cleanup()
+        wpi += 1u64
+    }
+    defer bh_agg.cleanup_spill_wave_files(all_wave_files.clone())
+    ban_release_agg_tracked(mut aggs, tracker)
+    let has_wave_pool = all_wave_files.len() > 0u64
+    let wave_pool_val: bh_agg.WaveFilePool = if has_wave_pool {
+        try {
+            bh_agg.WaveFilePool.open_files(all_wave_files.clone())?
+        } catch {
+            bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+        }
+    } else {
+        bh_agg.WaveFilePool.new()
+    }
+    let wave_pool_sh = std.sync.Shared.new<bh_agg.WaveFilePool>(move wave_pool_val)
+    defer ban_close_wave_pool_shared(move wave_pool_sh)
+    if any_spilled || has_wave_pool {
+        let _ = std.mem.trim_heap()
+    }
+
+    let fuse_active = match fusion.clone() {
+        .Some(f) => f.cap > 0u64 && f.cap <= 100_000u64,
+        .None => false,
+    }
+    let enable_btk = match fusion.clone() {
+        .Some(f) => fuse_active && ban_adaptive_btk_eligible(plan, f),
+        .None => false,
+    }
+    let k_eff: u64 = match fusion.clone() {
+        .Some(f) => if fuse_active { f.cap } else { 0u64 },
+        .None => 0u64,
+    }
+    let is_signed_sum = match plan.bucket_topk {
+        .Some(btk) => btk.is_sum && btk.is_signed_sum,
+        .None => false,
+    }
+    let having_pf_opt: Option<Vec<bh_agg.HavingScalarPred>> =
+        if plan.having_prefilter.is_some()
+            && plan.having_prefilter_all_scalar
+            && plan.having_scalar_preds.len() > 0u64
+        {
+            .Some(plan.having_scalar_preds.clone())
+        } else {
+            .None
+        }
+    let hp_full = match plan.having_prefilter.clone() {
+        .Some(hp) => hp.full_having,
+        .None => false,
+    }
+    let full_having_applied = having_pf_opt.is_some() && hp_full
+    let having_opt: Option<bh_plan.BoundExpr> = match fusion.clone() {
+        .Some(f) => f.having.clone(),
+        .None => .None,
+    }
+    let having_applied = match fusion.clone() {
+        .Some(f) => f.having.is_some() || full_having_applied,
+        .None => full_having_applied,
+    }
+
+    let owned_aggs = std.mem.take(mut aggs)
+    let prep = bh_agg.prepare_adaptive_parallel_merge(move owned_aggs, enable_btk, k_eff)
+    let n_jobs = prep.jobs.len()
+    if n_jobs == 0u64 {
+        return BoundAggFinalizeResult {
+            block: ban_empty_agg_block(plan)
+            having_applied: having_applied
+            having_prefilter_skipped: 0u64
+        }
+    }
+    let w_cap = if any_spilled || has_wave_pool { 16u64 } else { threads }
+    let w_count = min_u64(threads, min_u64(n_jobs, w_cap))
+    let w_count = if w_count == 0u64 { 1u64 } else { w_count }
+
+    let agg_specs: Vec<bh_agg.AggSpec> = Vec.with_capacity(plan.defs.len())
+    for d in plan.defs {
+        agg_specs.push(ban_clone_agg_spec(d.spec))
+    }
+    let ws_slots: Vec<Option<bh_agg.AdaptiveWorkerState>> = Vec.with_capacity(w_count)
+    let wi_init = 0u64
+    while wi_init < w_count {
+        ws_slots.push(.Some(bh_agg.AdaptiveWorkerState.new(
+            prep, plan.dyn_key_types, agg_specs
+        )))
+        wi_init += 1u64
+    }
+    let pruning_enabled = prep.pruning_enabled && enable_btk
+    let seed_threshold = prep.seed_threshold
+    let job_ubs: Vec<u64> = Vec.with_capacity(prep.jobs.len())
+    let jui = 0u64
+    while jui < prep.jobs.len() {
+        match prep.jobs[jui] {
+            .Some(j) => job_ubs.push(j.upper_bound),
+            .None => job_ubs.push(0u64),
+        }
+        jui += 1u64
+    }
+    let jobs = std.mem.take(mut prep.jobs)
+    let shared_jobs = std.sync.Shared.new_mutex(move jobs)
+    let shared_ws = std.sync.Shared.new_mutex(move ws_slots)
+    let next_job = std.sync.Atomic.new<u64>(0u64)
+
+    if fuse_active {
+        let f: BoundPostAggFusion = match fusion.clone() {
+            .Some(x) => x,
+            .None => {
+                match std.sync.Shared.try_unwrap_mutex(move shared_jobs) {
+                    .Ok(_r) => ()
+                    .Err(s2) => std.sync.Shared.release_mutex(move s2),
+                }
+                match std.sync.Shared.try_unwrap_mutex(move shared_ws) {
+                    .Ok(_r) => ()
+                    .Err(s2) => std.sync.Shared.release_mutex(move s2),
+                }
+                fail Error { code: 43u32, msg: "missing fused aggregate post-plan" }
+            }
+        }
+        let (descs, nulls) = ban_fusion_sort_dirs(plan, f)
+        let pmat_opt = ban_build_premat_plan(plan, f)
+        let shared_bound = ban_make_shared_topk_bound(plan, f, pmat_opt, descs)
+        let shared_t = std.sync.Atomic.new<u64>(if pruning_enabled { seed_threshold } else { 0u64 })
+        if pruning_enabled {
+            match pmat_opt {
+                .Some(pm) => ban_seed_adaptive_shared_bound(
+                    shared_bound, pm.primary_dt, seed_threshold, is_signed_sum
+                ),
+                .None => ()
+            }
+        }
+        let global_top_init: Vec<u64> = if pruning_enabled && k_eff > 0u64 {
+            Vec.with_capacity(k_eff)
+        } else {
+            []
+        }
+        let shared_global_top = std.sync.Shared.new_mutex(move global_top_init)
+        let fusion_clone = f.clone()
+        let raw_results: Vec<std.Result<BanParallelBucketTopKResult, Error>> =
+            std.tasks.for_n_bounded<std.Result<BanParallelBucketTopKResult, Error>>(
+                w_count,
+                w_count,
+                |wi: u64| -> std.Result<BanParallelBucketTopKResult, Error> {
+                    try {
+                        .Ok(ban_adaptive_bucket_topk_worker(
+                            wi, next_job, n_jobs, job_ubs.view_of(),
+                            shared_jobs, shared_ws, shared_global_top,
+                            shared_t, pruning_enabled, k_eff, is_signed_sum,
+                            plan.clone(), fusion_clone.clone(), pmat_opt,
+                            shared_bound, having_pf_opt.clone(), full_having_applied,
+                            key_names.clone(), agg_names.clone(), has_wave_pool, wave_pool_sh
+                        )?)
+                    } catch {
+                        Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                    }
+                }
+            )
+        match std.sync.Shared.try_unwrap_mutex(move shared_global_top) {
+            .Ok(_r) => ()
+            .Err(s2) => std.sync.Shared.release_mutex(move s2),
+        }
+        match std.sync.Shared.try_unwrap_mutex(move shared_jobs) {
+            .Ok(_r) => ()
+            .Err(s2) => std.sync.Shared.release_mutex(move s2),
+        }
+        match std.sync.Shared.try_unwrap_mutex(move shared_ws) {
+            .Ok(_r) => ()
+            .Err(s2) => std.sync.Shared.release_mutex(move s2),
+        }
+        let heap = TopKHeap.new(f.cap, descs, nulls)
+        let seq = 0u64
+        let err_opt: Option<Error> = .None
+        let merge_tk0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        for raw in move raw_results {
+            match raw {
+                .Ok(br) => {
+                    stats_add(mut stats, br.stats)
+                    trace.accumulate(br.trace)
+                    trace.groups_created += br.groups
+                    seq = ban_push_topk_candidates(mut heap, move br.candidates, mut seq)
+                }
+                .Err(e) => {
+                    if err_opt is .None {
+                        err_opt = .Some(e)
+                    }
+                }
+            }
+        }
+        if trace_on {
+            trace.topk_sort_ns += bh_trace.elapsed_since(merge_tk0)
+        }
+        match err_opt {
+            .Some(e) => fail e,
+            .None => ()
+        }
+        if any_spilled || has_wave_pool {
+            let _ = std.mem.trim_heap()
+        }
+        let win_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+        let winners = ban_topk_heap_winners_block(mut heap, plan)
+        if trace_on {
+            trace.topk_sort_ns += bh_trace.elapsed_since(win_t0)
+        }
+        return BoundAggFinalizeResult {
+            block: winners
+            having_applied: having_applied
+            having_prefilter_skipped: 0u64
+        }
+    }
+
+    let having_clone = having_opt.clone()
+    let raw_results: Vec<std.Result<BanParallelBucketFinalResult, Error>> =
+        std.tasks.for_n_bounded<std.Result<BanParallelBucketFinalResult, Error>>(
+            w_count,
+            w_count,
+            |wi: u64| -> std.Result<BanParallelBucketFinalResult, Error> {
+                try {
+                    .Ok(ban_adaptive_full_bucket_worker(
+                        wi, next_job, n_jobs, shared_jobs, shared_ws,
+                        plan.clone(), having_clone.clone(), having_pf_opt.clone(),
+                        full_having_applied, key_names.clone(), agg_names.clone(),
+                        has_wave_pool, wave_pool_sh
+                    )?)
+                } catch {
+                    Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                }
+            }
+        )
+    match std.sync.Shared.try_unwrap_mutex(move shared_jobs) {
+        .Ok(_r) => ()
+        .Err(s2) => std.sync.Shared.release_mutex(move s2),
+    }
+    match std.sync.Shared.try_unwrap_mutex(move shared_ws) {
+        .Ok(_r) => ()
+        .Err(s2) => std.sync.Shared.release_mutex(move s2),
+    }
+    let collected: Vec<(u64, bh_types.Block)> = []
+    let err_opt: Option<Error> = .None
+    for raw in move raw_results {
+        match raw {
+            .Ok(br) => {
+                stats_add(mut stats, br.stats)
+                trace.accumulate(br.trace)
+                trace.groups_created += br.groups
+                for item in move br.blocks {
+                    collected.push(move item)
+                }
+            }
+            .Err(e) => {
+                if err_opt is .None {
+                    err_opt = .Some(e)
+                }
+            }
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e,
+        .None => ()
+    }
+    if any_spilled || has_wave_pool {
+        let _ = std.mem.trim_heap()
+    }
+    collected.sort_by { a, b =>
+        let (ai, _) = a
+        let (bi, _) = b
+        if ai < bi {
+            .Less
+        } else if ai > bi {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out_blocks: Vec<bh_types.Block> = Vec.with_capacity(collected.len())
+    for item in move collected {
+        let (_, blk) = item
+        out_blocks.push(move blk)
+    }
+    BoundAggFinalizeResult {
+        block: ban_concat_sorted_blocks(move out_blocks, plan)
+        having_applied: having_applied
+        having_prefilter_skipped: 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Finalization
 // ---------------------------------------------------------------------------
 
@@ -5657,6 +6602,13 @@ priv fn ban_finalize_core(
             code: 43u32
             msg: "internal error: Top-K aggregate entered two-level or spilled finalization"
         }
+    }
+    let any_adaptive = !topk_active && bh_agg.Aggregator.can_adaptive_parallel_merge(aggs.view_of())
+    if any_adaptive {
+        return ban_finalize_adaptive(
+            plan, mut aggs, tracker, fusion, any_spilled, key_names, agg_names,
+            mut stats, mut trace
+        )?
     }
     // Promote high-cardinality single-level multi-worker states into the
     // 256-bucket parallel merge path instead of merging all workers serially
@@ -5709,11 +6661,15 @@ priv fn ban_finalize_core(
         let parallel_wait_ns: u64 = 0u64
         ban_release_agg_tracked(mut aggs, tracker)
         let owned = std.mem.take(mut aggs)
+        let any_radix_uniq = false
         let any_parallel_uniq = false
         let any_parallel_keyed_uniq = false
         if !topk_active && threads > 1u64 && owned.len() > 1u64 {
             let qwi = 0u64
             while qwi < owned.len() {
+                if owned[qwi].has_radix_uniq_merge() {
+                    any_radix_uniq = true
+                }
                 if owned[qwi].has_parallel_uniq_merge() {
                     any_parallel_uniq = true
                 }
@@ -5723,7 +6679,56 @@ priv fn ban_finalize_core(
                 qwi += 1u64
             }
         }
-        let dst = if !topk_active && any_parallel_uniq {
+        let dst = if !topk_active && any_radix_uniq {
+            let rplan = try {
+                bh_agg.prepare_radix_uniq_merge(move owned)?
+            } catch {
+                bh_agg.Error { msg } => fail Error { code: 43u32, msg: msg.clone() },
+            }
+            let n_jobs = rplan.num_jobs()
+            let results: Vec<bh_agg.RadixUniqPartResult> = Vec.with_capacity(n_jobs)
+            if n_jobs > 0u64 {
+                let job_slots: Vec<Option<bh_agg.RadixUniqPartitionJob>> =
+                    Vec.with_capacity(n_jobs)
+                let ji = 0u64
+                while ji < n_jobs {
+                    job_slots.push(rplan.take_job(ji))
+                    ji += 1u64
+                }
+                let shared_jobs = std.sync.Shared.new_mutex(move job_slots)
+                let next_job = std.sync.Atomic.new<u64>(0u64)
+                let part_workers = min_u64(threads, n_jobs)
+                let par_r0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                let raw_res: Vec<std.Result<Vec<bh_agg.RadixUniqPartResult>, Error>> =
+                    std.tasks.for_n_bounded<std.Result<Vec<bh_agg.RadixUniqPartResult>, Error>>(
+                        part_workers,
+                        part_workers,
+                        |_wi: u64| -> std.Result<Vec<bh_agg.RadixUniqPartResult>, Error> {
+                            ban_run_radix_uniq_worker(next_job, n_jobs, shared_jobs)
+                        }
+                    )
+                if trace_on {
+                    parallel_wait_ns += bh_trace.elapsed_since(par_r0)
+                }
+                match std.sync.Shared.try_unwrap_mutex(move shared_jobs) {
+                    .Ok(_recovered) => ()
+                    .Err(s2) => {
+                        std.sync.Shared.release_mutex(move s2)
+                    }
+                }
+                for raw in move raw_res {
+                    match raw {
+                        .Ok(list) => {
+                            for item in move list {
+                                results.push(move item)
+                            }
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+            }
+            rplan.finish(move results)
+        } else if !topk_active && any_parallel_uniq {
             let pwi = 0u64
             while pwi < owned.len() {
                 if owned[pwi].groups_count() > 0u64 {
@@ -6650,6 +7655,31 @@ priv fn ban_convert_to_two_level_worker(
         }
         .None => .Err(Error { code: 43u32, msg: "missing worker aggregator during two-level conversion" }),
     }
+}
+
+priv fn ban_run_radix_uniq_worker(
+    next_job: std.sync.Atomic<u64>,
+    n_jobs: u64,
+    sh: view std.sync.Shared<std.sync.Mutex<Vec<Option<bh_agg.RadixUniqPartitionJob>>>>
+) -> std.Result<Vec<bh_agg.RadixUniqPartResult>, Error> needs { bh_trace.QueryTracer } {
+    let wscope = bh_trace.WorkerScope.begin(bh_trace.QueryTracer.is_enabled())
+    defer finish_worker_scope_stage(wscope, "aggregate")
+    let out: Vec<bh_agg.RadixUniqPartResult> = []
+    let scratch = bh_agg.RadixUniqScratch.new()
+    loop {
+        let idx = next_job.fetch_add(1u64, .Relaxed)
+        if idx >= n_jobs {
+            break
+        }
+        let maybe = std.sync.Shared.with_mutex(sh, { mut slots => {
+            std.mem.replace(mut slots[idx], Option<bh_agg.RadixUniqPartitionJob>.None)
+        } })
+        match maybe {
+            .Some(job) => out.push(bh_agg.run_radix_uniq_job(move job, mut scratch)),
+            .None => return .Err(Error { code: 43u32, msg: "missing radix uniq partition job" }),
+        }
+    }
+    .Ok(out)
 }
 
 priv fn ban_merge_uniq_bucket_worker(

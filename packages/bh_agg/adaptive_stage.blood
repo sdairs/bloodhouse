@@ -1,0 +1,3535 @@
+// Mini-Batch 4 (Phase 16.12): Worker-side L2-bounded adaptive aggregation with
+// direct 64 × 32 = 2,048 append-only slab-chain radix staging (zero FineRuns,
+// zero double-copying) and coarse-group spill-native flushing.
+namespace bh_agg
+
+pub const ADAPTIVE_FINE_BUCKETS: u64 = 2048u64
+pub const ADAPTIVE_COARSE_BUCKETS: u64 = 64u64
+pub const ADAPTIVE_SUB_PER_COARSE: u64 = 32u64
+priv const ADAPTIVE_SLAB_TIER0_BYTES: u64 = 8_192u64
+priv const ADAPTIVE_SLAB_TIER1_BYTES: u64 = 32_768u64
+priv const ADAPTIVE_SLAB_TIER2_BYTES: u64 = 262_144u64
+pub const HH_FREEZE_FIXED: u64 = 10_922u64
+pub const HH_FREEZE_VAR: u64 = 8_192u64
+pub const HH_FREEZE_ARENA_BYTES: u64 = 1_048_576u64
+pub const HH_BYPASS_WINDOW: u64 = 4_096u64
+priv const COMB_FIXED_SLOTS: u64 = 512u64
+priv const COMB_FIXED_MASK: u64 = 511u64
+priv const COMB_INTSTR_SLOTS: u64 = 512u64
+priv const COMB_INTSTR_MASK: u64 = 511u64
+priv const COMB_BYPASS_WINDOW: u64 = 16_384u64
+priv const COMB_BYPASS_INIT: u64 = 65_536u64
+priv const COMB_BYPASS_MAX: u64 = 262_144u64
+priv const COMB_MAP_MAX_GROUPS: u64 = 8_192u64
+priv const COMB_MAP_MAX_ARENA: u64 = 2_097_152u64
+priv const COMB_MAP_BYPASS_ROWS: u64 = 65_536u64
+priv const INTSTR_EMPTY_FLAG: u32 = 0x8000_0000u32
+priv const INTSTR_EMPTY_COUNT_MASK: u32 = 0x7fff_ffffu32
+priv const INTSTR_UNIT_FLAG: u32 = 0x4000_0000u32
+priv const INTSTR_LEN_MASK: u32 = 0x3fff_ffffu32
+
+@inline
+@overflow(wrap)
+pub fn adaptive_bucket_of_hash(h: u64) -> u64 {
+    h >> 53u64
+}
+
+pub enum AdaptiveKind {
+    I32Count
+    U32Count
+    I64Count
+    U64Count
+    StrCount
+    IntStrCount {
+        lo_width: u8
+        lo_signed: bool
+        has_hi: bool
+        hi_width: u8
+        hi_signed: bool
+    }
+    FixedRow {
+        key_kind: FixedRowKeyKind
+        k0_width: u8
+        k0_signed: bool
+        k1_width: u8
+        k1_signed: bool
+        arg_count: u8
+        arg_widths: [u8; 4]
+        arg_signed: [bool; 4]
+        plans: Vec<FixedAggPlan>
+        ub_arg_idx: i8
+        ub_is_signed_sum: bool
+    }
+    PairCount { fixed128: bool }
+    Fixed256Count
+}
+
+pub struct AdaptiveSpillSlice {
+    pub path: str
+    pub offset: u64
+    pub len: u64
+    pub raw_len: u64
+    pub compressed: bool
+}
+
+pub struct AdaptiveCoarseSpillEntry {
+    pub coarse: u8
+    pub slice: AdaptiveSpillSlice
+}
+
+pub struct AdaptiveStage {
+    pub kind: AdaptiveKind
+    pub bypass_hh: bool
+    pub bypass_remaining: u64 = 0u64
+    pub bypass_backoff: u64 = 65_536u64
+    pub window_rows: u64
+    pub window_hits: u64
+    pub has_negative_sum_arg: bool
+    pub comb_enabled: bool
+    pub comb_bypass_remaining: u64 = 0u64
+    pub comb_bypass_backoff: u64 = 65_536u64
+    pub comb_window_rows: u64
+    pub comb_window_hits: u64
+    pub comb_keys32: Vec<u32>
+    pub comb_keys64: Vec<u64>
+    pub comb_hi64: Vec<u64>
+    pub comb_cnts: Vec<u32>
+    priv str_comb: StrCountMap
+    priv intstr_comb: IntStrCountMap
+    priv comb_flush_max: Vec<u64> = []
+    priv comb_flush_touched: Vec<u16> = []
+    pub comb_map_in_rows: u64 = 0u64
+    pub comb_map_bypass_remaining: u64 = 0u64
+    pub coarse_slabs: Vec<Vec<Vec<u8>>>
+    pub coarse_spills: Vec<AdaptiveCoarseSpillEntry>
+    pub bucket_ub: Vec<u64>
+    pub staged_rows: u64
+    pub spilled_bytes_total: u64
+}
+
+// --- Inline LE wire-format helpers (shared with adaptive_merge.blood) ---
+
+@inline
+pub fn as_push_u8(mut buf: Vec<u8>, v: u8) {
+    buf.push(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn as_push_u16(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xffu16).to_u8())
+    buf.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn as_push_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn as_push_u64(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+    buf.push(((v >> 32u64) & 0xffu64).to_u8())
+    buf.push(((v >> 40u64) & 0xffu64).to_u8())
+    buf.push(((v >> 48u64) & 0xffu64).to_u8())
+    buf.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn as_push_width_le(mut buf: Vec<u8>, v: u64, width: u8) {
+    if width == 1u8 {
+        as_push_u8(mut buf, (v & 0xffu64).to_u8())
+    } else if width == 2u8 {
+        as_push_u16(mut buf, (v & 0xffffu64).to_u16())
+    } else if width == 4u8 {
+        as_push_u32(mut buf, (v & 0xffff_ffffu64).to_u32())
+    } else {
+        as_push_u64(mut buf, v)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn as_store_width_le_slice(mut dst: [u8], off: u64, v: u64, width: u8) -> u64 {
+    if width == 1u8 {
+        dst[off] = (v & 0xffu64).to_u8()
+        off + 1u64
+    } else if width == 2u8 {
+        std.bytes.store_u16_le_slice(mut dst, off, (v & 0xffffu64).to_u16())
+        off + 2u64
+    } else if width == 4u8 {
+        std.bytes.store_u32_le_slice(mut dst, off, (v & 0xffff_ffffu64).to_u32())
+        off + 4u64
+    } else {
+        std.bytes.store_u64_le_slice(mut dst, off, v)
+        off + 8u64
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn as_copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, n: u64) {
+    let i = 0u64
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_le(src, src_off + i)
+        std.bytes.store_u64_le_slice(mut dst, dst_off + i, w)
+        i += 8u64
+    }
+    if i + 4u64 <= n {
+        let d = std.bytes.load_u32_le(src, src_off + i)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + i, d)
+        i += 4u64
+    }
+    if i + 2u64 <= n {
+        let h = std.bytes.load_u16_le(src, src_off + i)
+        std.bytes.store_u16_le_slice(mut dst, dst_off + i, h)
+        i += 2u64
+    }
+    if i < n {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_bytes_eq(bytes: [u8], a: u64, b: u64, len: u64) -> bool {
+    let i = 0u64
+    while i + 8u64 <= len {
+        if std.bytes.load_u64_le(bytes, a + i) != std.bytes.load_u64_le(bytes, b + i) {
+            return false
+        }
+        i += 8u64
+    }
+    if i + 4u64 <= len {
+        if std.bytes.load_u32_le(bytes, a + i) != std.bytes.load_u32_le(bytes, b + i) {
+            return false
+        }
+        i += 4u64
+    }
+    if i + 2u64 <= len {
+        if std.bytes.load_u16_le(bytes, a + i) != std.bytes.load_u16_le(bytes, b + i) {
+            return false
+        }
+        i += 2u64
+    }
+    if i < len {
+        if bytes[a + i] != bytes[b + i] {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn as_slab_tier_bytes(slab_count: u64) -> u64 {
+    if slab_count == 0u64 {
+        ADAPTIVE_SLAB_TIER0_BYTES
+    } else if slab_count == 1u64 {
+        ADAPTIVE_SLAB_TIER1_BYTES
+    } else {
+        ADAPTIVE_SLAB_TIER2_BYTES
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_slab_active(mut st: AdaptiveStage, c: u64, need: u64) -> u64 {
+    let n = st.coarse_slabs[c].len()
+    if n > 0u64 {
+        let last = n - 1u64
+        if st.coarse_slabs[c][last].len() + need <= st.coarse_slabs[c][last].cap() {
+            return last
+        }
+    }
+    let tier = as_slab_tier_bytes(n)
+    let cap = if need > tier { need } else { tier }
+    st.coarse_slabs[c].push(Vec.with_capacity<u8>(cap))
+    n
+}
+
+@inline
+@overflow(wrap)
+pub fn as_slab_ensure(mut st: AdaptiveStage, c: u64, need: u64) -> (u64, u64) {
+    let si = as_slab_active(mut st, c, need)
+    let off = st.coarse_slabs[c][si].len()
+    st.coarse_slabs[c][si].resize_u8(off + need, 0u8)
+    (si, off)
+}
+
+@inline
+@overflow(wrap)
+pub fn as_slab_commit(mut st: AdaptiveStage, c: u64, new_pos: u64) {
+    let n = st.coarse_slabs[c].len()
+    if n > 0u64 {
+        let last = n - 1u64
+        if new_pos < st.coarse_slabs[c][last].len() {
+            st.coarse_slabs[c][last].truncate(new_pos)
+        }
+    }
+}
+
+@inline
+pub fn as_read_u16(src: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(src, off)
+}
+
+@inline
+pub fn as_read_u32(src: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(src, off)
+}
+
+@inline
+pub fn as_read_u64(src: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(src, off)
+}
+
+@inline
+@overflow(wrap)
+pub fn as_read_width_le(src: [u8], off: u64, width: u8, signed: bool) -> u64 {
+    if width == 1u8 {
+        let b = src[off]
+        if signed { b.to_i8().to_i64().to_u64() } else { b.to_u64() }
+    } else if width == 2u8 {
+        let w = std.bytes.load_u16_le(src, off)
+        if signed { w.to_i16().to_i64().to_u64() } else { w.to_u64() }
+    } else if width == 4u8 {
+        let d = std.bytes.load_u32_le(src, off)
+        if signed { d.to_i32().to_i64().to_u64() } else { d.to_u64() }
+    } else {
+        std.bytes.load_u64_le(src, off)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn as_read_width_zext_le(src: [u8], off: u64, width: u8) -> u64 {
+    if width == 1u8 {
+        src[off].to_u64()
+    } else if width == 2u8 {
+        std.bytes.load_u16_le(src, off).to_u64()
+    } else if width == 4u8 {
+        std.bytes.load_u32_le(src, off).to_u64()
+    } else {
+        std.bytes.load_u64_le(src, off)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    if s < a { std.u64.MAX } else { s }
+}
+
+// --- Schema / freeze helpers ---
+
+priv fn as_int_dtype_info(dt: bh_types.DataType) -> Option<(u8, bool)> {
+    match dt {
+        .UInt8 | .Bool => .Some((1u8, false)),
+        .Int8 | .Enum8(_) => .Some((1u8, true)),
+        .UInt16 | .Date => .Some((2u8, false)),
+        .Int16 | .Enum16(_) => .Some((2u8, true)),
+        .UInt32 | .DateTime | .IPv4 => .Some((4u8, false)),
+        .Int32 | .Date32 | .Decimal32 { .. } => .Some((4u8, true)),
+        .UInt64 => .Some((8u8, false)),
+        .Int64 | .DateTime64 { .. } | .Decimal64 { .. } | .Interval(_) => .Some((8u8, true)),
+        _ => .None,
+    }
+}
+
+priv fn as_arg_dtype_info(dt: bh_types.DataType, plan_kind: FixedAggKind) -> Option<(u8, bool)> {
+    match plan_kind {
+        .SumF | .AvgF => .Some((8u8, false)),
+        _ => as_int_dtype_info(dt),
+    }
+}
+
+pub fn adaptive_should_freeze_aos(aos: AosTable) -> bool {
+    match aos {
+        .SlotI32Count(_)
+        | .SlotU32Count(_)
+        | .SlotI64Count(_)
+        | .SlotU64Count(_)
+        | .SlotPairCount(_)
+        | .SlotFixed256Count(_) => aos_groups(aos) >= HH_FREEZE_FIXED,
+        .StrCount(m) => {
+            StrCountMap.groups_count(m) >= HH_FREEZE_VAR
+                || StrCountMap.arena_bytes(m) >= HH_FREEZE_ARENA_BYTES
+        }
+        .IntStrCount(m) => {
+            IntStrCountMap.groups_count(m) >= HH_FREEZE_VAR
+                || IntStrCountMap.arena_bytes(m) >= HH_FREEZE_ARENA_BYTES
+        }
+        .FixedRows(ft) => ft.rows.len() >= HH_FREEZE_VAR,
+        .DirectCount(_) | .DirectGid(_) => false,
+    }
+}
+
+pub fn adaptive_kind_from_aos(
+    aos: AosTable,
+    key_types: [bh_types.DataType],
+    arg_types: [bh_types.DataType],
+    ub_agg_idx: i64,
+    ub_is_sum: bool,
+    ub_is_signed_sum: bool
+) -> Option<AdaptiveKind> {
+    match aos {
+        .SlotI32Count(_) => .Some(.I32Count),
+        .SlotU32Count(_) => .Some(.U32Count),
+        .SlotI64Count(_) => .Some(.I64Count),
+        .SlotU64Count(_) => .Some(.U64Count),
+        .StrCount(_) => .Some(.StrCount),
+        .IntStrCount(m) => {
+            let lo_w = 0u8
+            let lo_s = false
+            let hi_w = 0u8
+            let hi_s = false
+            let int_seen = 0u64
+            let i = 0u64
+            while i < key_types.len() {
+                match key_types[i] {
+                    .String => {}
+                    _ => {
+                        let .Some((w, sg)) = as_int_dtype_info(key_types[i]) else {
+                            return .None
+                        }
+                        if int_seen == 0u64 {
+                            lo_w = w
+                            lo_s = sg
+                        } else if int_seen == 1u64 {
+                            hi_w = w
+                            hi_s = sg
+                        } else {
+                            return .None
+                        }
+                        int_seen += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            if int_seen == 0u64 {
+                return .None
+            }
+            let has_hi = m.has_hi || int_seen == 2u64
+            if has_hi && hi_w == 0u8 {
+                hi_w = 8u8
+            }
+            .Some(.IntStrCount {
+                lo_width: lo_w
+                lo_signed: lo_s
+                has_hi: has_hi
+                hi_width: if has_hi { hi_w } else { 0u8 }
+                hi_signed: if has_hi { hi_s } else { false }
+            })
+        }
+        .FixedRows(ft) => {
+            let k0_w = 8u8
+            let k0_s = false
+            let k1_w = 0u8
+            let k1_s = false
+            match ft.key_kind {
+                .U64 | .I64 => {
+                    if key_types.len() != 1u64 {
+                        return .None
+                    }
+                    let .Some((w, sg)) = as_int_dtype_info(key_types[0u64]) else {
+                        return .None
+                    }
+                    k0_w = w
+                    k0_s = sg
+                    k1_w = 0u8
+                    k1_s = false
+                }
+                .Pair => {
+                    if key_types.len() != 2u64 {
+                        return .None
+                    }
+                    let .Some((w0, s0)) = as_int_dtype_info(key_types[0u64]) else {
+                        return .None
+                    }
+                    let .Some((w1, s1)) = as_int_dtype_info(key_types[1u64]) else {
+                        return .None
+                    }
+                    k0_w = w0
+                    k0_s = s0
+                    k1_w = w1
+                    k1_s = s1
+                }
+                .Fixed128 => {
+                    if key_types.len() == 0u64 {
+                        return .None
+                    }
+                    k0_w = 8u8
+                    k0_s = false
+                    k1_w = 8u8
+                    k1_s = false
+                }
+            }
+            let arg_widths: [u8; 4] = [0u8; 4]
+            let arg_signed: [bool; 4] = [false; 4]
+            let ai = 0u64
+            let ub_arg_idx: i8 = -1i8
+            let ub_signed = ub_is_signed_sum
+            let pi = 0u64
+            while pi < ft.plans.len() {
+                let p = ft.plans[pi]
+                match p.kind {
+                    .Count => {}
+                    _ => {
+                        if ai >= 4u64 || ai >= arg_types.len() {
+                            return .None
+                        }
+                        let .Some((aw, asg)) = as_arg_dtype_info(arg_types[ai], p.kind) else {
+                            return .None
+                        }
+                        arg_widths[ai] = aw
+                        arg_signed[ai] = asg
+                        if ub_is_sum && ub_agg_idx >= 0i64 && pi == ub_agg_idx.to_u64() {
+                            match p.kind {
+                                .SumI | .SumU => {
+                                    ub_arg_idx = ai.to_i8()
+                                }
+                                _ => {
+                                    ub_arg_idx = -1i8
+                                    ub_signed = false
+                                }
+                            }
+                        }
+                        ai += 1u64
+                    }
+                }
+                pi += 1u64
+            }
+            if !ub_is_sum {
+                ub_arg_idx = -1i8
+                ub_signed = false
+            }
+            .Some(.FixedRow {
+                key_kind: ft.key_kind
+                k0_width: k0_w
+                k0_signed: k0_s
+                k1_width: k1_w
+                k1_signed: k1_s
+                arg_count: ai.to_u8()
+                arg_widths: arg_widths
+                arg_signed: arg_signed
+                plans: ft.plans.clone()
+                ub_arg_idx: ub_arg_idx
+                ub_is_signed_sum: ub_signed
+            })
+        }
+        .SlotPairCount(t) => .Some(.PairCount { fixed128: t.fixed128 }),
+        .SlotFixed256Count(_) => .Some(.Fixed256Count),
+        .DirectCount(_) | .DirectGid(_) => .None,
+    }
+}
+
+priv fn as_kind_uses_comb(kind: AdaptiveKind) -> bool {
+    match kind {
+        .I32Count | .U32Count | .I64Count | .U64Count | .IntStrCount { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn as_kind_fixed_rec_bytes(kind: AdaptiveKind) -> u64 {
+    match kind {
+        .I32Count | .U32Count => 8u64,
+        .I64Count | .U64Count => 12u64,
+        .PairCount { .. } => 16u64,
+        .Fixed256Count => 32u64,
+        .FixedRow { k0_width, k1_width, arg_count, arg_widths, .. } => {
+            let n = k0_width.to_u64() + k1_width.to_u64()
+            let i = 0u64
+            let ac = arg_count.to_u64()
+            while i < ac {
+                n += arg_widths[i].to_u64()
+                i += 1u64
+            }
+            n
+        }
+        _ => 0u64,
+    }
+}
+
+priv fn as_clone_kind(kind: AdaptiveKind) -> AdaptiveKind {
+    match kind {
+        .I32Count => .I32Count,
+        .U32Count => .U32Count,
+        .I64Count => .I64Count,
+        .U64Count => .U64Count,
+        .StrCount => .StrCount,
+        .IntStrCount { lo_width, lo_signed, has_hi, hi_width, hi_signed } => {
+            .IntStrCount {
+                lo_width: lo_width
+                lo_signed: lo_signed
+                has_hi: has_hi
+                hi_width: hi_width
+                hi_signed: hi_signed
+            }
+        }
+        .FixedRow {
+            key_kind, k0_width, k0_signed, k1_width, k1_signed,
+            arg_count, arg_widths, arg_signed, plans, ub_arg_idx, ub_is_signed_sum
+        } => {
+            .FixedRow {
+                key_kind: key_kind
+                k0_width: k0_width
+                k0_signed: k0_signed
+                k1_width: k1_width
+                k1_signed: k1_signed
+                arg_count: arg_count
+                arg_widths: arg_widths
+                arg_signed: arg_signed
+                plans: plans.clone()
+                ub_arg_idx: ub_arg_idx
+                ub_is_signed_sum: ub_is_signed_sum
+            }
+        }
+        .PairCount { fixed128 } => .PairCount { fixed128: fixed128 },
+        .Fixed256Count => .Fixed256Count,
+    }
+}
+
+pub fn AdaptiveStage.new(kind: AdaptiveKind) -> AdaptiveStage {
+    let coarse_slabs: Vec<Vec<Vec<u8>>> = Vec.with_capacity(ADAPTIVE_COARSE_BUCKETS)
+    let c = 0u64
+    while c < ADAPTIVE_COARSE_BUCKETS {
+        coarse_slabs.push([])
+        c += 1u64
+    }
+    let bucket_ub: Vec<u64> = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
+    let use_comb = as_kind_uses_comb(kind)
+    let intstr_comb = IntStrCountMap.new()
+    match kind {
+        .IntStrCount { has_hi, .. } => { intstr_comb.has_hi = has_hi }
+        _ => {}
+    }
+    AdaptiveStage {
+        kind: as_clone_kind(kind)
+        bypass_hh: false
+        bypass_remaining: 0u64
+        bypass_backoff: 65_536u64
+        window_rows: 0u64
+        window_hits: 0u64
+        has_negative_sum_arg: false
+        comb_enabled: use_comb
+        comb_bypass_remaining: 0u64
+        comb_bypass_backoff: COMB_BYPASS_INIT
+        comb_window_rows: 0u64
+        comb_window_hits: 0u64
+        comb_keys32: []
+        comb_keys64: []
+        comb_hi64: []
+        comb_cnts: []
+        str_comb: StrCountMap.new()
+        intstr_comb: intstr_comb
+        comb_flush_max: []
+        comb_flush_touched: []
+        comb_map_in_rows: 0u64
+        comb_map_bypass_remaining: 0u64
+        coarse_slabs: coarse_slabs
+        coarse_spills: []
+        bucket_ub: bucket_ub
+        staged_rows: 0u64
+        spilled_bytes_total: 0u64
+    }
+}
+
+pub fn AdaptiveStage.estimated_bytes(st: AdaptiveStage) -> u64 {
+    let total = st.bucket_ub.cap() * 8u64
+        + st.coarse_spills.cap() * 64u64
+        + st.comb_keys32.cap() * 4u64
+        + st.comb_keys64.cap() * 8u64
+        + st.comb_hi64.cap() * 8u64
+        + st.comb_cnts.cap() * 4u64
+        + st.comb_flush_max.cap() * 8u64
+        + st.comb_flush_touched.cap() * 2u64
+    if StrCountMap.groups_count(st.str_comb) > 0u64 {
+        total += StrCountMap.estimated_bytes(st.str_comb)
+    }
+    if IntStrCountMap.groups_count(st.intstr_comb) > 0u64 {
+        total += IntStrCountMap.estimated_bytes(st.intstr_comb)
+    }
+    let cs = 0u64
+    while cs < st.coarse_slabs.len() {
+        let si = 0u64
+        let slen = st.coarse_slabs[cs].len()
+        while si < slen {
+            total += st.coarse_slabs[cs][si].cap()
+            si += 1u64
+        }
+        cs += 1u64
+    }
+    total
+}
+
+// --- HH & L1 combiner window accounting ---
+
+@inline
+@overflow(wrap)
+priv fn as_begin_chunk_hh_check(mut st: AdaptiveStage, rows: u64) -> bool {
+    if st.bypass_remaining > 0u64 {
+        if rows >= st.bypass_remaining {
+            st.bypass_remaining = 0u64
+            st.bypass_hh = false
+        } else {
+            st.bypass_remaining -= rows
+            st.bypass_hh = true
+        }
+        return true
+    }
+    st.bypass_hh = false
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn as_hh_record_window(mut st: AdaptiveStage) {
+    if st.window_rows >= HH_BYPASS_WINDOW {
+        if st.window_hits * 20u64 < st.window_rows {
+            st.bypass_remaining = st.bypass_backoff
+            st.bypass_hh = true
+            let next_backoff = st.bypass_backoff * 2u64
+            st.bypass_backoff = if next_backoff > 262_144u64 { 262_144u64 } else { next_backoff }
+        } else {
+            st.bypass_backoff = 65_536u64
+            st.bypass_hh = false
+        }
+        st.window_rows = 0u64
+        st.window_hits = 0u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb_record_window(mut st: AdaptiveStage) {
+    if st.comb_window_rows >= COMB_BYPASS_WINDOW {
+        if st.comb_window_hits * 10u64 < st.comb_window_rows {
+            as_flush_combiner(mut st)
+            st.comb_bypass_remaining = st.comb_bypass_backoff
+            st.comb_enabled = false
+            let next_backoff = st.comb_bypass_backoff * 2u64
+            st.comb_bypass_backoff = if next_backoff > COMB_BYPASS_MAX {
+                COMB_BYPASS_MAX
+            } else {
+                next_backoff
+            }
+        } else {
+            st.comb_bypass_backoff = COMB_BYPASS_INIT
+            st.comb_enabled = true
+        }
+        st.comb_window_rows = 0u64
+        st.comb_window_hits = 0u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_u32_entry(mut st: AdaptiveStage, b: u64, key_bits: u32, count: u32) {
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let si = as_slab_active(mut st, c, 9u64)
+    let hdr: [u8; 9] = [0u8; 9]
+    hdr[0u64] = sub
+    std.bytes.store_u32_le_slice(mut hdr, 1u64, key_bits)
+    std.bytes.store_u32_le_slice(mut hdr, 5u64, count)
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..9u64])
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_u32_entry_u64(mut st: AdaptiveStage, b: u64, key_bits: u32, count: u64) {
+    let rem = count
+    let max_u32 = std.u32.MAX.to_u64()
+    while rem > 0u64 {
+        let part = if rem > max_u32 { max_u32 } else { rem }
+        as_stage_u32_entry(mut st, b, key_bits, part.to_u32())
+        rem -= part
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_u64_entry(mut st: AdaptiveStage, b: u64, key_bits: u64, count: u32) {
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let si = as_slab_active(mut st, c, 13u64)
+    let hdr: [u8; 13] = [0u8; 13]
+    hdr[0u64] = sub
+    std.bytes.store_u64_le_slice(mut hdr, 1u64, key_bits)
+    std.bytes.store_u32_le_slice(mut hdr, 9u64, count)
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..13u64])
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_u64_entry_u64(mut st: AdaptiveStage, b: u64, key_bits: u64, count: u64) {
+    let rem = count
+    let max_u32 = std.u32.MAX.to_u64()
+    while rem > 0u64 {
+        let part = if rem > max_u32 { max_u32 } else { rem }
+        as_stage_u64_entry(mut st, b, key_bits, part.to_u32())
+        rem -= part
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_ensure_comb32(mut st: AdaptiveStage) {
+    if st.comb_cnts.len() != COMB_FIXED_SLOTS {
+        st.comb_keys32 = Vec.filled(COMB_FIXED_SLOTS, 0u32)
+        st.comb_cnts = Vec.filled(COMB_FIXED_SLOTS, 0u32)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_ensure_comb64(mut st: AdaptiveStage) {
+    if st.comb_cnts.len() != COMB_FIXED_SLOTS {
+        st.comb_keys64 = Vec.filled(COMB_FIXED_SLOTS, 0u64)
+        st.comb_cnts = Vec.filled(COMB_FIXED_SLOTS, 0u32)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_ensure_comb_intstr(mut st: AdaptiveStage, has_hi: bool) {
+    if st.comb_cnts.len() != COMB_INTSTR_SLOTS {
+        st.comb_keys64 = Vec.filled(COMB_INTSTR_SLOTS, 0u64)
+        st.comb_cnts = Vec.filled(COMB_INTSTR_SLOTS, 0u32)
+        if has_hi {
+            st.comb_hi64 = Vec.filled(COMB_INTSTR_SLOTS, 0u64)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb_hash_by_kind(kind: AdaptiveKind, k: u64) -> u64 {
+    match kind {
+        .I32Count => key_hash_i64(k.to_u32().to_i32().to_i64()),
+        .U32Count => key_hash_u64(k.to_u32().to_u64()),
+        .I64Count => key_hash_i64(k.to_i64()),
+        _ => key_hash_u64(k),
+    }
+}
+
+@overflow(wrap)
+priv fn as_flush_combiner(mut st: AdaptiveStage) {
+    if st.comb_cnts.len() == 0u64 {
+        return
+    }
+    match st.kind {
+        .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+            let i = 0u64
+            while i < COMB_INTSTR_SLOTS {
+                let cnt = st.comb_cnts[i]
+                if cnt > 0u32 {
+                    let lo = st.comb_keys64[i]
+                    let hi = if has_hi { st.comb_hi64[i] } else { 0u64 }
+                    let h = hash_int_str_key(lo, hi, has_hi, [])
+                    let b = adaptive_bucket_of_hash(h)
+                    as_stage_intstr_empty_rec(
+                        mut st, lo, hi, lo_width, has_hi, hi_width, b, cnt
+                    )
+                    st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], cnt.to_u64())
+                    st.comb_cnts[i] = 0u32
+                }
+                i += 1u64
+            }
+            return
+        }
+        _ => {}
+    }
+    let is32 = match st.kind {
+        .I32Count | .U32Count => true,
+        _ => false,
+    }
+    let i = 0u64
+    while i < COMB_FIXED_SLOTS {
+        let cnt = st.comb_cnts[i]
+        if cnt > 0u32 {
+            if is32 {
+                let k = st.comb_keys32[i]
+                let h = as_comb_hash_by_kind(st.kind, k.to_u64())
+                let b = adaptive_bucket_of_hash(h)
+                as_stage_u32_entry(mut st, b, k, cnt)
+            } else {
+                let k = st.comb_keys64[i]
+                let h = as_comb_hash_by_kind(st.kind, k)
+                let b = adaptive_bucket_of_hash(h)
+                as_stage_u64_entry(mut st, b, k, cnt)
+            }
+            st.comb_cnts[i] = 0u32
+        }
+        i += 1u64
+    }
+}
+
+// --- Flush all active combiners into slab chains (each slab's .len() is always exact) ---
+
+pub fn AdaptiveStage.flush_all(mut st: AdaptiveStage) {
+    as_flush_combiner(mut st)
+    as_flush_str_comb(mut st, false)
+    as_flush_intstr_comb(mut st, false)
+}
+
+// --- Per-kind block / selected update helpers ---
+
+@inline
+@overflow(wrap)
+priv fn as_comb32_push_delta(
+    mut st: AdaptiveStage,
+    h: u64,
+    b: u64,
+    k: u32,
+    is_signed: bool,
+    delta: u64
+) {
+    if st.comb_bypass_remaining > 0u64 {
+        if delta >= st.comb_bypass_remaining {
+            st.comb_bypass_remaining = 0u64
+            st.comb_enabled = true
+        } else {
+            st.comb_bypass_remaining -= delta
+        }
+        as_stage_u32_entry_u64(mut st, b, k, delta)
+        return
+    }
+    if !st.comb_enabled {
+        as_stage_u32_entry_u64(mut st, b, k, delta)
+        return
+    }
+    as_ensure_comb32(mut st)
+    let slot = (h >> 44u64) & COMB_FIXED_MASK
+    st.comb_window_rows += delta
+    let cur_cnt = st.comb_cnts[slot]
+    let max_u32 = std.u32.MAX.to_u64()
+    if cur_cnt > 0u32 && st.comb_keys32[slot] == k {
+        let sum = cur_cnt.to_u64() + delta
+        if sum <= max_u32 {
+            st.comb_cnts[slot] = sum.to_u32()
+        } else {
+            as_stage_u32_entry(mut st, b, k, cur_cnt)
+            let rem = delta
+            while rem > max_u32 {
+                as_stage_u32_entry(mut st, b, k, std.u32.MAX)
+                rem -= max_u32
+            }
+            st.comb_cnts[slot] = rem.to_u32()
+        }
+        st.comb_window_hits += delta
+    } else {
+        if cur_cnt > 0u32 {
+            let ek = st.comb_keys32[slot]
+            let eh = if is_signed {
+                key_hash_i64(ek.to_i32().to_i64())
+            } else {
+                key_hash_u64(ek.to_u64())
+            }
+            as_stage_u32_entry(mut st, adaptive_bucket_of_hash(eh), ek, cur_cnt)
+        }
+        let rem = delta
+        while rem > max_u32 {
+            as_stage_u32_entry(mut st, b, k, std.u32.MAX)
+            rem -= max_u32
+        }
+        st.comb_keys32[slot] = k
+        st.comb_cnts[slot] = rem.to_u32()
+        if delta > 1u64 {
+            st.comb_window_hits += delta - 1u64
+        }
+    }
+    as_comb_record_window(mut st)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb32_push(mut st: AdaptiveStage, h: u64, b: u64, k: u32, is_signed: bool) {
+    as_comb32_push_delta(mut st, h, b, k, is_signed, 1u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb64_push_delta(
+    mut st: AdaptiveStage,
+    h: u64,
+    b: u64,
+    k: u64,
+    is_signed: bool,
+    delta: u64
+) {
+    if st.comb_bypass_remaining > 0u64 {
+        if delta >= st.comb_bypass_remaining {
+            st.comb_bypass_remaining = 0u64
+            st.comb_enabled = true
+        } else {
+            st.comb_bypass_remaining -= delta
+        }
+        as_stage_u64_entry_u64(mut st, b, k, delta)
+        return
+    }
+    if !st.comb_enabled {
+        as_stage_u64_entry_u64(mut st, b, k, delta)
+        return
+    }
+    as_ensure_comb64(mut st)
+    let slot = (h >> 44u64) & COMB_FIXED_MASK
+    st.comb_window_rows += delta
+    let cur_cnt = st.comb_cnts[slot]
+    let max_u32 = std.u32.MAX.to_u64()
+    if cur_cnt > 0u32 && st.comb_keys64[slot] == k {
+        let sum = cur_cnt.to_u64() + delta
+        if sum <= max_u32 {
+            st.comb_cnts[slot] = sum.to_u32()
+        } else {
+            as_stage_u64_entry(mut st, b, k, cur_cnt)
+            let rem = delta
+            while rem > max_u32 {
+                as_stage_u64_entry(mut st, b, k, std.u32.MAX)
+                rem -= max_u32
+            }
+            st.comb_cnts[slot] = rem.to_u32()
+        }
+        st.comb_window_hits += delta
+    } else {
+        if cur_cnt > 0u32 {
+            let ek = st.comb_keys64[slot]
+            let eh = if is_signed {
+                key_hash_i64(ek.to_i64())
+            } else {
+                key_hash_u64(ek)
+            }
+            as_stage_u64_entry(mut st, adaptive_bucket_of_hash(eh), ek, cur_cnt)
+        }
+        let rem = delta
+        while rem > max_u32 {
+            as_stage_u64_entry(mut st, b, k, std.u32.MAX)
+            rem -= max_u32
+        }
+        st.comb_keys64[slot] = k
+        st.comb_cnts[slot] = rem.to_u32()
+        if delta > 1u64 {
+            st.comb_window_hits += delta - 1u64
+        }
+    }
+    as_comb_record_window(mut st)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb64_push(mut st: AdaptiveStage, h: u64, b: u64, k: u64, is_signed: bool) {
+    as_comb64_push_delta(mut st, h, b, k, is_signed, 1u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_str_rec(mut st: AdaptiveStage, b: u64, key: [u8], h: u64, count: u32) {
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let klen = key.len()
+    let need = 17u64 + klen
+    let si = as_slab_active(mut st, c, need)
+    let hdr: [u8; 17] = [0u8; 17]
+    hdr[0u64] = sub
+    std.bytes.store_u64_le_slice(mut hdr, 1u64, h)
+    std.bytes.store_u32_le_slice(mut hdr, 9u64, count)
+    std.bytes.store_u32_le_slice(mut hdr, 13u64, klen.to_u32())
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..17u64])
+    if klen > 0u64 {
+        st.coarse_slabs[c][si].push_bytes(key)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_str_rec_u64(mut st: AdaptiveStage, b: u64, key: [u8], h: u64, count: u64) {
+    let rem = count
+    let max_u32 = std.u32.MAX.to_u64()
+    while rem > 0u64 {
+        let part = if rem > max_u32 { max_u32 } else { rem }
+        as_stage_str_rec(mut st, b, key, h, part.to_u32())
+        rem -= part
+    }
+}
+
+@overflow(wrap)
+priv fn as_flush_str_comb(mut st: AdaptiveStage, check_ratio: bool) {
+    let groups = StrCountMap.groups_count(st.str_comb)
+    if groups == 0u64 {
+        return
+    }
+    let m = std.mem.replace(mut st.str_comb, StrCountMap.new())
+    if check_ratio && st.comb_map_in_rows * 4u64 < groups * 5u64 {
+        st.comb_map_bypass_remaining = COMB_MAP_BYPASS_ROWS
+    }
+    if st.comb_flush_max.len() != ADAPTIVE_FINE_BUCKETS {
+        st.comb_flush_max = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
+    }
+    st.comb_flush_touched.clear()
+    StrCountMap.for_each_entry(m, { key, h, cnt => {
+        let b = adaptive_bucket_of_hash(h)
+        as_stage_str_rec_u64(mut st, b, key, h, cnt)
+        let prev = st.comb_flush_max[b]
+        if cnt > prev {
+            if prev == 0u64 {
+                st.comb_flush_touched.push(b.to_u16())
+            }
+            st.comb_flush_max[b] = cnt
+        }
+    } })
+    let ti = 0u64
+    let tn = st.comb_flush_touched.len()
+    while ti < tn {
+        let b = st.comb_flush_touched[ti].to_u64()
+        let fm = st.comb_flush_max[b]
+        if fm > 0u64 {
+            st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], fm)
+            st.comb_flush_max[b] = 0u64
+        }
+        ti += 1u64
+    }
+    st.comb_flush_touched.clear()
+    StrCountMap.clear_for_reuse(mut m)
+    st.comb_map_in_rows = 0u64
+    st.str_comb = m
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_str_miss_delta(mut st: AdaptiveStage, h: u64, key: [u8], delta: u64) {
+    st.staged_rows += delta
+    if st.comb_map_bypass_remaining > 0u64 {
+        if delta >= st.comb_map_bypass_remaining {
+            st.comb_map_bypass_remaining = 0u64
+        } else {
+            st.comb_map_bypass_remaining -= delta
+        }
+        let b = adaptive_bucket_of_hash(h)
+        as_stage_str_rec_u64(mut st, b, key, h, delta)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], delta)
+        return
+    }
+    StrCountMap.add_slice_with_hash(mut st.str_comb, key, h, delta)
+    st.comb_map_in_rows += delta
+    if StrCountMap.groups_count(st.str_comb) >= COMB_MAP_MAX_GROUPS
+        || StrCountMap.arena_bytes(st.str_comb) >= COMB_MAP_MAX_ARENA
+    {
+        as_flush_str_comb(mut st, true)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_str_miss(mut st: AdaptiveStage, h: u64, key: [u8]) {
+    as_stage_str_miss_delta(mut st, h, key, 1u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_intstr_empty_rec(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    b: u64,
+    count: u32
+) {
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let need = 1u64 + lo_w.to_u64() + (if has_hi { hi_w.to_u64() } else { 0u64 }) + 4u64
+    let si = as_slab_active(mut st, c, need)
+    let hdr: [u8; 21] = [0u8; 21]
+    hdr[0u64] = sub
+    let pos = as_store_width_le_slice(mut hdr, 1u64, lo, lo_w)
+    if has_hi {
+        pos = as_store_width_le_slice(mut hdr, pos, hi, hi_w)
+    }
+    std.bytes.store_u32_le_slice(mut hdr, pos, INTSTR_EMPTY_FLAG | (count & INTSTR_EMPTY_COUNT_MASK))
+    pos += 4u64
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..pos])
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_intstr_empty_rec_u64(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    b: u64,
+    count: u64
+) {
+    let rem = count
+    let max_part = INTSTR_EMPTY_COUNT_MASK.to_u64()
+    while rem > 0u64 {
+        let part = if rem > max_part { max_part } else { rem }
+        as_stage_intstr_empty_rec(mut st, lo, hi, lo_w, has_hi, hi_w, b, part.to_u32())
+        rem -= part
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_intstr_nonempty_rec(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    b: u64,
+    key: [u8],
+    count: u32
+) {
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let klen = key.len()
+    let is_unit = count == 1u32
+    let need = 1u64 + lo_w.to_u64() + (if has_hi { hi_w.to_u64() } else { 0u64 })
+        + (if is_unit { 4u64 } else { 8u64 }) + klen
+    let si = as_slab_active(mut st, c, need)
+    let hdr: [u8; 25] = [0u8; 25]
+    hdr[0u64] = sub
+    let pos = as_store_width_le_slice(mut hdr, 1u64, lo, lo_w)
+    if has_hi {
+        pos = as_store_width_le_slice(mut hdr, pos, hi, hi_w)
+    }
+    if is_unit {
+        std.bytes.store_u32_le_slice(mut hdr, pos, INTSTR_UNIT_FLAG | (klen.to_u32() & INTSTR_LEN_MASK))
+        pos += 4u64
+    } else {
+        std.bytes.store_u32_le_slice(mut hdr, pos, klen.to_u32() & INTSTR_LEN_MASK)
+        std.bytes.store_u32_le_slice(mut hdr, pos + 4u64, count)
+        pos += 8u64
+    }
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..pos])
+    if klen > 0u64 {
+        st.coarse_slabs[c][si].push_bytes(key)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_intstr_nonempty_rec_u64(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    b: u64,
+    key: [u8],
+    count: u64
+) {
+    let rem = count
+    let max_u32 = std.u32.MAX.to_u64()
+    while rem > 0u64 {
+        let part = if rem > max_u32 { max_u32 } else { rem }
+        as_stage_intstr_nonempty_rec(
+            mut st, lo, hi, lo_w, has_hi, hi_w, b, key, part.to_u32()
+        )
+        rem -= part
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb_intstr_empty_push_delta(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    h: u64,
+    delta: u64
+) {
+    st.staged_rows += delta
+    if st.comb_bypass_remaining > 0u64 {
+        if delta >= st.comb_bypass_remaining {
+            st.comb_bypass_remaining = 0u64
+            st.comb_enabled = true
+        } else {
+            st.comb_bypass_remaining -= delta
+        }
+        let b = adaptive_bucket_of_hash(h)
+        as_stage_intstr_empty_rec_u64(mut st, lo, hi, lo_w, has_hi, hi_w, b, delta)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], delta)
+        return
+    }
+    if !st.comb_enabled {
+        let b = adaptive_bucket_of_hash(h)
+        as_stage_intstr_empty_rec_u64(mut st, lo, hi, lo_w, has_hi, hi_w, b, delta)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], delta)
+        return
+    }
+    as_ensure_comb_intstr(mut st, has_hi)
+    let slot = (h >> 44u64) & COMB_INTSTR_MASK
+    st.comb_window_rows += delta
+    let cur_cnt = st.comb_cnts[slot]
+    let max_part = INTSTR_EMPTY_COUNT_MASK.to_u64()
+    if cur_cnt > 0u32 && st.comb_keys64[slot] == lo && (!has_hi || st.comb_hi64[slot] == hi) {
+        let sum = cur_cnt.to_u64() + delta
+        if sum <= max_part {
+            st.comb_cnts[slot] = sum.to_u32()
+        } else {
+            let b = adaptive_bucket_of_hash(h)
+            as_stage_intstr_empty_rec(mut st, lo, hi, lo_w, has_hi, hi_w, b, cur_cnt)
+            st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], cur_cnt.to_u64())
+            let rem = delta
+            while rem > max_part {
+                as_stage_intstr_empty_rec(mut st, lo, hi, lo_w, has_hi, hi_w, b, INTSTR_EMPTY_COUNT_MASK)
+                st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], max_part)
+                rem -= max_part
+            }
+            st.comb_cnts[slot] = rem.to_u32()
+        }
+        st.comb_window_hits += delta
+        as_comb_record_window(mut st)
+        return
+    }
+    if cur_cnt > 0u32 {
+        let old_lo = st.comb_keys64[slot]
+        let old_hi = if has_hi { st.comb_hi64[slot] } else { 0u64 }
+        let old_h = hash_int_str_key(old_lo, old_hi, has_hi, [])
+        let old_b = adaptive_bucket_of_hash(old_h)
+        as_stage_intstr_empty_rec(mut st, old_lo, old_hi, lo_w, has_hi, hi_w, old_b, cur_cnt)
+        st.bucket_ub[old_b] = as_sat_add(st.bucket_ub[old_b], cur_cnt.to_u64())
+    }
+    let rem = delta
+    while rem > max_part {
+        let b = adaptive_bucket_of_hash(h)
+        as_stage_intstr_empty_rec(mut st, lo, hi, lo_w, has_hi, hi_w, b, INTSTR_EMPTY_COUNT_MASK)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], max_part)
+        rem -= max_part
+    }
+    st.comb_keys64[slot] = lo
+    if has_hi {
+        st.comb_hi64[slot] = hi
+    }
+    st.comb_cnts[slot] = rem.to_u32()
+    if delta > 1u64 {
+        st.comb_window_hits += delta - 1u64
+    }
+    as_comb_record_window(mut st)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_comb_intstr_empty_push(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    h: u64
+) {
+    as_comb_intstr_empty_push_delta(mut st, lo, hi, lo_w, has_hi, hi_w, h, 1u64)
+}
+
+@overflow(wrap)
+priv fn as_flush_intstr_comb(mut st: AdaptiveStage, check_ratio: bool) {
+    let (lo_width, has_hi, hi_width) = match st.kind {
+        .IntStrCount { lo_width, has_hi, hi_width, .. } => (lo_width, has_hi, hi_width),
+        _ => return,
+    }
+    let groups = IntStrCountMap.groups_count(st.intstr_comb)
+    if groups == 0u64 {
+        return
+    }
+    let nm = IntStrCountMap.new()
+    nm.has_hi = has_hi
+    let m = std.mem.replace(mut st.intstr_comb, nm)
+    if check_ratio && st.comb_map_in_rows * 4u64 < groups * 5u64 {
+        st.comb_map_bypass_remaining = COMB_MAP_BYPASS_ROWS
+    }
+    if st.comb_flush_max.len() != ADAPTIVE_FINE_BUCKETS {
+        st.comb_flush_max = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
+    }
+    st.comb_flush_touched.clear()
+    IntStrCountMap.for_each_entry(m, { lo, hi, key, h, cnt => {
+        let b = adaptive_bucket_of_hash(h)
+        if key.len() == 0u64 {
+            as_stage_intstr_empty_rec_u64(
+                mut st, lo, hi, lo_width, has_hi, hi_width, b, cnt
+            )
+        } else {
+            as_stage_intstr_nonempty_rec_u64(
+                mut st, lo, hi, lo_width, has_hi, hi_width, b, key, cnt
+            )
+        }
+        let prev = st.comb_flush_max[b]
+        if cnt > prev {
+            if prev == 0u64 {
+                st.comb_flush_touched.push(b.to_u16())
+            }
+            st.comb_flush_max[b] = cnt
+        }
+    } })
+    let ti = 0u64
+    let tn = st.comb_flush_touched.len()
+    while ti < tn {
+        let b = st.comb_flush_touched[ti].to_u64()
+        let fm = st.comb_flush_max[b]
+        if fm > 0u64 {
+            st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], fm)
+            st.comb_flush_max[b] = 0u64
+        }
+        ti += 1u64
+    }
+    st.comb_flush_touched.clear()
+    IntStrCountMap.clear_for_reuse(mut m)
+    st.comb_map_in_rows = 0u64
+    st.intstr_comb = m
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_intstr_nonempty_miss(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    h: u64,
+    key: [u8]
+) {
+    st.staged_rows += 1u64
+    if st.comb_map_bypass_remaining > 0u64 {
+        st.comb_map_bypass_remaining -= 1u64
+        let b = adaptive_bucket_of_hash(h)
+        as_stage_intstr_nonempty_rec(mut st, lo, hi, lo_w, has_hi, hi_w, b, key, 1u32)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+        return
+    }
+    IntStrCountMap.add_with_hash(mut st.intstr_comb, lo, hi, key, h, 1u64)
+    st.comb_map_in_rows += 1u64
+    if IntStrCountMap.groups_count(st.intstr_comb) >= COMB_MAP_MAX_GROUPS
+        || IntStrCountMap.arena_bytes(st.intstr_comb) >= COMB_MAP_MAX_ARENA
+    {
+        as_flush_intstr_comb(mut st, true)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_intstr_rec(
+    mut st: AdaptiveStage,
+    lo: u64,
+    hi: u64,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    h: u64,
+    key: [u8]
+) {
+    if key.len() == 0u64 {
+        as_comb_intstr_empty_push(mut st, lo, hi, lo_w, has_hi, hi_w, h)
+    } else {
+        as_stage_intstr_nonempty_miss(mut st, lo, hi, lo_w, has_hi, hi_w, h, key)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_update_fixed_ub(
+    mut st: AdaptiveStage,
+    b: u64,
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64
+) {
+    if ub_arg_idx < 0i8 {
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+        return
+    }
+    let val = if ub_arg_idx == 0i8 {
+        a0
+    } else if ub_arg_idx == 1i8 {
+        a1
+    } else if ub_arg_idx == 2i8 {
+        a2
+    } else {
+        a3
+    }
+    if ub_is_signed_sum {
+        let sv = val.to_i64()
+        if sv < 0i64 {
+            st.has_negative_sum_arg = true
+        } else {
+            st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], sv.to_u64())
+        }
+    } else {
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], val)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_pair_rec(mut st: AdaptiveStage, h: u64, k0: u64, k1: u64) {
+    let b = adaptive_bucket_of_hash(h)
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let si = as_slab_active(mut st, c, 17u64)
+    let hdr: [u8; 17] = [0u8; 17]
+    hdr[0u64] = sub
+    std.bytes.store_u64_le_slice(mut hdr, 1u64, k0)
+    std.bytes.store_u64_le_slice(mut hdr, 9u64, k1)
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..17u64])
+    st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+    st.staged_rows += 1u64
+}
+
+@inline
+@overflow(wrap)
+priv fn as_stage_fixed256_rec(
+    mut st: AdaptiveStage,
+    h: u64,
+    k0: u64,
+    k1: u64,
+    k2: u64,
+    k3: u64
+) {
+    let b = adaptive_bucket_of_hash(h)
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let si = as_slab_active(mut st, c, 33u64)
+    let hdr: [u8; 33] = [0u8; 33]
+    hdr[0u64] = sub
+    std.bytes.store_u64_le_slice(mut hdr, 1u64, k0)
+    std.bytes.store_u64_le_slice(mut hdr, 9u64, k1)
+    std.bytes.store_u64_le_slice(mut hdr, 17u64, k2)
+    std.bytes.store_u64_le_slice(mut hdr, 25u64, k3)
+    st.coarse_slabs[c][si].push_bytes(hdr[0u64..33u64])
+    st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+    st.staged_rows += 1u64
+}
+
+@inline
+@overflow(wrap)
+priv fn as_intstr_read_zext_at(col: bh_types.ColumnData, row: u64) -> Option<u64> {
+    match col {
+        .UInt8(xs) => .Some(xs[row].to_u64()),
+        .Int8(xs) => .Some(xs[row].to_u8().to_u64()),
+        .Bool(xs) => .Some(xs[row].to_u64()),
+        .UInt16(xs) => .Some(xs[row].to_u64()),
+        .Int16(xs) => .Some(xs[row].to_u16().to_u64()),
+        .Date(xs) => .Some(xs[row].to_u64()),
+        .UInt32(xs) => .Some(xs[row].to_u64()),
+        .Int32(xs) => .Some(xs[row].to_u32().to_u64()),
+        .DateTime(xs) => .Some(xs[row].to_u64()),
+        .UInt64(xs) => .Some(xs[row]),
+        .Int64(xs) => .Some(xs[row].to_u64()),
+        _ => .None,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_col_is_supported_int(col: bh_types.ColumnData) -> bool {
+    match col {
+        .UInt8(_) | .Int8(_) | .Bool(_)
+        | .UInt16(_) | .Int16(_) | .Date(_)
+        | .UInt32(_) | .Int32(_) | .DateTime(_)
+        | .UInt64(_) | .Int64(_) => true,
+        _ => false,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_col_is_supported_fixed_arg(col: bh_types.ColumnData) -> bool {
+    match col {
+        .UInt8(_) | .Int8(_) | .Bool(_)
+        | .UInt16(_) | .Int16(_) | .Date(_)
+        | .UInt32(_) | .Int32(_) | .DateTime(_) | .Date32(_)
+        | .UInt64(_) | .Int64(_)
+        | .Float32(_) | .Float64(_) => true,
+        .Sparse(sp) => as_col_is_supported_fixed_arg(std.Box.view(sp.values)),
+        _ => false,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_fixed_int_at(col: bh_types.ColumnData, row: u64) -> u64 {
+    match col {
+        .UInt8(xs) => xs[row].to_u64(),
+        .Int8(xs) => xs[row].to_i64().to_u64(),
+        .Bool(xs) => xs[row].to_u64(),
+        .UInt16(xs) => xs[row].to_u64(),
+        .Int16(xs) => xs[row].to_i64().to_u64(),
+        .Date(xs) => xs[row].to_u64(),
+        .UInt32(xs) => xs[row].to_u64(),
+        .Int32(xs) => xs[row].to_i64().to_u64(),
+        .DateTime(xs) => xs[row].to_u64(),
+        .Date32(xs) => xs[row].to_i64().to_u64(),
+        .UInt64(xs) => xs[row],
+        .Int64(xs) => xs[row].to_u64(),
+        .Sparse(sp) => {
+            match bh_types.sparse_find(sp.indices.view_of(), row) {
+                .Some(j) => as_fixed_int_at(std.Box.view(sp.values), j),
+                .None => 0u64,
+            }
+        }
+        _ => 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn as_fixed_arg_at(col: bh_types.ColumnData, row: u64, as_float: bool) -> u64 {
+    if as_float {
+        match col {
+            .Float32(xs) => std.f64.to_bits(xs[row].to_f64()),
+            .Float64(xs) => std.f64.to_bits(xs[row]),
+            .Sparse(sp) => {
+                match bh_types.sparse_find(sp.indices.view_of(), row) {
+                    .Some(j) => as_fixed_arg_at(std.Box.view(sp.values), j, true),
+                    .None => 0u64,
+                }
+            }
+            _ => std.f64.to_bits(as_fixed_int_at(col, row).to_i64().to_f64()),
+        }
+    } else {
+        as_fixed_int_at(col, row)
+    }
+}
+
+priv fn as_plan_arg_is_float(plans: [FixedAggPlan]) -> [bool; 4] {
+    let out: [bool; 4] = [false; 4]
+    let ai = 0u64
+    let pi = 0u64
+    while pi < plans.len() {
+        match plans[pi].kind {
+            .Count => {}
+            .SumF | .AvgF => {
+                if ai < 4u64 { out[ai] = true }
+                ai += 1u64
+            }
+            _ => { ai += 1u64 }
+        }
+        pi += 1u64
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn as_pack_fixed128_row(key_cols: [bh_types.Column], row: u64) -> (u64, u64) {
+    let lo = 0u64
+    let hi = 0u64
+    let bitoff = 0u64
+    let c = 0u64
+    while c < key_cols.len() {
+        let w = key_col_width(key_cols[c].data)
+        if w > 0u64 {
+            let v = key_col_raw_bits_at(key_cols[c].data, row)
+            let (nlo, nhi) = fixed128_or_bits(lo, hi, v, bitoff, w)
+            lo = nlo
+            hi = nhi
+            bitoff += w * 8u64
+        }
+        c += 1u64
+    }
+    (lo, hi)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_pack_fixed256_row(key_cols: [bh_types.Column], row: u64) -> (u64, u64, u64, u64) {
+    let w0 = 0u64
+    let w1 = 0u64
+    let w2 = 0u64
+    let w3 = 0u64
+    let bitoff = 0u64
+    let c = 0u64
+    while c < key_cols.len() {
+        let w = key_col_width(key_cols[c].data)
+        if w > 0u64 {
+            let v = key_col_raw_bits_at(key_cols[c].data, row)
+            let (n0, n1, n2, n3) = fixed256_or_bits(w0, w1, w2, w3, v, bitoff, w)
+            w0 = n0
+            w1 = n1
+            w2 = n2
+            w3 = n3
+            bitoff += w * 8u64
+        }
+        c += 1u64
+    }
+    (w0, w1, w2, w3)
+}
+
+@inline
+@overflow(wrap)
+priv fn as_all_key_cols_raw_fixed(key_cols: [bh_types.Column]) -> bool {
+    let c = 0u64
+    while c < key_cols.len() {
+        if key_col_width(key_cols[c].data) == 0u64 {
+            return false
+        }
+        c += 1u64
+    }
+    key_cols.len() > 0u64
+}
+
+// --- Specialized block update loops ---
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_i32_block(
+    mut t: SlotI32CountTable,
+    mut st: AdaptiveStage,
+    xs: [i32],
+    rows: u64
+) {
+    let n = if rows <= xs.len() { rows } else { xs.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let max_u32 = std.u32.MAX.to_u64()
+    let i = 0u64
+    while i < n {
+        let k = xs[i]
+        let run = 1u64
+        while i + run < n && run < max_u32 && xs[i + run] == k {
+            run += 1u64
+        }
+        i += run
+        let h = key_hash_i64(k.to_i64())
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += run
+            let res = slot_i32_count_try_hit_h_delta(mut t, k, h, run.to_u32())
+            if res == 1u8 {
+                st.window_hits += run
+                as_hh_record_window(mut st)
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], run)
+        st.staged_rows += run
+        as_comb32_push_delta(mut st, h, b, k.to_u32(), true, run)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_u32_block(
+    mut t: SlotU32CountTable,
+    mut st: AdaptiveStage,
+    xs: [u32],
+    rows: u64
+) {
+    let n = if rows <= xs.len() { rows } else { xs.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let max_u32 = std.u32.MAX.to_u64()
+    let i = 0u64
+    while i < n {
+        let k = xs[i]
+        let run = 1u64
+        while i + run < n && run < max_u32 && xs[i + run] == k {
+            run += 1u64
+        }
+        i += run
+        let h = key_hash_u64(k.to_u64())
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += run
+            let res = slot_u32_count_try_hit_h_delta(mut t, k, h, run.to_u32())
+            if res == 1u8 {
+                st.window_hits += run
+                as_hh_record_window(mut st)
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], run)
+        st.staged_rows += run
+        as_comb32_push_delta(mut st, h, b, k, false, run)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_i64_block(
+    mut t: SlotI64CountTable,
+    mut st: AdaptiveStage,
+    xs: [i64],
+    rows: u64
+) {
+    let n = if rows <= xs.len() { rows } else { xs.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let k = xs[i]
+        let run = 1u64
+        while i + run < n && xs[i + run] == k {
+            run += 1u64
+        }
+        i += run
+        let h = key_hash_i64(k)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += run
+            if slot_i64_count_try_hit_h_delta(mut t, k, h, run) {
+                st.window_hits += run
+                as_hh_record_window(mut st)
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], run)
+        st.staged_rows += run
+        as_comb64_push_delta(mut st, h, b, k.to_u64(), true, run)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_u64_block(
+    mut t: SlotU64CountTable,
+    mut st: AdaptiveStage,
+    xs: [u64],
+    rows: u64
+) {
+    let n = if rows <= xs.len() { rows } else { xs.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let k = xs[i]
+        let run = 1u64
+        while i + run < n && xs[i + run] == k {
+            run += 1u64
+        }
+        i += run
+        let h = key_hash_u64(k)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += run
+            if slot_u64_count_try_hit_h_delta(mut t, k, h, run) {
+                st.window_hits += run
+                as_hh_record_window(mut st)
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], run)
+        st.staged_rows += run
+        as_comb64_push_delta(mut st, h, b, k, false, run)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_str_block(
+    mut m: StrCountMap,
+    mut st: AdaptiveStage,
+    sc: bh_types.StringColumn,
+    rows: u64
+) {
+    let n = if rows <= sc.len() { rows } else { sc.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let prev_off = offs[i]
+        let prev_end = offs[i + 1u64]
+        let slen = prev_end - prev_off
+        let run = 1u64
+        while i + run < n {
+            let n0 = offs[i + run]
+            let n1 = offs[i + run + 1u64]
+            if n1 - n0 != slen {
+                break
+            }
+            if slen == 0u64 || as_bytes_eq(bytes, prev_off, n0, slen) {
+                run += 1u64
+            } else {
+                break
+            }
+        }
+        i += run
+        let key = bytes[prev_off..prev_end]
+        let h = bh_hash.fast_hash_bytes(key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += run
+            if StrCountMap.try_hit_slice_h_delta(mut m, key, h, run) {
+                st.window_hits += run
+                as_hh_record_window(mut st)
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_str_miss_delta(mut st, h, key, run)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_i64(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [i64],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u64()
+        let s0 = offs[i]
+        let s1 = offs[i + 1u64]
+        if s0 == s1 {
+            let run = 1u64
+            while i + run < n
+                && offs[i + run] == offs[i + run + 1u64]
+                && xs[i + run].to_u64() == lo
+            {
+                run += 1u64
+            }
+            i += run
+            let h = hash_int_str_key(lo, 0u64, false, [])
+            if !bypass_chunk && !st.bypass_hh {
+                st.window_rows += run
+                if IntStrCountMap.try_hit_h_delta(mut m, lo, 0u64, [], h, run) {
+                    st.window_hits += run
+                    as_hh_record_window(mut st)
+                    continue
+                }
+                as_hh_record_window(mut st)
+            }
+            as_comb_intstr_empty_push_delta(mut st, lo, 0u64, lo_w, false, 0u8, h, run)
+            continue
+        }
+        let key = bytes[s0..s1]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_nonempty_miss(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_u64(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [u64],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i]
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_i32(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [i32],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u32().to_u64()
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_u32(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [u32],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u64()
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_i16(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [i16],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u16().to_u64()
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_u16(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [u16],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u64()
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_i8(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [i8],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u8().to_u64()
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_1int_u8(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    xs: [u8],
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n = if n0 <= xs.len() { n0 } else { xs.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = xs[i].to_u64()
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, 0u64, false, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, 0u64, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, 0u64, lo_w, false, 0u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_2int_general(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    c0: bh_types.ColumnData,
+    c1: bh_types.ColumnData,
+    sc: bh_types.StringColumn,
+    lo_w: u8,
+    hi_w: u8,
+    rows: u64
+) -> bool {
+    if !as_col_is_supported_int(c0) || !as_col_is_supported_int(c1) {
+        return false
+    }
+    let n = if rows <= sc.len() { rows } else { sc.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let .Some(lo) = as_intstr_read_zext_at(c0, i) else { return false }
+        let .Some(hi) = as_intstr_read_zext_at(c1, i) else { return false }
+        let key = bytes[offs[i]..offs[i + 1u64]]
+        let h = hash_int_str_key(lo, hi, true, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, hi, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, hi, lo_w, true, hi_w, h, key)
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_2int_i64_u8(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    c0: [i64],
+    c1: [u8],
+    sc: bh_types.StringColumn,
+    rows: u64
+) {
+    let n0 = if rows <= sc.len() { rows } else { sc.len() }
+    let n1 = if n0 <= c0.len() { n0 } else { c0.len() }
+    let n = if n1 <= c1.len() { n1 } else { c1.len() }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let lo = c0[i].to_u64()
+        let hi = c1[i].to_u64()
+        let s0 = offs[i]
+        let s1 = offs[i + 1u64]
+        if s0 == s1 {
+            let run = 1u64
+            while i + run < n
+                && offs[i + run] == offs[i + run + 1u64]
+                && c0[i + run].to_u64() == lo
+                && c1[i + run].to_u64() == hi
+            {
+                run += 1u64
+            }
+            i += run
+            let h = hash_int_str_key(lo, hi, true, [])
+            if !bypass_chunk && !st.bypass_hh {
+                st.window_rows += run
+                if IntStrCountMap.try_hit_h_delta(mut m, lo, hi, [], h, run) {
+                    st.window_hits += run
+                    as_hh_record_window(mut st)
+                    continue
+                }
+                as_hh_record_window(mut st)
+            }
+            as_comb_intstr_empty_push_delta(mut st, lo, hi, 8u8, true, 1u8, h, run)
+            continue
+        }
+        let key = bytes[s0..s1]
+        let h = hash_int_str_key(lo, hi, true, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, hi, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_nonempty_miss(mut st, lo, hi, 8u8, true, 1u8, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_intstr_block(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    rows: u64
+) -> bool {
+    let scol = u64.MAX
+    let icol0 = u64.MAX
+    let icol1 = u64.MAX
+    let c = 0u64
+    while c < key_cols.len() {
+        match key_cols[c].data {
+            .String(_) => {
+                if scol != u64.MAX { return false }
+                scol = c
+            }
+            _ => {
+                if icol0 == u64.MAX {
+                    icol0 = c
+                } else if icol1 == u64.MAX {
+                    icol1 = c
+                } else {
+                    return false
+                }
+            }
+        }
+        c += 1u64
+    }
+    if scol == u64.MAX || icol0 == u64.MAX {
+        return false
+    }
+    let .String(sc) = key_cols[scol].data else { return false }
+    if !has_hi {
+        if icol1 != u64.MAX {
+            return false
+        }
+        match key_cols[icol0].data {
+            .Int64(xs) => { as_update_intstr_1int_i64(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt64(xs) => { as_update_intstr_1int_u64(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .Int32(xs) => { as_update_intstr_1int_i32(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt32(xs) | .DateTime(xs) => { as_update_intstr_1int_u32(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .Int16(xs) => { as_update_intstr_1int_i16(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt16(xs) | .Date(xs) => { as_update_intstr_1int_u16(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .Int8(xs) => { as_update_intstr_1int_i8(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt8(xs) | .Bool(xs) => { as_update_intstr_1int_u8(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            _ => false,
+        }
+    } else {
+        if icol1 == u64.MAX {
+            return false
+        }
+        let d0 = key_cols[icol0].data
+        let d1 = key_cols[icol1].data
+        if lo_w == 8u8 && hi_w == 1u8 {
+            match (d0, d1) {
+                (.Int64(x0), .UInt8(x1)) => {
+                    as_update_intstr_2int_i64_u8(mut m, mut st, x0.view_of(), x1.view_of(), sc, rows)
+                    return true
+                }
+                _ => {}
+            }
+        }
+        as_update_intstr_2int_general(mut m, mut st, d0, d1, sc, lo_w, hi_w, rows)
+    }
+}
+
+// Q32 fast path: (i64, i32, i16, i16) -> 16 bytes/row!
+@inline(never)
+@overflow(wrap)
+priv fn as_update_fixed_q32_i16(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    k0s: [i64],
+    k1s: [i32],
+    a0s: [i16],
+    a1s: [i16],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) {
+    let n = rows
+    if k0s.len() < n { n = k0s.len() }
+    if k1s.len() < n { n = k1s.len() }
+    if a0s.len() < n { n = a0s.len() }
+    if a1s.len() < n { n = a1s.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let hdr: [u8; 17] = [0u8; 17]
+    let i = 0u64
+    while i < n {
+        let k0 = k0s[i].to_u64()
+        let k1 = k1s[i].to_i64().to_u64()
+        let v0 = a0s[i]
+        let v1 = a1s[i]
+        let h = key_hash_pair_i64(k0, k1)
+        let a0 = v0.to_i64().to_u64()
+        let a1 = v1.to_i64().to_u64()
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, 0u64, 0u64)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let si = as_slab_active(mut st, c, 17u64)
+        hdr[0u64] = sub
+        std.bytes.store_u64_le_slice(mut hdr, 1u64, k0)
+        std.bytes.store_u32_le_slice(mut hdr, 9u64, k1s[i].to_u32())
+        std.bytes.store_u16_le_slice(mut hdr, 13u64, v0.to_u16())
+        std.bytes.store_u16_le_slice(mut hdr, 15u64, v1.to_u16())
+        st.coarse_slabs[c][si].push_bytes(hdr[0u64..17u64])
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, 0u64, 0u64)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+}
+
+// Q32 fast path: (i64, i32, u8, i16) -> 15 bytes/row
+@inline(never)
+@overflow(wrap)
+priv fn as_update_fixed_q32_u8(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    k0s: [i64],
+    k1s: [i32],
+    a0s: [u8],
+    a1s: [i16],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) {
+    let n = rows
+    if k0s.len() < n { n = k0s.len() }
+    if k1s.len() < n { n = k1s.len() }
+    if a0s.len() < n { n = a0s.len() }
+    if a1s.len() < n { n = a1s.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let hdr: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < n {
+        let k0 = k0s[i].to_u64()
+        let k1 = k1s[i].to_i64().to_u64()
+        let v0 = a0s[i]
+        let v1 = a1s[i]
+        let h = key_hash_pair_i64(k0, k1)
+        let a0 = v0.to_u64()
+        let a1 = v1.to_i64().to_u64()
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, 0u64, 0u64)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let si = as_slab_active(mut st, c, 16u64)
+        hdr[0u64] = sub
+        std.bytes.store_u64_le_slice(mut hdr, 1u64, k0)
+        std.bytes.store_u32_le_slice(mut hdr, 9u64, k1s[i].to_u32())
+        hdr[13u64] = v0
+        std.bytes.store_u16_le_slice(mut hdr, 14u64, v1.to_u16())
+        st.coarse_slabs[c][si].push_bytes(hdr[0u64..16u64])
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, 0u64, 0u64)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+}
+
+// Q30 fast path: (i16, i32, i16, i16) -> 10 bytes/row
+@inline(never)
+@overflow(wrap)
+priv fn as_update_fixed_q30_i16(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    k0s: [i16],
+    k1s: [i32],
+    a0s: [i16],
+    a1s: [i16],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) {
+    let n = rows
+    if k0s.len() < n { n = k0s.len() }
+    if k1s.len() < n { n = k1s.len() }
+    if a0s.len() < n { n = a0s.len() }
+    if a1s.len() < n { n = a1s.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let hdr: [u8; 11] = [0u8; 11]
+    let i = 0u64
+    while i < n {
+        let k0 = k0s[i].to_i64().to_u64()
+        let k1 = k1s[i].to_i64().to_u64()
+        let v0 = a0s[i]
+        let v1 = a1s[i]
+        let h = key_hash_pair_i64(k0, k1)
+        let a0 = v0.to_i64().to_u64()
+        let a1 = v1.to_i64().to_u64()
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, 0u64, 0u64)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let si = as_slab_active(mut st, c, 11u64)
+        hdr[0u64] = sub
+        std.bytes.store_u16_le_slice(mut hdr, 1u64, k0s[i].to_u16())
+        std.bytes.store_u32_le_slice(mut hdr, 3u64, k1s[i].to_u32())
+        std.bytes.store_u16_le_slice(mut hdr, 7u64, v0.to_u16())
+        std.bytes.store_u16_le_slice(mut hdr, 9u64, v1.to_u16())
+        st.coarse_slabs[c][si].push_bytes(hdr[0u64..11u64])
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, 0u64, 0u64)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+}
+
+// Q30 fast path: (i16, i32, u8, i16) -> 9 bytes/row
+@inline(never)
+@overflow(wrap)
+priv fn as_update_fixed_q30_u8(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    k0s: [i16],
+    k1s: [i32],
+    a0s: [u8],
+    a1s: [i16],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) {
+    let n = rows
+    if k0s.len() < n { n = k0s.len() }
+    if k1s.len() < n { n = k1s.len() }
+    if a0s.len() < n { n = a0s.len() }
+    if a1s.len() < n { n = a1s.len() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let hdr: [u8; 10] = [0u8; 10]
+    let i = 0u64
+    while i < n {
+        let k0 = k0s[i].to_i64().to_u64()
+        let k1 = k1s[i].to_i64().to_u64()
+        let v0 = a0s[i]
+        let v1 = a1s[i]
+        let h = key_hash_pair_i64(k0, k1)
+        let a0 = v0.to_u64()
+        let a1 = v1.to_i64().to_u64()
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, 0u64, 0u64)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let si = as_slab_active(mut st, c, 10u64)
+        hdr[0u64] = sub
+        std.bytes.store_u16_le_slice(mut hdr, 1u64, k0s[i].to_u16())
+        std.bytes.store_u32_le_slice(mut hdr, 3u64, k1s[i].to_u32())
+        hdr[7u64] = v0
+        std.bytes.store_u16_le_slice(mut hdr, 8u64, v1.to_u16())
+        st.coarse_slabs[c][si].push_bytes(hdr[0u64..10u64])
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, 0u64, 0u64)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_fixed_block(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    arg_cols: [bh_types.Column],
+    key_kind: FixedRowKeyKind,
+    k0_w: u8,
+    k1_w: u8,
+    arg_count: u8,
+    arg_widths: [u8; 4],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) -> bool {
+    let ac = arg_count.to_u64()
+    if arg_cols.len() < ac {
+        return false
+    }
+    let ai_check = 0u64
+    while ai_check < ac {
+        if !as_col_is_supported_fixed_arg(arg_cols[ai_check].data) {
+            return false
+        }
+        ai_check += 1u64
+    }
+    match key_kind {
+        .U64 | .I64 => {
+            if key_cols.len() != 1u64 || !as_col_is_supported_int(key_cols[0u64].data) {
+                return false
+            }
+        }
+        .Pair => {
+            if key_cols.len() != 2u64
+                || !as_col_is_supported_int(key_cols[0u64].data)
+                || !as_col_is_supported_int(key_cols[1u64].data) {
+                return false
+            }
+        }
+        .Fixed128 => {
+            if !as_all_key_cols_raw_fixed(key_cols) {
+                return false
+            }
+        }
+    }
+    // Check Q32 / Q30 specialized fast paths
+    if key_kind == .Pair && ac == 2u64 {
+        let kd0 = key_cols[0u64].data
+        let kd1 = key_cols[1u64].data
+        let ad0 = arg_cols[0u64].data
+        let ad1 = arg_cols[1u64].data
+        if k0_w == 8u8 && k1_w == 4u8 && arg_widths[1u64] == 2u8 {
+            match (kd0, kd1, ad0, ad1) {
+                (.Int64(k0s), .Int32(k1s), .Int16(a0s), .Int16(a1s)) if arg_widths[0u64] == 2u8 => {
+                    as_update_fixed_q32_i16(
+                        mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                        ub_arg_idx, ub_is_signed_sum, rows
+                    )
+                    return true
+                }
+                (.Int64(k0s), .Int32(k1s), .UInt8(a0s), .Int16(a1s)) if arg_widths[0u64] == 1u8 => {
+                    as_update_fixed_q32_u8(
+                        mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                        ub_arg_idx, ub_is_signed_sum, rows
+                    )
+                    return true
+                }
+                _ => {}
+            }
+        } else if k0_w == 2u8 && k1_w == 4u8 && arg_widths[1u64] == 2u8 {
+            match (kd0, kd1, ad0, ad1) {
+                (.Int16(k0s), .Int32(k1s), .Int16(a0s), .Int16(a1s)) if arg_widths[0u64] == 2u8 => {
+                    as_update_fixed_q30_i16(
+                        mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                        ub_arg_idx, ub_is_signed_sum, rows
+                    )
+                    return true
+                }
+                (.Int16(k0s), .Int32(k1s), .UInt8(a0s), .Int16(a1s)) if arg_widths[0u64] == 1u8 => {
+                    as_update_fixed_q30_u8(
+                        mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                        ub_arg_idx, ub_is_signed_sum, rows
+                    )
+                    return true
+                }
+                _ => {}
+            }
+        }
+    }
+    let is_flt = as_plan_arg_is_float(ft.plans.view_of())
+    let rec_need = 1u64 + k0_w.to_u64() + k1_w.to_u64()
+    if ac > 0u64 { rec_need += arg_widths[0u64].to_u64() }
+    if ac > 1u64 { rec_need += arg_widths[1u64].to_u64() }
+    if ac > 2u64 { rec_need += arg_widths[2u64].to_u64() }
+    if ac > 3u64 { rec_need += arg_widths[3u64].to_u64() }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, rows)
+    let i = 0u64
+    while i < rows {
+        let (k0, k1) = match key_kind {
+            .U64 | .I64 => (as_fixed_int_at(key_cols[0u64].data, i), 0u64),
+            .Pair => (
+                as_fixed_int_at(key_cols[0u64].data, i),
+                as_fixed_int_at(key_cols[1u64].data, i)
+            ),
+            .Fixed128 => as_pack_fixed128_row(key_cols, i),
+        }
+        let h = fixed_row_hash(key_kind, k0, k1)
+        let a0 = if ac > 0u64 { as_fixed_arg_at(arg_cols[0u64].data, i, is_flt[0u64]) } else { 0u64 }
+        let a1 = if ac > 1u64 { as_fixed_arg_at(arg_cols[1u64].data, i, is_flt[1u64]) } else { 0u64 }
+        let a2 = if ac > 2u64 { as_fixed_arg_at(arg_cols[2u64].data, i, is_flt[2u64]) } else { 0u64 }
+        let a3 = if ac > 3u64 { as_fixed_arg_at(arg_cols[3u64].data, i, is_flt[3u64]) } else { 0u64 }
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, a2, a3)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let si = as_slab_active(mut st, c, rec_need)
+        let hdr: [u8; 49] = [0u8; 49]
+        hdr[0u64] = sub
+        let pos = as_store_width_le_slice(mut hdr, 1u64, k0, k0_w)
+        if k1_w > 0u8 {
+            pos = as_store_width_le_slice(mut hdr, pos, k1, k1_w)
+        }
+        if ac > 0u64 { pos = as_store_width_le_slice(mut hdr, pos, a0, arg_widths[0u64]) }
+        if ac > 1u64 { pos = as_store_width_le_slice(mut hdr, pos, a1, arg_widths[1u64]) }
+        if ac > 2u64 { pos = as_store_width_le_slice(mut hdr, pos, a2, arg_widths[2u64]) }
+        if ac > 3u64 { pos = as_store_width_le_slice(mut hdr, pos, a3, arg_widths[3u64]) }
+        st.coarse_slabs[c][si].push_bytes(hdr[0u64..pos])
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, a2, a3)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_pair_block(
+    mut t: SlotPairCountTable,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    fixed128: bool,
+    rows: u64
+) -> bool {
+    if fixed128 {
+        if !as_all_key_cols_raw_fixed(key_cols) {
+            return false
+        }
+    } else if key_cols.len() != 2u64
+        || !as_col_is_supported_int(key_cols[0u64].data)
+        || !as_col_is_supported_int(key_cols[1u64].data) {
+        return false
+    }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, rows)
+    let i = 0u64
+    while i < rows {
+        let (k0, k1) = if fixed128 {
+            as_pack_fixed128_row(key_cols, i)
+        } else {
+            (
+                as_fixed_int_at(key_cols[0u64].data, i),
+                as_fixed_int_at(key_cols[1u64].data, i)
+            )
+        }
+        let h = if fixed128 {
+            key_hash_fixed128(k0, k1)
+        } else {
+            key_hash_pair_i64(k0, k1)
+        }
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_pair_count_try_hit_h(mut t, k0, k1, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_pair_rec(mut st, h, k0, k1)
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_update_fixed256_block(
+    mut t: SlotFixed256CountTable,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    rows: u64
+) -> bool {
+    if !as_all_key_cols_raw_fixed(key_cols) {
+        return false
+    }
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, rows)
+    let i = 0u64
+    while i < rows {
+        let (k0, k1, k2, k3) = as_pack_fixed256_row(key_cols, i)
+        let h = key_hash_fixed256(k0, k1, k2, k3)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_fixed256_count_try_hit_h(mut t, k0, k1, k2, k3, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_fixed256_rec(mut st, h, k0, k1, k2, k3)
+        i += 1u64
+    }
+    true
+}
+
+// --- Public block & selected update entrypoints ---
+
+pub fn adaptive_update_block(
+    mut aos: AosTable,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    arg_cols: [bh_types.Column],
+    rows: u64
+) -> bool {
+    if rows == 0u64 {
+        return true
+    }
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut aos, dummy)
+    let (next_aos, ok): (AosTable, bool) = match move owned {
+        .SlotI32Count(t) => {
+            if st.kind is .I32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .Int32(xs) => {
+                        as_update_i32_block(mut t, mut st, xs.view_of(), rows)
+                        (.SlotI32Count(t), true)
+                    }
+                    _ => (.SlotI32Count(t), false),
+                }
+            } else {
+                (.SlotI32Count(t), false)
+            }
+        }
+        .SlotU32Count(t) => {
+            if st.kind is .U32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .UInt32(xs) | .DateTime(xs) => {
+                        as_update_u32_block(mut t, mut st, xs.view_of(), rows)
+                        (.SlotU32Count(t), true)
+                    }
+                    _ => (.SlotU32Count(t), false),
+                }
+            } else {
+                (.SlotU32Count(t), false)
+            }
+        }
+        .SlotI64Count(t) => {
+            if st.kind is .I64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .Int64(xs) => {
+                        as_update_i64_block(mut t, mut st, xs.view_of(), rows)
+                        (.SlotI64Count(t), true)
+                    }
+                    _ => (.SlotI64Count(t), false),
+                }
+            } else {
+                (.SlotI64Count(t), false)
+            }
+        }
+        .SlotU64Count(t) => {
+            if st.kind is .U64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .UInt64(xs) => {
+                        as_update_u64_block(mut t, mut st, xs.view_of(), rows)
+                        (.SlotU64Count(t), true)
+                    }
+                    _ => (.SlotU64Count(t), false),
+                }
+            } else {
+                (.SlotU64Count(t), false)
+            }
+        }
+        .StrCount(m) => {
+            if st.kind is .StrCount && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .String(sc) => {
+                        as_update_str_block(mut m, mut st, sc, rows)
+                        (.StrCount(m), true)
+                    }
+                    _ => (.StrCount(m), false),
+                }
+            } else {
+                (.StrCount(m), false)
+            }
+        }
+        .IntStrCount(m) => {
+            match st.kind {
+                .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+                    let res = as_update_intstr_block(
+                        mut m, mut st, key_cols, lo_width, has_hi, hi_width, rows
+                    )
+                    (.IntStrCount(m), res)
+                }
+                _ => (.IntStrCount(m), false),
+            }
+        }
+        .FixedRows(ft) => {
+            match st.kind {
+                .FixedRow { key_kind, k0_width, k1_width, arg_count, arg_widths, ub_arg_idx, ub_is_signed_sum, .. } => {
+                    let res = as_update_fixed_block(
+                        mut ft, mut st, key_cols, arg_cols,
+                        key_kind, k0_width, k1_width, arg_count, arg_widths,
+                        ub_arg_idx, ub_is_signed_sum, rows
+                    )
+                    (.FixedRows(ft), res)
+                }
+                _ => (.FixedRows(ft), false),
+            }
+        }
+        .SlotPairCount(t) => {
+            match st.kind {
+                .PairCount { fixed128 } => {
+                    let res = as_update_pair_block(mut t, mut st, key_cols, fixed128, rows)
+                    (.SlotPairCount(t), res)
+                }
+                _ => (.SlotPairCount(t), false),
+            }
+        }
+        .SlotFixed256Count(t) => {
+            if st.kind is .Fixed256Count {
+                let res = as_update_fixed256_block(mut t, mut st, key_cols, rows)
+                (.SlotFixed256Count(t), res)
+            } else {
+                (.SlotFixed256Count(t), false)
+            }
+        }
+        other => (other, false),
+    }
+    aos = next_aos
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_i32(
+    mut t: SlotI32CountTable,
+    mut st: AdaptiveStage,
+    xv: [i32],
+    sel: [u64]
+) {
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let k = xv[sel[i]]
+        let h = key_hash_i64(k.to_i64())
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let res = slot_i32_count_try_hit_h(mut t, k, h)
+            if res == 1u8 {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+        st.staged_rows += 1u64
+        as_comb32_push(mut st, h, b, k.to_u32(), true)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_u32(
+    mut t: SlotU32CountTable,
+    mut st: AdaptiveStage,
+    xv: [u32],
+    sel: [u64]
+) {
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let k = xv[sel[i]]
+        let h = key_hash_u64(k.to_u64())
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let res = slot_u32_count_try_hit_h(mut t, k, h)
+            if res == 1u8 {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+        st.staged_rows += 1u64
+        as_comb32_push(mut st, h, b, k, false)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_i64(
+    mut t: SlotI64CountTable,
+    mut st: AdaptiveStage,
+    xv: [i64],
+    sel: [u64]
+) {
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let k = xv[sel[i]]
+        let h = key_hash_i64(k)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_i64_count_try_hit_h(mut t, k, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+        st.staged_rows += 1u64
+        as_comb64_push(mut st, h, b, k.to_u64(), true)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_u64(
+    mut t: SlotU64CountTable,
+    mut st: AdaptiveStage,
+    xv: [u64],
+    sel: [u64]
+) {
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let k = xv[sel[i]]
+        let h = key_hash_u64(k)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_u64_count_try_hit_h(mut t, k, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        st.bucket_ub[b] = as_sat_add(st.bucket_ub[b], 1u64)
+        st.staged_rows += 1u64
+        as_comb64_push(mut st, h, b, k, false)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_str(
+    mut m: StrCountMap,
+    mut st: AdaptiveStage,
+    sc: bh_types.StringColumn,
+    sel: [u64]
+) {
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let key = bytes[offs[r]..offs[r + 1u64]]
+        let h = bh_hash.fast_hash_bytes(key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if StrCountMap.try_hit_slice_h(mut m, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_str_miss(mut st, h, key)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_intstr(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    lo_width: u8,
+    has_hi: bool,
+    hi_width: u8,
+    sel: [u64]
+) -> bool {
+    let scol = u64.MAX
+    let icol0 = u64.MAX
+    let icol1 = u64.MAX
+    let c = 0u64
+    while c < key_cols.len() {
+        match key_cols[c].data {
+            .String(_) => {
+                if scol != u64.MAX { return false }
+                scol = c
+            }
+            _ => {
+                if icol0 == u64.MAX { icol0 = c }
+                else if icol1 == u64.MAX { icol1 = c }
+                else { return false }
+            }
+        }
+        c += 1u64
+    }
+    if scol == u64.MAX || icol0 == u64.MAX { return false }
+    if has_hi && icol1 == u64.MAX { return false }
+    if !has_hi && icol1 != u64.MAX { return false }
+    if !as_col_is_supported_int(key_cols[icol0].data) { return false }
+    if has_hi && !as_col_is_supported_int(key_cols[icol1].data) { return false }
+    let .String(sc) = key_cols[scol].data else { return false }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let .Some(lo) = as_intstr_read_zext_at(key_cols[icol0].data, r) else {
+            return false
+        }
+        let hi = if has_hi {
+            let .Some(hv) = as_intstr_read_zext_at(key_cols[icol1].data, r) else {
+                return false
+            }
+            hv
+        } else {
+            0u64
+        }
+        let key = bytes[offs[r]..offs[r + 1u64]]
+        let h = hash_int_str_key(lo, hi, has_hi, key)
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, hi, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, hi, lo_width, has_hi, hi_width, h, key)
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn as_sel_fixed(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    arg_cols: [bh_types.Column],
+    key_kind: FixedRowKeyKind,
+    k0_width: u8,
+    k1_width: u8,
+    arg_count: u8,
+    arg_widths: [u8; 4],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    sel: [u64]
+) -> bool {
+    let ac = arg_count.to_u64()
+    if arg_cols.len() < ac { return false }
+    let ai_c = 0u64
+    while ai_c < ac {
+        if !as_col_is_supported_fixed_arg(arg_cols[ai_c].data) { return false }
+        ai_c += 1u64
+    }
+    match key_kind {
+        .U64 | .I64 => {
+            if key_cols.len() != 1u64 || !as_col_is_supported_int(key_cols[0u64].data) {
+                return false
+            }
+        }
+        .Pair => {
+            if key_cols.len() != 2u64
+                || !as_col_is_supported_int(key_cols[0u64].data)
+                || !as_col_is_supported_int(key_cols[1u64].data) {
+                return false
+            }
+        }
+        .Fixed128 => {
+            if !as_all_key_cols_raw_fixed(key_cols) { return false }
+        }
+    }
+    let is_flt = as_plan_arg_is_float(ft.plans.view_of())
+    let rec_need = 1u64 + k0_width.to_u64() + k1_width.to_u64()
+    if ac > 0u64 { rec_need += arg_widths[0u64].to_u64() }
+    if ac > 1u64 { rec_need += arg_widths[1u64].to_u64() }
+    if ac > 2u64 { rec_need += arg_widths[2u64].to_u64() }
+    if ac > 3u64 { rec_need += arg_widths[3u64].to_u64() }
+    let n = sel.len()
+    let bypass_chunk = as_begin_chunk_hh_check(mut st, n)
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let (k0, k1) = match key_kind {
+            .U64 | .I64 => (as_fixed_int_at(key_cols[0u64].data, r), 0u64),
+            .Pair => (
+                as_fixed_int_at(key_cols[0u64].data, r),
+                as_fixed_int_at(key_cols[1u64].data, r)
+            ),
+            .Fixed128 => as_pack_fixed128_row(key_cols, r),
+        }
+        let h = fixed_row_hash(key_kind, k0, k1)
+        let a0 = if ac > 0u64 { as_fixed_arg_at(arg_cols[0u64].data, r, is_flt[0u64]) } else { 0u64 }
+        let a1 = if ac > 1u64 { as_fixed_arg_at(arg_cols[1u64].data, r, is_flt[1u64]) } else { 0u64 }
+        let a2 = if ac > 2u64 { as_fixed_arg_at(arg_cols[2u64].data, r, is_flt[2u64]) } else { 0u64 }
+        let a3 = if ac > 3u64 { as_fixed_arg_at(arg_cols[3u64].data, r, is_flt[3u64]) } else { 0u64 }
+        if !bypass_chunk && !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, a2, a3)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let si = as_slab_active(mut st, c, rec_need)
+        let hdr: [u8; 49] = [0u8; 49]
+        hdr[0u64] = sub
+        let pos = as_store_width_le_slice(mut hdr, 1u64, k0, k0_width)
+        if k1_width > 0u8 {
+            pos = as_store_width_le_slice(mut hdr, pos, k1, k1_width)
+        }
+        if ac > 0u64 { pos = as_store_width_le_slice(mut hdr, pos, a0, arg_widths[0u64]) }
+        if ac > 1u64 { pos = as_store_width_le_slice(mut hdr, pos, a1, arg_widths[1u64]) }
+        if ac > 2u64 { pos = as_store_width_le_slice(mut hdr, pos, a2, arg_widths[2u64]) }
+        if ac > 3u64 { pos = as_store_width_le_slice(mut hdr, pos, a3, arg_widths[3u64]) }
+        st.coarse_slabs[c][si].push_bytes(hdr[0u64..pos])
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, a2, a3)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn adaptive_update_selected(
+    mut aos: AosTable,
+    mut st: AdaptiveStage,
+    key_cols: [bh_types.Column],
+    arg_cols: [bh_types.Column],
+    sel: [u64]
+) -> bool {
+    if sel.len() == 0u64 {
+        return true
+    }
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut aos, dummy)
+    let (next_aos, ok): (AosTable, bool) = match move owned {
+        .SlotI32Count(t) => {
+            if st.kind is .I32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .Int32(xs) => {
+                        as_sel_i32(mut t, mut st, xs.view_of(), sel)
+                        (.SlotI32Count(t), true)
+                    }
+                    _ => (.SlotI32Count(t), false),
+                }
+            } else {
+                (.SlotI32Count(t), false)
+            }
+        }
+        .SlotU32Count(t) => {
+            if st.kind is .U32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .UInt32(xs) | .DateTime(xs) => {
+                        as_sel_u32(mut t, mut st, xs.view_of(), sel)
+                        (.SlotU32Count(t), true)
+                    }
+                    _ => (.SlotU32Count(t), false),
+                }
+            } else {
+                (.SlotU32Count(t), false)
+            }
+        }
+        .SlotI64Count(t) => {
+            if st.kind is .I64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .Int64(xs) => {
+                        as_sel_i64(mut t, mut st, xs.view_of(), sel)
+                        (.SlotI64Count(t), true)
+                    }
+                    _ => (.SlotI64Count(t), false),
+                }
+            } else {
+                (.SlotI64Count(t), false)
+            }
+        }
+        .SlotU64Count(t) => {
+            if st.kind is .U64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .UInt64(xs) => {
+                        as_sel_u64(mut t, mut st, xs.view_of(), sel)
+                        (.SlotU64Count(t), true)
+                    }
+                    _ => (.SlotU64Count(t), false),
+                }
+            } else {
+                (.SlotU64Count(t), false)
+            }
+        }
+        .StrCount(m) => {
+            if st.kind is .StrCount && key_cols.len() == 1u64 {
+                match key_cols[0u64].data {
+                    .String(sc) => {
+                        as_sel_str(mut m, mut st, sc, sel)
+                        (.StrCount(m), true)
+                    }
+                    _ => (.StrCount(m), false),
+                }
+            } else {
+                (.StrCount(m), false)
+            }
+        }
+        .IntStrCount(m) => {
+            match st.kind {
+                .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+                    let res = as_sel_intstr(
+                        mut m, mut st, key_cols, lo_width, has_hi, hi_width, sel
+                    )
+                    (.IntStrCount(m), res)
+                }
+                _ => (.IntStrCount(m), false),
+            }
+        }
+        .FixedRows(ft) => {
+            match st.kind {
+                .FixedRow { key_kind, k0_width, k1_width, arg_count, arg_widths, ub_arg_idx, ub_is_signed_sum, .. } => {
+                    let res = as_sel_fixed(
+                        mut ft, mut st, key_cols, arg_cols,
+                        key_kind, k0_width, k1_width, arg_count, arg_widths,
+                        ub_arg_idx, ub_is_signed_sum, sel
+                    )
+                    (.FixedRows(ft), res)
+                }
+                _ => (.FixedRows(ft), false),
+            }
+        }
+        other => (other, false),
+    }
+    aos = next_aos
+    ok
+}
+
+// --- Spill-native flushing ---
+
+@derive(Copy)
+priv struct AsBucketSize {
+    bucket: u64
+    size: u64
+}
+
+@overflow(wrap)
+pub fn adaptive_spill_to_target(
+    mut st: AdaptiveStage,
+    dir: str,
+    prefix: str,
+    mut spill_seq: u64,
+    target_bytes: u64,
+    mut wave_files: Vec<str>,
+    mut spill_bytes: u64,
+    mut spill_ns: u64
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let t0 = std.perf.now_ns()
+    st.flush_all()
+    let live_bytes = st.estimated_bytes()
+    if live_bytes <= target_bytes {
+        return live_bytes
+    }
+    let items: Vec<AsBucketSize> = []
+    let c = 0u64
+    while c < ADAPTIVE_COARSE_BUCKETS {
+        let sz = 0u64
+        let si = 0u64
+        let slen = st.coarse_slabs[c].len()
+        while si < slen {
+            sz += st.coarse_slabs[c][si].cap()
+            si += 1u64
+        }
+        if sz > 0u64 {
+            items.push(AsBucketSize { bucket: c, size: sz })
+        }
+        c += 1u64
+    }
+    let hh_save = st.intstr_comb.has_hi
+    st.str_comb = StrCountMap.new()
+    let nm_is = IntStrCountMap.new()
+    nm_is.has_hi = hh_save
+    st.intstr_comb = nm_is
+    st.comb_flush_max = []
+    st.comb_flush_touched = []
+    if items.len() == 0u64 {
+        return st.estimated_bytes()
+    }
+    let remaining = st.estimated_bytes()
+    if remaining <= target_bytes {
+        return remaining
+    }
+    items.sort_by { a, b =>
+        if a.size > b.size {
+            .Less
+        } else if a.size < b.size {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let pick_count = 0u64
+    while pick_count < items.len() && (pick_count == 0u64 || remaining > target_bytes) {
+        let sz = items[pick_count].size
+        remaining = if remaining > sz { remaining - sz } else { 0u64 }
+        pick_count += 1u64
+    }
+    let total_raw = 0u64
+    let chk_i = 0u64
+    while chk_i < pick_count {
+        let cg = items[chk_i].bucket
+        let si = 0u64
+        let slen = st.coarse_slabs[cg].len()
+        while si < slen {
+            total_raw += st.coarse_slabs[cg][si].len()
+            si += 1u64
+        }
+        chk_i += 1u64
+    }
+    if total_raw == 0u64 {
+        let di = 0u64
+        while di < pick_count {
+            st.coarse_slabs[items[di].bucket] = []
+            di += 1u64
+        }
+        let t1 = std.perf.now_ns()
+        if t1 >= t0 {
+            spill_ns = as_sat_add(spill_ns, t1 - t0)
+        }
+        return st.estimated_bytes()
+    }
+    let path = build_spill_wave_path(dir, prefix, spill_seq)
+    fs_make_dir_all_spill(dir)?
+    let fd = fs_open_spill_writer(path)?
+    defer fs_close_spill_fd(move fd)
+    errdefer { let _ = fs_remove_spill_quiet(path) }
+    let file_offset = 0u64
+    let pi = 0u64
+    while pi < pick_count {
+        let cg = items[pi].bucket
+        let slen = st.coarse_slabs[cg].len()
+        let raw_len = 0u64
+        let off = file_offset
+        let sj = 0u64
+        while sj < slen {
+            let sv = st.coarse_slabs[cg][sj].view_of()
+            if sv.len() > 0u64 {
+                fs_write_fd_all(fd, sv)?
+                file_offset += sv.len()
+                raw_len += sv.len()
+            }
+            sj += 1u64
+        }
+        if raw_len > 0u64 {
+            st.coarse_spills.push(AdaptiveCoarseSpillEntry {
+                coarse: cg.to_u8()
+                slice: AdaptiveSpillSlice {
+                    path: path.clone()
+                    offset: off
+                    len: raw_len
+                    raw_len: raw_len
+                    compressed: false
+                }
+            })
+        }
+        // Immediately drop slabs for coarse group cg to reclaim 100% physical RAM!
+        st.coarse_slabs[cg] = []
+        pi += 1u64
+    }
+    if file_offset > 0u64 {
+        spill_seq += 1u64
+        wave_files.push(path)
+        spill_bytes = as_sat_add(spill_bytes, file_offset)
+        st.spilled_bytes_total = as_sat_add(st.spilled_bytes_total, file_offset)
+    }
+    let t1 = std.perf.now_ns()
+    if t1 >= t0 {
+        spill_ns = as_sat_add(spill_ns, t1 - t0)
+    }
+    st.estimated_bytes()
+}

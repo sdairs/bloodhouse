@@ -121,6 +121,15 @@ pub enum KeyMode {
 /// Number of second-level hash buckets in two-level aggregation.
 pub const NUM_BUCKETS: u64 = 256u64
 
+/// Configuration for sound Bucket Top-K pruning in adaptive aggregation.
+@derive(Copy, Eq, Show)
+pub struct AggBucketTopKConfig {
+    pub k_eff: u64
+    pub primary_agg_idx: u64
+    pub is_sum: bool
+    pub is_signed_sum: bool
+}
+
 /// Runtime configuration for aggregation memory, two-level switching and external spill.
 pub struct AggConfig {
     pub two_level_threshold: u64 = 65_536u64
@@ -129,6 +138,9 @@ pub struct AggConfig {
     pub spill_prefix: str = "agg"
     pub topk: Option<TopKKeyOrder> = .None
     pub trace_enabled: bool = false
+    pub enable_radix_uniq: bool = false
+    pub bucket_topk: Option<AggBucketTopKConfig> = .None
+    pub enable_adaptive_stage: bool = false
 }
 
 priv struct Bucket {
@@ -315,6 +327,8 @@ pub struct Aggregator {
     priv spill_scratch: SpillScratch
     priv use_aos: bool
     priv aos: Option<AosTable>
+    priv adaptive_stage: Option<AdaptiveStage> = .None
+    priv adaptive_arg_types: Vec<bh_types.DataType> = []
 }
 
 /// Creates an aggregator with default configuration.
@@ -330,9 +344,17 @@ pub fn Aggregator.new_with_config(
 ) -> Aggregator fails { Error } {
     let mode = select_key_mode(key_types)
     let topk_active = cfg.topk.is_some()
+    let use_radix_uniq = mode == .WithoutKey && cfg.enable_radix_uniq
     let built_states: Vec<AggState> = Vec.with_capacity(aggs.len())
     for spec in aggs {
-        built_states.push(make_state(spec)?)
+        if use_radix_uniq {
+            match radix_uniq_state_for_spec(spec) {
+                .Some(st) => built_states.push(st),
+                .None => built_states.push(make_state(spec)?),
+            }
+        } else {
+            built_states.push(make_state(spec)?)
+        }
     }
     let disable_aos = aggs_have_wave65(aggs) || topk_active
     let (aos_opt, states) = if disable_aos {
@@ -353,6 +375,9 @@ pub fn Aggregator.new_with_config(
             spill_prefix: cfg.spill_prefix.clone()
             topk: cfg.topk.clone()
             trace_enabled: cfg.trace_enabled
+            enable_radix_uniq: cfg.enable_radix_uniq
+            bucket_topk: cfg.bucket_topk
+            enable_adaptive_stage: cfg.enable_adaptive_stage
         }
         two_level: false
         scatter_mode: false
@@ -376,6 +401,8 @@ pub fn Aggregator.new_with_config(
         spill_scratch: new_spill_scratch()
         use_aos: use_aos
         aos: aos_opt
+        adaptive_stage: .None
+        adaptive_arg_types: []
     }
 }
 
@@ -614,6 +641,9 @@ pub fn Aggregator.update_block(
             }
         }
         if !compatible {
+            if agg.adaptive_stage is .Some(_) {
+                agg.materialize_adaptive_to_two_level()?
+            }
             agg.materialize_aos()
         } else if agg.two_level {
             if agg.scatter_mode {
@@ -623,6 +653,30 @@ pub fn Aggregator.update_block(
                 return
             }
             update_two_level_aos(mut agg, key_cols, arg_cols, rows, empty_arg_mode)?
+            return
+        } else if agg.adaptive_stage is .Some(_) {
+            let aos_opt = std.mem.replace(mut agg.aos, Option<AosTable>.None)
+            let st_opt = std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None)
+            let .Some(aos) = move aos_opt else {
+                agg.adaptive_stage = st_opt
+                fail Error { msg: "adaptive stage missing AoS table" }
+            }
+            let .Some(st) = move st_opt else {
+                agg.aos = .Some(aos)
+                fail Error { msg: "adaptive stage missing state" }
+            }
+            let ok = agg_adaptive_update_block_data(
+                mut aos, mut st, key_cols, arg_cols, rows
+            )
+            let groups = aos_groups(aos) + st.staged_rows
+            agg.aos = .Some(aos)
+            agg.adaptive_stage = .Some(st)
+            if ok {
+                agg.groups = groups
+                return
+            }
+            agg.materialize_adaptive_to_two_level()?
+            agg.update_block(key_cols, arg_cols, rows)?
             return
         } else {
             let t_opt = std.mem.replace(mut agg.aos, Option<AosTable>.None)
@@ -636,6 +690,15 @@ pub fn Aggregator.update_block(
             )
             agg.scratch_gids = gids_buf
             let groups = aos_groups(new_t)
+            if agg.cfg.enable_adaptive_stage
+                && agg.cfg.topk.is_none()
+                && adaptive_should_freeze_aos(new_t)
+            {
+                match agg.try_freeze_aos_adaptive(move new_t, arg_cols, groups) {
+                    .None => return,
+                    .Some(returned_t) => { new_t = returned_t }
+                }
+            }
             agg.aos = .Some(new_t)
             agg.groups = groups
             if groups > agg.cfg.two_level_threshold {
@@ -1447,9 +1510,38 @@ pub fn Aggregator.update_block_selected(
             }
         }
         if !compatible {
+            if agg.adaptive_stage is .Some(_) {
+                agg.materialize_adaptive_to_two_level()?
+            }
             agg.materialize_aos()
         } else if all_keys_sel && all_args_sel && agg.two_level {
             update_two_level_aos_selected(mut agg, key_cols, arg_cols, sel, empty_arg_mode)?
+            return
+        } else if all_keys_sel && all_args_sel && !agg.two_level && agg.adaptive_stage is .Some(_) {
+            let aos_opt = std.mem.replace(mut agg.aos, Option<AosTable>.None)
+            let st_opt = std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None)
+            let .Some(aos) = move aos_opt else {
+                agg.adaptive_stage = st_opt
+                fail Error { msg: "adaptive stage missing AoS table" }
+            }
+            let .Some(st) = move st_opt else {
+                agg.aos = .Some(aos)
+                fail Error { msg: "adaptive stage missing state" }
+            }
+            let ok = agg_adaptive_update_selected_data(
+                mut aos, mut st, key_cols, arg_cols, sel
+            )
+            let groups = aos_groups(aos) + st.staged_rows
+            agg.aos = .Some(aos)
+            agg.adaptive_stage = .Some(st)
+            if ok {
+                agg.groups = groups
+                return
+            }
+            agg.materialize_adaptive_to_two_level()?
+            agg.update_block_selected(
+                key_cols, key_use_sel, arg_cols, arg_use_sel, sel
+            )?
             return
         } else if all_keys_sel && all_args_sel && !agg.two_level {
             let t_opt = std.mem.replace(mut agg.aos, Option<AosTable>.None)
@@ -1463,6 +1555,15 @@ pub fn Aggregator.update_block_selected(
             )
             agg.scratch_gids = gids_buf
             let groups = aos_groups(t)
+            if agg.cfg.enable_adaptive_stage
+                && agg.cfg.topk.is_none()
+                && adaptive_should_freeze_aos(t)
+            {
+                match agg.try_freeze_aos_adaptive(move t, arg_cols, groups) {
+                    .None => return,
+                    .Some(returned_t) => { t = returned_t }
+                }
+            }
             agg.aos = .Some(t)
             agg.groups = groups
             if groups > agg.cfg.two_level_threshold {
@@ -1478,6 +1579,9 @@ pub fn Aggregator.update_block_selected(
             agg.update_block(g_keys, g_args, k)?
             return
         } else {
+            if agg.adaptive_stage is .Some(_) {
+                agg.materialize_adaptive_to_two_level()?
+            }
             agg.materialize_aos()
         }
     }
@@ -2015,6 +2119,172 @@ priv fn pack_u64_count_buckets(
     agg.groups += new_groups - old_groups
 }
 
+priv fn unpack_i32_count_buckets(
+    mut agg: Aggregator
+) -> Option<(Vec<SlotI32CountTable>, [bool; 256], u64)> {
+    if agg.buckets.len() != NUM_BUCKETS {
+        return .None
+    }
+    let b = 0u64
+    while b < NUM_BUCKETS {
+        let ch = agg.buckets[b]
+        if ch.len() > 0u64 {
+            match ch[ch.len() - 1u64] {
+                .Aos(.SlotI32Count(_)) => {}
+                .Mem(_) => return .None,
+                .Aos(_) => return .None,
+                .Spill(_) => {}
+                .SpillSlice => {}
+                .Scatter(_) => {}
+                .ScatterSpillSlice => {}
+            }
+        }
+        b += 1u64
+    }
+    let tables: Vec<SlotI32CountTable> = Vec.with_capacity(NUM_BUCKETS)
+    let had_aos: [bool; 256] = [false; 256]
+    let old_groups = 0u64
+    b = 0u64
+    while b < NUM_BUCKETS {
+        let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+        if chain.len() > 0u64 {
+            let last_idx = chain.len() - 1u64
+            let last = std.mem.replace(mut chain[last_idx], .Spill(""))
+            match move last {
+                .Aos(at) => {
+                    match move at {
+                        .SlotI32Count(t) => {
+                            old_groups += t.groups
+                            tables.push(t)
+                            had_aos[b] = true
+                        }
+                        other_at => {
+                            chain[last_idx] = .Aos(other_at)
+                            tables.push(slot_i32_count_new())
+                        }
+                    }
+                }
+                other => {
+                    chain[last_idx] = other
+                    tables.push(slot_i32_count_new())
+                }
+            }
+        } else {
+            tables.push(slot_i32_count_new())
+        }
+        agg.buckets[b] = chain
+        b += 1u64
+    }
+    .Some((tables, had_aos, old_groups))
+}
+
+priv fn pack_i32_count_buckets(
+    mut agg: Aggregator,
+    mut tables: Vec<SlotI32CountTable>,
+    had_aos: [bool; 256],
+    old_groups: u64
+) {
+    let new_groups = 0u64
+    let b = 0u64
+    while b < NUM_BUCKETS {
+        let t = std.mem.replace(mut tables[b], slot_i32_count_new())
+        let tg = t.groups
+        new_groups += tg
+        let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+        if had_aos[b] {
+            chain[chain.len() - 1u64] = .Aos(.SlotI32Count(t))
+        } else if tg > 0u64 {
+            chain.push(.Aos(.SlotI32Count(t)))
+        }
+        agg.buckets[b] = chain
+        b += 1u64
+    }
+    agg.groups += new_groups - old_groups
+}
+
+priv fn unpack_u32_count_buckets(
+    mut agg: Aggregator
+) -> Option<(Vec<SlotU32CountTable>, [bool; 256], u64)> {
+    if agg.buckets.len() != NUM_BUCKETS {
+        return .None
+    }
+    let b = 0u64
+    while b < NUM_BUCKETS {
+        let ch = agg.buckets[b]
+        if ch.len() > 0u64 {
+            match ch[ch.len() - 1u64] {
+                .Aos(.SlotU32Count(_)) => {}
+                .Mem(_) => return .None,
+                .Aos(_) => return .None,
+                .Spill(_) => {}
+                .SpillSlice => {}
+                .Scatter(_) => {}
+                .ScatterSpillSlice => {}
+            }
+        }
+        b += 1u64
+    }
+    let tables: Vec<SlotU32CountTable> = Vec.with_capacity(NUM_BUCKETS)
+    let had_aos: [bool; 256] = [false; 256]
+    let old_groups = 0u64
+    b = 0u64
+    while b < NUM_BUCKETS {
+        let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+        if chain.len() > 0u64 {
+            let last_idx = chain.len() - 1u64
+            let last = std.mem.replace(mut chain[last_idx], .Spill(""))
+            match move last {
+                .Aos(at) => {
+                    match move at {
+                        .SlotU32Count(t) => {
+                            old_groups += t.groups
+                            tables.push(t)
+                            had_aos[b] = true
+                        }
+                        other_at => {
+                            chain[last_idx] = .Aos(other_at)
+                            tables.push(slot_u32_count_new())
+                        }
+                    }
+                }
+                other => {
+                    chain[last_idx] = other
+                    tables.push(slot_u32_count_new())
+                }
+            }
+        } else {
+            tables.push(slot_u32_count_new())
+        }
+        agg.buckets[b] = chain
+        b += 1u64
+    }
+    .Some((tables, had_aos, old_groups))
+}
+
+priv fn pack_u32_count_buckets(
+    mut agg: Aggregator,
+    mut tables: Vec<SlotU32CountTable>,
+    had_aos: [bool; 256],
+    old_groups: u64
+) {
+    let new_groups = 0u64
+    let b = 0u64
+    while b < NUM_BUCKETS {
+        let t = std.mem.replace(mut tables[b], slot_u32_count_new())
+        let tg = t.groups
+        new_groups += tg
+        let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+        if had_aos[b] {
+            chain[chain.len() - 1u64] = .Aos(.SlotU32Count(t))
+        } else if tg > 0u64 {
+            chain.push(.Aos(.SlotU32Count(t)))
+        }
+        agg.buckets[b] = chain
+        b += 1u64
+    }
+    agg.groups += new_groups - old_groups
+}
+
 priv fn unpack_str_count_buckets(
     mut agg: Aggregator
 ) -> Option<(Vec<StrCountMap>, [bool; 256])> {
@@ -2207,6 +2477,68 @@ priv fn update_two_level_aos(
                     }
                 }
                 .Int32(xs) => {
+                    if unpack_i32_count_buckets(mut agg) is .Some((tables, had_aos, old_groups)) {
+                        let xv = xs.view_of()
+                        let ovf = slot_i32_count_update_two_level_i32(mut tables, xv, rows)
+                        pack_i32_count_buckets(mut agg, mut tables, had_aos, old_groups)
+                        match ovf {
+                            .None => return,
+                            .Some(from_r) => {
+                                let r = from_r
+                                while r < rows {
+                                    let v = xv[r]
+                                    let h = key_hash_i64(v.to_i64())
+                                    let b = bucket_of_hash(h)
+                                    let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+                                    let added = 0u64
+                                    if chain.len() > 0u64 {
+                                        let li = chain.len() - 1u64
+                                        let last = std.mem.replace(mut chain[li], .Spill(""))
+                                        match move last {
+                                            .Aos(at) => match move at {
+                                                .SlotI32Count(t32) => {
+                                                    let oldg = t32.groups
+                                                    let wide = slot_i32_to_i64(move t32)
+                                                    slot_i64_count_add_h(mut wide, v.to_i64(), h, 1u64)
+                                                    added = wide.groups - oldg
+                                                    chain[li] = .Aos(.SlotI64Count(wide))
+                                                }
+                                                .SlotI64Count(t64) => {
+                                                    let oldg = t64.groups
+                                                    slot_i64_count_add_h(mut t64, v.to_i64(), h, 1u64)
+                                                    added = t64.groups - oldg
+                                                    chain[li] = .Aos(.SlotI64Count(t64))
+                                                }
+                                                other_at => {
+                                                    chain[li] = .Aos(other_at)
+                                                    let wide = slot_i64_count_new()
+                                                    slot_i64_count_add_h(mut wide, v.to_i64(), h, 1u64)
+                                                    added = wide.groups
+                                                    chain.push(.Aos(.SlotI64Count(wide)))
+                                                }
+                                            }
+                                            other => {
+                                                chain[li] = other
+                                                let wide = slot_i64_count_new()
+                                                slot_i64_count_add_h(mut wide, v.to_i64(), h, 1u64)
+                                                added = wide.groups
+                                                chain.push(.Aos(.SlotI64Count(wide)))
+                                            }
+                                        }
+                                    } else {
+                                        let wide = slot_i64_count_new()
+                                        slot_i64_count_add_h(mut wide, v.to_i64(), h, 1u64)
+                                        added = wide.groups
+                                        chain.push(.Aos(.SlotI64Count(wide)))
+                                    }
+                                    agg.buckets[b] = chain
+                                    agg.groups += added
+                                    r += 1u64
+                                }
+                                return
+                            }
+                        }
+                    }
                     if unpack_i64_count_buckets(mut agg) is .Some((tables, had_aos, old_groups)) {
                         slot_i64_count_update_two_level_i32(mut tables, xs.view_of(), rows)
                         pack_i64_count_buckets(mut agg, mut tables, had_aos, old_groups)
@@ -2224,7 +2556,69 @@ priv fn update_two_level_aos(
                         return
                     }
                 }
-                .UInt32(xs) => {
+                .UInt32(xs) | .DateTime(xs) => {
+                    if unpack_u32_count_buckets(mut agg) is .Some((tables, had_aos, old_groups)) {
+                        let xv = xs.view_of()
+                        let ovf = slot_u32_count_update_two_level_u32(mut tables, xv, rows)
+                        pack_u32_count_buckets(mut agg, mut tables, had_aos, old_groups)
+                        match ovf {
+                            .None => return,
+                            .Some(from_r) => {
+                                let r = from_r
+                                while r < rows {
+                                    let v = xv[r]
+                                    let h = key_hash_u64(v.to_u64())
+                                    let b = bucket_of_hash(h)
+                                    let chain = std.mem.replace(mut agg.buckets[b], empty_chain())
+                                    let added = 0u64
+                                    if chain.len() > 0u64 {
+                                        let li = chain.len() - 1u64
+                                        let last = std.mem.replace(mut chain[li], .Spill(""))
+                                        match move last {
+                                            .Aos(at) => match move at {
+                                                .SlotU32Count(t32) => {
+                                                    let oldg = t32.groups
+                                                    let wide = slot_u32_to_u64(move t32)
+                                                    slot_u64_count_add_h(mut wide, v.to_u64(), h, 1u64)
+                                                    added = wide.groups - oldg
+                                                    chain[li] = .Aos(.SlotU64Count(wide))
+                                                }
+                                                .SlotU64Count(t64) => {
+                                                    let oldg = t64.groups
+                                                    slot_u64_count_add_h(mut t64, v.to_u64(), h, 1u64)
+                                                    added = t64.groups - oldg
+                                                    chain[li] = .Aos(.SlotU64Count(t64))
+                                                }
+                                                other_at => {
+                                                    chain[li] = .Aos(other_at)
+                                                    let wide = slot_u64_count_new()
+                                                    slot_u64_count_add_h(mut wide, v.to_u64(), h, 1u64)
+                                                    added = wide.groups
+                                                    chain.push(.Aos(.SlotU64Count(wide)))
+                                                }
+                                            }
+                                            other => {
+                                                chain[li] = other
+                                                let wide = slot_u64_count_new()
+                                                slot_u64_count_add_h(mut wide, v.to_u64(), h, 1u64)
+                                                added = wide.groups
+                                                chain.push(.Aos(.SlotU64Count(wide)))
+                                            }
+                                        }
+                                    } else {
+                                        let wide = slot_u64_count_new()
+                                        slot_u64_count_add_h(mut wide, v.to_u64(), h, 1u64)
+                                        added = wide.groups
+                                        chain.push(.Aos(.SlotU64Count(wide)))
+                                    }
+                                    agg.buckets[b] = chain
+                                    agg.groups += added
+                                    r += 1u64
+                                }
+                                return
+                            }
+                        }
+                    }
                     if unpack_u64_count_buckets(mut agg) is .Some((tables, had_aos, old_groups)) {
                         slot_u64_count_update_two_level_u32(mut tables, xs.view_of(), rows)
                         pack_u64_count_buckets(mut agg, mut tables, had_aos, old_groups)
@@ -2238,7 +2632,6 @@ priv fn update_two_level_aos(
     if mode == .KeyString
         && key_cols.len() == 1u64
         && aos_is_simple_count(agg.aggs)
-        && agg.groups <= 131_072u64
     {
         match key_cols[0u64] {
             .String(sc) => {
@@ -2313,6 +2706,26 @@ priv fn update_two_level_aos(
                             .Int32(xs) => {
                                 if unpack_intstr_count_buckets(mut agg, false) is .Some((tables, had_aos)) {
                                     let added = IntStrCountMap.update_two_level_1int_i32(
+                                        mut tables, xs.view_of(), sc, rows
+                                    )
+                                    pack_intstr_count_buckets(mut agg, mut tables, had_aos)
+                                    agg.groups += added
+                                    return
+                                }
+                            }
+                            .Int16(xs) => {
+                                if unpack_intstr_count_buckets(mut agg, false) is .Some((tables, had_aos)) {
+                                    let added = IntStrCountMap.update_two_level_1int_i16(
+                                        mut tables, xs.view_of(), sc, rows
+                                    )
+                                    pack_intstr_count_buckets(mut agg, mut tables, had_aos)
+                                    agg.groups += added
+                                    return
+                                }
+                            }
+                            .Int8(xs) => {
+                                if unpack_intstr_count_buckets(mut agg, false) is .Some((tables, had_aos)) {
+                                    let added = IntStrCountMap.update_two_level_1int_i8(
                                         mut tables, xs.view_of(), sc, rows
                                     )
                                     pack_intstr_count_buckets(mut agg, mut tables, had_aos)
@@ -2744,6 +3157,38 @@ pub fn Aggregator.update_block_with_tracker(
 /// already-spilled buckets are selected first (largest first) so unspilled buckets
 /// stay hot in memory and avoid unnecessary spill waves.
 priv fn Aggregator.maybe_spill_to_target(mut agg: Aggregator, dir: str, target: u64) -> () needs { std.sys.Fs } fails { Error } {
+    if agg.adaptive_stage is .Some(_) {
+        let st_opt = std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None)
+        let st = match st_opt {
+            .Some(x) => x,
+            .None => return,
+        }
+        let hh_bytes = match agg.aos {
+            .Some(t) => aos_estimated_bytes(t),
+            .None => 0u64,
+        }
+        let stage_target = if target > hh_bytes { target - hh_bytes } else { 0u64 }
+        let spill_res: std.Result<(), Error> = try {
+            let _ = adaptive_spill_to_target(
+                mut st,
+                dir,
+                agg.cfg.spill_prefix,
+                mut agg.spill_seq,
+                stage_target,
+                mut agg.spill_wave_files,
+                mut agg.spill_bytes,
+                mut agg.spill_ns
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        agg.adaptive_stage = .Some(st)
+        match spill_res {
+            .Ok(()) => return,
+            .Err(e) => fail e,
+        }
+    }
     if !agg.two_level {
         agg.convert_to_two_level()?
     }
@@ -2854,6 +3299,8 @@ priv fn should_activate_scatter(
         }
         .SlotU64Count(_) => groups * 100u64 >= rows_probed * 65u64,
         .SlotI64Count(_) => groups * 100u64 >= rows_probed * 65u64,
+        .SlotU32Count(_) => groups * 100u64 >= rows_probed * 65u64,
+        .SlotI32Count(_) => groups * 100u64 >= rows_probed * 65u64,
         .SlotPairCount(_) => groups * 100u64 >= rows_probed * 65u64,
         .SlotFixed256Count(_) => groups * 100u64 >= rows_probed * 65u64,
         .FixedRows(_) => groups * 100u64 >= rows_probed * 65u64,
@@ -2864,6 +3311,10 @@ priv fn should_activate_scatter(
 /// Promotes a single-level aggregator to 256 independent hash buckets.
 pub fn Aggregator.convert_to_two_level(mut agg: Aggregator) -> () fails { Error } {
     if agg.two_level || agg.key_mode == .WithoutKey {
+        return
+    }
+    if agg.adaptive_stage is .Some(_) {
+        agg.materialize_adaptive_to_two_level()?
         return
     }
     if agg.use_aos {
@@ -3062,6 +3513,10 @@ pub fn Aggregator.convert_to_two_level(mut agg: Aggregator) -> () fails { Error 
 /// Writes every non-empty in-memory bucket to one compressed wave file under `dir` and resets them.
 pub fn Aggregator.spill_to_disk(mut agg: Aggregator, dir: str) -> () needs { std.sys.Fs } fails { Error } {
     if agg.key_mode == .WithoutKey {
+        return
+    }
+    if agg.adaptive_stage is .Some(_) {
+        agg.maybe_spill_to_target(dir, 0u64)?
         return
     }
     if !agg.two_level {
@@ -3281,6 +3736,13 @@ pub fn Aggregator.cleanup_spill_files(mut agg: Aggregator) needs { std.sys.Fs } 
     while gi < agg.spilled_groups.len() {
         agg.spilled_groups[gi] = 0u64
         gi += 1u64
+    }
+    match std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None) {
+        .Some(st) => {
+            st.coarse_spills.clear()
+            agg.adaptive_stage = .Some(st)
+        }
+        .None => {}
     }
 }
 
@@ -5506,6 +5968,13 @@ pub fn Aggregator.merge_from(mut dst: Aggregator, move src: Aggregator) -> () fa
         sb += 1u64
     }
 
+    if dst.adaptive_stage is .Some(_) {
+        dst.materialize_adaptive_to_two_level()?
+    }
+    if s.adaptive_stage is .Some(_) {
+        s.materialize_adaptive_to_two_level()?
+    }
+
     if !dst.two_level && !s.two_level {
         if dst.use_aos && s.use_aos && dst.aos is .Some(_) && s.aos is .Some(_) {
             let d_opt = std.mem.replace(mut dst.aos, Option<AosTable>.None)
@@ -5591,6 +6060,9 @@ pub fn Aggregator.finalize(
     }
     if agg_names.len() != a.aggs.len() {
         fail Error { msg: "aggregate name count does not match aggregates" }
+    }
+    if a.adaptive_stage is .Some(_) {
+        a.materialize_adaptive_to_two_level()?
     }
     if a.key_mode != .WithoutKey && a.two_level {
         if chains_have_spill(a.buckets) {
@@ -5810,6 +6282,12 @@ pub fn Aggregator.finalize_all_with_spill(
     }
     if agg_names.len() != agg.aggs.len() {
         fail Error { msg: "aggregate name count does not match aggregates" }
+    }
+    if agg.adaptive_stage is .Some(_) {
+        agg.materialize_adaptive_to_two_level_with_spill()?
+        if agg.auto_delete_waves {
+            agg.cleanup_spill_files()
+        }
     }
     let key_mode = agg.key_mode
     let key_types = agg.key_types.clone()
@@ -6338,10 +6816,15 @@ pub fn Aggregator.estimated_bytes(agg: Aggregator) -> u64 {
         }
         total
     } else if agg.use_aos {
-        match agg.aos {
+        let base = match agg.aos {
             .Some(t) => aos_estimated_bytes(t)
             .None => 0u64
         }
+        let staged = match agg.adaptive_stage {
+            .Some(st) => st.estimated_bytes()
+            .None => 0u64
+        }
+        base + staged
     } else {
         let total = key_table_estimated_bytes(agg.keys)
         for st in agg.states {
@@ -8742,6 +9225,9 @@ pub fn Aggregator.finalize_topk(
 ) -> TopKFinalizeOut fails { Error } {
     let a = agg
     pm_validate_spec(spec, a.key_types, a.aggs, key_names, agg_names)?
+    if a.adaptive_stage is .Some(_) {
+        a.materialize_adaptive_to_two_level()?
+    }
     if a.key_mode != .WithoutKey && a.two_level {
         if chains_have_spill(a.buckets) {
             fail Error { msg: "aggregator has spilled buckets; use finalize_bucket_with_spill or finalize_all_with_spill" }
@@ -9591,6 +10077,9 @@ pub fn Aggregator.finalize_having_prefilter(
     if agg_names.len() != a.aggs.len() {
         fail Error { msg: "aggregate name count does not match aggregates" }
     }
+    if a.adaptive_stage is .Some(_) {
+        a.materialize_adaptive_to_two_level()?
+    }
     if a.key_mode != .WithoutKey && a.two_level {
         if chains_have_spill(a.buckets) {
             fail Error { msg: "aggregator has spilled buckets; use finalize_bucket_with_spill or finalize_all_with_spill" }
@@ -9941,6 +10430,9 @@ pub fn Aggregator.finalize_selected_gids(
     if agg_names.len() != a.aggs.len() {
         fail Error { msg: "aggregate name count does not match aggregates" }
     }
+    if a.adaptive_stage is .Some(_) {
+        fail Error { msg: "finalize_selected_gids not supported on frozen adaptive aggregator" }
+    }
     if gids.len() == 0u64 {
         return empty_finalize_block(a.key_types, a.aggs, key_names, agg_names)
     }
@@ -9968,4 +10460,1579 @@ pub fn Aggregator.finalize_selected_gids(
         table, states, a.groups, a.key_mode, key_types, aggs,
         key_names, agg_names, gids
     )
+}
+
+// ===========================================================================
+// Wave 3B (Phase 16.12): AdaptiveStage integration & parallel merge API
+// ===========================================================================
+
+@inline
+priv fn agg_adaptive_dense_col_width(col: bh_types.ColumnData) -> u8 {
+    match col {
+        .UInt8(_) | .Int8(_) | .Bool(_) => 1u8,
+        .UInt16(_) | .Int16(_) | .Date(_) => 2u8,
+        .UInt32(_) | .Int32(_) | .DateTime(_) | .Date32(_) => 4u8,
+        .UInt64(_) | .Int64(_) => 8u8,
+        .Float32(_) | .Float64(_) => 8u8,
+        _ => 0u8,
+    }
+}
+
+@inline
+priv fn agg_adaptive_col_width(col: bh_types.ColumnData) -> u8 {
+    match col {
+        .Sparse(sp) => agg_adaptive_dense_col_width(std.Box.view(sp.values)),
+        _ => agg_adaptive_dense_col_width(col),
+    }
+}
+
+priv fn agg_adaptive_extract_arg_types(
+    aos: AosTable,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>
+) -> Option<Vec<bh_types.DataType>> {
+    match aos {
+        .FixedRows(ft) => {
+            let out: Vec<bh_types.DataType> = []
+            let pi = 0u64
+            while pi < ft.plans.len() {
+                match ft.plans[pi].kind {
+                    .Count => {}
+                    _ => {
+                        if pi >= arg_cols.len() || arg_cols[pi].len() < 1u64 {
+                            return .None
+                        }
+                        let dt = match arg_cols[pi][0u64] {
+                            .Sparse(sp) => std.Box.view(sp.values).dtype_view(),
+                            _ => arg_cols[pi][0u64].dtype_view(),
+                        }
+                        out.push(dt)
+                    }
+                }
+                pi += 1u64
+            }
+            .Some(out)
+        }
+        _ => .Some([]),
+    }
+}
+
+priv fn Aggregator.try_freeze_aos_adaptive(
+    mut agg: Aggregator,
+    move new_t: AosTable,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    groups: u64
+) -> Option<AosTable> {
+    let (ub_agg_idx, ub_is_sum, ub_is_signed_sum) = match agg.cfg.bucket_topk {
+        .Some(btk) => (btk.primary_agg_idx.to_i64(), btk.is_sum, btk.is_signed_sum),
+        .None => (-1i64, false, false),
+    }
+    let .Some(arg_types) = agg_adaptive_extract_arg_types(new_t, arg_cols) else {
+        return .Some(new_t)
+    }
+    let .Some(kind) = adaptive_kind_from_aos(
+        new_t, agg.key_types.view_of(), arg_types.view_of(),
+        ub_agg_idx, ub_is_sum, ub_is_signed_sum
+    ) else {
+        return .Some(new_t)
+    }
+    agg.adaptive_arg_types = arg_types
+    agg.adaptive_stage = .Some(AdaptiveStage.new(kind))
+    agg.aos = .Some(new_t)
+    agg.groups = groups
+    .None
+}
+
+// --- Zero-copy block/selected ingestion directly from ColumnData ---
+
+@inline
+@overflow(wrap)
+priv fn agg_as_pack_fixed128(key_cols: Vec<bh_types.ColumnData>, row: u64) -> (u64, u64) {
+    let lo = 0u64
+    let hi = 0u64
+    let bitoff = 0u64
+    let c = 0u64
+    while c < key_cols.len() {
+        let w = key_col_width(key_cols[c])
+        if w > 0u64 {
+            let v = key_col_raw_bits_at(key_cols[c], row)
+            let (nlo, nhi) = fixed128_or_bits(lo, hi, v, bitoff, w)
+            lo = nlo
+            hi = nhi
+            bitoff += w * 8u64
+        }
+        c += 1u64
+    }
+    (lo, hi)
+}
+
+@inline
+@overflow(wrap)
+priv fn agg_as_pack_fixed256(key_cols: Vec<bh_types.ColumnData>, row: u64) -> (u64, u64, u64, u64) {
+    let w0 = 0u64
+    let w1 = 0u64
+    let w2 = 0u64
+    let w3 = 0u64
+    let bitoff = 0u64
+    let c = 0u64
+    while c < key_cols.len() {
+        let w = key_col_width(key_cols[c])
+        if w > 0u64 {
+            let v = key_col_raw_bits_at(key_cols[c], row)
+            let (n0, n1, n2, n3) = fixed256_or_bits(w0, w1, w2, w3, v, bitoff, w)
+            w0 = n0
+            w1 = n1
+            w2 = n2
+            w3 = n3
+            bitoff += w * 8u64
+        }
+        c += 1u64
+    }
+    (w0, w1, w2, w3)
+}
+
+@inline
+priv fn agg_as_all_raw_fixed(key_cols: Vec<bh_types.ColumnData>) -> bool {
+    let c = 0u64
+    while c < key_cols.len() {
+        if key_col_width(key_cols[c]) == 0u64 {
+            return false
+        }
+        c += 1u64
+    }
+    key_cols.len() > 0u64
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_update_intstr_data(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    lo_w: u8,
+    has_hi: bool,
+    hi_w: u8,
+    rows: u64
+) -> bool {
+    let scol = u64.MAX
+    let icol0 = u64.MAX
+    let icol1 = u64.MAX
+    let c = 0u64
+    while c < key_cols.len() {
+        match key_cols[c] {
+            .String(_) => {
+                if scol != u64.MAX { return false }
+                scol = c
+            }
+            _ => {
+                if icol0 == u64.MAX { icol0 = c }
+                else if icol1 == u64.MAX { icol1 = c }
+                else { return false }
+            }
+        }
+        c += 1u64
+    }
+    if scol == u64.MAX || icol0 == u64.MAX { return false }
+    if agg_adaptive_col_width(key_cols[icol0]) != lo_w { return false }
+    let .String(sc) = key_cols[scol] else { return false }
+    if !has_hi {
+        if icol1 != u64.MAX { return false }
+        match key_cols[icol0] {
+            .Int64(xs) => { as_update_intstr_1int_i64(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt64(xs) => { as_update_intstr_1int_u64(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .Int32(xs) => { as_update_intstr_1int_i32(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt32(xs) | .DateTime(xs) => { as_update_intstr_1int_u32(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .Int16(xs) => { as_update_intstr_1int_i16(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt16(xs) | .Date(xs) => { as_update_intstr_1int_u16(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .Int8(xs) => { as_update_intstr_1int_i8(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            .UInt8(xs) | .Bool(xs) => { as_update_intstr_1int_u8(mut m, mut st, xs.view_of(), sc, lo_w, rows); true }
+            _ => false,
+        }
+    } else {
+        if icol1 == u64.MAX { return false }
+        if agg_adaptive_col_width(key_cols[icol1]) != hi_w { return false }
+        let d0 = key_cols[icol0]
+        let d1 = key_cols[icol1]
+        if lo_w == 8u8 && hi_w == 1u8 {
+            match (d0, d1) {
+                (.Int64(x0), .UInt8(x1)) => {
+                    as_update_intstr_2int_i64_u8(mut m, mut st, x0.view_of(), x1.view_of(), sc, rows)
+                    return true
+                }
+                _ => {}
+            }
+        }
+        as_update_intstr_2int_general(mut m, mut st, d0, d1, sc, lo_w, hi_w, rows)
+    }
+}
+
+priv fn agg_as_resolve_fixed_args(
+    plans: [FixedAggPlan],
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    arg_count: u8,
+    arg_widths: [u8; 4]
+) -> Option<[u64; 4]> {
+    let pis: [u64; 4] = [0u64; 4]
+    let ai = 0u64
+    let pi = 0u64
+    while pi < plans.len() {
+        match plans[pi].kind {
+            .Count => {}
+            _ => {
+                if ai >= 4u64 || ai >= arg_count.to_u64() {
+                    return .None
+                }
+                if pi >= arg_cols.len() || arg_cols[pi].len() < 1u64 {
+                    return .None
+                }
+                let cd = arg_cols[pi][0u64]
+                match cd {
+                    .Sparse(sp) => {
+                        let inner = std.Box.view(sp.values)
+                        if !as_col_is_supported_fixed_arg(inner) {
+                            return .None
+                        }
+                        if agg_adaptive_col_width(inner) != arg_widths[ai] {
+                            return .None
+                        }
+                    }
+                    _ => {
+                        if !as_col_is_supported_fixed_arg(cd) {
+                            return .None
+                        }
+                        if agg_adaptive_col_width(cd) != arg_widths[ai] {
+                            return .None
+                        }
+                    }
+                }
+                pis[ai] = pi
+                ai += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    if ai != arg_count.to_u64() {
+        return .None
+    }
+    .Some(pis)
+}
+
+@inline
+priv fn agg_as_try_fixed_pair_fast(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    kd0: bh_types.ColumnData,
+    kd1: bh_types.ColumnData,
+    ad0: bh_types.ColumnData,
+    ad1: bh_types.ColumnData,
+    k0_w: u8,
+    k1_w: u8,
+    arg_widths: [u8; 4],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) -> bool {
+    if k0_w == 8u8 && k1_w == 4u8 && arg_widths[1u64] == 2u8 {
+        match (kd0, kd1, ad0, ad1) {
+            (.Int64(k0s), .Int32(k1s), .Int16(a0s), .Int16(a1s)) if arg_widths[0u64] == 2u8 => {
+                as_update_fixed_q32_i16(
+                    mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                    ub_arg_idx, ub_is_signed_sum, rows
+                )
+                return true
+            }
+            (.Int64(k0s), .Int32(k1s), .UInt8(a0s), .Int16(a1s)) if arg_widths[0u64] == 1u8 => {
+                as_update_fixed_q32_u8(
+                    mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                    ub_arg_idx, ub_is_signed_sum, rows
+                )
+                return true
+            }
+            _ => {}
+        }
+    } else if k0_w == 2u8 && k1_w == 4u8 && arg_widths[1u64] == 2u8 {
+        match (kd0, kd1, ad0, ad1) {
+            (.Int16(k0s), .Int32(k1s), .Int16(a0s), .Int16(a1s)) if arg_widths[0u64] == 2u8 => {
+                as_update_fixed_q30_i16(
+                    mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                    ub_arg_idx, ub_is_signed_sum, rows
+                )
+                return true
+            }
+            (.Int16(k0s), .Int32(k1s), .UInt8(a0s), .Int16(a1s)) if arg_widths[0u64] == 1u8 => {
+                as_update_fixed_q30_u8(
+                    mut ft, mut st, k0s.view_of(), k1s.view_of(), a0s.view_of(), a1s.view_of(),
+                    ub_arg_idx, ub_is_signed_sum, rows
+                )
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_update_fixed_data(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    key_kind: FixedRowKeyKind,
+    k0_w: u8,
+    k1_w: u8,
+    arg_count: u8,
+    arg_widths: [u8; 4],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    rows: u64
+) -> bool {
+    let ac = arg_count.to_u64()
+    let .Some(pis) = agg_as_resolve_fixed_args(ft.plans.view_of(), arg_cols, arg_count, arg_widths) else {
+        return false
+    }
+    match key_kind {
+        .U64 | .I64 => {
+            if key_cols.len() != 1u64
+                || !as_col_is_supported_int(key_cols[0u64])
+                || agg_adaptive_col_width(key_cols[0u64]) != k0_w {
+                return false
+            }
+        }
+        .Pair => {
+            if key_cols.len() != 2u64
+                || !as_col_is_supported_int(key_cols[0u64])
+                || !as_col_is_supported_int(key_cols[1u64])
+                || agg_adaptive_col_width(key_cols[0u64]) != k0_w
+                || agg_adaptive_col_width(key_cols[1u64]) != k1_w {
+                return false
+            }
+        }
+        .Fixed128 => {
+            if !agg_as_all_raw_fixed(key_cols) {
+                return false
+            }
+        }
+    }
+    let sp0: Option<bh_types.ColumnData> = if ac > 0u64 && arg_cols[pis[0u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[0u64]][0u64]))
+    } else {
+        .None
+    }
+    let sp1: Option<bh_types.ColumnData> = if ac > 1u64 && arg_cols[pis[1u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[1u64]][0u64]))
+    } else {
+        .None
+    }
+    let sp2: Option<bh_types.ColumnData> = if ac > 2u64 && arg_cols[pis[2u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[2u64]][0u64]))
+    } else {
+        .None
+    }
+    let sp3: Option<bh_types.ColumnData> = if ac > 3u64 && arg_cols[pis[3u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[3u64]][0u64]))
+    } else {
+        .None
+    }
+    if key_kind == .Pair && ac == 2u64 {
+        let fast_ok = match (sp0, sp1) {
+            (.Some(d0), .Some(d1)) => agg_as_try_fixed_pair_fast(
+                mut ft, mut st, key_cols[0u64], key_cols[1u64], d0, d1,
+                k0_w, k1_w, arg_widths, ub_arg_idx, ub_is_signed_sum, rows
+            ),
+            (.Some(d0), .None) => agg_as_try_fixed_pair_fast(
+                mut ft, mut st, key_cols[0u64], key_cols[1u64], d0, arg_cols[pis[1u64]][0u64],
+                k0_w, k1_w, arg_widths, ub_arg_idx, ub_is_signed_sum, rows
+            ),
+            (.None, .Some(d1)) => agg_as_try_fixed_pair_fast(
+                mut ft, mut st, key_cols[0u64], key_cols[1u64], arg_cols[pis[0u64]][0u64], d1,
+                k0_w, k1_w, arg_widths, ub_arg_idx, ub_is_signed_sum, rows
+            ),
+            (.None, .None) => agg_as_try_fixed_pair_fast(
+                mut ft, mut st, key_cols[0u64], key_cols[1u64], arg_cols[pis[0u64]][0u64], arg_cols[pis[1u64]][0u64],
+                k0_w, k1_w, arg_widths, ub_arg_idx, ub_is_signed_sum, rows
+            ),
+        }
+        if fast_ok { return true }
+    }
+    let is_flt = as_plan_arg_is_float(ft.plans.view_of())
+    let i = 0u64
+    while i < rows {
+        let (k0, k1) = match key_kind {
+            .U64 | .I64 => (as_fixed_int_at(key_cols[0u64], i), 0u64),
+            .Pair => (
+                as_fixed_int_at(key_cols[0u64], i),
+                as_fixed_int_at(key_cols[1u64], i)
+            ),
+            .Fixed128 => agg_as_pack_fixed128(key_cols, i),
+        }
+        let h = fixed_row_hash(key_kind, k0, k1)
+        let a0 = if ac > 0u64 {
+            match sp0 {
+                .Some(d) => as_fixed_arg_at(d, i, is_flt[0u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[0u64]][0u64], i, is_flt[0u64]),
+            }
+        } else { 0u64 }
+        let a1 = if ac > 1u64 {
+            match sp1 {
+                .Some(d) => as_fixed_arg_at(d, i, is_flt[1u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[1u64]][0u64], i, is_flt[1u64]),
+            }
+        } else { 0u64 }
+        let a2 = if ac > 2u64 {
+            match sp2 {
+                .Some(d) => as_fixed_arg_at(d, i, is_flt[2u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[2u64]][0u64], i, is_flt[2u64]),
+            }
+        } else { 0u64 }
+        let a3 = if ac > 3u64 {
+            match sp3 {
+                .Some(d) => as_fixed_arg_at(d, i, is_flt[3u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[3u64]][0u64], i, is_flt[3u64]),
+            }
+        } else { 0u64 }
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, a2, a3)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let rec_need = 1u64 + k0_w.to_u64() + k1_w.to_u64()
+        if ac > 0u64 { rec_need += arg_widths[0u64].to_u64() }
+        if ac > 1u64 { rec_need += arg_widths[1u64].to_u64() }
+        if ac > 2u64 { rec_need += arg_widths[2u64].to_u64() }
+        if ac > 3u64 { rec_need += arg_widths[3u64].to_u64() }
+        let (si, off) = as_slab_ensure(mut st, c, rec_need)
+        let dst = st.coarse_slabs[c][si].slice_mut(off, off + rec_need)
+        dst[0u64] = sub
+        let p = as_store_width_le_slice(mut dst, 1u64, k0, k0_w)
+        if k1_w > 0u8 {
+            p = as_store_width_le_slice(mut dst, p, k1, k1_w)
+        }
+        if ac > 0u64 { p = as_store_width_le_slice(mut dst, p, a0, arg_widths[0u64]) }
+        if ac > 1u64 { p = as_store_width_le_slice(mut dst, p, a1, arg_widths[1u64]) }
+        if ac > 2u64 { p = as_store_width_le_slice(mut dst, p, a2, arg_widths[2u64]) }
+        if ac > 3u64 { p = as_store_width_le_slice(mut dst, p, a3, arg_widths[3u64]) }
+        as_slab_commit(mut st, c, off + rec_need)
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, a2, a3)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_update_pair_data(
+    mut t: SlotPairCountTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    fixed128: bool,
+    rows: u64
+) -> bool {
+    if fixed128 {
+        if !agg_as_all_raw_fixed(key_cols) { return false }
+    } else if key_cols.len() != 2u64
+        || !as_col_is_supported_int(key_cols[0u64])
+        || !as_col_is_supported_int(key_cols[1u64]) {
+        return false
+    }
+    let i = 0u64
+    while i < rows {
+        let (k0, k1) = if fixed128 {
+            agg_as_pack_fixed128(key_cols, i)
+        } else {
+            (as_fixed_int_at(key_cols[0u64], i), as_fixed_int_at(key_cols[1u64], i))
+        }
+        let h = if fixed128 {
+            key_hash_fixed128(k0, k1)
+        } else {
+            key_hash_pair_i64(k0, k1)
+        }
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_pair_count_try_hit_h(mut t, k0, k1, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_pair_rec(mut st, h, k0, k1)
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_update_fixed256_data(
+    mut t: SlotFixed256CountTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    rows: u64
+) -> bool {
+    if !agg_as_all_raw_fixed(key_cols) { return false }
+    let i = 0u64
+    while i < rows {
+        let (k0, k1, k2, k3) = agg_as_pack_fixed256(key_cols, i)
+        let h = key_hash_fixed256(k0, k1, k2, k3)
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_fixed256_count_try_hit_h(mut t, k0, k1, k2, k3, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_fixed256_rec(mut st, h, k0, k1, k2, k3)
+        i += 1u64
+    }
+    true
+}
+
+priv fn agg_adaptive_update_block_data(
+    mut aos: AosTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    rows: u64
+) -> bool {
+    if rows == 0u64 {
+        return true
+    }
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut aos, dummy)
+    let (next_aos, ok): (AosTable, bool) = match move owned {
+        .SlotI32Count(t) => {
+            if st.kind is .I32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .Int32(xs) => { as_update_i32_block(mut t, mut st, xs.view_of(), rows); (.SlotI32Count(t), true) }
+                    _ => (.SlotI32Count(t), false),
+                }
+            } else { (.SlotI32Count(t), false) }
+        }
+        .SlotU32Count(t) => {
+            if st.kind is .U32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .UInt32(xs) | .DateTime(xs) => { as_update_u32_block(mut t, mut st, xs.view_of(), rows); (.SlotU32Count(t), true) }
+                    _ => (.SlotU32Count(t), false),
+                }
+            } else { (.SlotU32Count(t), false) }
+        }
+        .SlotI64Count(t) => {
+            if st.kind is .I64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .Int64(xs) => { as_update_i64_block(mut t, mut st, xs.view_of(), rows); (.SlotI64Count(t), true) }
+                    _ => (.SlotI64Count(t), false),
+                }
+            } else { (.SlotI64Count(t), false) }
+        }
+        .SlotU64Count(t) => {
+            if st.kind is .U64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .UInt64(xs) => { as_update_u64_block(mut t, mut st, xs.view_of(), rows); (.SlotU64Count(t), true) }
+                    _ => (.SlotU64Count(t), false),
+                }
+            } else { (.SlotU64Count(t), false) }
+        }
+        .StrCount(m) => {
+            if st.kind is .StrCount && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .String(sc) => { as_update_str_block(mut m, mut st, sc, rows); (.StrCount(m), true) }
+                    _ => (.StrCount(m), false),
+                }
+            } else { (.StrCount(m), false) }
+        }
+        .IntStrCount(m) => {
+            match st.kind {
+                .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+                    let res = agg_as_update_intstr_data(
+                        mut m, mut st, key_cols, lo_width, has_hi, hi_width, rows
+                    )
+                    (.IntStrCount(m), res)
+                }
+                _ => (.IntStrCount(m), false),
+            }
+        }
+        .FixedRows(ft) => {
+            match st.kind {
+                .FixedRow { key_kind, k0_width, k1_width, arg_count, arg_widths, ub_arg_idx, ub_is_signed_sum, .. } => {
+                    let res = agg_as_update_fixed_data(
+                        mut ft, mut st, key_cols, arg_cols,
+                        key_kind, k0_width, k1_width, arg_count, arg_widths,
+                        ub_arg_idx, ub_is_signed_sum, rows
+                    )
+                    (.FixedRows(ft), res)
+                }
+                _ => (.FixedRows(ft), false),
+            }
+        }
+        .SlotPairCount(t) => {
+            match st.kind {
+                .PairCount { fixed128 } => {
+                    let res = agg_as_update_pair_data(mut t, mut st, key_cols, fixed128, rows)
+                    (.SlotPairCount(t), res)
+                }
+                _ => (.SlotPairCount(t), false),
+            }
+        }
+        .SlotFixed256Count(t) => {
+            if st.kind is .Fixed256Count {
+                let res = agg_as_update_fixed256_data(mut t, mut st, key_cols, rows)
+                (.SlotFixed256Count(t), res)
+            } else { (.SlotFixed256Count(t), false) }
+        }
+        other => (other, false),
+    }
+    aos = next_aos
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_sel_intstr_data(
+    mut m: IntStrCountMap,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    lo_width: u8,
+    has_hi: bool,
+    hi_width: u8,
+    sel: [u64]
+) -> bool {
+    let scol = u64.MAX
+    let icol0 = u64.MAX
+    let icol1 = u64.MAX
+    let c = 0u64
+    while c < key_cols.len() {
+        match key_cols[c] {
+            .String(_) => {
+                if scol != u64.MAX { return false }
+                scol = c
+            }
+            _ => {
+                if icol0 == u64.MAX { icol0 = c }
+                else if icol1 == u64.MAX { icol1 = c }
+                else { return false }
+            }
+        }
+        c += 1u64
+    }
+    if scol == u64.MAX || icol0 == u64.MAX { return false }
+    if has_hi && icol1 == u64.MAX { return false }
+    if !has_hi && icol1 != u64.MAX { return false }
+    if !as_col_is_supported_int(key_cols[icol0]) || agg_adaptive_col_width(key_cols[icol0]) != lo_width {
+        return false
+    }
+    if has_hi && (!as_col_is_supported_int(key_cols[icol1]) || agg_adaptive_col_width(key_cols[icol1]) != hi_width) {
+        return false
+    }
+    let .String(sc) = key_cols[scol] else { return false }
+    let bytes = sc.bytes.view_of()
+    let offs = sc.offsets.view_of()
+    let n = sel.len()
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let .Some(lo) = as_intstr_read_zext_at(key_cols[icol0], r) else { return false }
+        let hi = if has_hi {
+            let .Some(hv) = as_intstr_read_zext_at(key_cols[icol1], r) else { return false }
+            hv
+        } else { 0u64 }
+        let key = bytes[offs[r]..offs[r + 1u64]]
+        let h = hash_int_str_key(lo, hi, has_hi, key)
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            if IntStrCountMap.try_hit_h(mut m, lo, hi, key, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_intstr_rec(mut st, lo, hi, lo_width, has_hi, hi_width, h, key)
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_sel_fixed_data(
+    mut ft: FixedRowTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    key_kind: FixedRowKeyKind,
+    k0_width: u8,
+    k1_width: u8,
+    arg_count: u8,
+    arg_widths: [u8; 4],
+    ub_arg_idx: i8,
+    ub_is_signed_sum: bool,
+    sel: [u64]
+) -> bool {
+    let ac = arg_count.to_u64()
+    let .Some(pis) = agg_as_resolve_fixed_args(ft.plans.view_of(), arg_cols, arg_count, arg_widths) else {
+        return false
+    }
+    match key_kind {
+        .U64 | .I64 => {
+            if key_cols.len() != 1u64
+                || !as_col_is_supported_int(key_cols[0u64])
+                || agg_adaptive_col_width(key_cols[0u64]) != k0_width {
+                return false
+            }
+        }
+        .Pair => {
+            if key_cols.len() != 2u64
+                || !as_col_is_supported_int(key_cols[0u64])
+                || !as_col_is_supported_int(key_cols[1u64])
+                || agg_adaptive_col_width(key_cols[0u64]) != k0_width
+                || agg_adaptive_col_width(key_cols[1u64]) != k1_width {
+                return false
+            }
+        }
+        .Fixed128 => {
+            if !agg_as_all_raw_fixed(key_cols) { return false }
+        }
+    }
+    let sp0: Option<bh_types.ColumnData> = if ac > 0u64 && arg_cols[pis[0u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[0u64]][0u64]))
+    } else {
+        .None
+    }
+    let sp1: Option<bh_types.ColumnData> = if ac > 1u64 && arg_cols[pis[1u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[1u64]][0u64]))
+    } else {
+        .None
+    }
+    let sp2: Option<bh_types.ColumnData> = if ac > 2u64 && arg_cols[pis[2u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[2u64]][0u64]))
+    } else {
+        .None
+    }
+    let sp3: Option<bh_types.ColumnData> = if ac > 3u64 && arg_cols[pis[3u64]][0u64].is_sparse() {
+        .Some(bh_types.ColumnData.to_dense_ref(arg_cols[pis[3u64]][0u64]))
+    } else {
+        .None
+    }
+    let is_flt = as_plan_arg_is_float(ft.plans.view_of())
+    let n = sel.len()
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let (k0, k1) = match key_kind {
+            .U64 | .I64 => (as_fixed_int_at(key_cols[0u64], r), 0u64),
+            .Pair => (
+                as_fixed_int_at(key_cols[0u64], r),
+                as_fixed_int_at(key_cols[1u64], r)
+            ),
+            .Fixed128 => agg_as_pack_fixed128(key_cols, r),
+        }
+        let h = fixed_row_hash(key_kind, k0, k1)
+        let a0 = if ac > 0u64 {
+            match sp0 {
+                .Some(d) => as_fixed_arg_at(d, r, is_flt[0u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[0u64]][0u64], r, is_flt[0u64]),
+            }
+        } else { 0u64 }
+        let a1 = if ac > 1u64 {
+            match sp1 {
+                .Some(d) => as_fixed_arg_at(d, r, is_flt[1u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[1u64]][0u64], r, is_flt[1u64]),
+            }
+        } else { 0u64 }
+        let a2 = if ac > 2u64 {
+            match sp2 {
+                .Some(d) => as_fixed_arg_at(d, r, is_flt[2u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[2u64]][0u64], r, is_flt[2u64]),
+            }
+        } else { 0u64 }
+        let a3 = if ac > 3u64 {
+            match sp3 {
+                .Some(d) => as_fixed_arg_at(d, r, is_flt[3u64]),
+                .None => as_fixed_arg_at(arg_cols[pis[3u64]][0u64], r, is_flt[3u64]),
+            }
+        } else { 0u64 }
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            let gid = fixed_row_try_hit_h(mut ft, k0, k1, h)
+            if gid >= 0i64 {
+                fixed_row_apply_args_at(mut ft, gid.to_u64(), a0, a1, a2, a3)
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        let b = adaptive_bucket_of_hash(h)
+        let c = b >> 5u64
+        let sub = (b & 31u64).to_u8()
+        let rec_need = 1u64 + k0_width.to_u64() + k1_width.to_u64()
+        if ac > 0u64 { rec_need += arg_widths[0u64].to_u64() }
+        if ac > 1u64 { rec_need += arg_widths[1u64].to_u64() }
+        if ac > 2u64 { rec_need += arg_widths[2u64].to_u64() }
+        if ac > 3u64 { rec_need += arg_widths[3u64].to_u64() }
+        let (si, off) = as_slab_ensure(mut st, c, rec_need)
+        let dst = st.coarse_slabs[c][si].slice_mut(off, off + rec_need)
+        dst[0u64] = sub
+        let p = as_store_width_le_slice(mut dst, 1u64, k0, k0_width)
+        if k1_width > 0u8 {
+            p = as_store_width_le_slice(mut dst, p, k1, k1_width)
+        }
+        if ac > 0u64 { p = as_store_width_le_slice(mut dst, p, a0, arg_widths[0u64]) }
+        if ac > 1u64 { p = as_store_width_le_slice(mut dst, p, a1, arg_widths[1u64]) }
+        if ac > 2u64 { p = as_store_width_le_slice(mut dst, p, a2, arg_widths[2u64]) }
+        if ac > 3u64 { p = as_store_width_le_slice(mut dst, p, a3, arg_widths[3u64]) }
+        as_slab_commit(mut st, c, off + rec_need)
+        as_update_fixed_ub(mut st, b, ub_arg_idx, ub_is_signed_sum, a0, a1, a2, a3)
+        st.staged_rows += 1u64
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_sel_pair_data(
+    mut t: SlotPairCountTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    fixed128: bool,
+    sel: [u64]
+) -> bool {
+    if fixed128 {
+        if !agg_as_all_raw_fixed(key_cols) { return false }
+    } else if key_cols.len() != 2u64
+        || !as_col_is_supported_int(key_cols[0u64])
+        || !as_col_is_supported_int(key_cols[1u64]) {
+        return false
+    }
+    let n = sel.len()
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let (k0, k1) = if fixed128 {
+            agg_as_pack_fixed128(key_cols, r)
+        } else {
+            (as_fixed_int_at(key_cols[0u64], r), as_fixed_int_at(key_cols[1u64], r))
+        }
+        let h = if fixed128 { key_hash_fixed128(k0, k1) } else { key_hash_pair_i64(k0, k1) }
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_pair_count_try_hit_h(mut t, k0, k1, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_pair_rec(mut st, h, k0, k1)
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn agg_as_sel_fixed256_data(
+    mut t: SlotFixed256CountTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    sel: [u64]
+) -> bool {
+    if !agg_as_all_raw_fixed(key_cols) { return false }
+    let n = sel.len()
+    let i = 0u64
+    while i < n {
+        let r = sel[i]
+        let (k0, k1, k2, k3) = agg_as_pack_fixed256(key_cols, r)
+        let h = key_hash_fixed256(k0, k1, k2, k3)
+        if !st.bypass_hh {
+            st.window_rows += 1u64
+            if slot_fixed256_count_try_hit_h(mut t, k0, k1, k2, k3, h) {
+                st.window_hits += 1u64
+                as_hh_record_window(mut st)
+                i += 1u64
+                continue
+            }
+            as_hh_record_window(mut st)
+        }
+        as_stage_fixed256_rec(mut st, h, k0, k1, k2, k3)
+        i += 1u64
+    }
+    true
+}
+
+priv fn agg_adaptive_update_selected_data(
+    mut aos: AosTable,
+    mut st: AdaptiveStage,
+    key_cols: Vec<bh_types.ColumnData>,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    sel: [u64]
+) -> bool {
+    if sel.len() == 0u64 {
+        return true
+    }
+    let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+    let owned = std.mem.replace(mut aos, dummy)
+    let (next_aos, ok): (AosTable, bool) = match move owned {
+        .SlotI32Count(t) => {
+            if st.kind is .I32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .Int32(xs) => { as_sel_i32(mut t, mut st, xs.view_of(), sel); (.SlotI32Count(t), true) }
+                    _ => (.SlotI32Count(t), false),
+                }
+            } else { (.SlotI32Count(t), false) }
+        }
+        .SlotU32Count(t) => {
+            if st.kind is .U32Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .UInt32(xs) | .DateTime(xs) => { as_sel_u32(mut t, mut st, xs.view_of(), sel); (.SlotU32Count(t), true) }
+                    _ => (.SlotU32Count(t), false),
+                }
+            } else { (.SlotU32Count(t), false) }
+        }
+        .SlotI64Count(t) => {
+            if st.kind is .I64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .Int64(xs) => { as_sel_i64(mut t, mut st, xs.view_of(), sel); (.SlotI64Count(t), true) }
+                    _ => (.SlotI64Count(t), false),
+                }
+            } else { (.SlotI64Count(t), false) }
+        }
+        .SlotU64Count(t) => {
+            if st.kind is .U64Count && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .UInt64(xs) => { as_sel_u64(mut t, mut st, xs.view_of(), sel); (.SlotU64Count(t), true) }
+                    _ => (.SlotU64Count(t), false),
+                }
+            } else { (.SlotU64Count(t), false) }
+        }
+        .StrCount(m) => {
+            if st.kind is .StrCount && key_cols.len() == 1u64 {
+                match key_cols[0u64] {
+                    .String(sc) => { as_sel_str(mut m, mut st, sc, sel); (.StrCount(m), true) }
+                    _ => (.StrCount(m), false),
+                }
+            } else { (.StrCount(m), false) }
+        }
+        .IntStrCount(m) => {
+            match st.kind {
+                .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+                    let res = agg_as_sel_intstr_data(
+                        mut m, mut st, key_cols, lo_width, has_hi, hi_width, sel
+                    )
+                    (.IntStrCount(m), res)
+                }
+                _ => (.IntStrCount(m), false),
+            }
+        }
+        .FixedRows(ft) => {
+            match st.kind {
+                .FixedRow { key_kind, k0_width, k1_width, arg_count, arg_widths, ub_arg_idx, ub_is_signed_sum, .. } => {
+                    let res = agg_as_sel_fixed_data(
+                        mut ft, mut st, key_cols, arg_cols,
+                        key_kind, k0_width, k1_width, arg_count, arg_widths,
+                        ub_arg_idx, ub_is_signed_sum, sel
+                    )
+                    (.FixedRows(ft), res)
+                }
+                _ => (.FixedRows(ft), false),
+            }
+        }
+        .SlotPairCount(t) => {
+            match st.kind {
+                .PairCount { fixed128 } => {
+                    let res = agg_as_sel_pair_data(mut t, mut st, key_cols, fixed128, sel)
+                    (.SlotPairCount(t), res)
+                }
+                _ => (.SlotPairCount(t), false),
+            }
+        }
+        .SlotFixed256Count(t) => {
+            if st.kind is .Fixed256Count {
+                let res = agg_as_sel_fixed256_data(mut t, mut st, key_cols, sel)
+                (.SlotFixed256Count(t), res)
+            } else { (.SlotFixed256Count(t), false) }
+        }
+        other => (other, false),
+    }
+    aos = next_aos
+    ok
+}
+
+// --- Materialization fallback (adaptive stage -> 256-bucket two-level) ---
+
+priv fn agg_adaptive_has_spills(st: AdaptiveStage) -> bool {
+    st.coarse_spills.len() > 0u64
+}
+
+priv fn agg_make_demux_bufs() -> Vec<Vec<u8>> {
+    let bufs: Vec<Vec<u8>> = Vec.with_capacity(ADAPTIVE_SUB_PER_COARSE)
+    let i = 0u64
+    while i < ADAPTIVE_SUB_PER_COARSE {
+        bufs.push([])
+        i += 1u64
+    }
+    bufs
+}
+
+priv fn agg_drain_demux_into_splits(
+    kind: AdaptiveKind,
+    coarse_idx: u64,
+    mut demux_bufs: Vec<Vec<u8>>,
+    mut splits: Vec<Option<AosTable>>
+) {
+    let base256 = coarse_idx << 2u64
+    let sub = 0u64
+    while sub < ADAPTIVE_SUB_PER_COARSE {
+        if demux_bufs[sub].len() > 0u64 {
+            let b = base256 | (sub >> 3u64)
+            let bt = match std.mem.replace(mut splits[b], Option<AosTable>.None) {
+                .Some(x) => x,
+                .None => adaptive_new_empty_aos_for_kind(kind),
+            }
+            adaptive_drain_fine_bytes_into_aos(kind, demux_bufs[sub].view_of(), mut bt)
+            splits[b] = .Some(bt)
+            demux_bufs[sub].clear()
+        }
+        sub += 1u64
+    }
+}
+
+priv fn Aggregator.materialize_adaptive_to_two_level(mut agg: Aggregator) -> () fails { Error } {
+    let .Some(st) = std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None) else {
+        return
+    }
+    st.flush_all()
+    if agg_adaptive_has_spills(st) {
+        agg.adaptive_stage = .Some(st)
+        fail Error { msg: "adaptive stage has spilled slices; use parallel adaptive merge or finalize_all_with_spill" }
+    }
+    let table = match std.mem.replace(mut agg.aos, Option<AosTable>.None) {
+        .Some(x) => x,
+        .None => adaptive_new_empty_aos_for_kind(st.kind),
+    }
+    let mat_groups = aos_groups(table) + st.staged_rows
+    let scatter_kind_opt: Option<ScatterKind> = if should_activate_scatter(
+        mat_groups,
+        agg.rows_probed,
+        agg.cfg.two_level_threshold,
+        table
+    ) {
+        scatter_kind_from_aos(table)
+    } else {
+        .None
+    }
+    let splits = aos_split_buckets(move table)
+    let demux_bufs = agg_make_demux_bufs()
+    let c = 0u64
+    while c < ADAPTIVE_COARSE_BUCKETS {
+        let slen = st.coarse_slabs[c].len()
+        if slen > 0u64 {
+            let si = 0u64
+            while si < slen {
+                adaptive_demux_coarse_buf(
+                    st.kind,
+                    st.coarse_slabs[c][si].view_of(),
+                    0xffff_ffffu32,
+                    mut demux_bufs
+                )
+                si += 1u64
+            }
+            agg_drain_demux_into_splits(st.kind, c, mut demux_bufs, mut splits)
+        }
+        c += 1u64
+    }
+    let buckets: Vec<Vec<BucketLayer>> = Vec.with_capacity(NUM_BUCKETS)
+    let total_groups = 0u64
+    let bi = 0u64
+    while bi < NUM_BUCKETS {
+        let chain = empty_chain()
+        match std.mem.replace(mut splits[bi], Option<AosTable>.None) {
+            .Some(bt) => {
+                let g = aos_groups(bt)
+                if g > 0u64 {
+                    total_groups += g
+                    chain.push(.Aos(bt))
+                }
+            }
+            .None => {}
+        }
+        buckets.push(chain)
+        bi += 1u64
+    }
+    agg.buckets = buckets
+    agg.two_level = true
+    match scatter_kind_opt {
+        .Some(skind) => {
+            agg.scatter_mode = true
+            agg.scatter_kind = .Some(skind)
+        }
+        .None => {}
+    }
+    agg.groups = total_groups
+    agg.scratch_hashes = []
+    agg.scratch_buckets = bucket_scratch_new()
+    agg.scratch_row_idxs = []
+    agg.scratch_gids = []
+}
+
+priv fn Aggregator.materialize_adaptive_to_two_level_with_spill(
+    mut agg: Aggregator
+) -> () needs { std.sys.Fs } fails { Error } {
+    let .Some(st) = std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None) else {
+        return
+    }
+    st.flush_all()
+    let table = match std.mem.replace(mut agg.aos, Option<AosTable>.None) {
+        .Some(x) => x,
+        .None => adaptive_new_empty_aos_for_kind(st.kind),
+    }
+    let splits = aos_split_buckets(move table)
+    let raw_buf: Vec<u8> = []
+    let decomp_buf: Vec<u8> = []
+    let demux_bufs = agg_make_demux_bufs()
+    let c = 0u64
+    while c < ADAPTIVE_COARSE_BUCKETS {
+        let slen = st.coarse_slabs[c].len()
+        if slen > 0u64 {
+            let si = 0u64
+            while si < slen {
+                adaptive_demux_coarse_buf(
+                    st.kind,
+                    st.coarse_slabs[c][si].view_of(),
+                    0xffff_ffffu32,
+                    mut demux_bufs
+                )
+                si += 1u64
+            }
+            agg_drain_demux_into_splits(st.kind, c, mut demux_bufs, mut splits)
+        }
+        c += 1u64
+    }
+    let ei = 0u64
+    while ei < st.coarse_spills.len() {
+        let cg = st.coarse_spills[ei].coarse.to_u64()
+        let sl = st.coarse_spills[ei].slice.clone()
+        adaptive_demux_spill_slice(
+            st.kind, sl, .None, mut raw_buf, mut decomp_buf, 0xffff_ffffu32, mut demux_bufs
+        )?
+        agg_drain_demux_into_splits(st.kind, cg, mut demux_bufs, mut splits)
+        ei += 1u64
+    }
+    let buckets: Vec<Vec<BucketLayer>> = Vec.with_capacity(NUM_BUCKETS)
+    let total_groups = 0u64
+    let bi = 0u64
+    while bi < NUM_BUCKETS {
+        let chain = empty_chain()
+        match std.mem.replace(mut splits[bi], Option<AosTable>.None) {
+            .Some(bt) => {
+                let g = aos_groups(bt)
+                if g > 0u64 {
+                    total_groups += g
+                    chain.push(.Aos(bt))
+                }
+            }
+            .None => {}
+        }
+        buckets.push(chain)
+        bi += 1u64
+    }
+    agg.buckets = buckets
+    agg.two_level = true
+    agg.groups = total_groups
+    agg.scratch_hashes = []
+    agg.scratch_buckets = bucket_scratch_new()
+    agg.scratch_row_idxs = []
+    agg.scratch_gids = []
+}
+
+// --- Public Parallel Adaptive Merge API (consumed by bh_exec Wave 4B) ---
+
+priv fn adaptive_kind_compatible_with_aos(kind: AdaptiveKind, aos: AosTable) -> bool {
+    match kind {
+        .I32Count | .I64Count => match aos {
+            .SlotI32Count(_) | .SlotI64Count(_) => true,
+            _ => false,
+        },
+        .U32Count | .U64Count => match aos {
+            .SlotU32Count(_) | .SlotU64Count(_) => true,
+            _ => false,
+        },
+        .StrCount => match aos {
+            .StrCount(_) => true,
+            _ => false,
+        },
+        .IntStrCount { .. } => match aos {
+            .IntStrCount(_) => true,
+            _ => false,
+        },
+        .FixedRow { key_kind, .. } => match aos {
+            .FixedRows(ft) => ft.key_kind == key_kind,
+            _ => false,
+        },
+        .PairCount { fixed128 } => match aos {
+            .SlotPairCount(t) => t.fixed128 == fixed128,
+            _ => false,
+        },
+        .Fixed256Count => match aos {
+            .SlotFixed256Count(_) => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn adaptive_kinds_compatible(a: AdaptiveKind, b: AdaptiveKind) -> bool {
+    match (a, b) {
+        (.I32Count, .I32Count) | (.I64Count, .I64Count) => true,
+        (.U32Count, .U32Count) | (.U64Count, .U64Count) => true,
+        (.StrCount, .StrCount) => true,
+        (.IntStrCount { lo_width: lw0, has_hi: hh0, hi_width: hw0, .. },
+         .IntStrCount { lo_width: lw1, has_hi: hh1, hi_width: hw1, .. }) => {
+            lw0 == lw1 && hh0 == hh1 && hw0 == hw1
+        },
+        (.FixedRow { key_kind: kk0, k0_width: k0w0, k1_width: k1w0, arg_count: ac0, arg_widths: aw0, .. },
+         .FixedRow { key_kind: kk1, k0_width: k0w1, k1_width: k1w1, arg_count: ac1, arg_widths: aw1, .. }) => {
+            if kk0 != kk1 || k0w0 != k0w1 || k1w0 != k1w1 || ac0 != ac1 {
+                return false
+            }
+            let i = 0u64
+            while i < ac0.to_u64() {
+                if aw0[i] != aw1[i] { return false }
+                i += 1u64
+            }
+            true
+        },
+        (.PairCount { fixed128: f0 }, .PairCount { fixed128: f1 }) => f0 == f1,
+        (.Fixed256Count, .Fixed256Count) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if this worker has frozen its heavy-hitter table into adaptive staging mode.
+pub fn Aggregator.has_adaptive_stage(agg: Aggregator) -> bool {
+    agg.adaptive_stage.is_some()
+}
+
+/// Flushes any buffered coarse adaptive-stage records into fine buckets.
+/// No-op when this aggregator is not in adaptive staging mode.
+pub fn Aggregator.flush_adaptive_stage(mut agg: Aggregator) {
+    match std.mem.replace(mut agg.adaptive_stage, Option<AdaptiveStage>.None) {
+        .Some(st) => {
+            st.flush_all()
+            agg.adaptive_stage = .Some(st)
+        }
+        .None => {}
+    }
+}
+
+/// Returns `true` iff at least one worker froze into adaptive staging mode and every
+/// other worker is either empty or holds a compatible single-level `AosTable`
+/// (including mixed `SlotI32Count`/`SlotI64Count` or `SlotU32Count`/`SlotU64Count`).
+pub fn Aggregator.can_adaptive_parallel_merge(aggs: [Aggregator]) -> bool {
+    let ref_kind: Option<AdaptiveKind> = .None
+    let i = 0u64
+    while i < aggs.len() {
+        let a = aggs[i]
+        match a.adaptive_stage {
+            .Some(st) => {
+                if !a.use_aos || a.two_level {
+                    return false
+                }
+                match a.aos {
+                    .Some(t) => {
+                        if !adaptive_kind_compatible_with_aos(st.kind, t) {
+                            return false
+                        }
+                    }
+                    .None => { return false }
+                }
+                match ref_kind {
+                    .None => { ref_kind = .Some(as_clone_kind(st.kind)) }
+                    .Some(rk) => {
+                        if !adaptive_kinds_compatible(rk, st.kind) {
+                            return false
+                        }
+                    }
+                }
+            }
+            .None => {
+                if a.groups > 0u64 {
+                    if !a.use_aos || a.two_level {
+                        return false
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let .Some(rk) = ref_kind else {
+        return false
+    }
+    let j = 0u64
+    while j < aggs.len() {
+        let a = aggs[j]
+        if a.adaptive_stage.is_none() && a.groups > 0u64 {
+            match a.aos {
+                .Some(t) => {
+                    if !adaptive_kind_compatible_with_aos(rk, t) {
+                        return false
+                    }
+                }
+                .None => { return false }
+            }
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv const ADAPTIVE_DEMUX_MAX_KEEP_CAP: u64 = 262_144u64
+
+/// Thread-local reusable buffers and table for parallel adaptive bucket merging.
+pub struct AdaptiveWorkerState {
+    pub kind: AdaptiveKind
+    priv aos: AosTable
+    priv key_mode: KeyMode
+    priv key_types: Vec<bh_types.DataType>
+    priv aggs: Vec<AggSpec>
+    priv agg_types: Vec<bh_types.DataType>
+    priv raw_buf: Vec<u8>
+    priv decomp_buf: Vec<u8>
+    priv demux_bufs: Vec<Vec<u8>>
+}
+
+/// Constructs a reusable merge worker state matching `prep.kind`.
+pub fn AdaptiveWorkerState.new(
+    prep: AdaptiveMergePrep,
+    key_types: Vec<bh_types.DataType>,
+    aggs: Vec<AggSpec>
+) -> AdaptiveWorkerState {
+    let kind = as_clone_kind(prep.kind)
+    let aos = adaptive_new_empty_aos_for_kind(kind)
+    let key_mode = select_key_mode(key_types)
+    let agg_types = agg_types_of(aggs.view_of())
+    AdaptiveWorkerState {
+        kind: kind
+        aos: aos
+        key_mode: key_mode
+        key_types: key_types.clone()
+        aggs: aggs.clone()
+        agg_types: agg_types
+        raw_buf: []
+        decomp_buf: []
+        demux_bufs: agg_make_demux_bufs()
+    }
+}
+
+/// Best-effort cleanup of spill wave files collected before moving workers into
+/// `prepare_adaptive_parallel_merge`.
+pub fn cleanup_spill_wave_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = fs_remove_spill_quiet(p)
+    }
+}
+
+/// Extracts heavy-hitter tables and adaptive stages from all workers and prepares
+/// sorted bucket merge jobs with optional sound Bucket Top-K pruning.
+pub fn prepare_adaptive_parallel_merge(
+    move aggs: Vec<Aggregator>,
+    enable_bucket_topk: bool,
+    k_eff: u64
+) -> AdaptiveMergePrep needs { std.tasks.Tasks } {
+    let ref_kind: Option<AdaptiveKind> = .None
+    let ub_agg_idx: i64 = -1i64
+    let ub_is_signed_sum = false
+    let found_btk = false
+    let i = 0u64
+    while i < aggs.len() {
+        if !found_btk {
+            match aggs[i].cfg.bucket_topk {
+                .Some(btk) => {
+                    ub_agg_idx = btk.primary_agg_idx.to_i64()
+                    ub_is_signed_sum = btk.is_sum && btk.is_signed_sum
+                    found_btk = true
+                }
+                .None => {}
+            }
+        }
+        if ref_kind.is_none() {
+            match aggs[i].adaptive_stage {
+                .Some(st) => { ref_kind = .Some(as_clone_kind(st.kind)) }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    let .Some(kind) = ref_kind else {
+        return AdaptiveMergePrep {
+            kind: .U64Count
+            seed_threshold: 0u64
+            pruning_enabled: false
+            pre_pruned_buckets: 0u64
+            jobs: []
+        }
+    }
+    let hh_tables: Vec<AosTable> = Vec.with_capacity(aggs.len())
+    let stages: Vec<AdaptiveStage> = Vec.with_capacity(aggs.len())
+    let wi = 0u64
+    while wi < aggs.len() {
+        let aos_opt = std.mem.replace(mut aggs[wi].aos, Option<AosTable>.None)
+        let hh = match aos_opt {
+            .Some(t) => t,
+            .None => adaptive_new_empty_aos_for_kind(kind),
+        }
+        let st_opt = std.mem.replace(mut aggs[wi].adaptive_stage, Option<AdaptiveStage>.None)
+        let st = match st_opt {
+            .Some(s) => s,
+            .None => AdaptiveStage.new(kind),
+        }
+        hh_tables.push(hh)
+        stages.push(st)
+        wi += 1u64
+    }
+    adaptive_prepare_merge_par(
+        kind,
+        move hh_tables,
+        move stages,
+        enable_bucket_topk,
+        k_eff,
+        ub_agg_idx,
+        ub_is_signed_sum
+    )
+}
+
+/// Demuxes all workers' slabs and optional spill slices for one coarse group into
+/// `ws.demux_bufs` for only the fine sub-buckets whose bits are set in `surviving_mask`.
+/// Takes `job_slabs` by `move` and frees each slab immediately after demuxing it,
+/// before any fine sub-bucket is merged into `ws.aos`.
+pub fn adaptive_prepare_coarse_demux(
+    mut ws: AdaptiveWorkerState,
+    move job_slabs: Vec<Vec<Vec<u8>>>,
+    spill_slices: [AdaptiveSpillSlice],
+    surviving_mask: u32,
+    pool: Option<WaveFilePool>
+) needs { std.sys.Fs } fails { Error } {
+    let sub = 0u64
+    while sub < ADAPTIVE_SUB_PER_COARSE {
+        if (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+            if ws.demux_bufs[sub].cap() > ADAPTIVE_DEMUX_MAX_KEEP_CAP {
+                ws.demux_bufs[sub] = []
+            } else {
+                ws.demux_bufs[sub].clear()
+            }
+        } else if ws.demux_bufs[sub].cap() > ADAPTIVE_DEMUX_MAX_KEEP_CAP {
+            ws.demux_bufs[sub] = []
+        }
+        sub += 1u64
+    }
+    if surviving_mask == 0u32 {
+        return
+    }
+    let nw = job_slabs.len()
+    if spill_slices.len() == 0u64 {
+        let total_bytes = 0u64
+        let w = 0u64
+        while w < nw {
+            let slen = job_slabs[w].len()
+            let si = 0u64
+            while si < slen {
+                total_bytes += job_slabs[w][si].len()
+                si += 1u64
+            }
+            w += 1u64
+        }
+        if total_bytes > 0u64 {
+            let est_sub = (total_bytes / 32u64) + (total_bytes / 128u64) + 4096u64
+            let s = 0u64
+            while s < ADAPTIVE_SUB_PER_COARSE {
+                if (surviving_mask & (1u32 << s.to_u32())) != 0u32
+                    && ws.demux_bufs[s].cap() < est_sub
+                {
+                    ws.demux_bufs[s] = Vec.with_capacity<u8>(est_sub)
+                }
+                s += 1u64
+            }
+        }
+    }
+    let w = 0u64
+    while w < nw {
+        let slen = job_slabs[w].len()
+        let si = 0u64
+        while si < slen {
+            let slab = std.mem.replace(mut job_slabs[w][si], [])
+            if slab.len() > 0u64 {
+                adaptive_demux_coarse_buf(ws.kind, slab.view_of(), surviving_mask, mut ws.demux_bufs)
+            }
+            si += 1u64
+        }
+        job_slabs[w] = []
+        w += 1u64
+    }
+    let spi = 0u64
+    while spi < spill_slices.len() {
+        let sl = spill_slices[spi].clone()
+        adaptive_demux_spill_slice(
+            ws.kind, sl, pool, mut ws.raw_buf, mut ws.decomp_buf, surviving_mask, mut ws.demux_bufs
+        )?
+        spi += 1u64
+    }
+}
+
+/// Merges one fine sub-bucket (`0..31`) from `ws.demux_bufs[sub]` and `hh_data` into
+/// `ws.aos`, finalizes it with optional Top-K or HAVING pre-filtering, and returns
+/// `(block, exact_groups_before_finalization)`.
+pub fn adaptive_merge_and_finalize_sub(
+    mut ws: AdaptiveWorkerState,
+    sub: u64,
+    move hh_data: AdaptiveHHBucketData,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    premat: Option<PreMatTopKSpec>,
+    having_pf: Option<Vec<HavingScalarPred>>
+) -> (bh_types.Block, u64) fails { Error } {
+    adaptive_merge_sub_into_aos(ws.kind, move hh_data, ws.demux_bufs[sub].view_of(), mut ws.aos)
+    if ws.demux_bufs[sub].cap() > ADAPTIVE_DEMUX_MAX_KEEP_CAP {
+        ws.demux_bufs[sub] = []
+    }
+    let groups = aos_groups(ws.aos)
+    if groups == 0u64 {
+        return (empty_finalize_block(ws.key_types, ws.aggs, key_names, agg_names), 0u64)
+    }
+    let blk = match premat {
+        .Some(spec) => {
+            aos_finalize_topk_ref(
+                ws.aos, ws.key_mode, ws.key_types, ws.aggs, spec, key_names, agg_names
+            ).block
+        }
+        .None => match having_pf {
+            .Some(preds) => {
+                aos_finalize_having_prefilter_ref(
+                    ws.aos, ws.key_types, ws.agg_types, key_names, agg_names, preds
+                ).0
+            }
+            .None => {
+                aos_finalize_ref(ws.aos, ws.key_mode, ws.key_types, ws.aggs, key_names, agg_names)
+            }
+        },
+    }
+    (blk, groups)
 }

@@ -1,0 +1,2020 @@
+// Wave 3A-2 (Phase 16.12): Comprehensive unit tests for adaptive_stage + adaptive_merge
+// including all 9 AdaptiveKinds, Sound Bucket Top-K pruning, tie-breaking, negative SUM,
+// groups < K_eff, spill-native wave round-trip with WaveFilePool & LZ4, and u32 overflow promotion.
+namespace bh_agg
+
+@overflow(wrap)
+priv fn ast_scramble(x: u64) -> u64 {
+    let a = x + 0x9e37_79b9_7f4a_7c15u64
+    let b = (a ^ (a >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let c = (b ^ (b >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    c ^ (c >> 31u64)
+}
+
+priv fn ast_col(name: str, data: bh_types.ColumnData) -> bh_types.Column {
+    let dt = match data {
+        .Int8(_) => bh_types.DataType.Int8,
+        .UInt8(_) => bh_types.DataType.UInt8,
+        .Int16(_) => bh_types.DataType.Int16,
+        .UInt16(_) => bh_types.DataType.UInt16,
+        .Int32(_) => bh_types.DataType.Int32,
+        .UInt32(_) => bh_types.DataType.UInt32,
+        .Int64(_) => bh_types.DataType.Int64,
+        .UInt64(_) => bh_types.DataType.UInt64,
+        .Bool(_) => bh_types.DataType.Bool,
+        .Date(_) => bh_types.DataType.Date,
+        .DateTime(_) => bh_types.DataType.DateTime,
+        .Date32(_) => bh_types.DataType.Date32,
+        .Float32(_) => bh_types.DataType.Float32,
+        .Float64(_) => bh_types.DataType.Float64,
+        .String(_) => bh_types.DataType.String,
+        _ => bh_types.DataType.UInt64,
+    }
+    bh_types.Column { name: name.clone(), dtype: dt, data: data.clone() }
+}
+
+priv fn ast_aos_update_count(
+    move t: AosTable,
+    key_cols: Vec<bh_types.ColumnData>,
+    rows: u64
+) -> AosTable {
+    let gids: Vec<u64> = []
+    aos_update_block(move t, key_cols, [], rows, false, ast_make_count_spec(), mut gids)
+}
+
+priv fn ast_make_str_col(xs: Vec<str>) -> bh_types.StringColumn {
+    let sc = bh_types.StringColumn.new()
+    let i = 0u64
+    while i < xs.len() {
+        sc.push_str(xs[i])
+        i += 1u64
+    }
+    sc
+}
+
+priv fn ast_make_count_spec() -> Vec<AggSpec> {
+    [AggSpec {
+        kind: .Count
+        arg_types: []
+        return_type: .UInt64
+        is_if: false
+    }]
+}
+
+priv fn ast_run_merge_collect(
+    kind: AdaptiveKind,
+    move hh_tables: Vec<AosTable>,
+    move stages: Vec<AdaptiveStage>,
+    enable_topk: bool,
+    k_eff: u64,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool,
+    pool: Option<WaveFilePool>
+) -> (AosTable, AdaptiveMergePrep) needs { std.sys.Fs } fails { Error } {
+    let prep = adaptive_prepare_merge(
+        kind,
+        move hh_tables,
+        move stages,
+        enable_topk,
+        k_eff,
+        ub_agg_idx,
+        ub_is_signed_sum
+    )
+    let reused = adaptive_new_empty_aos_for_kind(kind)
+    let total = adaptive_new_empty_aos_for_kind(kind)
+    let raw_buf: Vec<u8> = []
+    let decomp_buf: Vec<u8> = []
+    let demux_bufs: Vec<Vec<u8>> = []
+    let d_i = 0u64
+    while d_i < ADAPTIVE_SUB_PER_COARSE {
+        demux_bufs.push([])
+        d_i += 1u64
+    }
+    let i = 0u64
+    while i < prep.jobs.len() {
+        let .Some(job) = std.mem.replace(mut prep.jobs[i], .None) else {
+            i += 1u64
+            continue
+        }
+        let surviving_mask = 0u32
+        let sub_i = 0u64
+        while sub_i < ADAPTIVE_SUB_PER_COARSE {
+            if !prep.pruning_enabled || job.fine_ub[sub_i] >= prep.seed_threshold {
+                surviving_mask = surviving_mask | (1u32 << sub_i.to_u32())
+                demux_bufs[sub_i].clear()
+            }
+            sub_i += 1u64
+        }
+        if surviving_mask == 0u32 {
+            i += 1u64
+            continue
+        }
+        let job_slabs = std.mem.replace(mut job.slabs, [])
+        let nw = job_slabs.len()
+        let w = 0u64
+        while w < nw {
+            let slen = job_slabs[w].len()
+            let si = 0u64
+            while si < slen {
+                adaptive_demux_coarse_buf(
+                    kind,
+                    job_slabs[w][si].view_of(),
+                    surviving_mask,
+                    mut demux_bufs
+                )
+                si += 1u64
+            }
+            w += 1u64
+        }
+        let spi = 0u64
+        while spi < job.spill_slices.len() {
+            adaptive_demux_spill_slice(
+                kind,
+                job.spill_slices[spi].clone(),
+                pool,
+                mut raw_buf,
+                mut decomp_buf,
+                surviving_mask,
+                mut demux_bufs
+            )?
+            spi += 1u64
+        }
+        let sub = 0u64
+        while sub < ADAPTIVE_SUB_PER_COARSE {
+            if (surviving_mask & (1u32 << sub.to_u32())) == 0u32 {
+                sub += 1u64
+                continue
+            }
+            let hh_sub = std.mem.replace(mut job.hh_subs[sub], .Empty)
+            adaptive_merge_sub_into_aos(
+                kind,
+                move hh_sub,
+                demux_bufs[sub].view_of(),
+                mut reused
+            )
+            // Copy merged bucket into total for exact parity verification.
+            let snapshot = adaptive_new_empty_aos_for_kind(kind)
+            // Merge reused into total via am_merge_hh_aos after moving reused out.
+            let dummy: AosTable = .SlotU64Count(slot_u64_count_new())
+            let taken = std.mem.replace(mut reused, dummy)
+            let cloned_or_moved: AosTable = match move taken {
+                .SlotI32Count(t) => {
+                    let c = SlotI32CountTable { slots: t.slots.clone(), groups: t.groups }
+                    reused = .SlotI32Count(t)
+                    .SlotI32Count(c)
+                }
+                .SlotU32Count(t) => {
+                    let c = SlotU32CountTable { slots: t.slots.clone(), groups: t.groups }
+                    reused = .SlotU32Count(t)
+                    .SlotU32Count(c)
+                }
+                .SlotI64Count(t) => {
+                    let c = SlotI64CountTable { slots: t.slots.clone(), groups: t.groups }
+                    reused = .SlotI64Count(t)
+                    .SlotI64Count(c)
+                }
+                .SlotU64Count(t) => {
+                    let c = SlotU64CountTable { slots: t.slots.clone(), groups: t.groups }
+                    reused = .SlotU64Count(t)
+                    .SlotU64Count(c)
+                }
+                .SlotPairCount(t) => {
+                    let c = SlotPairCountTable {
+                        slots: t.slots.clone()
+                        groups: t.groups
+                        fixed128: t.fixed128
+                    }
+                    reused = .SlotPairCount(t)
+                    .SlotPairCount(c)
+                }
+                .SlotFixed256Count(t) => {
+                    let c = SlotFixed256CountTable {
+                        slots: t.slots.clone()
+                        groups: t.groups
+                    }
+                    reused = .SlotFixed256Count(t)
+                    .SlotFixed256Count(c)
+                }
+                .StrCount(m) => {
+                    let copy_m = StrCountMap.new()
+                    StrCountMap.for_each_entry(m, { key, h, cnt => {
+                        StrCountMap.add_slice_with_hash(mut copy_m, key, h, cnt)
+                    } })
+                    reused = .StrCount(m)
+                    .StrCount(copy_m)
+                }
+                .IntStrCount(m) => {
+                    let copy_m = IntStrCountMap.new()
+                    copy_m.has_hi = m.has_hi
+                    IntStrCountMap.for_each_entry(m, { lo, hi, key, h, cnt => {
+                        IntStrCountMap.add_with_hash(mut copy_m, lo, hi, key, h, cnt)
+                    } })
+                    reused = .IntStrCount(m)
+                    .IntStrCount(copy_m)
+                }
+                .FixedRows(ft) => {
+                    let c = FixedRowTable {
+                        key_kind: ft.key_kind
+                        plans: ft.plans.clone()
+                        dir: ft.dir.clone()
+                        dir32: ft.dir32.clone()
+                        rows: ft.rows.clone()
+                    }
+                    reused = .FixedRows(ft)
+                    .FixedRows(c)
+                }
+                other => {
+                    reused = other
+                    snapshot
+                }
+            }
+            total = am_merge_hh_aos(move total, move cloned_or_moved)
+            sub += 1u64
+        }
+        i += 1u64
+    }
+    (total, prep)
+}
+
+priv fn ast_extract_u64_count_map(tbl: AosTable) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    match tbl {
+        .SlotI32Count(t) => {
+            for s in t.slots {
+                if s.count != 0u32 { out.insert(s.key.to_i64().to_u64(), s.count.to_u64()) }
+            }
+        }
+        .SlotU32Count(t) => {
+            for s in t.slots {
+                if s.count != 0u32 { out.insert(s.key.to_u64(), s.count.to_u64()) }
+            }
+        }
+        .SlotI64Count(t) => {
+            for s in t.slots {
+                if s.count != 0u64 { out.insert(s.key.to_u64(), s.count) }
+            }
+        }
+        .SlotU64Count(t) => {
+            for s in t.slots {
+                if s.count != 0u64 { out.insert(s.key, s.count) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ast_assert_u64_maps_eq(a: Map<u64, u64>, b: Map<u64, u64>) {
+    assert a.len() == b.len()
+    a.for_each { k, v =>
+        let .Some(bv) = b.lookup(k) else {
+            assert false
+            return
+        }
+        assert v == bv
+    }
+}
+
+priv fn ast_extract_str_count_map(tbl: AosTable) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    match tbl {
+        .StrCount(m) => {
+            StrCountMap.for_each_entry(m, { key, _, cnt => {
+                let s = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => { assert false; "" } }
+                out.insert(s, cnt)
+            } })
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ast_extract_intstr_count_map(tbl: AosTable) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    match tbl {
+        .IntStrCount(m) => {
+            IntStrCountMap.for_each_entry(m, { lo, hi, key, _, cnt => {
+                let s = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => { assert false; "" } }
+                let k = "$lo:$hi:$s"
+                out.insert(k, cnt)
+            } })
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ast_assert_str_maps_eq(a: Map<str, u64>, b: Map<str, u64>) {
+    assert a.len() == b.len()
+    a.for_each { k, v =>
+        let .Some(bv) = b.lookup(k) else {
+            assert false
+            return
+        }
+        assert v == bv
+    }
+}
+
+priv fn ast_extract_pair_count_map(tbl: AosTable) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    match tbl {
+        .SlotPairCount(t) => {
+            for s in t.slots {
+                if s.count != 0u64 {
+                    out.insert("${s.k0}:${s.k1}", s.count)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ast_extract_fixed256_count_map(tbl: AosTable) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    match tbl {
+        .SlotFixed256Count(t) => {
+            for s in t.slots {
+                if s.count != 0u64 {
+                    out.insert("${s.k0}:${s.k1}:${s.k2}:${s.k3}", s.count)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ast_extract_fixed_row_map(tbl: AosTable) -> Map<str, (u64, u64, u64, u64)> {
+    let out: Map<str, (u64, u64, u64, u64)> = Map.new()
+    match tbl {
+        .FixedRows(ft) => {
+            for r in ft.rows {
+                out.insert("${r.k0}:${r.k1}", (r.s0, r.s1, r.s2, r.s3))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ast_assert_fixed_maps_eq(
+    a: Map<str, (u64, u64, u64, u64)>,
+    b: Map<str, (u64, u64, u64, u64)>
+) {
+    assert a.len() == b.len()
+    a.for_each { k, v =>
+        let .Some(bv) = b.lookup(k) else {
+            assert false
+            return
+        }
+        assert v.0 == bv.0
+        assert v.1 == bv.1
+        assert v.2 == bv.2
+        assert v.3 == bv.3
+    }
+}
+
+@derive(Copy)
+priv struct AstRankItem {
+    key: u64
+    cnt: u64
+}
+
+priv fn ast_topk_sorted(m: Map<u64, u64>, offset: u64, limit: u64) -> Vec<AstRankItem> {
+    let items: Vec<AstRankItem> = []
+    m.for_each { k, v =>
+        items.push(AstRankItem { key: k, cnt: v })
+    }
+    items.sort_by { a, b =>
+        if a.cnt > b.cnt {
+            .Less
+        } else if a.cnt < b.cnt {
+            .Greater
+        } else if a.key < b.key {
+            .Less
+        } else if a.key > b.key {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<AstRankItem> = []
+    let i = offset
+    while i < items.len() && out.len() < limit {
+        out.push(items[i])
+        i += 1u64
+    }
+    out
+}
+
+// Helper: verify top-K parity using adaptive_prepare_merge + bucket merge.
+priv fn ast_count_distinct_after_topk(
+    items_a: Vec<AstRankItem>,
+    items_b: Vec<AstRankItem>
+) {
+    assert items_a.len() == items_b.len()
+    let i = 0u64
+    while i < items_a.len() {
+        assert items_a[i].key == items_b[i].key
+        assert items_a[i].cnt == items_b[i].cnt
+        i += 1u64
+    }
+}
+
+// --- Test 1: All 9 AdaptiveKinds exact parity (multi-worker freeze, probe, bypass, reused merge) ---
+
+test "Wave 3A-2 I32/U32/I64/U64 count multi-worker adaptive parity with bypass and selected" {
+    provide { std.sys.Host } {
+        // I32Count (includes negative keys)
+        let ref_i32: AosTable = .SlotI32Count(slot_i32_count_new())
+        let w0_i32: AosTable = .SlotI32Count(slot_i32_count_new())
+        let w1_i32: AosTable = .SlotI32Count(slot_i32_count_new())
+        let st0_i32 = AdaptiveStage.new(.I32Count)
+        let st1_i32 = AdaptiveStage.new(.I32Count)
+        // Seed HH with hot keys
+        let hh_init: Vec<i32> = [-10i32, -5i32, 0i32, 7i32, 42i32]
+        let hh_d: bh_types.ColumnData = .Int32(hh_init.clone())
+        w0_i32 = ast_aos_update_count(move w0_i32, [hh_d.clone()], hh_init.len())
+        w1_i32 = ast_aos_update_count(move w1_i32, [hh_d.clone()], hh_init.len())
+        ref_i32 = ast_aos_update_count(move ref_i32, [hh_d.clone()], hh_init.len())
+        ref_i32 = ast_aos_update_count(move ref_i32, [hh_d.clone()], hh_init.len())
+        // Force w1 into bypass_hh by feeding cold keys (>= 4096 rows, < 5% hit rate)
+        let batch0: Vec<i32> = []
+        let batch1: Vec<i32> = []
+        let i = 0u64
+        while i < 5000u64 {
+            let k0 = if i % 4u64 == 0u64 { -10i32 } else { (1000u64 + i).to_i32() }
+            let k1 = (100_000u64 + i).to_i32()
+            batch0.push(k0)
+            batch1.push(k1)
+            i += 1u64
+        }
+        let c0_d: bh_types.ColumnData = .Int32(batch0.clone())
+        let c1_d: bh_types.ColumnData = .Int32(batch1.clone())
+        ref_i32 = ast_aos_update_count(move ref_i32, [c0_d.clone()], batch0.len())
+        ref_i32 = ast_aos_update_count(move ref_i32, [c1_d.clone()], batch1.len())
+        assert adaptive_update_block(mut w0_i32, mut st0_i32, [ast_col("k", c0_d)], [], batch0.len())
+        assert adaptive_update_block(mut w1_i32, mut st1_i32, [ast_col("k", c1_d)], [], batch1.len())
+        assert st1_i32.bypass_hh
+        // Also exercise adaptive_update_selected on even rows of a small batch
+        let sel_src: Vec<i32> = [-10i32, 999i32, -5i32, 888i32, 1234i32, 7i32]
+        let sel_idxs: Vec<u64> = [0u64, 2u64, 4u64, 5u64]
+        let ref_sel: Vec<i32> = [-10i32, -5i32, 1234i32, 7i32]
+        let sel_d: bh_types.ColumnData = .Int32(sel_src)
+        let ref_sel_d: bh_types.ColumnData = .Int32(ref_sel.clone())
+        ref_i32 = ast_aos_update_count(move ref_i32, [ref_sel_d], ref_sel.len())
+        assert adaptive_update_selected(mut w0_i32, mut st0_i32, [ast_col("k", sel_d)], [], sel_idxs.view_of())
+        let (got_i32, _) = ast_run_merge_collect(.I32Count, [w0_i32, w1_i32], [st0_i32, st1_i32], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_u64_maps_eq(ast_extract_u64_count_map(got_i32), ast_extract_u64_count_map(ref_i32))
+
+        // U32Count
+        let ref_u32: AosTable = .SlotU32Count(slot_u32_count_new())
+        let w0_u32: AosTable = .SlotU32Count(slot_u32_count_new())
+        let w1_u32: AosTable = .SlotU32Count(slot_u32_count_new())
+        let st0_u32 = AdaptiveStage.new(.U32Count)
+        let st1_u32 = AdaptiveStage.new(.U32Count)
+        let u32_hh: Vec<u32> = [1u32, 2u32, 3u32, std.u32.MAX]
+        let u32_hh_d: bh_types.ColumnData = .UInt32(u32_hh.clone())
+        w0_u32 = ast_aos_update_count(move w0_u32, [u32_hh_d.clone()], u32_hh.len())
+        ref_u32 = ast_aos_update_count(move ref_u32, [u32_hh_d.clone()], u32_hh.len())
+        let u32_b0: Vec<u32> = []
+        let u32_b1: Vec<u32> = []
+        let j = 0u64
+        while j < 4500u64 {
+            u32_b0.push(if j % 5u64 == 0u64 { std.u32.MAX } else { (10u64 + (j % 300u64)).to_u32() })
+            u32_b1.push((50_000u64 + j).to_u32())
+            j += 1u64
+        }
+        let u32_d0: bh_types.ColumnData = .UInt32(u32_b0.clone())
+        let u32_d1: bh_types.ColumnData = .UInt32(u32_b1.clone())
+        ref_u32 = ast_aos_update_count(move ref_u32, [u32_d0.clone()], u32_b0.len())
+        ref_u32 = ast_aos_update_count(move ref_u32, [u32_d1.clone()], u32_b1.len())
+        assert adaptive_update_block(mut w0_u32, mut st0_u32, [ast_col("k", u32_d0)], [], u32_b0.len())
+        assert adaptive_update_block(mut w1_u32, mut st1_u32, [ast_col("k", u32_d1)], [], u32_b1.len())
+        let (got_u32, _) = ast_run_merge_collect(.U32Count, [w0_u32, w1_u32], [st0_u32, st1_u32], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_u64_maps_eq(ast_extract_u64_count_map(got_u32), ast_extract_u64_count_map(ref_u32))
+
+        // I64Count
+        let ref_i64: AosTable = .SlotI64Count(slot_i64_count_new())
+        let w0_i64: AosTable = .SlotI64Count(slot_i64_count_new())
+        let w1_i64: AosTable = .SlotI64Count(slot_i64_count_new())
+        let st0_i64 = AdaptiveStage.new(.I64Count)
+        let st1_i64 = AdaptiveStage.new(.I64Count)
+        let i64_hh: Vec<i64> = [-999_999_999_999i64, 0i64, 42i64]
+        let i64_hh_d: bh_types.ColumnData = .Int64(i64_hh.clone())
+        w0_i64 = ast_aos_update_count(move w0_i64, [i64_hh_d.clone()], i64_hh.len())
+        ref_i64 = ast_aos_update_count(move ref_i64, [i64_hh_d.clone()], i64_hh.len())
+        let i64_b0: Vec<i64> = []
+        let i64_b1: Vec<i64> = []
+        let k = 0u64
+        while k < 3000u64 {
+            i64_b0.push(if k % 3u64 == 0u64 { -999_999_999_999i64 } else { (k % 250u64).to_i64() - 100i64 })
+            i64_b1.push((k % 500u64).to_i64() * 1000i64 - 200_000i64)
+            k += 1u64
+        }
+        let i64_d0: bh_types.ColumnData = .Int64(i64_b0.clone())
+        let i64_d1: bh_types.ColumnData = .Int64(i64_b1.clone())
+        ref_i64 = ast_aos_update_count(move ref_i64, [i64_d0.clone()], i64_b0.len())
+        ref_i64 = ast_aos_update_count(move ref_i64, [i64_d1.clone()], i64_b1.len())
+        assert adaptive_update_block(mut w0_i64, mut st0_i64, [ast_col("k", i64_d0)], [], i64_b0.len())
+        assert adaptive_update_block(mut w1_i64, mut st1_i64, [ast_col("k", i64_d1)], [], i64_b1.len())
+        let (got_i64, _) = ast_run_merge_collect(.I64Count, [w0_i64, w1_i64], [st0_i64, st1_i64], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_u64_maps_eq(ast_extract_u64_count_map(got_i64), ast_extract_u64_count_map(ref_i64))
+
+        // U64Count
+        let ref_u64: AosTable = .SlotU64Count(slot_u64_count_new())
+        let w0_u64: AosTable = .SlotU64Count(slot_u64_count_new())
+        let w1_u64: AosTable = .SlotU64Count(slot_u64_count_new())
+        let st0_u64 = AdaptiveStage.new(.U64Count)
+        let st1_u64 = AdaptiveStage.new(.U64Count)
+        let u64_hh: Vec<u64> = [0u64, 7u64, std.u64.MAX]
+        let u64_hh_d: bh_types.ColumnData = .UInt64(u64_hh.clone())
+        w0_u64 = ast_aos_update_count(move w0_u64, [u64_hh_d.clone()], u64_hh.len())
+        ref_u64 = ast_aos_update_count(move ref_u64, [u64_hh_d.clone()], u64_hh.len())
+        let u64_b0: Vec<u64> = []
+        let u64_b1: Vec<u64> = []
+        let m = 0u64
+        while m < 3000u64 {
+            u64_b0.push(if m % 6u64 == 0u64 { std.u64.MAX } else { ast_scramble(m % 400u64) })
+            u64_b1.push(ast_scramble(10_000u64 + (m % 600u64)))
+            m += 1u64
+        }
+        let u64_d0: bh_types.ColumnData = .UInt64(u64_b0.clone())
+        let u64_d1: bh_types.ColumnData = .UInt64(u64_b1.clone())
+        ref_u64 = ast_aos_update_count(move ref_u64, [u64_d0.clone()], u64_b0.len())
+        ref_u64 = ast_aos_update_count(move ref_u64, [u64_d1.clone()], u64_b1.len())
+        assert adaptive_update_block(mut w0_u64, mut st0_u64, [ast_col("k", u64_d0)], [], u64_b0.len())
+        assert adaptive_update_block(mut w1_u64, mut st1_u64, [ast_col("k", u64_d1)], [], u64_b1.len())
+        let (got_u64, _) = ast_run_merge_collect(.U64Count, [w0_u64, w1_u64], [st0_u64, st1_u64], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_u64_maps_eq(ast_extract_u64_count_map(got_u64), ast_extract_u64_count_map(ref_u64))
+    }
+}
+
+test "Wave 3A-2 StrCount and IntStrCount (1-int i16/i8/i64 & 2-int i64+u8) adaptive parity" {
+    provide { std.sys.Host } {
+        // StrCount (empty, short 1..8, 9..16, 17..24, >24B)
+        let ref_s: AosTable = .StrCount(StrCountMap.new())
+        let w0_s: AosTable = .StrCount(StrCountMap.new())
+        let w1_s: AosTable = .StrCount(StrCountMap.new())
+        let st0_s = AdaptiveStage.new(.StrCount)
+        let st1_s = AdaptiveStage.new(.StrCount)
+        let s_hh: Vec<str> = ["", "a", "twelvebytes!", "exact_twenty_four_bytes!", "this_string_is_definitely_longer_than_24_bytes_ok"]
+        let s_hh_d: bh_types.ColumnData = .String(ast_make_str_col(s_hh.clone()))
+        w0_s = ast_aos_update_count(move w0_s, [s_hh_d.clone()], s_hh.len())
+        w1_s = ast_aos_update_count(move w1_s, [s_hh_d.clone()], s_hh.len())
+        ref_s = ast_aos_update_count(move ref_s, [s_hh_d.clone()], s_hh.len())
+        ref_s = ast_aos_update_count(move ref_s, [s_hh_d.clone()], s_hh.len())
+        let s_b0: Vec<str> = []
+        let s_b1: Vec<str> = []
+        let i = 0u64
+        while i < 1500u64 {
+            let v0 = if i % 7u64 == 0u64 {
+                ""
+            } else if i % 5u64 == 0u64 {
+                "this_string_is_definitely_longer_than_24_bytes_ok"
+            } else if i % 3u64 == 0u64 {
+                "s_${i % 120u64}"
+            } else {
+                "long_prefix_exceeding_24_bytes_value_${i % 90u64}"
+            }
+            let v1 = if i % 11u64 == 0u64 {
+                "exact_twenty_four_bytes!"
+            } else {
+                "w1_k_${i % 180u64}"
+            }
+            s_b0.push(v0)
+            s_b1.push(v1)
+            i += 1u64
+        }
+        let sd0: bh_types.ColumnData = .String(ast_make_str_col(s_b0.clone()))
+        let sd1: bh_types.ColumnData = .String(ast_make_str_col(s_b1.clone()))
+        ref_s = ast_aos_update_count(move ref_s, [sd0.clone()], s_b0.len())
+        ref_s = ast_aos_update_count(move ref_s, [sd1.clone()], s_b1.len())
+        assert adaptive_update_block(mut w0_s, mut st0_s, [ast_col("s", sd0)], [], s_b0.len())
+        assert adaptive_update_block(mut w1_s, mut st1_s, [ast_col("s", sd1)], [], s_b1.len())
+        let (got_s, _) = ast_run_merge_collect(.StrCount, [w0_s, w1_s], [st0_s, st1_s], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_str_count_map(got_s), ast_extract_str_count_map(ref_s))
+
+        // IntStrCount 1-int i16 (with negative keys & empty strings)
+        let k_i16: AdaptiveKind = .IntStrCount { lo_width: 2u8, lo_signed: true, has_hi: false, hi_width: 0u8, hi_signed: false }
+        let ref_16: AosTable = .IntStrCount(IntStrCountMap.new())
+        let w0_16: AosTable = .IntStrCount(IntStrCountMap.new())
+        let w1_16: AosTable = .IntStrCount(IntStrCountMap.new())
+        let st0_16 = AdaptiveStage.new(k_i16)
+        let st1_16 = AdaptiveStage.new(k_i16)
+        let a_i16: Vec<i16> = []
+        let a_s16: Vec<str> = []
+        let b_i16: Vec<i16> = []
+        let b_s16: Vec<str> = []
+        let j = 0u64
+        while j < 800u64 {
+            a_i16.push(((j % 17u64).to_i64() - 8i64).to_i16())
+            a_s16.push(if j % 5u64 == 0u64 { "" } else { "k_${j % 40u64}" })
+            b_i16.push(((j % 19u64).to_i64() - 10i64).to_i16())
+            b_s16.push(if j % 4u64 == 0u64 { "very_long_intstr_suffix_over_24_${j % 10u64}" } else { "k_${j % 35u64}" })
+            j += 1u64
+        }
+        let d_a_i16: bh_types.ColumnData = .Int16(a_i16.clone())
+        let d_a_s16: bh_types.ColumnData = .String(ast_make_str_col(a_s16.clone()))
+        let d_b_i16: bh_types.ColumnData = .Int16(b_i16.clone())
+        let d_b_s16: bh_types.ColumnData = .String(ast_make_str_col(b_s16.clone()))
+        ref_16 = ast_aos_update_count(move ref_16, [d_a_i16.clone(), d_a_s16.clone()], a_i16.len())
+        ref_16 = ast_aos_update_count(move ref_16, [d_b_i16.clone(), d_b_s16.clone()], b_i16.len())
+        assert adaptive_update_block(mut w0_16, mut st0_16, [ast_col("i", d_a_i16), ast_col("s", d_a_s16)], [], a_i16.len())
+        assert adaptive_update_block(mut w1_16, mut st1_16, [ast_col("i", d_b_i16), ast_col("s", d_b_s16)], [], b_i16.len())
+        let (got_16, _) = ast_run_merge_collect(k_i16, [w0_16, w1_16], [st0_16, st1_16], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got_16), ast_extract_intstr_count_map(ref_16))
+
+        // IntStrCount 1-int i8
+        let k_i8: AdaptiveKind = .IntStrCount { lo_width: 1u8, lo_signed: true, has_hi: false, hi_width: 0u8, hi_signed: false }
+        let ref_8: AosTable = .IntStrCount(IntStrCountMap.new())
+        let w0_8: AosTable = .IntStrCount(IntStrCountMap.new())
+        let st0_8 = AdaptiveStage.new(k_i8)
+        let a_i8: Vec<i8> = []
+        let a_s8: Vec<str> = []
+        let p = 0u64
+        while p < 500u64 {
+            a_i8.push(((p % 11u64).to_i64() - 5i64).to_i8())
+            a_s8.push(if p % 6u64 == 0u64 { "" } else { "b${p % 25u64}" })
+            p += 1u64
+        }
+        let d_a_i8: bh_types.ColumnData = .Int8(a_i8.clone())
+        let d_a_s8: bh_types.ColumnData = .String(ast_make_str_col(a_s8.clone()))
+        ref_8 = ast_aos_update_count(move ref_8, [d_a_i8.clone(), d_a_s8.clone()], a_i8.len())
+        assert adaptive_update_block(mut w0_8, mut st0_8, [ast_col("i", d_a_i8), ast_col("s", d_a_s8)], [], a_i8.len())
+        let (got_8, _) = ast_run_merge_collect(k_i8, [w0_8], [st0_8], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got_8), ast_extract_intstr_count_map(ref_8))
+
+        // IntStrCount 1-int i64
+        let k_i64: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: true, has_hi: false, hi_width: 0u8, hi_signed: false }
+        let ref_64: AosTable = .IntStrCount(IntStrCountMap.new())
+        let w0_64: AosTable = .IntStrCount(IntStrCountMap.new())
+        let st0_64 = AdaptiveStage.new(k_i64)
+        let a_i64: Vec<i64> = []
+        let a_s64: Vec<str> = []
+        let q = 0u64
+        while q < 500u64 {
+            a_i64.push((q % 15u64).to_i64() * 1000i64 - 7000i64)
+            a_s64.push(if q % 5u64 == 0u64 { "" } else { "x${q % 30u64}" })
+            q += 1u64
+        }
+        let d_a_i64: bh_types.ColumnData = .Int64(a_i64.clone())
+        let d_a_s64: bh_types.ColumnData = .String(ast_make_str_col(a_s64.clone()))
+        ref_64 = ast_aos_update_count(move ref_64, [d_a_i64.clone(), d_a_s64.clone()], a_i64.len())
+        assert adaptive_update_block(mut w0_64, mut st0_64, [ast_col("i", d_a_i64), ast_col("s", d_a_s64)], [], a_i64.len())
+        let (got_64, _) = ast_run_merge_collect(k_i64, [w0_64], [st0_64], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got_64), ast_extract_intstr_count_map(ref_64))
+
+        // IntStrCount 2-int (i64 + u8)
+        let k_2: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: true, has_hi: true, hi_width: 1u8, hi_signed: false }
+        let m_ref2 = IntStrCountMap.new()
+        m_ref2.has_hi = true
+        let ref_2: AosTable = .IntStrCount(m_ref2)
+        let m_w02 = IntStrCountMap.new()
+        m_w02.has_hi = true
+        let w0_2: AosTable = .IntStrCount(m_w02)
+        let st0_2 = AdaptiveStage.new(k_2)
+        let a2_lo: Vec<i64> = []
+        let a2_hi: Vec<u8> = []
+        let a2_s: Vec<str> = []
+        let r = 0u64
+        while r < 600u64 {
+            a2_lo.push((r % 12u64).to_i64() - 4i64)
+            a2_hi.push((r % 3u64).to_u8())
+            a2_s.push(if r % 7u64 == 0u64 { "" } else { "p_${r % 20u64}" })
+            r += 1u64
+        }
+        let d_lo: bh_types.ColumnData = .Int64(a2_lo.clone())
+        let d_hi: bh_types.ColumnData = .UInt8(a2_hi.clone())
+        let d_s2: bh_types.ColumnData = .String(ast_make_str_col(a2_s.clone()))
+        ref_2 = ast_aos_update_count(move ref_2, [d_lo.clone(), d_hi.clone(), d_s2.clone()], a2_lo.len())
+        assert adaptive_update_block(mut w0_2, mut st0_2, [ast_col("lo", d_lo), ast_col("hi", d_hi), ast_col("s", d_s2)], [], a2_lo.len())
+        let (got_2, _) = ast_run_merge_collect(k_2, [w0_2], [st0_2], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got_2), ast_extract_intstr_count_map(ref_2))
+    }
+}
+
+test "Wave 3A-2 FixedRow Q32/Q30, PairCount (pair & fixed128), and Fixed256Count parity" {
+    provide { std.sys.Host } {
+        // FixedRow Q32: (i64, i32, i16, i16) with COUNT(*), SUM(i16), AVG(i16)
+        let plans: Vec<FixedAggPlan> = [
+            FixedAggPlan { kind: .Count, s0: 0u8, s1: 0u8 }
+            FixedAggPlan { kind: .SumI, s0: 1u8, s1: 0u8, arg_code: FIXED_ARG_I32 }
+            FixedAggPlan { kind: .AvgI, s0: 2u8, s1: 3u8, arg_code: FIXED_ARG_I32 }
+        ]
+        let q32_kind: AdaptiveKind = .FixedRow {
+            key_kind: .Pair
+            k0_width: 8u8
+            k0_signed: true
+            k1_width: 4u8
+            k1_signed: true
+            arg_count: 2u8
+            arg_widths: [2u8, 2u8, 0u8, 0u8]
+            arg_signed: [true, true, false, false]
+            plans: plans.clone()
+            ub_arg_idx: -1i8
+            ub_is_signed_sum: false
+        }
+        let ref_q32: AosTable = adaptive_new_empty_aos_for_kind(q32_kind)
+        let w0_q32: AosTable = adaptive_new_empty_aos_for_kind(q32_kind)
+        let w1_q32: AosTable = adaptive_new_empty_aos_for_kind(q32_kind)
+        let st0_q32 = AdaptiveStage.new(q32_kind)
+        let st1_q32 = AdaptiveStage.new(q32_kind)
+        let q32_k0: Vec<i64> = []
+        let q32_k1: Vec<i32> = []
+        let q32_a0: Vec<i16> = []
+        let q32_a1: Vec<i16> = []
+        let i = 0u64
+        while i < 800u64 {
+            q32_k0.push((i % 25u64).to_i64() - 10i64)
+            q32_k1.push((i % 13u64).to_i32() - 6i32)
+            q32_a0.push(((i % 20u64).to_i64() - 5i64).to_i16())
+            q32_a1.push(((i % 40u64).to_i64() + 1i64).to_i16())
+            i += 1u64
+        }
+        let d_k0: bh_types.ColumnData = .Int64(q32_k0.clone())
+        let d_k1: bh_types.ColumnData = .Int32(q32_k1.clone())
+        let d_a0: bh_types.ColumnData = .Int16(q32_a0.clone())
+        let d_a1: bh_types.ColumnData = .Int16(q32_a1.clone())
+        // Reference direct insert
+        let .FixedRows(rft) = ref_q32 else { assert false; return }
+        let ri = 0u64
+        while ri < q32_k0.len() {
+            let kk0 = q32_k0[ri].to_u64()
+            let kk1 = q32_k1[ri].to_i64().to_u64()
+            let h = key_hash_pair_i64(kk0, kk1)
+            fixed_row_insert_with_hash(mut rft, kk0, kk1, h, q32_a0[ri].to_i64().to_u64(), q32_a1[ri].to_i64().to_u64(), 0u64, 0u64)
+            ri += 1u64
+        }
+        ref_q32 = .FixedRows(rft)
+        // Seed HH on w0
+        let .FixedRows(wft0) = w0_q32 else { assert false; return }
+        let hh0 = key_hash_pair_i64(0u64, 0u64)
+        fixed_row_insert_with_hash(mut wft0, 0u64, 0u64, hh0, 10u64, 20u64, 0u64, 0u64)
+        w0_q32 = .FixedRows(wft0)
+        let .FixedRows(rft2) = ref_q32 else { assert false; return }
+        fixed_row_insert_with_hash(mut rft2, 0u64, 0u64, hh0, 10u64, 20u64, 0u64, 0u64)
+        ref_q32 = .FixedRows(rft2)
+        assert adaptive_update_block(mut w0_q32, mut st0_q32, [ast_col("k0", d_k0), ast_col("k1", d_k1)], [ast_col("a0", d_a0), ast_col("a1", d_a1)], q32_k0.len())
+        let (got_q32, _) = ast_run_merge_collect(q32_kind, [w0_q32, w1_q32], [st0_q32, st1_q32], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_fixed_maps_eq(ast_extract_fixed_row_map(got_q32), ast_extract_fixed_row_map(ref_q32))
+
+        // FixedRow Q30: (i16, i32, u8, i16)
+        let q30_kind: AdaptiveKind = .FixedRow {
+            key_kind: .Pair
+            k0_width: 2u8
+            k0_signed: true
+            k1_width: 4u8
+            k1_signed: true
+            arg_count: 2u8
+            arg_widths: [1u8, 2u8, 0u8, 0u8]
+            arg_signed: [false, true, false, false]
+            plans: plans.clone()
+            ub_arg_idx: -1i8
+            ub_is_signed_sum: false
+        }
+        let ref_q30: AosTable = adaptive_new_empty_aos_for_kind(q30_kind)
+        let w0_q30: AosTable = adaptive_new_empty_aos_for_kind(q30_kind)
+        let st0_q30 = AdaptiveStage.new(q30_kind)
+        let q30_k0: Vec<i16> = []
+        let q30_k1: Vec<i32> = []
+        let q30_a0: Vec<u8> = []
+        let q30_a1: Vec<i16> = []
+        let j = 0u64
+        while j < 600u64 {
+            q30_k0.push(((j % 11u64).to_i64() - 5i64).to_i16())
+            q30_k1.push((j % 17u64).to_i32() - 8i32)
+            q30_a0.push((j % 250u64).to_u8())
+            q30_a1.push(((j % 30u64).to_i64() - 15i64).to_i16())
+            j += 1u64
+        }
+        let .FixedRows(r30) = ref_q30 else { assert false; return }
+        let rj = 0u64
+        while rj < q30_k0.len() {
+            let kk0 = q30_k0[rj].to_i64().to_u64()
+            let kk1 = q30_k1[rj].to_i64().to_u64()
+            let h = key_hash_pair_i64(kk0, kk1)
+            fixed_row_insert_with_hash(mut r30, kk0, kk1, h, q30_a0[rj].to_u64(), q30_a1[rj].to_i64().to_u64(), 0u64, 0u64)
+            rj += 1u64
+        }
+        ref_q30 = .FixedRows(r30)
+        assert adaptive_update_block(
+            mut w0_q30,
+            mut st0_q30,
+            [ast_col("k0", .Int16(q30_k0.clone())), ast_col("k1", .Int32(q30_k1.clone()))],
+            [ast_col("a0", .UInt8(q30_a0.clone())), ast_col("a1", .Int16(q30_a1.clone()))],
+            q30_k0.len()
+        )
+        let (got_q30, _) = ast_run_merge_collect(q30_kind, [w0_q30], [st0_q30], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_fixed_maps_eq(ast_extract_fixed_row_map(got_q30), ast_extract_fixed_row_map(ref_q30))
+
+        // FixedRow Q30 i16: (i16, i32, i16, i16) -> 10 B/row am_drain_fixed_q30_i16 fast path
+        let q30i_kind: AdaptiveKind = .FixedRow {
+            key_kind: .Pair
+            k0_width: 2u8
+            k0_signed: true
+            k1_width: 4u8
+            k1_signed: true
+            arg_count: 2u8
+            arg_widths: [2u8, 2u8, 0u8, 0u8]
+            arg_signed: [true, true, false, false]
+            plans: plans.clone()
+            ub_arg_idx: -1i8
+            ub_is_signed_sum: false
+        }
+        let ref_q30i: AosTable = adaptive_new_empty_aos_for_kind(q30i_kind)
+        let w0_q30i: AosTable = adaptive_new_empty_aos_for_kind(q30i_kind)
+        let st0_q30i = AdaptiveStage.new(q30i_kind)
+        let q30i_a0: Vec<i16> = []
+        let rji = 0u64
+        while rji < q30_k0.len() {
+            q30i_a0.push(((rji % 25u64).to_i64() - 12i64).to_i16())
+            rji += 1u64
+        }
+        let .FixedRows(r30i) = ref_q30i else { assert false; return }
+        let rj2 = 0u64
+        while rj2 < q30_k0.len() {
+            let kk0 = q30_k0[rj2].to_i64().to_u64()
+            let kk1 = q30_k1[rj2].to_i64().to_u64()
+            let h = key_hash_pair_i64(kk0, kk1)
+            fixed_row_insert_with_hash(mut r30i, kk0, kk1, h, q30i_a0[rj2].to_i64().to_u64(), q30_a1[rj2].to_i64().to_u64(), 0u64, 0u64)
+            rj2 += 1u64
+        }
+        ref_q30i = .FixedRows(r30i)
+        assert adaptive_update_block(
+            mut w0_q30i,
+            mut st0_q30i,
+            [ast_col("k0", .Int16(q30_k0.clone())), ast_col("k1", .Int32(q30_k1.clone()))],
+            [ast_col("a0", .Int16(q30i_a0)), ast_col("a1", .Int16(q30_a1.clone()))],
+            q30_k0.len()
+        )
+        let (got_q30i, _) = ast_run_merge_collect(q30i_kind, [w0_q30i], [st0_q30i], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_fixed_maps_eq(ast_extract_fixed_row_map(got_q30i), ast_extract_fixed_row_map(ref_q30i))
+
+        // PairCount (fixed128 = false)
+        let pk: AdaptiveKind = .PairCount { fixed128: false }
+        let ref_p: AosTable = adaptive_new_empty_aos_for_kind(pk)
+        let w0_p: AosTable = adaptive_new_empty_aos_for_kind(pk)
+        let st0_p = AdaptiveStage.new(pk)
+        let p0: Vec<i64> = []
+        let p1: Vec<i64> = []
+        let pi = 0u64
+        while pi < 700u64 {
+            p0.push((pi % 19u64).to_i64() - 9i64)
+            p1.push((pi % 23u64).to_i64() - 11i64)
+            pi += 1u64
+        }
+        let pd0: bh_types.ColumnData = .Int64(p0.clone())
+        let pd1: bh_types.ColumnData = .Int64(p1.clone())
+        ref_p = ast_aos_update_count(move ref_p, [pd0.clone(), pd1.clone()], p0.len())
+        assert adaptive_update_block(mut w0_p, mut st0_p, [ast_col("a", pd0), ast_col("b", pd1)], [], p0.len())
+        let (got_p, _) = ast_run_merge_collect(pk, [w0_p], [st0_p], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_pair_count_map(got_p), ast_extract_pair_count_map(ref_p))
+
+        // PairCount (fixed128 = true)
+        let pk128: AdaptiveKind = .PairCount { fixed128: true }
+        let ref_p128: AosTable = adaptive_new_empty_aos_for_kind(pk128)
+        let w0_p128: AosTable = adaptive_new_empty_aos_for_kind(pk128)
+        let st0_p128 = AdaptiveStage.new(pk128)
+        let u0: Vec<u64> = []
+        let u1: Vec<u64> = []
+        let ui = 0u64
+        while ui < 500u64 {
+            u0.push(ast_scramble(ui % 40u64))
+            u1.push(ast_scramble(100u64 + (ui % 30u64)))
+            ui += 1u64
+        }
+        let ud0: bh_types.ColumnData = .UInt64(u0.clone())
+        let ud1: bh_types.ColumnData = .UInt64(u1.clone())
+        ref_p128 = ast_aos_update_count(move ref_p128, [ud0.clone(), ud1.clone()], u0.len())
+        assert adaptive_update_block(mut w0_p128, mut st0_p128, [ast_col("a", ud0), ast_col("b", ud1)], [], u0.len())
+        let (got_p128, _) = ast_run_merge_collect(pk128, [w0_p128], [st0_p128], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_pair_count_map(got_p128), ast_extract_pair_count_map(ref_p128))
+
+        // Fixed256Count (3x u64 = 24 bytes)
+        let ref_256: AosTable = adaptive_new_empty_aos_for_kind(.Fixed256Count)
+        let w0_256: AosTable = adaptive_new_empty_aos_for_kind(.Fixed256Count)
+        let st0_256 = AdaptiveStage.new(.Fixed256Count)
+        let f0: Vec<u64> = []
+        let f1: Vec<u64> = []
+        let f2: Vec<u64> = []
+        let f3: Vec<u64> = []
+        let fi = 0u64
+        while fi < 500u64 {
+            f0.push(fi % 15u64)
+            f1.push((fi * 3u64) % 17u64)
+            f2.push((fi * 7u64) % 11u64)
+            f3.push(fi % 2u64)
+            fi += 1u64
+        }
+        let fd0: bh_types.ColumnData = .UInt64(f0.clone())
+        let fd1: bh_types.ColumnData = .UInt64(f1.clone())
+        let fd2: bh_types.ColumnData = .UInt64(f2.clone())
+        let fd3: bh_types.ColumnData = .UInt64(f3.clone())
+        ref_256 = ast_aos_update_count(move ref_256, [fd0.clone(), fd1.clone(), fd2.clone(), fd3.clone()], f0.len())
+        assert adaptive_update_block(
+            mut w0_256,
+            mut st0_256,
+            [ast_col("a", fd0), ast_col("b", fd1), ast_col("c", fd2), ast_col("d", fd3)],
+            [],
+            f0.len()
+        )
+        let (got_256, _) = ast_run_merge_collect(.Fixed256Count, [w0_256], [st0_256], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_fixed256_count_map(got_256), ast_extract_fixed256_count_map(ref_256))
+    }
+}
+
+// --- Test 2: Sound Bucket Top-K Pruning (Skewed Zipf, Ties, Negative SUM, groups < K_eff) ---
+
+test "Wave 3A-2 Sound Bucket Top-K pruning on skewed 25,000-group workload" {
+    provide { std.sys.Host } {
+        let ref_tbl = slot_u64_count_new()
+        let hh0 = slot_u64_count_new()
+        let hh1 = slot_u64_count_new()
+        let st0 = AdaptiveStage.new(.U64Count)
+        let st1 = AdaptiveStage.new(.U64Count)
+        // 100 heavy hitters with huge counts (keys 1..=100)
+        let hh_keys: Vec<u64> = []
+        let h = 1u64
+        while h <= 100u64 {
+            let cnt = (101u64 - h) * 50u64
+            slot_u64_count_add_h(mut hh0, h, key_hash_u64(h), cnt)
+            slot_u64_count_add_h(mut ref_tbl, h, key_hash_u64(h), cnt)
+            hh_keys.push(h)
+            h += 1u64
+        }
+        // Long tail: 24,900 unique cold keys with count 1 each
+        let tail0: Vec<u64> = []
+        let tail1: Vec<u64> = []
+        let t = 101u64
+        while t <= 25_000u64 {
+            if t % 2u64 == 0u64 {
+                tail0.push(t)
+            } else {
+                tail1.push(t)
+            }
+            slot_u64_count_add_h(mut ref_tbl, t, key_hash_u64(t), 1u64)
+            t += 1u64
+        }
+        // Make sure w0/w1 are in adaptive staging
+        let w0_aos: AosTable = .SlotU64Count(hh0)
+        let w1_aos: AosTable = .SlotU64Count(hh1)
+        let d0: bh_types.ColumnData = .UInt64(tail0.clone())
+        let d1: bh_types.ColumnData = .UInt64(tail1.clone())
+        assert adaptive_update_block(mut w0_aos, mut st0, [ast_col("k", d0)], [], tail0.len())
+        assert adaptive_update_block(mut w1_aos, mut st1, [ast_col("k", d1)], [], tail1.len())
+        let ref_map = ast_extract_u64_count_map(.SlotU64Count(ref_tbl))
+
+        // K = 10 (k_eff = 10)
+        let (got_k10, prep_k10) = ast_run_merge_collect(
+            .U64Count,
+            [w0_aos, w1_aos],
+            [st0, st1],
+            true,
+            10u64,
+            -1i64,
+            false,
+            .None
+        ) catch { _ => { assert false; return } }
+        assert prep_k10.pruning_enabled
+        assert prep_k10.seed_threshold == 4550u64
+        assert prep_k10.pre_pruned_buckets > 1500u64
+        let got_map_10 = ast_extract_u64_count_map(got_k10)
+        ast_count_distinct_after_topk(ast_topk_sorted(got_map_10, 0u64, 10u64), ast_topk_sorted(ref_map, 0u64, 10u64))
+
+        // Verify jobs are sorted descending by upper_bound
+        // (Re-run with k_eff = 60 for K = 10 OFFSET 50)
+        let hh0b = slot_u64_count_new()
+        let hh1b = slot_u64_count_new()
+        let st0b = AdaptiveStage.new(.U64Count)
+        let st1b = AdaptiveStage.new(.U64Count)
+        let hb = 1u64
+        while hb <= 100u64 {
+            slot_u64_count_add_h(mut hh0b, hb, key_hash_u64(hb), (101u64 - hb) * 50u64)
+            hb += 1u64
+        }
+        let w0b: AosTable = .SlotU64Count(hh0b)
+        let w1b: AosTable = .SlotU64Count(hh1b)
+        assert adaptive_update_block(mut w0b, mut st0b, [ast_col("k", d0)], [], tail0.len())
+        assert adaptive_update_block(mut w1b, mut st1b, [ast_col("k", d1)], [], tail1.len())
+        let (got_k60, prep_k60) = ast_run_merge_collect(
+            .U64Count,
+            [w0b, w1b],
+            [st0b, st1b],
+            true,
+            60u64,
+            -1i64,
+            false,
+            .None
+        ) catch { _ => { assert false; return } }
+        assert prep_k60.pruning_enabled
+        assert prep_k60.seed_threshold == 2050u64
+        assert prep_k60.pre_pruned_buckets > 1500u64
+        let got_map_60 = ast_extract_u64_count_map(got_k60)
+        ast_count_distinct_after_topk(ast_topk_sorted(got_map_60, 50u64, 10u64), ast_topk_sorted(ref_map, 50u64, 10u64))
+    }
+}
+
+test "Wave 3A-2 tie-breaking adversarial test preserves all tied rank-K buckets" {
+    provide { std.sys.Host } {
+        // 50 keys tied at exact count 100, spread across different buckets.
+        // K = 10 -> T_0 = 100. Strict UB(b) < T_0 MUST keep every bucket with UB(b) == 100!
+        let hh = slot_u64_count_new()
+        let st = AdaptiveStage.new(.U64Count)
+        let ref_tbl = slot_u64_count_new()
+        let i = 1u64
+        while i <= 50u64 {
+            let k = ast_scramble(i * 17u64)
+            let h = key_hash_u64(k)
+            slot_u64_count_add_h(mut hh, k, h, 100u64)
+            slot_u64_count_add_h(mut ref_tbl, k, h, 100u64)
+            i += 1u64
+        }
+        // Plus one cold key in another bucket with count 1 (should be pruned!)
+        let cold = 9_999_999u64
+        let cold_vec: Vec<u64> = [cold]
+        let cold_d: bh_types.ColumnData = .UInt64(cold_vec)
+        let w0: AosTable = .SlotU64Count(hh)
+        assert adaptive_update_block(mut w0, mut st, [ast_col("k", cold_d)], [], 1u64)
+        slot_u64_count_add_h(mut ref_tbl, cold, key_hash_u64(cold), 1u64)
+
+        let (got, prep) = ast_run_merge_collect(
+            .U64Count,
+            [w0],
+            [st],
+            true,
+            10u64,
+            -1i64,
+            false,
+            .None
+        ) catch { _ => { assert false; return } }
+        assert prep.pruning_enabled
+        assert prep.seed_threshold == 100u64
+        let got_map = ast_extract_u64_count_map(got)
+        let ref_map = ast_extract_u64_count_map(.SlotU64Count(ref_tbl))
+        // ALL 50 tied keys must survive!
+        let kept_ties = 0u64
+        let j = 1u64
+        while j <= 50u64 {
+            let k = ast_scramble(j * 17u64)
+            let .Some(v) = got_map.lookup(k) else {
+                assert false
+                return
+            }
+            assert v == 100u64
+            kept_ties += 1u64
+            j += 1u64
+        }
+        assert kept_ties == 50u64
+        ast_count_distinct_after_topk(ast_topk_sorted(got_map, 0u64, 10u64), ast_topk_sorted(ref_map, 0u64, 10u64))
+    }
+}
+
+test "Wave 3A-2 negative signed SUM disables bucket Top-K pruning" {
+    provide { std.sys.Host } {
+        let plans: Vec<FixedAggPlan> = [
+            FixedAggPlan { kind: .SumI, s0: 0u8, s1: 0u8 }
+        ]
+        let kind: AdaptiveKind = .FixedRow {
+            key_kind: .I64
+            k0_width: 8u8
+            k0_signed: true
+            k1_width: 0u8
+            k1_signed: false
+            arg_count: 1u8
+            arg_widths: [8u8, 0u8, 0u8, 0u8]
+            arg_signed: [true, false, false, false]
+            plans: plans
+            ub_arg_idx: 0i8
+            ub_is_signed_sum: true
+        }
+        let w0 = adaptive_new_empty_aos_for_kind(kind)
+        let w1 = adaptive_new_empty_aos_for_kind(kind)
+        let ref_tbl = adaptive_new_empty_aos_for_kind(kind)
+        let st0 = AdaptiveStage.new(kind)
+        let st1 = AdaptiveStage.new(kind)
+        let .FixedRows(ft0) = w0 else { assert false; return }
+        let .FixedRows(rft) = ref_tbl else { assert false; return }
+        let i = 1i64
+        while i <= 20i64 {
+            let k = i.to_u64()
+            let h = key_hash_i64(i)
+            let v = (i * 100i64).to_u64()
+            fixed_row_insert_with_hash(mut ft0, k, 0u64, h, v, 0u64, 0u64, 0u64)
+            fixed_row_insert_with_hash(mut rft, k, 0u64, h, v, 0u64, 0u64, 0u64)
+            i += 1i64
+        }
+        w0 = .FixedRows(ft0)
+        // Worker 1 sees a negative SUM arg (-5) on key 20!
+        let neg_k: Vec<i64> = [20i64, 21i64]
+        let neg_a: Vec<i64> = [-5i64, 7i64]
+        fixed_row_insert_with_hash(mut rft, 20u64, 0u64, key_hash_i64(20i64), (-5i64).to_u64(), 0u64, 0u64, 0u64)
+        fixed_row_insert_with_hash(mut rft, 21u64, 0u64, key_hash_i64(21i64), 7u64, 0u64, 0u64, 0u64)
+        ref_tbl = .FixedRows(rft)
+        assert adaptive_update_block(
+            mut w1,
+            mut st1,
+            [ast_col("k", .Int64(neg_k))],
+            [ast_col("a", .Int64(neg_a))],
+            2u64
+        )
+        assert st1.has_negative_sum_arg
+        let (got, prep) = ast_run_merge_collect(kind, [w0, w1], [st0, st1], true, 5u64, 0i64, true, .None) catch { _ => { assert false; return } }
+        assert !prep.pruning_enabled
+        assert prep.pre_pruned_buckets == 0u64
+        assert prep.seed_threshold == 0u64
+        ast_assert_fixed_maps_eq(ast_extract_fixed_row_map(got), ast_extract_fixed_row_map(ref_tbl))
+    }
+}
+
+test "Wave 3A-2 groups < K_eff disables seed threshold and returns all groups" {
+    provide { std.sys.Host } {
+        let hh = slot_u64_count_new()
+        let st = AdaptiveStage.new(.U64Count)
+        let i = 1u64
+        while i <= 5u64 {
+            slot_u64_count_add_h(mut hh, i, key_hash_u64(i), i * 10u64)
+            i += 1u64
+        }
+        let w0: AosTable = .SlotU64Count(hh)
+        let (got, prep) = ast_run_merge_collect(.U64Count, [w0], [st], true, 100u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        assert !prep.pruning_enabled
+        assert prep.seed_threshold == 0u64
+        assert prep.pre_pruned_buckets == 0u64
+        assert aos_groups(got) == 5u64
+    }
+}
+
+// --- Test 3: Spill-native wave round-trip (WaveFilePool + LZ4 + pruned spill skipping + 0 leaks) ---
+
+test "Wave 3A-2 spill-native wave round-trip skips pruned slices and cleans up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bh_adapt_merge_") catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // Part A: U64Count with heavy hitters + spilled tail (WaveFilePool path)
+        let ref_u = slot_u64_count_new()
+        let hh_u = slot_u64_count_new()
+        let st_u = AdaptiveStage.new(.U64Count)
+        let h = 1u64
+        while h <= 20u64 {
+            let cnt = (21u64 - h) * 500u64
+            slot_u64_count_add_h(mut hh_u, h, key_hash_u64(h), cnt)
+            slot_u64_count_add_h(mut ref_u, h, key_hash_u64(h), cnt)
+            h += 1u64
+        }
+        let tail_u: Vec<u64> = []
+        let t = 1000u64
+        while t < 9000u64 {
+            tail_u.push(t)
+            slot_u64_count_add_h(mut ref_u, t, key_hash_u64(t), 1u64)
+            t += 1u64
+        }
+        let w0_u: AosTable = .SlotU64Count(hh_u)
+        let du: bh_types.ColumnData = .UInt64(tail_u.clone())
+        assert adaptive_update_block(mut w0_u, mut st_u, [ast_col("k", du)], [], tail_u.len())
+        let wave_files: Vec<str> = []
+        let spill_seq = 0u64
+        let spill_bytes = 0u64
+        let spill_ns = 0u64
+        let _ = adaptive_spill_to_target(
+            mut st_u, dir, "u64w", mut spill_seq, 0u64, mut wave_files, mut spill_bytes, mut spill_ns
+        ) catch { _ => { assert false; return } }
+        assert wave_files.len() == 1u64
+        assert spill_bytes > 0u64
+        // Verify all coarse slabs were freed immediately on full spill (target 0).
+        let cg_chk = 0u64
+        while cg_chk < ADAPTIVE_COARSE_BUCKETS {
+            assert st_u.coarse_slabs[cg_chk].len() == 0u64
+            cg_chk += 1u64
+        }
+
+        // First: full unpruned merge via WaveFilePool must match 100%
+        let pool = WaveFilePool.open_files(wave_files.clone()) catch { _ => { assert false; return } }
+        let pool_opt: Option<WaveFilePool> = .Some(pool)
+        let (got_full, prep_full) = try {
+            ast_run_merge_collect(
+                .U64Count,
+                [w0_u],
+                [st_u],
+                false,
+                0u64,
+                -1i64,
+                false,
+                pool_opt
+            )?
+        } catch {
+            _ => {
+                match move pool_opt {
+                    .Some(p) => p.close_all(),
+                    .None => {}
+                }
+                assert false
+                return
+            }
+        }
+        match move pool_opt {
+            .Some(p) => p.close_all(),
+            .None => {}
+        }
+        assert !prep_full.pruning_enabled
+        ast_assert_u64_maps_eq(ast_extract_u64_count_map(got_full), ast_extract_u64_count_map(.SlotU64Count(ref_u)))
+
+        // Clean up Part A spill files
+        for wf in wave_files {
+            let _ = fs_remove_spill_quiet(wf)
+            assert !(std.sys.Fs.exists(wf) ?? true)
+        }
+
+        // Part B: StrCount raw streaming wave spill + Sound Bucket Top-K pruning!
+        let ref_s: AosTable = .StrCount(StrCountMap.new())
+        let w0_s: AosTable = .StrCount(StrCountMap.new())
+        let st_s = AdaptiveStage.new(.StrCount)
+        let hh_s: Vec<str> = []
+        let hs = 0u64
+        while hs < 15u64 {
+            let reps = (20u64 - hs) * 100u64
+            let key = "heavy_hitter_key_${hs}"
+            let rc = 0u64
+            while rc < reps {
+                hh_s.push(key.clone())
+                rc += 1u64
+            }
+            hs += 1u64
+        }
+        let d_hh_s: bh_types.ColumnData = .String(ast_make_str_col(hh_s.clone()))
+        w0_s = ast_aos_update_count(move w0_s, [d_hh_s.clone()], hh_s.len())
+        ref_s = ast_aos_update_count(move ref_s, [d_hh_s.clone()], hh_s.len())
+        // Cold tail of compressible strings
+        let cold_s: Vec<str> = []
+        let cs = 0u64
+        while cs < 3000u64 {
+            cold_s.push("compressible_long_tail_string_payload_value_${cs}")
+            cs += 1u64
+        }
+        let d_cold_s: bh_types.ColumnData = .String(ast_make_str_col(cold_s.clone()))
+        ref_s = ast_aos_update_count(move ref_s, [d_cold_s.clone()], cold_s.len())
+        assert adaptive_update_block(mut w0_s, mut st_s, [ast_col("s", d_cold_s)], [], cold_s.len())
+        let swaves: Vec<str> = []
+        let sseq = 0u64
+        let sbytes = 0u64
+        let sns = 0u64
+        let _ = adaptive_spill_to_target(
+            mut st_s, dir, "strw", mut sseq, 0u64, mut swaves, mut sbytes, mut sns
+        ) catch { _ => { assert false; return } }
+        assert swaves.len() == 1u64
+        let pool_s = WaveFilePool.open_files(swaves.clone()) catch { _ => { assert false; return } }
+        let pool_s_opt: Option<WaveFilePool> = .Some(pool_s)
+        let (got_s, prep_s) = try {
+            ast_run_merge_collect(
+                .StrCount,
+                [w0_s],
+                [st_s],
+                true,
+                10u64,
+                -1i64,
+                false,
+                pool_s_opt
+            )?
+        } catch {
+            _ => {
+                match move pool_s_opt {
+                    .Some(p) => p.close_all(),
+                    .None => {}
+                }
+                assert false
+                return
+            }
+        }
+        match move pool_s_opt {
+            .Some(p) => p.close_all(),
+            .None => {}
+        }
+        assert prep_s.pruning_enabled
+        assert prep_s.seed_threshold == 1100u64
+        assert prep_s.pre_pruned_buckets > 1000u64
+        let got_sm = ast_extract_str_count_map(got_s)
+        // Heavy hitters 0..10 must all be present with exact counts
+        let chk = 0u64
+        while chk < 10u64 {
+            let .Some(v) = got_sm.lookup("heavy_hitter_key_${chk}") else {
+                assert false
+                return
+            }
+            assert v == (20u64 - chk) * 100u64
+            chk += 1u64
+        }
+        // Verify 0 leaked spill files
+        for wf in swaves {
+            let _ = fs_remove_spill_quiet(wf)
+            assert !(std.sys.Fs.exists(wf) ?? true)
+        }
+    }
+}
+
+// --- Test 4: SlotI32Count & SlotU32Count u32::MAX overflow promotion during adaptive merge ---
+
+test "Wave 3A-2 SlotI32Count and SlotU32Count overflow promotion during adaptive merge" {
+    provide { std.sys.Host } {
+        // SlotI32Count: HH has key=-7 with count=u32::MAX, fine bytes add 10 -> promotes to SlotI64Count!
+        let hh_i32 = slot_i32_count_new()
+        let ok = slot_i32_count_add_h(mut hh_i32, -7i32, key_hash_i64(-7i64), std.u32.MAX)
+        assert ok
+        let st_i32 = AdaptiveStage.new(.I32Count)
+        let fine_buf: Vec<u8> = []
+        as_push_u32(mut fine_buf, (-7i32).to_u32())
+        as_push_u32(mut fine_buf, 10u32)
+        as_push_u32(mut fine_buf, 42u32)
+        as_push_u32(mut fine_buf, 3u32)
+        let bk = adaptive_bucket_of_hash(key_hash_i64(-7i64))
+        ast_push_fine_bytes(mut st_i32, bk, 8u64, fine_buf.view_of())
+        st_i32.bucket_ub[bk] = 13u64
+        let (got_i32, _) = ast_run_merge_collect(
+            .I32Count,
+            [.SlotI32Count(hh_i32)],
+            [st_i32],
+            false,
+            0u64,
+            -1i64,
+            false,
+            .None
+        ) catch { _ => { assert false; return } }
+        match got_i32 {
+            .SlotI64Count(_) => {}
+            _ => assert false,
+        }
+        let m_i32 = ast_extract_u64_count_map(got_i32)
+        assert m_i32.lookup((-7i32).to_i64().to_u64()) == .Some(std.u32.MAX.to_u64() + 10u64)
+        assert m_i32.lookup(42u64) == .Some(3u64)
+
+        // SlotU32Count: HH has key=u32::MAX with count=u32::MAX, fine bytes add 7 -> promotes to SlotU64Count!
+        let hh_u32 = slot_u32_count_new()
+        let ok_u = slot_u32_count_add_h(mut hh_u32, std.u32.MAX, key_hash_u64(std.u32.MAX.to_u64()), std.u32.MAX)
+        assert ok_u
+        let st_u32 = AdaptiveStage.new(.U32Count)
+        let fine_u: Vec<u8> = []
+        as_push_u32(mut fine_u, std.u32.MAX)
+        as_push_u32(mut fine_u, 7u32)
+        let bku = adaptive_bucket_of_hash(key_hash_u64(std.u32.MAX.to_u64()))
+        ast_push_fine_bytes(mut st_u32, bku, 8u64, fine_u.view_of())
+        st_u32.bucket_ub[bku] = 7u64
+        let (got_u32, _) = ast_run_merge_collect(
+            .U32Count,
+            [.SlotU32Count(hh_u32)],
+            [st_u32],
+            false,
+            0u64,
+            -1i64,
+            false,
+            .None
+        ) catch { _ => { assert false; return } }
+        match got_u32 {
+            .SlotU64Count(_) => {}
+            _ => assert false,
+        }
+        let m_u32 = ast_extract_u64_count_map(got_u32)
+        assert m_u32.lookup(std.u32.MAX.to_u64()) == .Some(std.u32.MAX.to_u64() + 7u64)
+    }
+}
+
+// --- Test 5: Phase 16.12 Mini-Batch 2 (Fix 4) ---
+
+priv fn ast_push_fine_bytes(mut st: AdaptiveStage, b: u64, rec_len: u64, data: [u8]) {
+    let c = b >> 5u64
+    let sub = (b & 31u64).to_u8()
+    let pos = 0u64
+    while pos + rec_len <= data.len() {
+        let need = 1u64 + rec_len
+        let (si, off) = as_slab_ensure(mut st, c, need)
+        let dst = st.coarse_slabs[c][si].slice_mut(off, off + need)
+        dst[0u64] = sub
+        as_copy_bytes(mut dst, 1u64, data, pos, rec_len)
+        as_slab_commit(mut st, c, off + need)
+        pos += rec_len
+    }
+}
+
+priv fn ast_collect_fine_bytes(st: AdaptiveStage, b: u64) -> Vec<u8> {
+    let c = b >> 5u64
+    let sub = b & 31u64
+    let mask = 1u32 << sub.to_u32()
+    let bufs: Vec<Vec<u8>> = []
+    let i = 0u64
+    while i < ADAPTIVE_SUB_PER_COARSE {
+        bufs.push([])
+        i += 1u64
+    }
+    let si = 0u64
+    while si < st.coarse_slabs[c].len() {
+        adaptive_demux_coarse_buf(st.kind, st.coarse_slabs[c][si].view_of(), mask, mut bufs)
+        si += 1u64
+    }
+    std.mem.replace(mut bufs[sub], [])
+}
+
+priv fn ast_total_fine_bytes(st: AdaptiveStage) -> u64 {
+    let total = 0u64
+    let bufs: Vec<Vec<u8>> = []
+    let i = 0u64
+    while i < ADAPTIVE_SUB_PER_COARSE {
+        bufs.push([])
+        i += 1u64
+    }
+    let c = 0u64
+    while c < ADAPTIVE_COARSE_BUCKETS {
+        let si = 0u64
+        while si < st.coarse_slabs[c].len() {
+            adaptive_demux_coarse_buf(
+                st.kind, st.coarse_slabs[c][si].view_of(), 0xffff_ffffu32, mut bufs
+            )
+            si += 1u64
+        }
+        let s = 0u64
+        while s < ADAPTIVE_SUB_PER_COARSE {
+            total += bufs[s].len()
+            bufs[s].clear()
+            s += 1u64
+        }
+        c += 1u64
+    }
+    total
+}
+
+test "Fix 4 StrCount and IntStrCount exact compact wire formats and no UB double-count" {
+    provide { std.sys.Host } {
+        // 1. StrCount: [h:8][count:4][len:4][bytes] => 16 + 10 = 26 bytes for 42 reps of "abcdefghij"
+        let w_s: AosTable = .StrCount(StrCountMap.new())
+        let st_s = AdaptiveStage.new(.StrCount)
+        let s_vec: Vec<str> = []
+        let i = 0u64
+        while i < 42u64 {
+            s_vec.push("abcdefghij")
+            i += 1u64
+        }
+        let sd: bh_types.ColumnData = .String(ast_make_str_col(s_vec))
+        assert adaptive_update_block(mut w_s, mut st_s, [ast_col("s", sd)], [], 42u64)
+        st_s.flush_all()
+        assert ast_total_fine_bytes(st_s) == 26u64
+        let hs_vec = std.bytes.of_str("abcdefghij")
+        let hs = bh_hash.fast_hash_bytes(hs_vec.view_of())
+        let bs = adaptive_bucket_of_hash(hs)
+        let bs_bytes = ast_collect_fine_bytes(st_s, bs)
+        assert bs_bytes.len() == 26u64
+        assert as_read_u64(bs_bytes.view_of(), 0u64) == hs
+        assert as_read_u32(bs_bytes.view_of(), 8u64) == 42u32
+        assert as_read_u32(bs_bytes.view_of(), 12u64) == 10u32
+        assert st_s.bucket_ub[bs] == 42u64
+        assert st_s.staged_rows == 42u64
+        let (got_s, _) = ast_run_merge_collect(.StrCount, [w_s], [st_s], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        assert ast_extract_str_count_map(got_s).lookup("abcdefghij") == .Some(42u64)
+
+        // 2. IntStrCount Q16 shape (lo=8B, has_hi=false): empty string => exactly 12 bytes
+        let k16: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: false, has_hi: false, hi_width: 0u8, hi_signed: false }
+        let w16: AosTable = adaptive_new_empty_aos_for_kind(k16)
+        let st16 = AdaptiveStage.new(k16)
+        let lo16: Vec<u64> = []
+        let s16: Vec<str> = []
+        let j = 0u64
+        while j < 100u64 {
+            lo16.push(12345u64)
+            s16.push("")
+            j += 1u64
+        }
+        assert adaptive_update_block(
+            mut w16,
+            mut st16,
+            [ast_col("lo", .UInt64(lo16)), ast_col("s", .String(ast_make_str_col(s16)))],
+            [],
+            100u64
+        )
+        st16.flush_all()
+        assert ast_total_fine_bytes(st16) == 12u64
+        let h16 = hash_int_str_key(12345u64, 0u64, false, [])
+        let b16 = adaptive_bucket_of_hash(h16)
+        let b16_bytes = ast_collect_fine_bytes(st16, b16)
+        assert b16_bytes.len() == 12u64
+        let tag16 = as_read_u32(b16_bytes.view_of(), 8u64)
+        assert (tag16 & 0x8000_0000u32) != 0u32
+        assert (tag16 & 0x7fff_ffffu32) == 100u32
+        assert st16.bucket_ub[b16] == 100u64
+        assert st16.staged_rows == 100u64
+        let (got16, _) = ast_run_merge_collect(k16, [w16], [st16], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        assert ast_extract_intstr_count_map(got16).lookup("12345:0:") == .Some(100u64)
+
+        // 3. IntStrCount Q18 shape (lo=8B, has_hi=true, hi=1B): empty string => exactly 13 bytes
+        let k18: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: false, has_hi: true, hi_width: 1u8, hi_signed: false }
+        let w18: AosTable = adaptive_new_empty_aos_for_kind(k18)
+        let st18 = AdaptiveStage.new(k18)
+        let lo18: Vec<u64> = []
+        let hi18: Vec<u8> = []
+        let s18: Vec<str> = []
+        let p = 0u64
+        while p < 50u64 {
+            lo18.push(99999u64)
+            hi18.push(7u8)
+            s18.push("")
+            p += 1u64
+        }
+        assert adaptive_update_block(
+            mut w18,
+            mut st18,
+            [ast_col("lo", .UInt64(lo18)), ast_col("hi", .UInt8(hi18)), ast_col("s", .String(ast_make_str_col(s18)))],
+            [],
+            50u64
+        )
+        st18.flush_all()
+        assert ast_total_fine_bytes(st18) == 13u64
+        let h18 = hash_int_str_key(99999u64, 7u64, true, [])
+        let b18 = adaptive_bucket_of_hash(h18)
+        let b18_bytes = ast_collect_fine_bytes(st18, b18)
+        assert b18_bytes.len() == 13u64
+        let tag18 = as_read_u32(b18_bytes.view_of(), 9u64)
+        assert (tag18 & 0x8000_0000u32) != 0u32
+        assert (tag18 & 0x7fff_ffffu32) == 50u32
+        assert st18.bucket_ub[b18] == 50u64
+        assert st18.staged_rows == 50u64
+        let (got18, _) = ast_run_merge_collect(k18, [w18], [st18], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        assert ast_extract_intstr_count_map(got18).lookup("99999:7:") == .Some(50u64)
+
+        // 4. Compact non-empty IntStrCount wire formats (Fix 3: no 8B hash, bit 30 unit flag):
+        //    Q16 cnt == 1 "hello" (5B) => 8 + 4 + 5 = 17B
+        //    Q16 cnt == 7 "world" (5B) => 8 + 4 + 4 + 5 = 21B
+        let wc16: AosTable = adaptive_new_empty_aos_for_kind(k16)
+        let stc16 = AdaptiveStage.new(k16)
+        let lo_c16: Vec<u64> = [11u64]
+        let s_c16: Vec<str> = ["hello"]
+        let r_w = 0u64
+        while r_w < 7u64 {
+            lo_c16.push(22u64)
+            s_c16.push("world")
+            r_w += 1u64
+        }
+        assert adaptive_update_block(
+            mut wc16,
+            mut stc16,
+            [ast_col("lo", .UInt64(lo_c16)), ast_col("s", .String(ast_make_str_col(s_c16)))],
+            [],
+            8u64
+        )
+        stc16.flush_all()
+        assert ast_total_fine_bytes(stc16) == 17u64 + 21u64
+        let hello_b = std.bytes.of_str("hello")
+        let h_hello = hash_int_str_key(11u64, 0u64, false, hello_b.view_of())
+        let b_hello = ast_collect_fine_bytes(stc16, adaptive_bucket_of_hash(h_hello))
+        assert b_hello.len() == 17u64 || b_hello.len() == 38u64
+        let world_b = std.bytes.of_str("world")
+        let h_world = hash_int_str_key(22u64, 0u64, false, world_b.view_of())
+        let (got_c16, _) = ast_run_merge_collect(k16, [wc16], [stc16], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        let m_c16 = ast_extract_intstr_count_map(got_c16)
+        assert m_c16.lookup("11:0:hello") == .Some(1u64)
+        assert m_c16.lookup("22:0:world") == .Some(7u64)
+        let _ = h_world
+
+        //    Q18 cnt == 1 "abc" (3B) => 8 + 1 + 4 + 3 = 16B
+        //    Q18 cnt == 5 "xyz" (3B) => 8 + 1 + 4 + 4 + 3 = 20B
+        let wc18: AosTable = adaptive_new_empty_aos_for_kind(k18)
+        let stc18 = AdaptiveStage.new(k18)
+        let lo_c18: Vec<u64> = [33u64]
+        let hi_c18: Vec<u8> = [2u8]
+        let s_c18: Vec<str> = ["abc"]
+        let r_x = 0u64
+        while r_x < 5u64 {
+            lo_c18.push(44u64)
+            hi_c18.push(9u8)
+            s_c18.push("xyz")
+            r_x += 1u64
+        }
+        assert adaptive_update_block(
+            mut wc18,
+            mut stc18,
+            [ast_col("lo", .UInt64(lo_c18)), ast_col("hi", .UInt8(hi_c18)), ast_col("s", .String(ast_make_str_col(s_c18)))],
+            [],
+            6u64
+        )
+        stc18.flush_all()
+        assert ast_total_fine_bytes(stc18) == 16u64 + 20u64
+        let (got_c18, _) = ast_run_merge_collect(k18, [wc18], [stc18], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        let m_c18 = ast_extract_intstr_count_map(got_c18)
+        assert m_c18.lookup("33:2:abc") == .Some(1u64)
+        assert m_c18.lookup("44:9:xyz") == .Some(5u64)
+    }
+}
+
+test "Fix 4 StrCount rolling L2 combiner multi-flush parity, UB soundness, and size reduction" {
+    provide { std.sys.Host } {
+        let ref_s: AosTable = .StrCount(StrCountMap.new())
+        let w_s: AosTable = .StrCount(StrCountMap.new())
+        let st_s = AdaptiveStage.new(.StrCount)
+        let raw_bytes_total = 0u64
+        // 3 rounds x (4,096 distinct URLs x 2 interleaved reps) = 24,576 rows -> multiple L2 combiner flushes (ratio 2.0x >= 1.25x)
+        let round = 0u64
+        while round < 3u64 {
+            let batch: Vec<str> = Vec.with_capacity(8192u64)
+            let u = 0u64
+            while u < 4096u64 {
+                let s = "https://example.org/analytics/path/segment/${u}?ref=campaign_${round}"
+                raw_bytes_total += 2u64 * (16u64 + s.len())
+                batch.push(s.clone())
+                batch.push(s)
+                u += 1u64
+            }
+            let d: bh_types.ColumnData = .String(ast_make_str_col(batch))
+            ref_s = ast_aos_update_count(move ref_s, [d.clone()], 8192u64)
+            assert adaptive_update_block(mut w_s, mut st_s, [ast_col("url", d)], [], 8192u64)
+            round += 1u64
+        }
+        st_s.flush_all()
+        assert st_s.comb_map_bypass_remaining == 0u64
+        let staged_bytes = ast_total_fine_bytes(st_s)
+        // With 2x dedup per flush, staged bytes must be well under raw uncombined bytes.
+        assert staged_bytes * 10u64 < raw_bytes_total * 6u64
+        // Verify sound upper bound: bucket_ub[b] >= V(k) for EVERY key in ref_s.
+        let ref_m = ast_extract_str_count_map(ref_s)
+        let ref_m_check: AosTable = .StrCount(StrCountMap.new())
+        let .StrCount(rm_inner) = ref_s else { assert false; return }
+        StrCountMap.for_each_entry(rm_inner, { _key, h, cnt => {
+            let b = adaptive_bucket_of_hash(h)
+            assert st_s.bucket_ub[b] >= cnt
+        } })
+        let _ = ref_m_check
+        ref_s = .StrCount(rm_inner)
+        let (got_s, _) = ast_run_merge_collect(.StrCount, [w_s], [st_s], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_str_count_map(got_s), ref_m)
+    }
+}
+
+test "Fix 4 StrCount unique strings trigger <1.25x adaptive bypass with exact parity" {
+    provide { std.sys.Host } {
+        let ref_s: AosTable = .StrCount(StrCountMap.new())
+        let w_s: AosTable = .StrCount(StrCountMap.new())
+        let st_s = AdaptiveStage.new(.StrCount)
+        let batch: Vec<str> = Vec.with_capacity(9000u64)
+        let i = 0u64
+        while i < 9000u64 {
+            batch.push("unique_url_record_id_${i}")
+            i += 1u64
+        }
+        let d: bh_types.ColumnData = .String(ast_make_str_col(batch))
+        ref_s = ast_aos_update_count(move ref_s, [d.clone()], 9000u64)
+        assert adaptive_update_block(mut w_s, mut st_s, [ast_col("s", d)], [], 9000u64)
+        assert st_s.comb_map_bypass_remaining > 0u64
+        st_s.flush_all()
+        let (got_s, _) = ast_run_merge_collect(.StrCount, [w_s], [st_s], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_str_count_map(got_s), ast_extract_str_count_map(ref_s))
+    }
+}
+
+test "Fix 4 IntStrCount L1 empty + L2 non-empty combiners, spill round-trip, and Top-K pruning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bh_fix4_intstr_") catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // Part A: has_hi = false (Q16 shape) with heavy hitters, empty-string L1 combining, multi-flush L2, spill + Top-K
+        let k16: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: false, has_hi: false, hi_width: 0u8, hi_signed: false }
+        let ref16: AosTable = adaptive_new_empty_aos_for_kind(k16)
+        let w16: AosTable = adaptive_new_empty_aos_for_kind(k16)
+        let st16 = AdaptiveStage.new(k16)
+        // Seed 12 heavy hitters in HH table (lo = 1..=12, phrase = "")
+        let hh_lo: Vec<u64> = []
+        let hh_s: Vec<str> = []
+        let hh_i = 1u64
+        while hh_i <= 12u64 {
+            let reps = (20u64 - hh_i) * 50u64
+            let rc = 0u64
+            while rc < reps {
+                hh_lo.push(hh_i)
+                hh_s.push("")
+                rc += 1u64
+            }
+            hh_i += 1u64
+        }
+        let hh_n = hh_lo.len()
+        let d_hh_lo: bh_types.ColumnData = .UInt64(hh_lo)
+        let d_hh_s: bh_types.ColumnData = .String(ast_make_str_col(hh_s))
+        w16 = ast_aos_update_count(move w16, [d_hh_lo.clone(), d_hh_s.clone()], hh_n)
+        ref16 = ast_aos_update_count(move ref16, [d_hh_lo, d_hh_s], hh_n)
+        // Staged workload: 2 rounds x (5000 empty rows on 100 users + 2500 interleaved x 2 repeated non-empty rows)
+        let round = 0u64
+        while round < 2u64 {
+            let lo_b: Vec<u64> = []
+            let s_b: Vec<str> = []
+            let i = 0u64
+            while i < 5000u64 {
+                lo_b.push(1000u64 + (i % 100u64))
+                s_b.push("")
+                i += 1u64
+            }
+            let u = 0u64
+            while u < 2500u64 {
+                let p_str = "search_phrase_${u}"
+                lo_b.push(10_000u64 + u)
+                s_b.push(p_str.clone())
+                lo_b.push(10_000u64 + u)
+                s_b.push(p_str)
+                u += 1u64
+            }
+            let b_n = lo_b.len()
+            let d_lo: bh_types.ColumnData = .UInt64(lo_b)
+            let d_s: bh_types.ColumnData = .String(ast_make_str_col(s_b))
+            ref16 = ast_aos_update_count(move ref16, [d_lo.clone(), d_s.clone()], b_n)
+            assert adaptive_update_block(mut w16, mut st16, [ast_col("lo", d_lo), ast_col("s", d_s)], [], b_n)
+            round += 1u64
+        }
+        // Check UB soundness on full staged table after flush + spill
+        st16.flush_all()
+        assert st16.comb_map_bypass_remaining == 0u64
+        let ref16_m = ast_extract_intstr_count_map(ref16)
+        let waves16: Vec<str> = []
+        let seq16 = 0u64
+        let sb16 = 0u64
+        let sns16 = 0u64
+        let _ = adaptive_spill_to_target(
+            mut st16, dir, "is16", mut seq16, 0u64, mut waves16, mut sb16, mut sns16
+        ) catch { _ => { assert false; return } }
+        assert waves16.len() == 1u64
+        let pool16 = WaveFilePool.open_files(waves16.clone()) catch { _ => { assert false; return } }
+        let pool16_opt: Option<WaveFilePool> = .Some(pool16)
+        let (got16, prep16) = try {
+            ast_run_merge_collect(k16, [w16], [st16], true, 10u64, -1i64, false, pool16_opt)?
+        } catch {
+            _ => {
+                match move pool16_opt { .Some(p) => p.close_all(), .None => {} }
+                assert false
+                return
+            }
+        }
+        match move pool16_opt { .Some(p) => p.close_all(), .None => {} }
+        assert prep16.pruning_enabled
+        assert prep16.seed_threshold == 500u64
+        assert prep16.pre_pruned_buckets > 1000u64
+        let got16_m = ast_extract_intstr_count_map(got16)
+        let chk = 1u64
+        while chk <= 10u64 {
+            let expected = (20u64 - chk) * 50u64
+            assert got16_m.lookup("${chk}:0:") == .Some(expected)
+            chk += 1u64
+        }
+        for wf in waves16 { let _ = fs_remove_spill_quiet(wf) }
+
+        // Part B: has_hi = true (Q18 shape, lo=i64, hi=u8) including same lo with distinct hi values
+        let k18: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: true, has_hi: true, hi_width: 1u8, hi_signed: false }
+        let ref18: AosTable = adaptive_new_empty_aos_for_kind(k18)
+        let w18: AosTable = adaptive_new_empty_aos_for_kind(k18)
+        let st18 = AdaptiveStage.new(k18)
+        let lo18: Vec<i64> = []
+        let hi18: Vec<u8> = []
+        let s18: Vec<str> = []
+        let x = 0u64
+        while x < 10_000u64 {
+            let lo_v = if x % 2u64 == 0u64 { 777i64 } else { (100u64 + (x % 2200u64)).to_i64() - 500i64 }
+            let hi_v = (x % 4u64).to_u8()
+            let s_v = if x % 5u64 != 0u64 { "" } else { "q18_phrase_${x % 300u64}" }
+            lo18.push(lo_v)
+            hi18.push(hi_v)
+            s18.push(s_v)
+            x += 1u64
+        }
+        let d18_lo: bh_types.ColumnData = .Int64(lo18)
+        let d18_hi: bh_types.ColumnData = .UInt8(hi18)
+        let d18_s: bh_types.ColumnData = .String(ast_make_str_col(s18))
+        ref18 = ast_aos_update_count(move ref18, [d18_lo.clone(), d18_hi.clone(), d18_s.clone()], 10_000u64)
+        assert adaptive_update_block(
+            mut w18,
+            mut st18,
+            [ast_col("lo", d18_lo), ast_col("hi", d18_hi), ast_col("s", d18_s)],
+            [],
+            10_000u64
+        )
+        st18.flush_all()
+        // Verify sound upper bound on every staged key in ref18
+        let .IntStrCount(r18m) = ref18 else { assert false; return }
+        IntStrCountMap.for_each_entry(r18m, { _lo, _hi, _key, h, cnt => {
+            let b = adaptive_bucket_of_hash(h)
+            assert st18.bucket_ub[b] >= cnt
+        } })
+        ref18 = .IntStrCount(r18m)
+        let waves18: Vec<str> = []
+        let seq18 = 0u64
+        let sb18 = 0u64
+        let sns18 = 0u64
+        let _ = adaptive_spill_to_target(
+            mut st18, dir, "is18", mut seq18, 0u64, mut waves18, mut sb18, mut sns18
+        ) catch { _ => { assert false; return } }
+        let pool18 = WaveFilePool.open_files(waves18.clone()) catch { _ => { assert false; return } }
+        let pool18_opt: Option<WaveFilePool> = .Some(pool18)
+        let (got18, _) = try {
+            ast_run_merge_collect(k18, [w18], [st18], false, 0u64, -1i64, false, pool18_opt)?
+        } catch {
+            _ => {
+                match move pool18_opt { .Some(p) => p.close_all(), .None => {} }
+                assert false
+                return
+            }
+        }
+        match move pool18_opt { .Some(p) => p.close_all(), .None => {} }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got18), ast_extract_intstr_count_map(ref18))
+        for wf in waves18 { let _ = fs_remove_spill_quiet(wf) }
+        let _ = ref16_m
+    }
+}
+
+test "Fix 4 IntStrCount empty-string L1 combiner auto-disables below 10% hit rate with exact parity" {
+    provide { std.sys.Host } {
+        let k16: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: false, has_hi: false, hi_width: 0u8, hi_signed: false }
+        let ref16: AosTable = adaptive_new_empty_aos_for_kind(k16)
+        let w16: AosTable = adaptive_new_empty_aos_for_kind(k16)
+        let st16 = AdaptiveStage.new(k16)
+        let lo_v: Vec<u64> = []
+        let s_v: Vec<str> = []
+        let i = 0u64
+        while i < 17_000u64 {
+            lo_v.push(50_000u64 + i)
+            s_v.push("")
+            i += 1u64
+        }
+        let d_lo: bh_types.ColumnData = .UInt64(lo_v)
+        let d_s: bh_types.ColumnData = .String(ast_make_str_col(s_v))
+        ref16 = ast_aos_update_count(move ref16, [d_lo.clone(), d_s.clone()], 17_000u64)
+        assert adaptive_update_block(mut w16, mut st16, [ast_col("lo", d_lo), ast_col("s", d_s)], [], 17_000u64)
+        assert !st16.comb_enabled
+        assert st16.comb_bypass_remaining > 0u64
+        assert st16.comb_bypass_backoff == 131_072u64
+        st16.flush_all()
+        let (got16, _) = ast_run_merge_collect(k16, [w16], [st16], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got16), ast_extract_intstr_count_map(ref16))
+    }
+}
+
+test "Phase 16.12 RLE pre-combining, streaming spill, and parallel HH tree merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bh_p1612_rle_") catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // 1. I64Count RLE runs (both HH hits and staged misses) + streaming spill across slabs
+        let w_i64: AosTable = .SlotI64Count(slot_i64_count_new())
+        let ref_i64: AosTable = .SlotI64Count(slot_i64_count_new())
+        let seed_i64: Vec<i64> = [-42i64, -42i64, 7i64]
+        let d_seed_i64: bh_types.ColumnData = .Int64(seed_i64)
+        w_i64 = ast_aos_update_count(move w_i64, [d_seed_i64.clone()], 3u64)
+        ref_i64 = ast_aos_update_count(move ref_i64, [d_seed_i64], 3u64)
+        let st_i64 = AdaptiveStage.new(.I64Count)
+        let run_i64: Vec<i64> = []
+        let g = 0u64
+        while g < 1200u64 {
+            let key = if g % 5u64 == 0u64 { -42i64 } else { g.to_i64() - 300i64 }
+            let rep = 1u64 + (g % 7u64)
+            let r = 0u64
+            while r < rep {
+                run_i64.push(key)
+                r += 1u64
+            }
+            g += 1u64
+        }
+        let n_i64 = run_i64.len()
+        let d_run_i64: bh_types.ColumnData = .Int64(run_i64)
+        ref_i64 = ast_aos_update_count(move ref_i64, [d_run_i64.clone()], n_i64)
+        assert adaptive_update_block(mut w_i64, mut st_i64, [ast_col("k", d_run_i64)], [], n_i64)
+        let waves: Vec<str> = []
+        let seq = 0u64
+        let sb = 0u64
+        let sns = 0u64
+        let _ = adaptive_spill_to_target(
+            mut st_i64, dir, "rle_i64", mut seq, 0u64, mut waves, mut sb, mut sns
+        ) catch { _ => { assert false; return } }
+        assert sb > 0u64
+        let pool = WaveFilePool.open_files(waves.clone()) catch { _ => { assert false; return } }
+        let pool_opt: Option<WaveFilePool> = .Some(pool)
+        let (got_i64, _) = try {
+            ast_run_merge_collect(.I64Count, [w_i64], [st_i64], false, 0u64, -1i64, false, pool_opt)?
+        } catch {
+            _ => {
+                match move pool_opt { .Some(p) => p.close_all(), .None => {} }
+                assert false
+                return
+            }
+        }
+        match move pool_opt { .Some(p) => p.close_all(), .None => {} }
+        ast_assert_u64_maps_eq(ast_extract_u64_count_map(got_i64), ast_extract_u64_count_map(ref_i64))
+        for wf in waves { let _ = fs_remove_spill_quiet(wf) }
+
+        // 2. StrCount RLE runs (empty, short, and >8B strings)
+        let w_s: AosTable = .StrCount(StrCountMap.new())
+        let ref_s: AosTable = .StrCount(StrCountMap.new())
+        let seed_s: bh_types.ColumnData = .String(ast_make_str_col(["hot_repeated_long_key", "hot_repeated_long_key"]))
+        w_s = ast_aos_update_count(move w_s, [seed_s.clone()], 2u64)
+        ref_s = ast_aos_update_count(move ref_s, [seed_s], 2u64)
+        let st_s = AdaptiveStage.new(.StrCount)
+        let rs: Vec<str> = []
+        let a = 0u64
+        while a < 10u64 { rs.push("hot_repeated_long_key"); a += 1u64 }
+        a = 0u64
+        while a < 6u64 { rs.push(""); a += 1u64 }
+        a = 0u64
+        while a < 9u64 { rs.push("medium_run_1234567890_abcdef"); a += 1u64 }
+        rs.push("medium_run_1234567890_abcdeg")
+        a = 0u64
+        while a < 4u64 { rs.push("tiny"); a += 1u64 }
+        let n_s = rs.len()
+        let ds: bh_types.ColumnData = .String(ast_make_str_col(rs))
+        ref_s = ast_aos_update_count(move ref_s, [ds.clone()], n_s)
+        assert adaptive_update_block(mut w_s, mut st_s, [ast_col("s", ds)], [], n_s)
+        let (got_s, _) = ast_run_merge_collect(.StrCount, [w_s], [st_s], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_str_count_map(got_s), ast_extract_str_count_map(ref_s))
+
+        // 3. IntStrCount 2-int (i64, u8) empty-string RLE runs
+        let k18: AdaptiveKind = .IntStrCount { lo_width: 8u8, lo_signed: true, has_hi: true, hi_width: 1u8, hi_signed: false }
+        let w18: AosTable = adaptive_new_empty_aos_for_kind(k18)
+        let ref18: AosTable = adaptive_new_empty_aos_for_kind(k18)
+        let st18 = AdaptiveStage.new(k18)
+        let c0: Vec<i64> = []
+        let c1: Vec<u8> = []
+        let cs: Vec<str> = []
+        a = 0u64
+        while a < 12u64 { c0.push(101i64); c1.push(3u8); cs.push(""); a += 1u64 }
+        a = 0u64
+        while a < 5u64 { c0.push(101i64); c1.push(4u8); cs.push(""); a += 1u64 }
+        c0.push(101i64); c1.push(4u8); cs.push("nonempty")
+        a = 0u64
+        while a < 7u64 { c0.push(-5i64); c1.push(1u8); cs.push(""); a += 1u64 }
+        let n18 = c0.len()
+        let d0: bh_types.ColumnData = .Int64(c0)
+        let d1: bh_types.ColumnData = .UInt8(c1)
+        let d2: bh_types.ColumnData = .String(ast_make_str_col(cs))
+        ref18 = ast_aos_update_count(move ref18, [d0.clone(), d1.clone(), d2.clone()], n18)
+        assert adaptive_update_block(mut w18, mut st18, [ast_col("lo", d0), ast_col("hi", d1), ast_col("s", d2)], [], n18)
+        let (got18, _) = ast_run_merge_collect(k18, [w18], [st18], false, 0u64, -1i64, false, .None) catch { _ => { assert false; return } }
+        ast_assert_str_maps_eq(ast_extract_intstr_count_map(got18), ast_extract_intstr_count_map(ref18))
+
+        // 4. Parallel HH tree merge (6 HH tables >= 4) + skipping pruned hh_buckets (Top-K)
+        let hhs: Vec<AosTable> = []
+        let sts: Vec<AdaptiveStage> = []
+        let ref_p: AosTable = .SlotU64Count(slot_u64_count_new())
+        let wi = 0u64
+        while wi < 6u64 {
+            let tbl: AosTable = .SlotU64Count(slot_u64_count_new())
+            let ks: Vec<u64> = []
+            let hk = 1u64
+            while hk <= 25u64 {
+                let reps = if hk <= 5u64 { 20u64 } else { 1u64 }
+                let rr = 0u64
+                while rr < reps {
+                    ks.push(hk)
+                    rr += 1u64
+                }
+                hk += 1u64
+            }
+            // Add worker-unique low-count keys to guarantee many pruned HH buckets
+            let uk = 0u64
+            while uk < 200u64 {
+                ks.push(1000u64 + wi * 1000u64 + uk)
+                uk += 1u64
+            }
+            let kn = ks.len()
+            let kd: bh_types.ColumnData = .UInt64(ks)
+            tbl = ast_aos_update_count(move tbl, [kd.clone()], kn)
+            ref_p = ast_aos_update_count(move ref_p, [kd], kn)
+            hhs.push(tbl)
+            sts.push(AdaptiveStage.new(.U64Count))
+            wi += 1u64
+        }
+        let prep_p = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            adaptive_prepare_merge_par(.U64Count, move hhs, move sts, true, 5u64, -1i64, false)
+        }
+        assert prep_p.pruning_enabled
+        assert prep_p.seed_threshold == 120u64
+        assert prep_p.pre_pruned_buckets > 500u64
+        let reused_p = adaptive_new_empty_aos_for_kind(.U64Count)
+        let got_p = adaptive_new_empty_aos_for_kind(.U64Count)
+        let ji = 0u64
+        while ji < prep_p.jobs.len() {
+            let .Some(job) = std.mem.replace(mut prep_p.jobs[ji], .None) else {
+                ji += 1u64
+                continue
+            }
+            let sub = 0u64
+            while sub < ADAPTIVE_SUB_PER_COARSE {
+                let b = (job.coarse_idx << 5u64) | sub
+                let hh_d = std.mem.replace(mut job.hh_subs[sub], .Empty)
+                let skip = prep_p.pruning_enabled && job.fine_ub[sub] < prep_p.seed_threshold
+                if !skip {
+                    adaptive_merge_sub_into_aos(.U64Count, move hh_d, [], mut reused_p)
+                    got_p = am_merge_hh_aos(move got_p, move reused_p)
+                    reused_p = adaptive_new_empty_aos_for_kind(.U64Count)
+                }
+                let _ = b
+                sub += 1u64
+            }
+            ji += 1u64
+        }
+        let mp = ast_extract_u64_count_map(got_p)
+        let chk = 1u64
+        while chk <= 5u64 {
+            assert mp.lookup(chk) == .Some(120u64)
+            chk += 1u64
+        }
+    }
+}
