@@ -696,7 +696,7 @@ test "detach_part while reader snapshot is pinned copies and defers GC" {
         detach_part_impl(cfg, cache, reg, table_locks, "default", "t", "all_1_1_0")?
         assert std.sys.Fs.exists("$table_dir/detached/all_1_1_0")?
         assert std.sys.Fs.exists("$table_dir/all_1_1_0")?
-        assert gc_outdated_parts_locked(cfg, reg, table_locks, "default", "t")? == 0u64
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 0u64
         assert std.sys.Fs.exists("$table_dir/all_1_1_0")?
 
         // Active reader still reads all rows from the original part directory.
@@ -713,7 +713,7 @@ test "detach_part while reader snapshot is pinned copies and defers GC" {
 
         // After snapshot release, GC deletes the original directory while detached copy stays.
         PartRegistry.release_snapshot(reg, key, snap_id)
-        assert gc_outdated_parts_locked(cfg, reg, table_locks, "default", "t")? == 1u64
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 1u64
         assert !std.sys.Fs.exists("$table_dir/all_1_1_0")?
         assert std.sys.Fs.exists("$table_dir/detached/all_1_1_0")?
     }
@@ -1014,7 +1014,7 @@ test "count_rows and count_rows_pooled pin snapshots and respect dropping flag" 
         assert count_rows_impl(cfg, mem_state, cache, reg, table_locks, "default", "t")? == 0u64
         assert std.sys.Fs.exists("$base/data/default/t/all_1_1_0")?
         PartRegistry.release_snapshot(reg, "default/t", snap_id)
-        assert gc_outdated_parts_locked(cfg, reg, table_locks, "default", "t")? == 16u64
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 16u64
         assert !std.sys.Fs.exists("$base/data/default/t/all_1_1_0")?
     }
 }
@@ -1137,4 +1137,605 @@ test "cancel_all_merges cancels active merges across every table" {
     assert PartRegistry.update_merge_progress(reg, m2, 1u64, 1u64)
     PartRegistry.abort_merge(reg, "db1", "t1", m1, ["all_1_1_0", "all_2_2_0"])
     PartRegistry.abort_merge(reg, "db2", "t2", m2, ["all_1_1_0", "all_2_2_0"])
+}
+
+test "list_parts and column_stats pin snapshots, avoid caching outdated parts, and respect dropping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_lp_cs_pin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let mem_state: std.sync.Shared<std.sync.Mutex<MemState>> =
+            std.sync.Shared.new_mutex<MemState>(MemState {
+                tables: Map.new<str, Vec<bh_types.Block>>()
+                next_block_seq: Map.new<str, u64>()
+            })
+        defer std.sync.Shared.release_mutex(move mem_state)
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let reg = PartRegistry.new()
+        defer PartRegistry.release(move reg)
+        let table_locks = TableLocks.new()
+        defer TableLocks.release(move table_locks)
+
+        create_table_impl(cfg, cache, table_locks, pr_spec())?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(0u64, 4u64))?
+        let key = "default/t"
+        let p1_dir = "$base/data/default/t/all_1_1_0"
+
+        // Pin part 1, retire it, insert part 2 -> part 1 is outdated on disk, part 2 is active.
+        let (_, ext_snap) = acquire_scan_snapshot_locked(cfg, cache, reg, table_locks, "default", "t")?
+        PartRegistry.retire_parts(reg, key, ["all_1_1_0"], clock_ms())
+        invalidate_parts_surgical(cache, "default", "t", base, ["all_1_1_0"])
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(4u64, 4u64))?
+
+        // acquire_snapshot_with_outdated must pin BOTH active and outdated parts.
+        let (outdated_list, combined_snap) = match PartRegistry.acquire_snapshot_with_outdated(
+            reg, key, ["all_2_2_0"], clock_ms()
+        ) {
+            .Some(pair) => pair,
+            .None => fail table_err("expected snapshot with outdated"),
+        }
+        assert outdated_list.len() == 1u64
+        assert outdated_list[0] == "all_1_1_0"
+        assert PartRegistry.part_refcount(reg, key, "all_1_1_0") == 2u64
+        assert PartRegistry.part_refcount(reg, key, "all_2_2_0") == 1u64
+        // Release external snap; combined_snap alone still protects all_1_1_0 from GC.
+        PartRegistry.release_snapshot(reg, key, ext_snap)
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 0u64
+        assert std.sys.Fs.exists(p1_dir)?
+
+        // list_parts_impl reads active + outdated without inserting outdated into PartCache.
+        let parts = list_parts_impl(cfg, cache, reg, table_locks, "default", "t")?
+        assert parts.len() == 2u64
+        let saw_active = false
+        let saw_outdated = false
+        for p in parts {
+            if p.name == "all_2_2_0" && p.active && p.rows == 4u64 {
+                saw_active = true
+            }
+            if p.name == "all_1_1_0" && !p.active && p.rows == 4u64 && p.bytes_on_disk > 0u64 {
+                saw_outdated = true
+            }
+        }
+        assert saw_active
+        assert saw_outdated
+        let outdated_cached = std.sync.Shared.with_mutex<PartCacheData, bool>(
+            cache.data,
+            |mut d: PartCacheData| -> bool {
+                d.parts.contains_str(p1_dir.clone())
+                    || d.part_entries.contains_str(p1_dir.clone())
+                    || d.part_bytes_on_disk.contains_str(p1_dir.clone())
+            },
+        )
+        assert !outdated_cached
+
+        // Release combined_snap -> refcounts drop to 0 and GC cleans all_1_1_0.
+        PartRegistry.release_snapshot(reg, key, combined_snap)
+        assert !PartRegistry.has_active_readers(reg, key)
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 1u64
+        assert !std.sys.Fs.exists(p1_dir)?
+
+        // column_stats_impl pins and releases cleanly.
+        let cstats = column_stats_impl(cfg, cache, reg, table_locks, "default", "t")?
+        assert cstats.len() == 2u64
+        assert cstats[0].rows == 4u64
+        assert !PartRegistry.has_active_readers(reg, key)
+
+        // When dropping is set, list_parts_impl, column_stats_impl, and acquire_snapshot_with_outdated reject.
+        PartRegistry.set_table_dropping(reg, key, true)
+        assert PartRegistry.acquire_snapshot_with_outdated(reg, key, ["all_2_2_0"], clock_ms()) is .None
+        let lp_rej = try {
+            let _ = list_parts_impl(cfg, cache, reg, table_locks, "default", "t")?
+            false
+        } catch {
+            bh_storage.Error { code, msg } => code == ERR_TABLE_NOT_FOUND && msg.contains("being dropped"),
+        }
+        let cs_rej = try {
+            let _ = column_stats_impl(cfg, cache, reg, table_locks, "default", "t")?
+            false
+        } catch {
+            bh_storage.Error { code, msg } => code == ERR_TABLE_NOT_FOUND && msg.contains("being dropped"),
+        }
+        assert lp_rej
+        assert cs_rej
+        PartRegistry.set_table_dropping(reg, key, false)
+        assert !PartRegistry.has_active_readers(reg, key)
+    }
+}
+
+test "race 4A regression: retired parts never pollute active_parts cache across truncate and GC" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_race4a")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let mem_state: std.sync.Shared<std.sync.Mutex<MemState>> =
+            std.sync.Shared.new_mutex<MemState>(MemState {
+                tables: Map.new<str, Vec<bh_types.Block>>()
+                next_block_seq: Map.new<str, u64>()
+            })
+        defer std.sync.Shared.release_mutex(move mem_state)
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let reg = PartRegistry.new()
+        defer PartRegistry.release(move reg)
+        let table_locks = TableLocks.new()
+        defer TableLocks.release(move table_locks)
+
+        create_table_impl(cfg, cache, table_locks, pr_spec())?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(0u64, 4u64))?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(4u64, 4u64))?
+        let key = "default/t"
+        let p1 = "$base/data/default/t/all_1_1_0"
+        let p2 = "$base/data/default/t/all_2_2_0"
+
+        // 1. Pin snapshot on active parts.
+        let (pinned, snap_id) = acquire_scan_snapshot_locked(cfg, cache, reg, table_locks, "default", "t")?
+        assert pinned.len() == 2u64
+
+        // 2. Truncate retires parts while directories remain on disk due to pin.
+        truncate_table_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", false)?
+        assert std.sys.Fs.exists(p1)?
+        assert std.sys.Fs.exists(p2)?
+
+        // 3. count_rows while pinned must see 0 and must NOT cache retired part names.
+        assert count_rows_impl(cfg, mem_state, cache, reg, table_locks, "default", "t")? == 0u64
+        let cached_after_trunc = lookup_cached_active_parts(cache, "default", "t")
+        match cached_after_trunc {
+            .Some(names) => assert names.len() == 0u64,
+            .None => (),
+        }
+
+        // 4. Release snapshot and run GC.
+        PartRegistry.release_snapshot(reg, key, snap_id)
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 2u64
+        assert !std.sys.Fs.exists(p1)?
+        assert !std.sys.Fs.exists(p2)?
+
+        // 5. Subsequent count_rows and list_parts must return 0 without ERR_IO, and 0 cache entries remain.
+        assert count_rows_impl(cfg, mem_state, cache, reg, table_locks, "default", "t")? == 0u64
+        assert list_parts_impl(cfg, cache, reg, table_locks, "default", "t")?.len() == 0u64
+        let stale_entries = std.sync.Shared.with_mutex<PartCacheData, u64>(
+            cache.data,
+            |mut d: PartCacheData| -> u64 {
+                let n: u64 = 0u64
+                if d.parts.contains_str(p1.clone()) || d.parts.contains_str(p2.clone()) { n += 1u64 }
+                if d.part_entries.contains_str(p1.clone()) || d.part_entries.contains_str(p2.clone()) { n += 1u64 }
+                if d.part_rows.contains_str(p1.clone()) || d.part_rows.contains_str(p2.clone()) { n += 1u64 }
+                if d.part_bytes_on_disk.contains_str(p1.clone()) || d.part_bytes_on_disk.contains_str(p2.clone()) { n += 1u64 }
+                if d.part_col_stats.contains_str(p1.clone()) || d.part_col_stats.contains_str(p2.clone()) { n += 1u64 }
+                n
+            },
+        )
+        assert stale_entries == 0u64
+        assert !PartRegistry.has_active_readers(reg, key)
+    }
+}
+
+priv struct OverlapMergeStats {
+    pub merged_count: u64
+    pub none_count: u64
+    pub err_count: u64
+}
+
+test "merge_part_subset_locked concurrent overlapping merges return None without ERR_IO" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, bh_codec.DefaultCodecs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_ov_merge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let mem_state: std.sync.Shared<std.sync.Mutex<MemState>> =
+            std.sync.Shared.new_mutex<MemState>(MemState {
+                tables: Map.new<str, Vec<bh_types.Block>>()
+                next_block_seq: Map.new<str, u64>()
+            })
+        defer std.sync.Shared.release_mutex(move mem_state)
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let reg = PartRegistry.new()
+        defer PartRegistry.release(move reg)
+        let table_locks = TableLocks.new()
+        defer TableLocks.release(move table_locks)
+        let cond_state = TableConditionState.new(0u64)
+        defer TableConditionState.release(move cond_state)
+
+        create_table_impl(cfg, cache, table_locks, pr_spec())?
+        let i: u64 = 0u64
+        while i < 4u64 {
+            insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(i * 2u64, 2u64))?
+            i += 1u64
+        }
+
+        let stats = std.sync.Shared.new_mutex<OverlapMergeStats>(OverlapMergeStats {
+            merged_count: 0u64
+            none_count: 0u64
+            err_count: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move stats)
+
+        std.tasks.for_n_unordered(4u64, 4u64, |role: u64| -> () {
+            let subset: Vec<str> = if role % 2u64 == 0u64 {
+                ["all_1_1_0", "all_2_2_0"]
+            } else {
+                ["all_2_2_0", "all_3_3_0"]
+            }
+            let res: std.Result<Option<str>, bh_storage.Error> = try {
+                .Ok(merge_part_subset_locked(
+                    cfg, cache, reg, table_locks, cond_state, "default", "t", "all", subset, false
+                )?)
+            } catch {
+                bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+            }
+            std.sync.Shared.with_mutex<OverlapMergeStats, ()>(stats, |mut st: OverlapMergeStats| {
+                match res {
+                    .Ok(.Some(_)) => st.merged_count += 1u64,
+                    .Ok(.None) => st.none_count += 1u64,
+                    .Err(_) => st.err_count += 1u64,
+                }
+            })
+        })
+
+        let final_st = std.sync.Shared.with_mutex<OverlapMergeStats, (u64, u64, u64)>(
+            stats,
+            |mut st: OverlapMergeStats| -> (u64, u64, u64) {
+                (st.merged_count, st.none_count, st.err_count)
+            },
+        )
+        assert final_st.2 == 0u64
+        assert final_st.0 == 1u64
+        assert final_st.1 == 3u64
+        assert count_rows_impl(cfg, mem_state, cache, reg, table_locks, "default", "t")? == 8u64
+        assert !PartRegistry.has_active_readers(reg, "default/t")
+    }
+}
+
+test "commit_merge_locked rejects retired or cancelled merges without resurrecting parts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_no_resurrect")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let mem_state: std.sync.Shared<std.sync.Mutex<MemState>> =
+            std.sync.Shared.new_mutex<MemState>(MemState {
+                tables: Map.new<str, Vec<bh_types.Block>>()
+                next_block_seq: Map.new<str, u64>()
+            })
+        defer std.sync.Shared.release_mutex(move mem_state)
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let reg = PartRegistry.new()
+        defer PartRegistry.release(move reg)
+        let table_locks = TableLocks.new()
+        defer TableLocks.release(move table_locks)
+        let cond_state = TableConditionState.new(0u64)
+        defer TableConditionState.release(move cond_state)
+
+        create_table_impl(cfg, cache, table_locks, pr_spec())?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(0u64, 2u64))?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(2u64, 2u64))?
+        let dir = "$base/data/default/t"
+        let key = "default/t"
+
+        // Case A: source parts retired by DDL before commit -> commit_merge_locked rejects.
+        let m1 = match PartRegistry.reserve_merge(
+            reg, "default", "t", "all", ["all_1_1_0", "all_2_2_0"], "all_1_2_1", 10u64, 4u64, 0u64
+        ) {
+            .Some(id) => id,
+            .None => fail table_err("expected merge 1"),
+        }
+        assert PartRegistry.can_commit_merge(reg, "default", "t", m1, ["all_1_1_0", "all_2_2_0"])
+        PartRegistry.retire_parts(reg, key, ["all_1_1_0", "all_2_2_0"], 1u64)
+        assert !PartRegistry.can_commit_merge(reg, "default", "t", m1, ["all_1_1_0", "all_2_2_0"])
+        let tmp1 = "$dir/tmp_merge_all_1_2_1"
+        let target1 = "$dir/all_1_2_1"
+        std.sys.Fs.make_dir_all(tmp1)?
+        let rej1 = try {
+            commit_merge_locked(
+                cfg, cache, reg, table_locks, cond_state,
+                "default", "t", m1, ["all_1_1_0", "all_2_2_0"], "all_1_2_1", tmp1, target1,
+            )?
+            false
+        } catch {
+            bh_storage.Error { msg, .. } => msg.contains("merge cancelled"),
+        }
+        assert rej1
+        assert !std.sys.Fs.exists(target1)?
+        PartRegistry.abort_merge(reg, "default", "t", m1, ["all_1_1_0", "all_2_2_0"])
+        let _ = cleanup_tmp_quiet(tmp1)
+
+        // Case B: cancelled merge on active parts -> commit_merge_locked rejects.
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(4u64, 2u64))?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(6u64, 2u64))?
+        let m2 = match PartRegistry.reserve_merge(
+            reg, "default", "t", "all", ["all_3_3_0", "all_4_4_0"], "all_3_4_1", 10u64, 4u64, 0u64
+        ) {
+            .Some(id) => id,
+            .None => fail table_err("expected merge 2"),
+        }
+        assert PartRegistry.can_commit_merge(reg, "default", "t", m2, ["all_3_3_0", "all_4_4_0"])
+        PartRegistry.cancel_table_merges(reg, "default", "t")
+        assert !PartRegistry.can_commit_merge(reg, "default", "t", m2, ["all_3_3_0", "all_4_4_0"])
+        let tmp2 = "$dir/tmp_merge_all_3_4_1"
+        let target2 = "$dir/all_3_4_1"
+        std.sys.Fs.make_dir_all(tmp2)?
+        let rej2 = try {
+            commit_merge_locked(
+                cfg, cache, reg, table_locks, cond_state,
+                "default", "t", m2, ["all_3_3_0", "all_4_4_0"], "all_3_4_1", tmp2, target2,
+            )?
+            false
+        } catch {
+            bh_storage.Error { msg, .. } => msg.contains("merge cancelled"),
+        }
+        assert rej2
+        assert !std.sys.Fs.exists(target2)?
+        PartRegistry.abort_merge(reg, "default", "t", m2, ["all_3_3_0", "all_4_4_0"])
+        let _ = cleanup_tmp_quiet(tmp2)
+    }
+}
+
+test "detach_part unpinned path removes part cleanly without reactivating other pinned retired parts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_detach_rc0")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+        }
+        let mem_state: std.sync.Shared<std.sync.Mutex<MemState>> =
+            std.sync.Shared.new_mutex<MemState>(MemState {
+                tables: Map.new<str, Vec<bh_types.Block>>()
+                next_block_seq: Map.new<str, u64>()
+            })
+        defer std.sync.Shared.release_mutex(move mem_state)
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let reg = PartRegistry.new()
+        defer PartRegistry.release(move reg)
+        let table_locks = TableLocks.new()
+        defer TableLocks.release(move table_locks)
+
+        create_table_impl(cfg, cache, table_locks, pr_spec())?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(0u64, 4u64))?
+        let key = "default/t"
+        let dir = "$base/data/default/t"
+
+        // Pin all_1_1_0 and retire it so it remains on disk as outdated + pinned.
+        let (_, snap1) = acquire_scan_snapshot_locked(cfg, cache, reg, table_locks, "default", "t")?
+        PartRegistry.retire_parts(reg, key, ["all_1_1_0"], clock_ms())
+        invalidate_parts_surgical(cache, "default", "t", base, ["all_1_1_0"])
+
+        // Insert unpinned active part all_2_2_0 (rc == 0).
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(4u64, 4u64))?
+        assert PartRegistry.part_refcount(reg, key, "all_2_2_0") == 0u64
+
+        // Detach unpinned all_2_2_0.
+        detach_part_impl(cfg, cache, reg, table_locks, "default", "t", "all_2_2_0")?
+        assert std.sys.Fs.exists("$dir/detached/all_2_2_0")?
+        assert !std.sys.Fs.exists("$dir/all_2_2_0")?
+        assert std.sys.Fs.exists("$dir/all_1_1_0")?
+
+        // all_1_1_0 must remain outdated (NOT reactivated) and all_2_2_0 must NOT be a phantom outdated row.
+        let outdated = PartRegistry.list_outdated_parts(reg, key)
+        assert outdated.len() == 1u64
+        assert outdated[0] == "all_1_1_0"
+        let parts = list_parts_impl(cfg, cache, reg, table_locks, "default", "t")?
+        assert parts.len() == 1u64
+        assert parts[0].name == "all_1_1_0"
+        assert !parts[0].active
+
+        // Releasing snap1 lets GC remove all_1_1_0, leaving 0 parts.
+        PartRegistry.release_snapshot(reg, key, snap1)
+        assert gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")? == 1u64
+        assert list_parts_impl(cfg, cache, reg, table_locks, "default", "t")?.len() == 0u64
+        assert !PartRegistry.has_active_readers(reg, key)
+    }
+}
+
+priv struct StressState {
+    pub writer_done: bool
+    pub io_errors: u64
+    pub other_errors: u64
+    pub first_err: Option<str>
+    pub reads_ok: u64
+    pub merges_ok: u64
+}
+
+priv fn stress_record_err(
+    st_shared: std.sync.Shared<std.sync.Mutex<StressState>>,
+    code: u32,
+    msg: str,
+) {
+    std.sync.Shared.with_mutex<StressState, ()>(st_shared, |mut st: StressState| {
+        if code == ERR_IO {
+            st.io_errors += 1u64
+        } else {
+            st.other_errors += 1u64
+        }
+        if st.first_err is .None {
+            st.first_err = .Some("code=$code: $msg")
+        }
+    })
+}
+
+test "concurrent writers, merges (grace_ms=0), list_parts, column_stats, count_rows, plan_scan zero ERR_IO" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, bh_codec.DefaultCodecs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bh_mt_stress")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = Config {
+            data_dir: base.clone()
+            outdated_part_gc_grace_ms: 0u64
+            max_parts_to_merge_at_once: 4u64
+        }
+        let mem_state: std.sync.Shared<std.sync.Mutex<MemState>> =
+            std.sync.Shared.new_mutex<MemState>(MemState {
+                tables: Map.new<str, Vec<bh_types.Block>>()
+                next_block_seq: Map.new<str, u64>()
+            })
+        defer std.sync.Shared.release_mutex(move mem_state)
+        let cache = PartCache.new()
+        defer PartCache.release(move cache)
+        let reg = PartRegistry.new()
+        defer PartRegistry.release(move reg)
+        let table_locks = TableLocks.new()
+        defer TableLocks.release(move table_locks)
+        let cond_state = TableConditionState.new(0u64)
+        defer TableConditionState.release(move cond_state)
+
+        create_table_impl(cfg, cache, table_locks, pr_spec())?
+        insert_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", pr_block(0u64, 4u64))?
+
+        let sst = std.sync.Shared.new_mutex<StressState>(StressState {
+            writer_done: false
+            io_errors: 0u64
+            other_errors: 0u64
+            first_err: .None
+            reads_ok: 0u64
+            merges_ok: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move sst)
+
+        let total_batches: u64 = 20u64
+        std.tasks.for_n_unordered(4u64, 4u64, |role: u64| -> () {
+            if role == 0u64 {
+                let bi: u64 = 1u64
+                while bi < total_batches {
+                    let r: std.Result<(), bh_storage.Error> = try {
+                        insert_cond(
+                            cfg, mem_state, cache, reg, table_locks, cond_state,
+                            "default", "t", pr_block(bi * 4u64, 4u64),
+                        )?
+                        .Ok(())
+                    } catch {
+                        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+                    }
+                    match r {
+                        .Ok(_) => (),
+                        .Err(e) => stress_record_err(sst, e.code, e.msg),
+                    }
+                    bi += 1u64
+                }
+                std.sync.Shared.with_mutex<StressState, ()>(sst, |mut st: StressState| {
+                    st.writer_done = true
+                })
+            } else if role == 1u64 {
+                let it: u64 = 0u64
+                while it < 60u64 {
+                    let done = std.sync.Shared.with_mutex<StressState, bool>(
+                        sst, |mut st: StressState| -> bool { st.writer_done }
+                    )
+                    let mr: std.Result<bool, bh_storage.Error> = try {
+                        let m = merge_step_impl(cfg, cache, reg, table_locks, cond_state, "default", "t")?
+                        let _ = gc_outdated_parts_locked(cfg, cache, reg, table_locks, "default", "t")?
+                        .Ok(m)
+                    } catch {
+                        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+                    }
+                    match mr {
+                        .Ok(did_merge) => {
+                            if did_merge {
+                                std.sync.Shared.with_mutex<StressState, ()>(sst, |mut st: StressState| {
+                                    st.merges_ok += 1u64
+                                })
+                            }
+                        },
+                        .Err(e) => stress_record_err(sst, e.code, e.msg),
+                    }
+                    if done && it >= 10u64 {
+                        break
+                    }
+                    it += 1u64
+                }
+            } else if role == 2u64 {
+                let it: u64 = 0u64
+                while it < 60u64 {
+                    let done = std.sync.Shared.with_mutex<StressState, bool>(
+                        sst, |mut st: StressState| -> bool { st.writer_done }
+                    )
+                    let rr: std.Result<(), bh_storage.Error> = try {
+                        let _ = list_parts_impl(cfg, cache, reg, table_locks, "default", "t")?
+                        let _ = column_stats_impl(cfg, cache, reg, table_locks, "default", "t")?
+                        .Ok(())
+                    } catch {
+                        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+                    }
+                    match rr {
+                        .Ok(_) => {
+                            std.sync.Shared.with_mutex<StressState, ()>(sst, |mut st: StressState| {
+                                st.reads_ok += 1u64
+                            })
+                        },
+                        .Err(e) => stress_record_err(sst, e.code, e.msg),
+                    }
+                    if done && it >= 10u64 {
+                        break
+                    }
+                    it += 1u64
+                }
+            } else {
+                let it: u64 = 0u64
+                while it < 60u64 {
+                    let done = std.sync.Shared.with_mutex<StressState, bool>(
+                        sst, |mut st: StressState| -> bool { st.writer_done }
+                    )
+                    let sr: std.Result<(), bh_storage.Error> = try {
+                        let _ = count_rows_impl(cfg, mem_state, cache, reg, table_locks, "default", "t")?
+                        let req = bh_storage.ScanRequest {
+                            projected_columns: ["id", "s"]
+                            key_bounds: []
+                            limit: .None
+                        }
+                        let sp = plan_scan_impl(cfg, mem_state, cache, reg, table_locks, "default", "t", req)?
+                        let snap_id = sp.snapshot_id
+                        defer release_scan_impl(reg, "default", "t", snap_id)
+                        for ck in sp.chunks {
+                            let _ = read_chunk_impl(cfg, mem_state, cache, "default", "t", ck, ["id"])?
+                        }
+                        .Ok(())
+                    } catch {
+                        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+                    }
+                    match sr {
+                        .Ok(_) => {
+                            std.sync.Shared.with_mutex<StressState, ()>(sst, |mut st: StressState| {
+                                st.reads_ok += 1u64
+                            })
+                        },
+                        .Err(e) => stress_record_err(sst, e.code, e.msg),
+                    }
+                    if done && it >= 10u64 {
+                        break
+                    }
+                    it += 1u64
+                }
+            }
+        })
+
+        let summary = std.sync.Shared.with_mutex<StressState, (u64, u64, u64)>(
+            sst,
+            |mut st: StressState| -> (u64, u64, u64) {
+                (st.io_errors, st.other_errors, st.reads_ok)
+            },
+        )
+        assert summary.0 == 0u64
+        assert summary.1 == 0u64
+        assert summary.2 > 0u64
+        assert count_rows_impl(cfg, mem_state, cache, reg, table_locks, "default", "t")? == total_batches * 4u64
+        assert !PartRegistry.has_active_readers(reg, "default/t")
+    }
 }

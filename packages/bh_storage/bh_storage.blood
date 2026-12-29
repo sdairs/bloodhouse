@@ -661,12 +661,159 @@ pub fn WorkerMapHandle.into_parts(move h: WorkerMapHandle) -> (str, u64, bool, s
     (path, gen, pooled, move map)
 }
 
+/// Global live-FD permit tracker shared by `ShardedFdCache` and every live `TrackedFd`.
+/// Accounts for all currently open OS file descriptors + in-flight opens (`live_fds`)
+/// and wakes blocked waiters immediately whenever any permit is released.
+pub struct FdPermitPool {
+    pub live_fds: std.sync.Atomic<u64>
+    pub peak_live_fds: std.sync.Atomic<u64>
+    pub waiters: std.sync.Atomic<u64>
+    pub wake_sem: std.sync.Semaphore
+}
+
+pub fn FdPermitPool.new() -> FdPermitPool {
+    FdPermitPool {
+        live_fds: std.sync.Atomic.new<u64>(0u64)
+        peak_live_fds: std.sync.Atomic.new<u64>(0u64)
+        waiters: std.sync.Atomic.new<u64>(0u64)
+        wake_sem: std.sync.Semaphore.new(0u64)
+    }
+}
+
+pub fn release_fd_permit_pool(move p: std.sync.Shared<FdPermitPool>) {
+    std.sync.Shared.release<FdPermitPool>(move p)
+}
+
+pub fn FdPermitPool.live_count(pp: FdPermitPool) -> u64 {
+    pp.live_fds.load(.SeqCst)
+}
+
+pub fn FdPermitPool.peak_live_count(pp: FdPermitPool) -> u64 {
+    pp.peak_live_fds.load(.Relaxed)
+}
+
+/// Attempts to atomically reserve 1 live-FD permit while `live_fds < cap`.
+pub fn FdPermitPool.try_acquire_permit(pp: FdPermitPool, cap: u64) -> bool {
+    let cur = pp.live_fds.load(.SeqCst)
+    let new_val: u64 = 0u64
+    while cur < cap {
+        let next = cur + 1u64
+        let (actual, ok) = pp.live_fds.compare_exchange(cur, next, .SeqCst, .SeqCst)
+        if ok {
+            new_val = next
+            break
+        }
+        cur = actual
+    }
+    if new_val > 0u64 {
+        let prev = pp.peak_live_fds.load(.Relaxed)
+        while new_val > prev {
+            let (actual, ok) = pp.peak_live_fds.compare_exchange(prev, new_val, .Relaxed, .Relaxed)
+            if ok {
+                break
+            }
+            prev = actual
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Wakes any workers currently waiting for a live-FD permit to be released.
+/// Fast path when no waiter is parked is a single atomic load.
+pub fn FdPermitPool.notify_waiters(pp: FdPermitPool) {
+    let w = pp.waiters.load(.SeqCst)
+    if w > 0u64 {
+        let avail = pp.wake_sem.available_permits()
+        if avail < w {
+            pp.wake_sem.release(w - avail)
+        }
+    }
+}
+
+/// Releases 1 live-FD permit (must be called AFTER OS `close()` on the descriptor) and
+/// notifies any parked waiters.
+pub fn FdPermitPool.release_permit(pp: FdPermitPool) {
+    let cur = pp.live_fds.load(.SeqCst)
+    while cur > 0u64 {
+        let (actual, ok) = pp.live_fds.compare_exchange(cur, cur - 1u64, .SeqCst, .SeqCst)
+        if ok {
+            break
+        }
+        cur = actual
+    }
+    pp.notify_waiters()
+}
+
+/// Registers as a waiter, re-checks `try_acquire_permit(cap)` (preventing lost wakeups),
+/// and if still full parks until any permit is released or `timeout_ns` elapses.
+/// Returns `true` if a permit was acquired during the double-check.
+pub fn FdPermitPool.wait_for_permit_or_acquire(
+    pp: FdPermitPool,
+    cap: u64,
+    timeout_ns: u64,
+) -> bool {
+    let _ = pp.waiters.fetch_add(1u64, .SeqCst)
+    if pp.try_acquire_permit(cap) {
+        let _ = pp.waiters.fetch_sub(1u64, .SeqCst)
+        return true
+    }
+    let _ = pp.wake_sem.acquire_timeout(1u64, std.time.nanos(timeout_ns))
+    let _ = pp.waiters.fetch_sub(1u64, .SeqCst)
+    false
+}
+
+/// Waits until any peer releases an FD permit or `timeout_ns` elapses.
+pub fn FdPermitPool.wait_for_release(pp: FdPermitPool, timeout_ns: u64) {
+    let _ = pp.waiters.fetch_add(1u64, .SeqCst)
+    let _ = pp.wake_sem.acquire_timeout(1u64, std.time.nanos(timeout_ns))
+    let _ = pp.waiters.fetch_sub(1u64, .SeqCst)
+}
+
+/// OS file descriptor paired with its optional `FdPermitPool`. When the final
+/// `Shared<TrackedFd>` reference drops via `close_tracked_fd`, the OS descriptor
+/// is closed BEFORE decrementing `live_fds` and waking permit waiters.
+pub struct TrackedFd {
+    pub fd: std.os.Fd
+    pub pool: Option<std.sync.Shared<FdPermitPool>>
+}
+
+pub fn TrackedFd.untracked(move fd: std.os.Fd) -> TrackedFd {
+    TrackedFd { fd: move fd, pool: .None }
+}
+
+pub fn TrackedFd.tracked(
+    move fd: std.os.Fd,
+    move pool: std.sync.Shared<FdPermitPool>,
+) -> TrackedFd {
+    TrackedFd { fd: move fd, pool: .Some(move pool) }
+}
+
+/// Releases a `Shared<TrackedFd>` reference. When the final reference drops, closes the
+/// underlying OS FD FIRST and then decrements `live_fds` and wakes permit waiters.
+pub fn close_tracked_fd(move s: std.sync.Shared<TrackedFd>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with<TrackedFd>(move s, |move tfd: TrackedFd| {
+        let TrackedFd { fd, pool } = tfd
+        std.sys.Fs.close_quiet(move fd)
+        match move pool {
+            .Some(p) => {
+                std.sync.Shared.with<FdPermitPool, ()>(p, |pp: FdPermitPool| {
+                    pp.release_permit()
+                })
+                release_fd_permit_pool(move p)
+            },
+            .None => (),
+        }
+    })
+}
+
 /// Worker-local cached shared read-only file descriptor (`> 16 MiB` `.bin` streams).
 pub linear struct WorkerFdHandle {
     pub path: str
     pub gen: u64
     pub size: u64
-    pub fd: std.sync.Shared<std.os.Fd>
+    pub fd: std.sync.Shared<TrackedFd>
     pub stamp: u64
 }
 
@@ -790,9 +937,7 @@ priv fn close_worker_fd_handle(move h: WorkerFdHandle) needs { std.sys.Fs } {
     let _ = gen
     let _ = size
     let _ = stamp
-    std.sync.Shared.release_with<std.os.Fd>(move fd, |move raw_fd: std.os.Fd| {
-        std.sys.Fs.close_quiet(move raw_fd)
-    })
+    close_tracked_fd(move fd)
 }
 
 priv fn close_worker_marks_handle(move h: WorkerMarksHandle) {
@@ -1065,13 +1210,13 @@ pub fn WorkerReadCtx.take_map_handle(
     .None
 }
 
-/// Looks up a matching `Shared<Fd>` handle in `ctx` (zero mutex) and returns a shared clone.
+/// Looks up a matching `Shared<TrackedFd>` handle in `ctx` (zero mutex) and returns a shared clone.
 /// If the cached handle's generation differs from `cur_gen`, it is evicted and `.None` returned.
 pub fn WorkerReadCtx.get_fd_handle(
     mut ctx: WorkerReadCtx,
     path: str,
     cur_gen: u64,
-) -> Option<(std.sync.Shared<std.os.Fd>, u64, u64)> needs { std.sys.Fs } {
+) -> Option<(std.sync.Shared<TrackedFd>, u64, u64)> needs { std.sys.Fs } {
     let n = ctx.fd_handles.len_linear()
     let i: u64 = 0u64
     while i < n {
@@ -1255,13 +1400,11 @@ pub fn WorkerReadCtx.put_fd_handle_capped(
     path: str,
     gen: u64,
     size: u64,
-    move fd: std.sync.Shared<std.os.Fd>,
+    move fd: std.sync.Shared<TrackedFd>,
     max_fd_handles: u64,
 ) -> Option<WorkerMapHandle> needs { std.sys.Fs } {
     if max_fd_handles == 0u64 {
-        std.sync.Shared.release_with<std.os.Fd>(move fd, |move raw_fd: std.os.Fd| {
-            std.sys.Fs.close_quiet(move raw_fd)
-        })
+        close_tracked_fd(move fd)
         return .None
     }
     let i: u64 = ctx.fd_handles.len_linear()
@@ -1298,13 +1441,28 @@ pub fn WorkerReadCtx.put_fd_handle_capped(
     move evicted
 }
 
+/// Immediately releases all worker-local `WorkerFdHandle`s retained in `ctx`.
+pub fn WorkerReadCtx.clear_fd_handles(mut ctx: WorkerReadCtx) needs { std.sys.Fs } {
+    while ctx.fd_handles.len_linear() > 0u64 {
+        let opt_h: Option<WorkerFdHandle> = try {
+            .Some(std.Vec.swap_remove<WorkerFdHandle>(mut ctx.fd_handles, 0u64)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move opt_h {
+            .Some(h) => close_worker_fd_handle(move h),
+            .None => break,
+        }
+    }
+}
+
 /// Inserts or updates a `WorkerFdHandle` in `ctx`, returning any evicted `WorkerMapHandle`.
 pub fn WorkerReadCtx.put_fd_handle(
     mut ctx: WorkerReadCtx,
     path: str,
     gen: u64,
     size: u64,
-    move fd: std.sync.Shared<std.os.Fd>,
+    move fd: std.sync.Shared<TrackedFd>,
 ) -> Option<WorkerMapHandle> needs { std.sys.Fs } {
     ctx.put_fd_handle_capped(path, gen, size, move fd, MAX_WORKER_HANDLE_SLOTS)
 }
@@ -1441,7 +1599,7 @@ pub fn WorkerReadCtx.block_data_len(ctx: WorkerReadCtx, slot: u64) -> u64 {
 pub fn WorkerReadCtx.with_block_bytes<R: ?Discard>(
     ctx: WorkerReadCtx,
     slot: u64,
-    f: |[u8]| -> R from { f },
+    f: [u8] -> R from { f },
 ) -> R {
     let sidx = ctx.blocks[slot].shared_slot
     if sidx != std.u64.MAX {
