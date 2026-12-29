@@ -588,6 +588,92 @@ pub const MAX_CACHED_READ_MAP_BYTES: u64 = 134_217_728u64
 /// Maximum number of open large-file descriptors retained in an `FdCache`.
 pub const MAX_CACHED_FDS: u64 = 4096u64
 
+/// Parses the soft `RLIMIT_NOFILE` value from `/proc/self/limits` contents.
+/// Returns `.Some(std.u64.MAX)` for `"unlimited"`, `.Some(n)` for a valid `u64`,
+/// or `.None` if the `"Max open files"` line is missing or malformed.
+pub fn parse_rlimit_nofile_soft(limits_text: str) -> Option<u64> {
+    let prefix = "Max open files"
+    for line in limits_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with(prefix) {
+            if trimmed.len() <= prefix.len() {
+                return .None
+            }
+            let next_b = trimmed.byte(prefix.len())
+            if next_b != 32u8 && next_b != 9u8 {
+                continue
+            }
+            let rest = trimmed[prefix.len()..trimmed.len()].trim()
+            if rest.is_empty() {
+                return .None
+            }
+            let end: u64 = 0u64
+            while end < rest.len() {
+                let b = rest.byte(end)
+                if b == 32u8 || b == 9u8 {
+                    break
+                }
+                end += 1u64
+            }
+            let tok = rest[0u64..end]
+            if tok == "unlimited" {
+                return .Some(std.u64.MAX)
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(tok)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+/// Reads the process soft `RLIMIT_NOFILE` from `/proc/self/limits`.
+/// Conservatively returns `1024u64` if `/proc/self/limits` cannot be read or parsed.
+pub fn detect_rlimit_nofile_soft() -> u64 needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text("/proc/self/limits")?
+    } catch {
+        std.sys.IoError { .. } => return 1024u64,
+        std.Malformed { .. } => return 1024u64,
+    }
+    match parse_rlimit_nofile_soft(text) {
+        .Some(v) => v,
+        .None => 1024u64,
+    }
+}
+
+/// Resolves the global `ShardedFdCache` FD cap from the process soft `RLIMIT_NOFILE`.
+pub fn resolve_max_cached_fds(nofile_soft: u64) -> u64 {
+    if nofile_soft <= 256u64 {
+        64u64
+    } else if nofile_soft <= 1024u64 {
+        384u64
+    } else if nofile_soft <= 8192u64 {
+        let half = nofile_soft / 2u64
+        if half > MAX_CACHED_FDS {
+            MAX_CACHED_FDS
+        } else if half < 384u64 {
+            384u64
+        } else {
+            half
+        }
+    } else {
+        MAX_CACHED_FDS
+    }
+}
+
+priv fn shard_max_for_total(max_fds: u64) -> u64 {
+    if max_fds < N_BIN_SHARDS {
+        1u64
+    } else {
+        (max_fds + N_BIN_SHARDS - 1u64) / N_BIN_SHARDS
+    }
+}
+
 /// Open read-only `.bin` file descriptor plus its byte size for pooled `pread`.
 pub linear struct OpenBinFile {
     pub fd: std.os.Fd
@@ -1172,11 +1258,15 @@ priv fn store_shared_fd(
     move fd: std.sync.Shared<std.os.Fd>,
     size: u64,
     gen: u64,
+    max_fds_override: u64,
 ) -> (std.sync.Shared<std.os.Fd>, i64) needs { std.sys.Fs } {
     let (out_fd, evicted, delta) = std.sync.Shared.with_mutex<FdCache, (std.sync.Shared<std.os.Fd>, Vec<std.sync.Shared<std.os.Fd>>, i64)>(
         fd_cache,
         |mut fc: FdCache| -> (std.sync.Shared<std.os.Fd>, Vec<std.sync.Shared<std.os.Fd>>, i64) {
             let out = Vec.new_linear<std.sync.Shared<std.os.Fd>>()
+            if max_fds_override > 0u64 && max_fds_override < fc.max_fds {
+                fc.max_fds = max_fds_override
+            }
             if fc.generation != gen {
                 let caller = std.sync.Shared.share(fd)
                 out.push_linear(move fd)
@@ -1300,17 +1390,15 @@ pub struct ShardedFdCache {
     pub shards: Vec<std.sync.Shared<std.sync.Mutex<FdCache>>>
     pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
     pub per_shard_max: u64
+    pub resolved_per_shard_max: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
-pub fn ShardedFdCache.new_with_gen(
+priv fn sharded_fd_cache_init(
     move cache_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-    max_fds: u64,
+    initial_per_shard_max: u64,
+    resolved_initial: u64,
 ) -> ShardedFdCache {
-    let lim = if max_fds < N_BIN_SHARDS {
-        1u64
-    } else {
-        (max_fds + N_BIN_SHARDS - 1u64) / N_BIN_SHARDS
-    }
+    let lim = if initial_per_shard_max == 0u64 { 1u64 } else { initial_per_shard_max }
     let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<FdCache>>>()
     let i: u64 = 0u64
     while i < N_BIN_SHARDS {
@@ -1321,15 +1409,58 @@ pub fn ShardedFdCache.new_with_gen(
         shards
         cache_gen
         per_shard_max: lim
+        resolved_per_shard_max: std.sync.Shared.new_atomic<u64>(resolved_initial)
     }
 }
 
+pub fn ShardedFdCache.new_with_gen(
+    move cache_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_fds: u64,
+) -> ShardedFdCache {
+    let lim = shard_max_for_total(max_fds)
+    sharded_fd_cache_init(move cache_gen, lim, lim)
+}
+
+/// Creates a `ShardedFdCache` that lazily resolves its per-shard FD limit from
+/// `/proc/self/limits` (`RLIMIT_NOFILE` soft limit) on first filesystem open.
+pub fn ShardedFdCache.new_with_gen_auto(
+    move cache_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> ShardedFdCache {
+    let lim = shard_max_for_total(MAX_CACHED_FDS)
+    sharded_fd_cache_init(move cache_gen, lim, 0u64)
+}
+
 pub fn ShardedFdCache.new() -> ShardedFdCache {
-    ShardedFdCache.new_with_gen(std.sync.Shared.new_atomic<u64>(0u64), MAX_CACHED_FDS)
+    ShardedFdCache.new_with_gen_auto(std.sync.Shared.new_atomic<u64>(0u64))
+}
+
+/// Returns the effective per-shard FD limit, lazily reading `/proc/self/limits`
+/// once if constructed with `new_with_gen_auto`.
+pub fn ShardedFdCache.resolve_per_shard_max(sc: ShardedFdCache) -> u64 needs { std.sys.Fs } {
+    let cur = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+        sc.resolved_per_shard_max,
+        |a: std.sync.Atomic<u64>| -> u64 { a.load(.Acquire) },
+    )
+    if cur > 0u64 {
+        return cur
+    }
+    let nofile = detect_rlimit_nofile_soft()
+    let total_cap = resolve_max_cached_fds(nofile)
+    let per_shard = shard_max_for_total(total_cap)
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(
+        sc.resolved_per_shard_max,
+        |a: std.sync.Atomic<u64>| {
+            let _ = a.compare_exchange(0u64, per_shard, .Release, .Acquire)
+        },
+    )
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+        sc.resolved_per_shard_max,
+        |a: std.sync.Atomic<u64>| -> u64 { a.load(.Acquire) },
+    )
 }
 
 pub fn ShardedFdCache.release(move sc: ShardedFdCache) needs { std.sys.Fs } {
-    let ShardedFdCache { shards, cache_gen, per_shard_max } = sc
+    let ShardedFdCache { shards, cache_gen, per_shard_max, resolved_per_shard_max } = sc
     let _ = per_shard_max
     Vec.drain_with<std.sync.Shared<std.sync.Mutex<FdCache>>>(
         move shards,
@@ -1338,6 +1469,7 @@ pub fn ShardedFdCache.release(move sc: ShardedFdCache) needs { std.sys.Fs } {
         },
     )
     std.sync.Shared.release_atomic<u64>(move cache_gen)
+    std.sync.Shared.release_atomic<u64>(move resolved_per_shard_max)
 }
 
 pub fn ShardedFdCache.shard_idx(sc: ShardedFdCache, path: str) -> u64 {
@@ -1440,7 +1572,7 @@ pub fn open_bin_source_cached_with_threshold_traced(
         .Mapped { map: move mapped, path: path.clone(), gen: map_gen, pooled: true }
     } else {
         let sfd = std.sync.Shared.new<std.os.Fd>(move fd)
-        let (stored_fd, _delta) = store_shared_fd(fd_cache, path, move sfd, size, fd_gen)
+        let (stored_fd, _delta) = store_shared_fd(fd_cache, path, move sfd, size, fd_gen, 0u64)
         .FdPread { fd: move stored_fd, size, path: path.clone(), gen: fd_gen, pooled: true }
     }
 }
@@ -1506,7 +1638,8 @@ pub fn open_bin_source_sharded_with_threshold_traced(
         .Mapped { map: move mapped, path: path.clone(), gen: map_gen, pooled: true }
     } else {
         let sfd = std.sync.Shared.new<std.os.Fd>(move fd)
-        let (stored_fd, _delta) = store_shared_fd(fd_sh, path, move sfd, size, fd_shard_gen)
+        let eff_per_shard = fd_cache.resolve_per_shard_max()
+        let (stored_fd, _delta) = store_shared_fd(fd_sh, path, move sfd, size, fd_shard_gen, eff_per_shard)
         .FdPread { fd: move stored_fd, size, path: path.clone(), gen: cur_gen, pooled: true }
     }
 }
@@ -1660,7 +1793,15 @@ pub fn acquire_bin_source_worker(
     match move src {
         .FdPread { fd, size, path: sp, gen, pooled } => {
             let worker_fd = std.sync.Shared.share(fd)
-            let evicted = ctx.put_fd_handle(sp, gen, size, move worker_fd)
+            let eff_per_shard = fd_cache.resolve_per_shard_max()
+            let worker_fd_cap = if eff_per_shard <= 2u64 {
+                0u64
+            } else if eff_per_shard <= 16u64 {
+                4u64
+            } else {
+                bh_storage.MAX_WORKER_HANDLE_SLOTS
+            }
+            let evicted = ctx.put_fd_handle_capped(sp, gen, size, move worker_fd, worker_fd_cap)
             return_evicted_map_handle(read_map_cache, move evicted)
             .FdPread { fd: move fd, size, path: sp, gen, pooled }
         },
@@ -2975,6 +3116,35 @@ pub struct PartCache {
     pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
+pub fn PartCache.new_with_limits(
+    uncompressed_cache_bytes: u64,
+    move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
+    max_cached_fds: u64,
+) -> PartCache {
+    let cache_gen = std.sync.Shared.new_atomic<u64>(0u64)
+    PartCache {
+        data: std.sync.Shared.new_mutex<PartCacheData>(PartCacheData {
+            specs: Map.new<str, bh_storage.TableSpec>()
+            active_parts: Map.new<str, Vec<str>>()
+            parts: Map.new<str, CachedPartMeta>()
+            part_minmax: Map.new<str, Vec<CachedMinMax>>()
+            part_entries: Map.new<str, CachedPartEntry>()
+            part_col_stats: Map.new<str, Vec<bh_storage.ColumnPartStats>>()
+            part_rows: Map.new<str, u64>()
+            part_bytes_on_disk: Map.new<str, u64>()
+            schemas: []
+            schema_key_to_id: Map.new<str, u64>()
+        })
+        plan_marks: PlanMarksCache.new()
+        marks_cache: ShardedMarksCache.new()
+        part_meta_cache: ShardedPartMetaCache.new()
+        read_map_cache: ShardedReadMapCache.new_with_gen(std.sync.Shared.share(cache_gen))
+        fd_cache: ShardedFdCache.new_with_gen(std.sync.Shared.share(cache_gen), max_cached_fds)
+        block_cache: ShardedUncompressedBlockCache.new(uncompressed_cache_bytes, move server_tracker)
+        cache_gen
+    }
+}
+
 pub fn PartCache.new_with_block_cache(
     uncompressed_cache_bytes: u64,
     move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
@@ -2997,7 +3167,7 @@ pub fn PartCache.new_with_block_cache(
         marks_cache: ShardedMarksCache.new()
         part_meta_cache: ShardedPartMetaCache.new()
         read_map_cache: ShardedReadMapCache.new_with_gen(std.sync.Shared.share(cache_gen))
-        fd_cache: ShardedFdCache.new_with_gen(std.sync.Shared.share(cache_gen), MAX_CACHED_FDS)
+        fd_cache: ShardedFdCache.new_with_gen_auto(std.sync.Shared.share(cache_gen))
         block_cache: ShardedUncompressedBlockCache.new(uncompressed_cache_bytes, move server_tracker)
         cache_gen
     }
@@ -3891,6 +4061,7 @@ pub fn build_compact_loaded_part_from_shared(
                 with_size_stream: m.with_size_stream
                 marks_file: m.marks_file.clone()
                 is_wide: false
+                serialization: bh_part_format.SerializationInfo.new(m.with_size_stream)
             }
         },
     )
@@ -3938,6 +4109,7 @@ priv fn cached_part_for_chunk_traced(
                             with_size_stream: schema.with_size_stream
                             marks_file: entry.marks_file.clone()
                             is_wide: true
+                            serialization: bh_part_format.SerializationInfo.new(schema.with_size_stream)
                         })
                     } else {
                         let cols: Vec<bh_part_format.ColumnEntry> = []
@@ -3997,6 +4169,7 @@ priv fn cached_part_for_chunk_traced(
                             with_size_stream: schema.with_size_stream
                             marks_file: entry.marks_file.clone()
                             is_wide: true
+                            serialization: bh_part_format.SerializationInfo.new(schema.with_size_stream)
                         })
                     }
                 } else {
@@ -4014,6 +4187,7 @@ priv fn cached_part_for_chunk_traced(
                         with_size_stream: schema.with_size_stream
                         marks_file: entry.marks_file.clone()
                         is_wide: false
+                        serialization: bh_part_format.SerializationInfo.new(schema.with_size_stream)
                     })
                 }
             },

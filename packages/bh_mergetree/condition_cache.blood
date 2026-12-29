@@ -1,0 +1,897 @@
+/// Bounded, thread-safe per-part `QueryConditionCache` with 1-bit-per-granule
+/// bitsets, 128-bit structural hashes, canonical key equality (zero false
+/// collisions), CLOCK eviction, and `part_set_epoch` tracking for TopK caching.
+namespace bh_mergetree
+
+/// Number of shards for `ShardedQueryConditionCache` (power of 2 for bitmask routing).
+pub const N_COND_SHARDS: u64 = 32u64
+pub const COND_SHARD_MASK: u64 = 31u64
+
+/// Default condition cache budget on hosts with > 2 GiB available RAM (64 MiB).
+pub const DEFAULT_CONDITION_CACHE_BYTES: u64 = 67_108_864u64
+
+/// Default condition cache budget on constrained 2 GiB cgroup hosts (8 MiB).
+pub const SMALL_CONDITION_CACHE_BYTES: u64 = 8_388_608u64
+
+/// RAM threshold separating small vs default condition cache sizing (2 GiB).
+pub const CONDITION_CACHE_RAM_THRESHOLD_BYTES: u64 = 2_147_483_648u64
+
+priv const COND_HT_EMPTY: u64 = std.u64.MAX
+priv const COND_HT_TOMB: u64 = std.u64.MAX - 1u64
+
+/// Fixed metadata overhead charged per cached entry for bounded memory accounting.
+priv const COND_ENTRY_OVERHEAD_BYTES: u64 = 96u64
+
+/// Resolves the condition cache budget from available RAM and optional explicit override.
+/// An explicit override of `0` disables the cache.
+pub fn resolve_condition_cache_bytes(
+    avail_ram: u64,
+    explicit_bytes: u64,
+    explicit: bool,
+) -> u64 {
+    if explicit {
+        return explicit_bytes
+    }
+    if avail_ram > CONDITION_CACHE_RAM_THRESHOLD_BYTES {
+        DEFAULT_CONDITION_CACHE_BYTES
+    } else {
+        SMALL_CONDITION_CACHE_BYTES
+    }
+}
+
+/// Computes a 128-bit hash of a canonical condition key string.
+pub fn cond_key_hash128(cond_key: str) -> bh_hash.UInt128 {
+    bh_hash.fast_hash128_bytes(cond_key)
+}
+
+/// Computes a non-sentinel 64-bit bucket hash combining table, part, and 128-bit condition hash.
+priv fn cond_entry_bucket_hash(
+    table_hash: u64,
+    part_hash: u64,
+    cond_lo: u64,
+    cond_hi: u64,
+) -> u64 {
+    let raw = bh_hash.fast_hash_u64_quad(table_hash, part_hash, cond_lo, cond_hi)
+    if raw >= COND_HT_TOMB { raw - 2u64 } else { raw }
+}
+
+priv fn cond_str_hash(s: str) -> u64 {
+    bh_hash.fast_hash_bytes(s)
+}
+
+// ---------------------------------------------------------------------------
+// 1-bit-per-granule bitset helpers
+// ---------------------------------------------------------------------------
+
+/// Number of bytes required to store `n_marks` granule bits (`ceil(n_marks / 8)`).
+pub fn cond_bitset_bytes_len(n_marks: u64) -> u64 {
+    if n_marks == 0u64 {
+        return 0u64
+    }
+    (n_marks / 8u64) + if (n_marks % 8u64) != 0u64 { 1u64 } else { 0u64 }
+}
+
+/// Allocates a conservative bitset with every valid granule bit set to `1` ("may match").
+pub fn cond_bitset_all_ones(n_marks: u64) -> Vec<u8> {
+    let nbytes = cond_bitset_bytes_len(n_marks)
+    if nbytes == 0u64 {
+        return []
+    }
+    let out = Vec.filled<u8>(nbytes, 0xffu8)
+    let rem = n_marks % 8u64
+    if rem != 0u64 {
+        let mask: u8 = ((1u64 << rem) - 1u64).to_u8()
+        out[nbytes - 1u64] = mask
+    }
+    out
+}
+
+/// Allocates a bitset with every granule bit cleared to `0` ("proven empty").
+pub fn cond_bitset_all_zeros(n_marks: u64) -> Vec<u8> {
+    let nbytes = cond_bitset_bytes_len(n_marks)
+    if nbytes == 0u64 {
+        return []
+    }
+    Vec.filled<u8>(nbytes, 0u8)
+}
+
+/// Clears bit `mark` to `0` (proven 0 matching rows after evaluating ALL rows of mark `mark`).
+pub fn cond_bitset_clear_mark(mut bits: Vec<u8>, mark: u64) {
+    let byte_idx = mark / 8u64
+    if byte_idx >= bits.len() {
+        return
+    }
+    let bit_mask: u8 = (1u64 << (mark % 8u64)).to_u8()
+    bits[byte_idx] = bits[byte_idx] & (bit_mask ^ 0xffu8)
+}
+
+/// Sets bit `mark` to `1` (granule may contain matching rows).
+pub fn cond_bitset_set_mark(mut bits: Vec<u8>, mark: u64) {
+    let byte_idx = mark / 8u64
+    if byte_idx >= bits.len() {
+        return
+    }
+    let bit_mask: u8 = (1u64 << (mark % 8u64)).to_u8()
+    bits[byte_idx] = bits[byte_idx] | bit_mask
+}
+
+/// Returns `true` if granule `mark` may contain matching rows.
+/// Conservative: returns `true` if `mark >= n_marks` or the bitset is shorter than needed.
+pub fn cond_bitset_may_match(bits: [u8], mark: u64, n_marks: u64) -> bool {
+    if mark >= n_marks {
+        return true
+    }
+    let byte_idx = mark / 8u64
+    if byte_idx >= bits.len() {
+        return true
+    }
+    let bit_mask: u8 = (1u64 << (mark % 8u64)).to_u8()
+    (bits[byte_idx] & bit_mask) != 0u8
+}
+
+/// Intersects `dst` with `src` in place (`dst &= src`).
+/// Sound for immutable parts because bit `0` means proven 0 matching rows.
+pub fn cond_bitset_and_into(mut dst: Vec<u8>, src: [u8]) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = dst[i] & src[i]
+        i += 1u64
+    }
+}
+
+/// Counts the number of granules with bit `0` (proven empty) in `[0, n_marks)`.
+pub fn cond_bitset_count_empty(bits: [u8], n_marks: u64) -> u64 {
+    let empty: u64 = 0u64
+    let m: u64 = 0u64
+    while m < n_marks {
+        if !cond_bitset_may_match(bits, m, n_marks) {
+            empty += 1u64
+        }
+        m += 1u64
+    }
+    empty
+}
+
+/// Splits mark ranges `[start, end)` to skip every mark whose cached bit is `0`.
+pub fn cond_bitset_intersect_runs(
+    runs: Vec<(u64, u64)>,
+    bits: [u8],
+    n_marks: u64,
+) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let ri: u64 = 0u64
+    while ri < runs.len() {
+        let (start, end) = runs[ri]
+        let m = start
+        while m < end {
+            if !cond_bitset_may_match(bits, m, n_marks) {
+                m += 1u64
+                continue
+            }
+            let run_start = m
+            while m < end && cond_bitset_may_match(bits, m, n_marks) {
+                m += 1u64
+            }
+            out.push((run_start, m))
+        }
+        ri += 1u64
+    }
+    out
+}
+
+/// Filters/splits `ScanChunkRef` ranges for `part_name`, dropping every granule with bit `0`.
+/// Chunks belonging to other parts pass through unchanged.
+pub fn cond_bitset_filter_chunks(
+    chunks: Vec<bh_storage.ScanChunkRef>,
+    part_name: str,
+    bits: [u8],
+    n_marks: u64,
+) -> Vec<bh_storage.ScanChunkRef> {
+    let out: Vec<bh_storage.ScanChunkRef> = []
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        let ch = chunks[ci]
+        if ch.part_name != part_name {
+            out.push(ch.clone())
+            ci += 1u64
+            continue
+        }
+        let m = ch.mark_start
+        while m < ch.mark_end {
+            if !cond_bitset_may_match(bits, m, n_marks) {
+                m += 1u64
+                continue
+            }
+            let rs = m
+            while m < ch.mark_end && cond_bitset_may_match(bits, m, n_marks) {
+                m += 1u64
+            }
+            let sub_rows: Vec<u64> = []
+            if ch.mark_rows.len() > 0u64 {
+                let k = rs
+                while k < m {
+                    let rel = k - ch.mark_start
+                    if rel < ch.mark_rows.len() {
+                        sub_rows.push(ch.mark_rows[rel])
+                    }
+                    k += 1u64
+                }
+            }
+            out.push(bh_storage.ScanChunkRef {
+                part_name: ch.part_name.clone()
+                mark_start: rs
+                mark_end: m
+                uniform_granule_rows: ch.uniform_granule_rows
+                mark_rows: sub_rows
+                part_total_marks: ch.part_total_marks
+                trace_enabled: ch.trace_enabled
+            })
+        }
+        ci += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free parallel per-part granule bit collector
+// ---------------------------------------------------------------------------
+
+/// Thread-safe collector used by parallel scan workers scanning chunks of one part.
+/// Initialized conservatively to all `1`s ("may match"). A worker may call
+/// `mark_empty(m)` ONLY when ALL rows of mark `m` were evaluated and 0 passed.
+pub struct AtomicConditionBitset {
+    pub n_marks: u64
+    pub flags: Vec<std.sync.Atomic<u8>>
+}
+
+pub fn AtomicConditionBitset.new(n_marks: u64) -> AtomicConditionBitset {
+    let flags: Vec<std.sync.Atomic<u8>> = Vec.with_capacity(n_marks)
+    let i: u64 = 0u64
+    while i < n_marks {
+        flags.push(std.sync.Atomic.new<u8>(1u8))
+        i += 1u64
+    }
+    AtomicConditionBitset { n_marks, flags }
+}
+
+/// Records that granule `mark` was fully evaluated with zero matching rows.
+pub fn AtomicConditionBitset.mark_empty(col: AtomicConditionBitset, mark: u64) {
+    if mark < col.flags.len() {
+        col.flags[mark].store(0u8, .Release)
+    }
+}
+
+/// Records that granule `mark` had at least one matching row (idempotent; stays `1`).
+pub fn AtomicConditionBitset.mark_non_empty(col: AtomicConditionBitset, mark: u64) {
+    if mark < col.flags.len() {
+        col.flags[mark].store(1u8, .Release)
+    }
+}
+
+/// Packs the collected per-mark flags into a compact 1-bit-per-granule bitset.
+pub fn AtomicConditionBitset.finish(col: AtomicConditionBitset) -> Vec<u8> {
+    let out = cond_bitset_all_ones(col.n_marks)
+    let m: u64 = 0u64
+    while m < col.n_marks && m < col.flags.len() {
+        if col.flags[m].load(.Acquire) == 0u8 {
+            cond_bitset_clear_mark(mut out, m)
+        }
+        m += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sharded query condition cache
+// ---------------------------------------------------------------------------
+
+/// One cached per-part granule bitset entry.
+/// Stores exact `(table_dir, part_name, cond_key)` alongside `(cond_hash_lo, cond_hash_hi)`
+/// to guarantee zero false hash collisions.
+pub struct ConditionCacheEntry {
+    pub bucket_hash: u64
+    pub table_hash: u64
+    pub table_dir: str
+    pub part_name: str
+    pub cond_hash_lo: u64
+    pub cond_hash_hi: u64
+    pub cond_key: str
+    pub n_marks: u64
+    pub bits: Vec<u8>
+    pub entry_bytes: u64
+    pub freq: u8
+}
+
+/// Result returned from a `ShardedQueryConditionCache.get` hit.
+pub struct ConditionCacheHit {
+    pub bits: Vec<u8>
+    pub n_marks: u64
+}
+
+priv fn cond_entry_bytes(table_dir: str, part_name: str, cond_key: str, bits_len: u64) -> u64 {
+    table_dir.len() + part_name.len() + cond_key.len() + bits_len + COND_ENTRY_OVERHEAD_BYTES
+}
+
+priv fn cond_next_pow2_min16(n: u64) -> u64 {
+    let cap: u64 = 16u64
+    while cap < n {
+        if cap >= (1u64 << 62u64) {
+            return cap
+        }
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Single mutex-protected shard of `ShardedQueryConditionCache`.
+pub struct ConditionCacheShard {
+    pub entries: Vec<ConditionCacheEntry>
+    pub ht_hash: Vec<u64>
+    pub ht_idx: Vec<u64>
+    pub ht_tombstones: u64
+    pub used_bytes: u64
+    pub clock_hand: u64
+}
+
+pub fn ConditionCacheShard.new() -> ConditionCacheShard {
+    ConditionCacheShard {
+        entries: []
+        ht_hash: Vec.filled<u64>(16u64, COND_HT_EMPTY)
+        ht_idx: Vec.filled<u64>(16u64, 0u64)
+        ht_tombstones: 0u64
+        used_bytes: 0u64
+        clock_hand: 0u64
+    }
+}
+
+priv fn ConditionCacheShard.ht_rebuild(mut sh: ConditionCacheShard, new_cap: u64) {
+    let cap = cond_next_pow2_min16(new_cap)
+    let mask = cap - 1u64
+    let nh = Vec.filled<u64>(cap, COND_HT_EMPTY)
+    let ni = Vec.filled<u64>(cap, 0u64)
+    let i: u64 = 0u64
+    while i < sh.entries.len() {
+        let h = sh.entries[i].bucket_hash
+        let p = h & mask
+        while nh[p] != COND_HT_EMPTY {
+            p = (p + 1u64) & mask
+        }
+        nh[p] = h
+        ni[p] = i
+        i += 1u64
+    }
+    sh.ht_hash = nh
+    sh.ht_idx = ni
+    sh.ht_tombstones = 0u64
+}
+
+priv fn ConditionCacheShard.ht_find_pos(
+    sh: ConditionCacheShard,
+    bhash: u64,
+    table_hash: u64,
+    table_dir: str,
+    part_name: str,
+    cond_lo: u64,
+    cond_hi: u64,
+    cond_key: str,
+) -> Option<u64> {
+    let cap = sh.ht_hash.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask = cap - 1u64
+    let p = bhash & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot = sh.ht_hash[p]
+        if slot == COND_HT_EMPTY {
+            return .None
+        }
+        if slot == bhash {
+            let idx = sh.ht_idx[p]
+            if idx < sh.entries.len() {
+                let e = sh.entries[idx]
+                if e.table_hash == table_hash
+                    && e.cond_hash_lo == cond_lo
+                    && e.cond_hash_hi == cond_hi
+                    && e.part_name == part_name
+                    && e.table_dir == table_dir
+                    && e.cond_key == cond_key
+                {
+                    return .Some(p)
+                }
+            }
+        }
+        p = (p + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn ConditionCacheShard.ht_insert_raw(mut sh: ConditionCacheShard, bhash: u64, idx: u64) {
+    let cap = sh.ht_hash.len()
+    let needed = (sh.entries.len() + sh.ht_tombstones + 1u64) * 10u64
+    if cap == 0u64 || needed >= cap * 7u64 {
+        let target = if sh.entries.len() * 2u64 + 16u64 > cap {
+            sh.entries.len() * 2u64 + 16u64
+        } else {
+            cap
+        }
+        sh.ht_rebuild(target)
+        cap = sh.ht_hash.len()
+    }
+    let mask = cap - 1u64
+    let p = bhash & mask
+    while sh.ht_hash[p] != COND_HT_EMPTY && sh.ht_hash[p] != COND_HT_TOMB {
+        p = (p + 1u64) & mask
+    }
+    if sh.ht_hash[p] == COND_HT_TOMB {
+        sh.ht_tombstones -= 1u64
+    }
+    sh.ht_hash[p] = bhash
+    sh.ht_idx[p] = idx
+}
+
+priv fn ConditionCacheShard.remove_at(mut sh: ConditionCacheShard, idx: u64) -> u64 {
+    let n = sh.entries.len()
+    if idx >= n {
+        return 0u64
+    }
+    let freed = sh.entries[idx].entry_bytes
+    if sh.used_bytes >= freed {
+        sh.used_bytes -= freed
+    } else {
+        sh.used_bytes = 0u64
+    }
+    let last = n - 1u64
+    let _ = try {
+        let _ = std.Vec.swap_remove<ConditionCacheEntry>(mut sh.entries, idx)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    if sh.entries.len() == 0u64 {
+        sh.ht_hash = Vec.filled<u64>(16u64, COND_HT_EMPTY)
+        sh.ht_idx = Vec.filled<u64>(16u64, 0u64)
+        sh.ht_tombstones = 0u64
+        sh.clock_hand = 0u64
+        return freed
+    }
+    // Keep hash table consistent after swap_remove by rebuilding when compacting.
+    let target = sh.entries.len() * 2u64 + 16u64
+    sh.ht_rebuild(target)
+    if sh.clock_hand >= sh.entries.len() {
+        sh.clock_hand = 0u64
+    }
+    let _ = last
+    freed
+}
+
+priv fn ConditionCacheShard.clock_evict_to(mut sh: ConditionCacheShard, target_used: u64) -> u64 {
+    let freed: u64 = 0u64
+    let guard: u64 = 0u64
+    let max_steps = sh.entries.len() * 5u64 + 16u64
+    while sh.used_bytes > target_used && sh.entries.len() > 0u64 && guard < max_steps {
+        if sh.clock_hand >= sh.entries.len() {
+            sh.clock_hand = 0u64
+        }
+        let idx = sh.clock_hand
+        if sh.entries[idx].freq > 0u8 {
+            sh.entries[idx].freq -= 1u8
+            sh.clock_hand = if idx + 1u64 < sh.entries.len() { idx + 1u64 } else { 0u64 }
+        } else {
+            freed += sh.remove_at(idx)
+        }
+        guard += 1u64
+    }
+    freed
+}
+
+/// 32-shard bounded `QueryConditionCache` with 2-bit CLOCK eviction.
+/// Enabled automatically when `max_bytes > 0`; disabled when `max_bytes == 0`.
+pub struct ShardedQueryConditionCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<ConditionCacheShard>>>
+    pub max_bytes: u64
+    pub shard_cap: u64
+    pub total_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ShardedQueryConditionCache.new(max_bytes: u64) -> ShardedQueryConditionCache {
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<ConditionCacheShard>>>()
+    let i: u64 = 0u64
+    while i < N_COND_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<ConditionCacheShard>(ConditionCacheShard.new()))
+        i += 1u64
+    }
+    ShardedQueryConditionCache {
+        shards
+        max_bytes
+        shard_cap: max_bytes / N_COND_SHARDS
+        total_bytes: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn ShardedQueryConditionCache.disabled() -> ShardedQueryConditionCache {
+    ShardedQueryConditionCache.new(0u64)
+}
+
+pub fn ShardedQueryConditionCache.release(move cc: ShardedQueryConditionCache) {
+    let ShardedQueryConditionCache { shards, max_bytes, shard_cap, total_bytes } = cc
+    let _ = max_bytes
+    let _ = shard_cap
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<ConditionCacheShard>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<ConditionCacheShard>>| {
+            std.sync.Shared.release_mutex<ConditionCacheShard>(move s)
+        },
+    )
+    std.sync.Shared.release_atomic<u64>(move total_bytes)
+}
+
+pub fn ShardedQueryConditionCache.is_enabled(cc: ShardedQueryConditionCache) -> bool {
+    cc.max_bytes > 0u64 && cc.shard_cap > 0u64
+}
+
+pub fn ShardedQueryConditionCache.total_cached_bytes(cc: ShardedQueryConditionCache) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(cc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(.Relaxed)
+    })
+}
+
+pub fn ShardedQueryConditionCache.len(cc: ShardedQueryConditionCache) -> u64 {
+    let total: u64 = 0u64
+    let view = cc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        total += std.sync.Shared.with_mutex<ConditionCacheShard, u64>(
+            view[i],
+            |mut sh: ConditionCacheShard| -> u64 { sh.entries.len() },
+        )
+        i += 1u64
+    }
+    total
+}
+
+pub fn ShardedQueryConditionCache.shard_idx(
+    _cc: ShardedQueryConditionCache,
+    table_dir: str,
+    part_name: str,
+    cond_key: str,
+) -> u64 {
+    let th = cond_str_hash(table_dir)
+    let ph = cond_str_hash(part_name)
+    let ch = cond_key_hash128(cond_key)
+    cond_entry_bucket_hash(th, ph, ch.lo, ch.hi) & COND_SHARD_MASK
+}
+
+priv fn cond_atomic_add(a: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(a, |at: std.sync.Atomic<u64>| -> u64 {
+        at.fetch_add(n, .Relaxed)
+    })
+}
+
+priv fn cond_atomic_sub_sat(a: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, ()>(a, |at: std.sync.Atomic<u64>| {
+        let cur = at.load(.Relaxed)
+        while true {
+            let next = if cur >= n { cur - n } else { 0u64 }
+            let (actual, ok) = at.compare_exchange(cur, next, .Relaxed, .Relaxed)
+            if ok {
+                break
+            }
+            cur = actual
+        }
+    })
+}
+
+/// Looks up the cached granule bitset for `(table_dir, part_name, cond_key)`.
+/// On hit, saturating-increments the entry's 2-bit CLOCK reference counter.
+pub fn ShardedQueryConditionCache.get(
+    cc: ShardedQueryConditionCache,
+    table_dir: str,
+    part_name: str,
+    cond_key: str,
+) -> Option<ConditionCacheHit> {
+    if !cc.is_enabled() {
+        return .None
+    }
+    let th = cond_str_hash(table_dir)
+    let ph = cond_str_hash(part_name)
+    let ch = cond_key_hash128(cond_key)
+    let bh = cond_entry_bucket_hash(th, ph, ch.lo, ch.hi)
+    let sh_handle = cc.shards.view_linear()[bh & COND_SHARD_MASK]
+    std.sync.Shared.with_mutex<ConditionCacheShard, Option<ConditionCacheHit>>(
+        sh_handle,
+        |mut sh: ConditionCacheShard| -> Option<ConditionCacheHit> {
+            match sh.ht_find_pos(bh, th, table_dir, part_name, ch.lo, ch.hi, cond_key) {
+                .Some(pos) => {
+                    let idx = sh.ht_idx[pos]
+                    let f = sh.entries[idx].freq
+                    sh.entries[idx].freq = if f < 3u8 { f + 1u8 } else { 3u8 }
+                    .Some(ConditionCacheHit {
+                        bits: sh.entries[idx].bits.clone()
+                        n_marks: sh.entries[idx].n_marks
+                    })
+                },
+                .None => .None,
+            }
+        },
+    )
+}
+
+/// Convenience check returning `true` if granule `mark` may match (or on cache miss).
+pub fn ShardedQueryConditionCache.may_match_mark(
+    cc: ShardedQueryConditionCache,
+    table_dir: str,
+    part_name: str,
+    cond_key: str,
+    mark: u64,
+) -> bool {
+    match cc.get(table_dir, part_name, cond_key) {
+        .Some(hit) => cond_bitset_may_match(hit.bits.view_of(), mark, hit.n_marks),
+        .None => true,
+    }
+}
+
+/// Inserts a granule bitset for `(table_dir, part_name, cond_key)`.
+/// If an entry with matching `n_marks` already exists, intersects via bitwise AND so a
+/// partial scan keeping bit `1` can never clobber a proven `0` from an earlier full scan.
+pub fn ShardedQueryConditionCache.insert(
+    cc: ShardedQueryConditionCache,
+    table_dir: str,
+    part_name: str,
+    cond_key: str,
+    n_marks: u64,
+    bits: Vec<u8>,
+) -> bool {
+    if !cc.is_enabled() || n_marks == 0u64 {
+        return false
+    }
+    let need_bytes = cond_bitset_bytes_len(n_marks)
+    if bits.len() < need_bytes {
+        return false
+    }
+    let ebytes = cond_entry_bytes(table_dir, part_name, cond_key, need_bytes)
+    if ebytes > cc.shard_cap {
+        return false
+    }
+    let stored_bits: Vec<u8> = if bits.len() == need_bytes {
+        bits.clone()
+    } else {
+        bits.slice(0u64, need_bytes)
+    }
+    let rem = n_marks % 8u64
+    if rem != 0u64 {
+        let mask: u8 = ((1u64 << rem) - 1u64).to_u8()
+        stored_bits[need_bytes - 1u64] = stored_bits[need_bytes - 1u64] & mask
+    }
+    let th = cond_str_hash(table_dir)
+    let ph = cond_str_hash(part_name)
+    let ch = cond_key_hash128(cond_key)
+    let bh = cond_entry_bucket_hash(th, ph, ch.lo, ch.hi)
+    let sh_handle = cc.shards.view_linear()[bh & COND_SHARD_MASK]
+    let (freed, added) = std.sync.Shared.with_mutex<ConditionCacheShard, (u64, u64)>(
+        sh_handle,
+        |mut sh: ConditionCacheShard| -> (u64, u64) {
+            match sh.ht_find_pos(bh, th, table_dir, part_name, ch.lo, ch.hi, cond_key) {
+                .Some(pos) => {
+                    let idx = sh.ht_idx[pos]
+                    if sh.entries[idx].n_marks == n_marks {
+                        cond_bitset_and_into(mut sh.entries[idx].bits, stored_bits.view_of())
+                        let f = sh.entries[idx].freq
+                        sh.entries[idx].freq = if f < 3u8 { f + 1u8 } else { 3u8 }
+                        return (0u64, 0u64)
+                    }
+                    let old_freed = sh.remove_at(idx)
+                    let target_used = cc.shard_cap - ebytes
+                    let extra_freed = sh.clock_evict_to(target_used)
+                    let new_idx = sh.entries.len()
+                    sh.entries.push(ConditionCacheEntry {
+                        bucket_hash: bh
+                        table_hash: th
+                        table_dir: table_dir.clone()
+                        part_name: part_name.clone()
+                        cond_hash_lo: ch.lo
+                        cond_hash_hi: ch.hi
+                        cond_key: cond_key.clone()
+                        n_marks
+                        bits: stored_bits
+                        entry_bytes: ebytes
+                        freq: 1u8
+                    })
+                    sh.used_bytes += ebytes
+                    sh.ht_insert_raw(bh, new_idx)
+                    return (old_freed + extra_freed, ebytes)
+                },
+                .None => (),
+            }
+            let target_used = cc.shard_cap - ebytes
+            let f = sh.clock_evict_to(target_used)
+            let new_idx = sh.entries.len()
+            sh.entries.push(ConditionCacheEntry {
+                bucket_hash: bh
+                table_hash: th
+                table_dir: table_dir.clone()
+                part_name: part_name.clone()
+                cond_hash_lo: ch.lo
+                cond_hash_hi: ch.hi
+                cond_key: cond_key.clone()
+                n_marks
+                bits: stored_bits
+                entry_bytes: ebytes
+                freq: 1u8
+            })
+            sh.used_bytes += ebytes
+            sh.ht_insert_raw(bh, new_idx)
+            (f, ebytes)
+        },
+    )
+    if freed > 0u64 {
+        cond_atomic_sub_sat(cc.total_bytes, freed)
+    }
+    if added > 0u64 {
+        cond_atomic_add(cc.total_bytes, added)
+    }
+    true
+}
+
+/// Invalidates all cached entries belonging to `(table_dir, part_name)`.
+pub fn ShardedQueryConditionCache.invalidate_part(
+    cc: ShardedQueryConditionCache,
+    table_dir: str,
+    part_name: str,
+) {
+    cc.invalidate_parts(table_dir, [part_name.clone()])
+}
+
+/// Invalidates all cached entries belonging to `table_dir` and any part in `part_names`.
+pub fn ShardedQueryConditionCache.invalidate_parts(
+    cc: ShardedQueryConditionCache,
+    table_dir: str,
+    part_names: Vec<str>,
+) {
+    if part_names.len() == 0u64 {
+        return
+    }
+    let th = cond_str_hash(table_dir)
+    let total_freed: u64 = 0u64
+    let view = cc.shards.view_linear()
+    let si: u64 = 0u64
+    while si < view.len() {
+        let freed = std.sync.Shared.with_mutex<ConditionCacheShard, u64>(
+            view[si],
+            |mut sh: ConditionCacheShard| -> u64 {
+                let f: u64 = 0u64
+                let i: u64 = sh.entries.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if sh.entries[i].table_hash == th
+                        && sh.entries[i].table_dir == table_dir
+                        && part_names.contains(sh.entries[i].part_name.clone())
+                    {
+                        f += sh.remove_at(i)
+                    }
+                }
+                f
+            },
+        )
+        total_freed += freed
+        si += 1u64
+    }
+    cond_atomic_sub_sat(cc.total_bytes, total_freed)
+}
+
+/// Invalidates all cached entries belonging to `table_dir`.
+pub fn ShardedQueryConditionCache.invalidate_table(
+    cc: ShardedQueryConditionCache,
+    table_dir: str,
+) {
+    let th = cond_str_hash(table_dir)
+    let total_freed: u64 = 0u64
+    let view = cc.shards.view_linear()
+    let si: u64 = 0u64
+    while si < view.len() {
+        let freed = std.sync.Shared.with_mutex<ConditionCacheShard, u64>(
+            view[si],
+            |mut sh: ConditionCacheShard| -> u64 {
+                let f: u64 = 0u64
+                let i: u64 = sh.entries.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if sh.entries[i].table_hash == th && sh.entries[i].table_dir == table_dir {
+                        f += sh.remove_at(i)
+                    }
+                }
+                f
+            },
+        )
+        total_freed += freed
+        si += 1u64
+    }
+    cond_atomic_sub_sat(cc.total_bytes, total_freed)
+}
+
+/// Clears every cached entry across all shards.
+pub fn ShardedQueryConditionCache.clear(cc: ShardedQueryConditionCache) {
+    let total_freed: u64 = 0u64
+    let view = cc.shards.view_linear()
+    let si: u64 = 0u64
+    while si < view.len() {
+        let freed = std.sync.Shared.with_mutex<ConditionCacheShard, u64>(
+            view[si],
+            |mut sh: ConditionCacheShard| -> u64 {
+                let f = sh.used_bytes
+                sh.entries = []
+                sh.ht_hash = Vec.filled<u64>(16u64, COND_HT_EMPTY)
+                sh.ht_idx = Vec.filled<u64>(16u64, 0u64)
+                sh.ht_tombstones = 0u64
+                sh.used_bytes = 0u64
+                sh.clock_hand = 0u64
+                f
+            },
+        )
+        total_freed += freed
+        si += 1u64
+    }
+    cond_atomic_sub_sat(cc.total_bytes, total_freed)
+}
+
+// ---------------------------------------------------------------------------
+// TableStore-level condition cache + monotonic part-set epoch
+// ---------------------------------------------------------------------------
+
+/// Shared condition cache and monotonic `part_set_epoch` owned by a `MergeTreeLayer` instance.
+/// `part_set_epoch` increments on every part commit, merge commit, part drop, detach, attach,
+/// truncate, or mutation so TopK condition cache entries are soundly scoped to the active part set.
+pub struct TableConditionState {
+    pub cache: ShardedQueryConditionCache
+    pub part_set_epoch: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn TableConditionState.new(max_bytes: u64) -> TableConditionState {
+    TableConditionState {
+        cache: ShardedQueryConditionCache.new(max_bytes)
+        part_set_epoch: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn TableConditionState.release(move st: TableConditionState) {
+    let TableConditionState { cache, part_set_epoch } = st
+    ShardedQueryConditionCache.release(move cache)
+    std.sync.Shared.release_atomic<u64>(move part_set_epoch)
+}
+
+pub fn TableConditionState.epoch(st: TableConditionState) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+        st.part_set_epoch,
+        |a: std.sync.Atomic<u64>| -> u64 { a.load(.Acquire) },
+    )
+}
+
+pub fn TableConditionState.bump_epoch(st: TableConditionState) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+        st.part_set_epoch,
+        |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, .AcqRel) + 1u64 },
+    )
+}
+
+pub fn TableConditionState.invalidate_table(st: TableConditionState, table_dir: str) {
+    let _ = st.bump_epoch()
+    st.cache.invalidate_table(table_dir)
+}
+
+pub fn TableConditionState.invalidate_parts(
+    st: TableConditionState,
+    table_dir: str,
+    part_names: Vec<str>,
+) {
+    let _ = st.bump_epoch()
+    st.cache.invalidate_parts(table_dir, part_names)
+}

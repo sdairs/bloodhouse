@@ -370,6 +370,7 @@ priv enum LaneMsg {
 priv struct StreamWorkerProfile {
     leaf_ns: u64
     op_ns: Vec<u64>
+    cond_acc: ScanCondAccumulator = ScanCondAccumulator {}
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +385,8 @@ priv fn lane_scan_stream_worker(
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     next_idx: std.sync.Shared<std.sync.Atomic<u64>>,
     worker_sink: std.sync.Sink<LaneMsg>,
-    leaf_node_id: u64
+    leaf_node_id: u64,
+    track_cond: bool = false,
 ) -> StreamWorkerProfile
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer } {
     let wscope = bh_trace.WorkerScope.begin(bh_trace.QueryTracer.is_enabled())
@@ -393,6 +395,11 @@ priv fn lane_scan_stream_worker(
     defer {
         bh_storage.TableStore.return_read_ctx(mut ctx)
         bh_storage.WorkerReadCtx.close(move ctx)
+    }
+    let cond_acc = if track_cond {
+        ScanCondAccumulator.new(prepared.cond_plan)
+    } else {
+        ScanCondAccumulator {}
     }
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
@@ -415,6 +422,9 @@ priv fn lane_scan_stream_worker(
                 let sc = scan_chunk_filtered_bound_with_ctx(
                     prepared, chunks[ci].clone(), .None, .None, mut ws, mut wt, mut ctx
                 )?
+                if track_cond {
+                    cond_acc.record_chunk(chunks[ci].part_name, sc.cond_marks)
+                }
                 add_unique_cols(mut read_cols, sc.read_cols)
                 wt.rows_filtered += sc.rows
                 let raw = lane_merge_blocks(sc.blocks)
@@ -468,7 +478,7 @@ priv fn lane_scan_stream_worker(
     let op_ns = op_deltas_worker_samples(op_deltas)
     op_record_delta(leaf_delta)
     op_record_deltas(op_deltas)
-    StreamWorkerProfile { leaf_ns: leaf_ns, op_ns: op_ns }
+    StreamWorkerProfile { leaf_ns: leaf_ns, op_ns: op_ns, cond_acc: cond_acc }
 }
 
 priv fn lane_numbers_stream_worker(
@@ -786,8 +796,10 @@ priv fn lane_run_streaming(
     defer std.sync.Shared.release_atomic<bool>(move stop_flag)
     let next_idx = std.sync.Shared.new_atomic<u64>(0u64)
     defer std.sync.Shared.release_atomic<u64>(move next_idx)
+    let track_cond = source_kind == 0u64 && sink.limit.is_none() && !sink.reached_limit
+    let merged_cond = ScanCondAccumulator {}
     let outcome: std.Result<(), Error> = scope {
-        let prod_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+        let prod_task: std.tasks.Task<ScanCondAccumulator, std.tasks.NoError> = fork {
             defer std.sync.Channel.close<LaneMsg>(ch)
             let wprofs = std.tasks.for_n_bounded<StreamWorkerProfile>(workers, workers, |wi: u64| -> StreamWorkerProfile {
                 let _ = wi
@@ -800,7 +812,7 @@ priv fn lane_run_streaming(
                 if source_kind == 0u64 {
                     lane_scan_stream_worker(
                         prepared, chunks.clone(), stripes.clone(), ops.clone(),
-                        stop_child, next_child, worker_sink, leaf_node_id
+                        stop_child, next_child, worker_sink, leaf_node_id, track_cond
                     )
                 } else if source_kind == 1u64 {
                     lane_numbers_stream_worker(
@@ -814,6 +826,11 @@ priv fn lane_run_streaming(
                     )
                 }
             })
+            let local_cond = if track_cond {
+                ScanCondAccumulator.new(prepared.cond_plan)
+            } else {
+                ScanCondAccumulator {}
+            }
             let max_leaf_ns = 0u64
             let max_op_ns: Vec<u64> = []
             for wp in wprofs {
@@ -821,6 +838,9 @@ priv fn lane_run_streaming(
                     max_leaf_ns = wp.leaf_ns
                 }
                 op_merge_worker_max_ns(mut max_op_ns, wp.op_ns)
+                if track_cond {
+                    local_cond.merge_from(wp.cond_acc)
+                }
             }
             if leaf_node_id > 0u64 {
                 let ld = bh_trace.OperatorDelta.zero(leaf_node_id)
@@ -833,7 +853,7 @@ priv fn lane_run_streaming(
                 bh_trace.QueryTracer.record_operator(ld)
             }
             op_record_parallel_ops_wall(ops, max_op_ns)
-            ()
+            local_cond
         }
         let coord_res: std.Result<(), Error> = try {
             .Ok(lane_stream_coordinator(
@@ -842,11 +862,18 @@ priv fn lane_run_streaming(
         } catch {
             Error { code, msg } => .Err(Error { code: code, msg: msg }),
         }
-        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move prod_task)
+        match std.tasks.Task.join<ScanCondAccumulator, std.tasks.NoError>(move prod_task) {
+            .Ok(acc) => merged_cond = acc,
+            .Err(_) => (),
+        }
         coord_res
     }
     match outcome {
-        .Ok(()) => ()
+        .Ok(()) => {
+            if track_cond && !sink.reached_limit && !lane_is_stopped(stop_flag) {
+                merged_cond.commit(prepared)
+            }
+        }
         .Err(e) => fail e,
     }
 }
@@ -963,6 +990,12 @@ pub fn exec_parallel_scan_to_sink(
         let op_deltas = stateless_ops_init_deltas(ops)
         let cols_seen: Vec<str> = []
         let parts_seen: Vec<str> = []
+        let track_cond = sink.limit.is_none() && !sink.reached_limit
+        let cond_acc = if track_cond {
+            ScanCondAccumulator.new(prepared.cond_plan)
+        } else {
+            ScanCondAccumulator {}
+        }
         let i = 0u64
         while i < total && !sink.reached_limit {
             ExecGuard.check_cancelled_or_timeout()?
@@ -972,6 +1005,9 @@ pub fn exec_parallel_scan_to_sink(
             let sc = scan_chunk_filtered_bound_with_ctx(
                 prepared, chunks[i].clone(), .None, .None, mut ws, mut wt, mut ser_ctx
             )?
+            if track_cond {
+                cond_acc.record_chunk(chunks[i].part_name, sc.cond_marks)
+            }
             if ws.chunks_read > 0u64 {
                 add_unique_part(mut parts_seen, chunks[i].part_name.clone())
             }
@@ -995,6 +1031,9 @@ pub fn exec_parallel_scan_to_sink(
                 let _ = pipe_sink_push(mut sink, move out)?
             }
             i += 1u64
+        }
+        if track_cond && !sink.reached_limit {
+            cond_acc.commit(prepared)
         }
         stats.parts_read += parts_seen.len()
         trace.parts_read += parts_seen.len()
@@ -1324,6 +1363,7 @@ priv struct LaneAggWorkerResult {
     leaf_ns: u64 = 0u64
     agg_ns: u64 = 0u64
     op_ns: Vec<u64> = []
+    cond_acc: ScanCondAccumulator = ScanCondAccumulator {}
 }
 
 priv fn lane_topk_order_or_dummy(agg_plan: BoundAggPlan) -> bh_agg.TopKKeyOrder {
@@ -1645,6 +1685,7 @@ priv fn lane_scan_agg_worker(
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let agg_delta = bh_trace.OperatorDelta.zero(agg_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
+    let cond_acc = ScanCondAccumulator.new(prepared.cond_plan)
     let op_uid = std.sync.next_unique_id()
     let prefix = "agg_u${op_uid}_w${worker_idx}"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers, trace_on)
@@ -1841,6 +1882,7 @@ priv fn lane_scan_agg_worker(
                             prepared, chunks[idx], output_cols_opt, .None,
                             mut ws, mut wt, mut ctx
                         )?
+                        cond_acc.record_chunk(chunks[idx].part_name, sc.cond_marks)
                         if ws.chunks_read > 0u64 {
                             add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
                         }
@@ -1895,6 +1937,7 @@ priv fn lane_scan_agg_worker(
                         prepared, chunks[idx], output_cols_opt, .None,
                         mut ws, mut wt, mut ctx
                     )?
+                    cond_acc.record_chunk(chunks[idx].part_name, sc.cond_marks)
                     if ws.chunks_read > 0u64 {
                         add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
                     }
@@ -1971,6 +2014,7 @@ priv fn lane_scan_agg_worker(
         leaf_ns: leaf_ns
         agg_ns: agg_ns
         op_ns: op_ns
+        cond_acc: cond_acc
     }
 }
 
@@ -2231,7 +2275,8 @@ priv fn lane_finish_agg_results(
     agg_node_id: u64,
     granules_selected: u64,
     granules_total: u64,
-    key_prune_ns: u64
+    key_prune_ns: u64,
+    opt_prepared: Option<PreparedScanPlan> = .None,
 ) -> BoundAggFinalizeResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
@@ -2242,6 +2287,10 @@ priv fn lane_finish_agg_results(
     let max_leaf_ns = 0u64
     let max_agg_ns = 0u64
     let max_op_ns: Vec<u64> = []
+    let merged_cond = match opt_prepared.clone() {
+        .Some(p) => ScanCondAccumulator.new(p.cond_plan),
+        .None => ScanCondAccumulator {},
+    }
     for raw in move raw_results {
         match raw {
             .Ok(res) => {
@@ -2252,6 +2301,7 @@ priv fn lane_finish_agg_results(
                 if res.leaf_ns > max_leaf_ns { max_leaf_ns = res.leaf_ns }
                 if res.agg_ns > max_agg_ns { max_agg_ns = res.agg_ns }
                 op_merge_worker_max_ns(mut max_op_ns, res.op_ns)
+                merged_cond.merge_from(res.cond_acc)
                 aggs.push(move res.agg)
             }
             .Err(e) => {
@@ -2267,6 +2317,10 @@ priv fn lane_finish_agg_results(
             fail e
         }
         .None => ()
+    }
+    match opt_prepared {
+        .Some(p) => merged_cond.commit(p),
+        .None => (),
     }
     let groups_before = trace.groups_created
     let spill_b_before = trace.spill_bytes
@@ -2377,7 +2431,8 @@ pub fn exec_parallel_scan_to_agg(
     lane_finish_agg_results(
         agg_plan, fusion, move raw_results, shared_tracker, mut stats, mut trace,
         ops, leaf_node_id, agg_node_id,
-        prepared.scan_plan.marks_selected, prepared.scan_plan.marks_total, key_prune_ns
+        prepared.scan_plan.marks_selected, prepared.scan_plan.marks_total, key_prune_ns,
+        .Some(prepared.clone())
     )?
 }
 
@@ -4017,6 +4072,7 @@ priv struct LaneSortWorkerResult {
     proj_ns: u64 = 0u64
     sort_ns: u64 = 0u64
     op_ns: Vec<u64> = []
+    cond_acc: ScanCondAccumulator = ScanCondAccumulator {}
 }
 
 priv fn lane_sort_should_spill(budget: SpillBudget, held_bytes: u64) -> bool needs { ExecGuard } {
@@ -4101,6 +4157,11 @@ priv fn lane_sort_worker(
     }
     let leaf_delta = bh_trace.OperatorDelta.zero(leaf_node_id)
     let op_deltas = stateless_ops_init_deltas(ops)
+    let cond_acc = if source_kind == 0u64 {
+        ScanCondAccumulator.new(prepared.cond_plan)
+    } else {
+        ScanCondAccumulator {}
+    }
     let proj_delta = bh_trace.OperatorDelta.zero(if spec.project_items.is_some() { spec.project_node_id } else { 0u64 })
     let sort_delta = bh_trace.OperatorDelta.zero(sort_node_id)
     let stats = bh_storage.ScanStats.zero()
@@ -4149,6 +4210,7 @@ priv fn lane_sort_worker(
                         prepared, chunks[idx].clone(), .None, .None,
                         mut ws, mut wt, mut ctx
                     )?
+                    cond_acc.record_chunk(chunks[idx].part_name, sc.cond_marks)
                     if ws.chunks_read > 0u64 {
                         add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
                     }
@@ -4332,6 +4394,7 @@ priv fn lane_sort_worker(
         proj_ns: proj_ns
         sort_ns: sort_w_ns
         op_ns: op_ns
+        cond_acc: cond_acc
     }
 }
 
@@ -4360,7 +4423,8 @@ priv fn lane_finish_sort_results(
     limit_by_node_id: u64,
     granules_selected: u64,
     granules_total: u64,
-    key_prune_ns: u64
+    key_prune_ns: u64,
+    opt_prepared: Option<PreparedScanPlan> = .None,
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
@@ -4377,6 +4441,10 @@ priv fn lane_finish_sort_results(
     let max_proj_ns = 0u64
     let max_sort_ns = 0u64
     let max_op_ns: Vec<u64> = []
+    let merged_cond = match opt_prepared.clone() {
+        .Some(p) => ScanCondAccumulator.new(p.cond_plan),
+        .None => ScanCondAccumulator {},
+    }
     let have_layout = false
     let num_out_cols = 0u64
     let sort_key_idxs: Vec<u64> = []
@@ -4397,6 +4465,7 @@ priv fn lane_finish_sort_results(
                 if res.proj_ns > max_proj_ns { max_proj_ns = res.proj_ns }
                 if res.sort_ns > max_sort_ns { max_sort_ns = res.sort_ns }
                 op_merge_worker_max_ns(mut max_op_ns, res.op_ns)
+                merged_cond.merge_from(res.cond_acc)
                 for path in move res.spill_files {
                     spill_files.push(path)
                 }
@@ -4431,6 +4500,10 @@ priv fn lane_finish_sort_results(
     match first_err {
         .Some(e) => fail e
         .None => ()
+    }
+    match opt_prepared {
+        .Some(p) => merged_cond.commit(p),
+        .None => (),
     }
     if leaf_node_id > 0u64 {
         let ld = bh_trace.OperatorDelta.zero(leaf_node_id)
@@ -4693,7 +4766,8 @@ pub fn exec_parallel_scan_to_sort(
         spec, sort_budget, mut shared_arena, move raw_results,
         empty_fallback, mut sink, mut stats, mut trace,
         ops, leaf_node_id, sort_node_id, limit_by_node_id,
-        prepared.scan_plan.marks_selected, prepared.scan_plan.marks_total, key_prune_ns
+        prepared.scan_plan.marks_selected, prepared.scan_plan.marks_total, key_prune_ns,
+        .Some(prepared.clone())
     )?
 }
 

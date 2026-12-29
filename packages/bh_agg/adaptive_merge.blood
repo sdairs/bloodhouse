@@ -46,6 +46,119 @@ pub struct AdaptiveCoarseJob {
     pub hh_subs: Vec<AdaptiveHHBucketData>
     pub spill_slices: Vec<AdaptiveSpillSlice>
     pub slabs: Vec<Vec<Vec<u8>>>
+    pub sub_mask: u32 = 0xffff_ffffu32
+}
+
+priv const ADAPTIVE_SPLIT_CHUNK_BYTES: u64 = 1_048_576u64
+
+/// Returns how many disjoint fine-sub-bucket jobs each non-spilled coarse group
+/// is split into for Stage-2 scheduling. Preserves `1` (64 coarse jobs) for
+/// `threads <= 64` so 16-core L2 locality has zero overhead.
+pub fn adaptive_stage2_split_factor(threads: u64) -> u64 {
+    if threads > 128u64 {
+        8u64
+    } else if threads > 64u64 {
+        4u64
+    } else {
+        1u64
+    }
+}
+
+@overflow(wrap)
+priv fn am_split_append_rec(
+    part: u64,
+    data: [u8],
+    pos: u64,
+    step: u64,
+    mut part_cur: Vec<Vec<u8>>,
+    mut part_slabs: Vec<Vec<Vec<u8>>>
+) {
+    if part_cur[part].len() > 0u64 && part_cur[part].len() + step > ADAPTIVE_SPLIT_CHUNK_BYTES {
+        let full = std.mem.replace(mut part_cur[part], [])
+        part_slabs[part].push(full)
+    }
+    part_cur[part].push_bytes(data[pos..pos + step])
+}
+
+/// Splits a coarse-format slab buffer into `split_k` (`4` or `8`) disjoint coarse-format
+/// slab lists keyed by `sub / (32 / split_k)`, preserving the leading `sub` byte so
+/// existing Stage-2 consumers (`adaptive_demux_coarse_buf`) work without changes.
+@overflow(wrap)
+pub fn adaptive_split_coarse_buf(
+    kind: AdaptiveKind,
+    data: [u8],
+    split_k: u64,
+    mut part_cur: Vec<Vec<u8>>,
+    mut part_slabs: Vec<Vec<Vec<u8>>>
+) {
+    let len = data.len()
+    if len == 0u64 || split_k <= 1u64 {
+        return
+    }
+    let sub_shift = if split_k >= 8u64 { 2u64 } else { 3u64 }
+    let pos = 0u64
+    match kind {
+        .I32Count | .U32Count | .I64Count | .U64Count | .PairCount { .. } | .Fixed256Count | .FixedRow { .. } => {
+            let rec_len = as_kind_fixed_rec_bytes(kind)
+            let step = 1u64 + rec_len
+            while pos + step <= len {
+                let sub = data[pos].to_u64()
+                if sub < ADAPTIVE_SUB_PER_COARSE {
+                    let part = sub >> sub_shift
+                    if part < part_cur.len() {
+                        am_split_append_rec(part, data, pos, step, mut part_cur, mut part_slabs)
+                    }
+                }
+                pos += step
+            }
+        }
+        .StrCount => {
+            while pos + 17u64 <= len {
+                let sub = data[pos].to_u64()
+                let slen = std.bytes.load_u32_le(data, pos + 13u64).to_u64()
+                let step = 17u64 + slen
+                if pos + step > len {
+                    break
+                }
+                if sub < ADAPTIVE_SUB_PER_COARSE {
+                    let part = sub >> sub_shift
+                    if part < part_cur.len() {
+                        am_split_append_rec(part, data, pos, step, mut part_cur, mut part_slabs)
+                    }
+                }
+                pos += step
+            }
+        }
+        .IntStrCount { lo_width, has_hi, hi_width, .. } => {
+            let base_hdr = lo_width.to_u64()
+                + (if has_hi { hi_width.to_u64() } else { 0u64 })
+            let empty_rec = base_hdr + 4u64
+            let unit_hdr = base_hdr + 4u64
+            let nonempty_hdr = base_hdr + 8u64
+            while pos + 1u64 + empty_rec <= len {
+                let sub = data[pos].to_u64()
+                let tag = std.bytes.load_u32_le(data, pos + 1u64 + base_hdr)
+                let rec_len = if (tag & 0x8000_0000u32) != 0u32 {
+                    empty_rec
+                } else if (tag & 0x4000_0000u32) != 0u32 {
+                    unit_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                } else {
+                    nonempty_hdr + (tag & 0x3fff_ffffu32).to_u64()
+                }
+                let step = 1u64 + rec_len
+                if pos + step > len {
+                    break
+                }
+                if sub < ADAPTIVE_SUB_PER_COARSE {
+                    let part = sub >> sub_shift
+                    if part < part_cur.len() {
+                        am_split_append_rec(part, data, pos, step, mut part_cur, mut part_slabs)
+                    }
+                }
+                pos += step
+            }
+        }
+    }
 }
 
 pub struct AdaptiveMergePrep {
@@ -2001,6 +2114,36 @@ priv fn am_finalize_prepare_merge(
     ub_agg_idx: i64,
     ub_is_signed_sum: bool
 ) -> AdaptiveMergePrep {
+    let threads = stages.len()
+    am_finalize_prepare_merge_with_threads(
+        kind,
+        move hh_merged,
+        move stages,
+        move spill_by_coarse,
+        any_negative,
+        any_spill,
+        enable_bucket_topk,
+        k_eff,
+        ub_agg_idx,
+        ub_is_signed_sum,
+        threads
+    )
+}
+
+@overflow(wrap)
+priv fn am_finalize_prepare_merge_with_threads(
+    kind: AdaptiveKind,
+    move hh_merged: AosTable,
+    move stages: Vec<AdaptiveStage>,
+    move spill_by_coarse: Vec<Vec<AdaptiveSpillSlice>>,
+    any_negative: bool,
+    any_spill: bool,
+    enable_bucket_topk: bool,
+    k_eff: u64,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool,
+    threads: u64
+) -> AdaptiveMergePrep {
     let nw = stages.len()
     let staged_ub: Vec<u64> = Vec.filled(ADAPTIVE_FINE_BUCKETS, 0u64)
     let uw = 0u64
@@ -2048,6 +2191,7 @@ priv fn am_finalize_prepare_merge(
         mut hh_bucket_max,
         mut hh_present
     )
+    let split_k = adaptive_stage2_split_factor(threads)
     let raw_jobs: Vec<Option<AdaptiveCoarseJob>> = []
     let sort_keys: Vec<AmJobSortKey> = []
     let pre_pruned = 0u64
@@ -2112,6 +2256,111 @@ priv fn am_finalize_prepare_merge(
             c += 1u64
             continue
         }
+        if split_k > 1u64 && !has_spill {
+            let sub_width = ADAPTIVE_SUB_PER_COARSE / split_k
+            let part_cur: Vec<Vec<u8>> = Vec.with_capacity(split_k)
+            let part_slabs: Vec<Vec<Vec<u8>>> = Vec.with_capacity(split_k)
+            let p_init = 0u64
+            while p_init < split_k {
+                part_cur.push([])
+                part_slabs.push([])
+                p_init += 1u64
+            }
+            let swk = 0u64
+            while swk < nw {
+                if c < stages[swk].coarse_slabs.len() && stages[swk].coarse_slabs[c].len() > 0u64 {
+                    let w_slabs = std.mem.replace(mut stages[swk].coarse_slabs[c], [])
+                    let si = 0u64
+                    while si < w_slabs.len() {
+                        let slab = std.mem.replace(mut w_slabs[si], [])
+                        if slab.len() > 0u64 {
+                            adaptive_split_coarse_buf(
+                                kind, slab.view_of(), split_k, mut part_cur, mut part_slabs
+                            )
+                        }
+                        si += 1u64
+                    }
+                }
+                swk += 1u64
+            }
+            let pf = 0u64
+            while pf < split_k {
+                let tail = std.mem.replace(mut part_cur[pf], [])
+                if tail.len() > 0u64 {
+                    part_slabs[pf].push(tail)
+                }
+                pf += 1u64
+            }
+            let p = 0u64
+            while p < split_k {
+                let sub_lo = p * sub_width
+                let sub_hi = sub_lo + sub_width
+                let sub_mask = ((1u32 << sub_width.to_u32()) - 1u32) << sub_lo.to_u32()
+                let p_slabs = std.mem.replace(mut part_slabs[p], [])
+                let p_slab_bytes = 0u64
+                let psi = 0u64
+                while psi < p_slabs.len() {
+                    p_slab_bytes = am_sat_add(p_slab_bytes, p_slabs[psi].len())
+                    psi += 1u64
+                }
+                let p_has_hh = false
+                let p_ub = 0u64
+                let p_fine_ub: Vec<u64> = Vec.with_capacity(ADAPTIVE_SUB_PER_COARSE)
+                let p_hh_subs: Vec<AdaptiveHHBucketData> = Vec.with_capacity(ADAPTIVE_SUB_PER_COARSE)
+                let p_work = p_slab_bytes
+                let s_i = 0u64
+                while s_i < ADAPTIVE_SUB_PER_COARSE {
+                    if s_i >= sub_lo && s_i < sub_hi {
+                        let b = base | s_i
+                        let hsi = hh_idx[b]
+                        let hd: AdaptiveHHBucketData = if hsi < 0i32 {
+                            .Empty
+                        } else {
+                            p_has_hh = true
+                            std.mem.replace(mut hh_buckets[hsi.to_u64()], .Empty)
+                        }
+                        p_work = am_sat_add(p_work, am_hh_data_work(hd))
+                        let fub = fine_ub[s_i]
+                        if fub > p_ub {
+                            p_ub = fub
+                        }
+                        p_fine_ub.push(fub)
+                        p_hh_subs.push(hd)
+                    } else {
+                        p_fine_ub.push(0u64)
+                        p_hh_subs.push(.Empty)
+                    }
+                    s_i += 1u64
+                }
+                if (p_has_hh || p_slab_bytes > 0u64) && (!pruning_enabled || p_ub >= seed_threshold) {
+                    let job_slabs: Vec<Vec<Vec<u8>>> = if p_slabs.len() > 0u64 {
+                        let wrapped: Vec<Vec<Vec<u8>>> = []
+                        wrapped.push(p_slabs)
+                        wrapped
+                    } else {
+                        []
+                    }
+                    let jidx = raw_jobs.len()
+                    raw_jobs.push(.Some(AdaptiveCoarseJob {
+                        coarse_idx: c
+                        upper_bound: p_ub
+                        fine_ub: p_fine_ub
+                        hh_subs: p_hh_subs
+                        spill_slices: []
+                        slabs: job_slabs
+                        sub_mask: sub_mask
+                    }))
+                    sort_keys.push(AmJobSortKey {
+                        job_idx: jidx
+                        ub: p_ub
+                        work: p_work
+                    })
+                }
+                p += 1u64
+            }
+            c += 1u64
+            continue
+        }
         let job_slabs: Vec<Vec<Vec<u8>>> = []
         let swk = 0u64
         while swk < nw {
@@ -2154,6 +2403,7 @@ priv fn am_finalize_prepare_merge(
             hh_subs: hh_subs
             spill_slices: spill_slices
             slabs: job_slabs
+            sub_mask: 0xffff_ffffu32
         }))
         sort_keys.push(AmJobSortKey {
             job_idx: jidx
@@ -2216,6 +2466,7 @@ priv fn am_flush_stages_collect_spills(
     let w = 0u64
     while w < nw {
         stages[w].flush_all()
+        stages[w].clear_slab_pool()
         if stages[w].has_negative_sum_arg {
             any_negative = true
         }
@@ -2271,6 +2522,34 @@ pub fn adaptive_prepare_merge(
         k_eff,
         ub_agg_idx,
         ub_is_signed_sum
+    )
+}
+
+@overflow(wrap)
+pub fn adaptive_prepare_merge_with_threads(
+    kind: AdaptiveKind,
+    move hh_tables: Vec<AosTable>,
+    move stages: Vec<AdaptiveStage>,
+    enable_bucket_topk: bool,
+    k_eff: u64,
+    ub_agg_idx: i64,
+    ub_is_signed_sum: bool,
+    threads: u64
+) -> AdaptiveMergePrep {
+    let (any_negative, any_spill, spill_by_coarse) = am_flush_stages_collect_spills(mut stages)
+    let hh_merged = am_tree_merge_hh(kind, move hh_tables)
+    am_finalize_prepare_merge_with_threads(
+        kind,
+        move hh_merged,
+        move stages,
+        move spill_by_coarse,
+        any_negative,
+        any_spill,
+        enable_bucket_topk,
+        k_eff,
+        ub_agg_idx,
+        ub_is_signed_sum,
+        threads
     )
 }
 

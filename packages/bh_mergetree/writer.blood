@@ -1725,6 +1725,100 @@ pub fn estimate_block_wide_bytes(block: bh_types.Block) -> u64 {
     total
 }
 
+/// Maximum uncompressed bytes per ClickHouse compressed block (`1 MiB`).
+/// Matches ClickHouse's `DEFAULT_COMPRESS_BLOCK_SIZE` so oversized granules
+/// (`> 1 MiB`) split into consecutive L2-friendly compressed blocks while
+/// granules `<= 1 MiB` stay one-block-per-granule at `offset_in_decompressed_block == 0`.
+pub const MAX_COMPRESS_BLOCK_SIZE: u64 = 1_048_576u64
+
+priv fn wide_codec_elem_bytes(dt: bh_types.DataType, parsed_spec: Option<bh_codec.CodecSpec>) -> u64 {
+    match parsed_spec {
+        .Some(ps) => {
+            let max_w: u64 = 0u64
+            for step in ps.steps {
+                let w: u64 = match step {
+                    .Delta(b) | .T64(b, _) | .DoubleDelta(b) | .Gorilla(b) => b.to_u64(),
+                    _ => 0u64,
+                }
+                if w > max_w {
+                    max_w = w
+                }
+            }
+            if max_w > 0u64 {
+                return max_w
+            }
+        },
+        .None => (),
+    }
+    match dt {
+        .Nullable(inner) => bh_types.type_fixed_byte_width(inner.get()),
+        other => bh_types.type_fixed_byte_width(other),
+    }
+}
+
+/// Compresses and appends `payload` to `stream` as one or more consecutive
+/// ClickHouse compressed blocks capped at `MAX_COMPRESS_BLOCK_SIZE` uncompressed
+/// bytes (aligned to `elem_bytes` when `allow_tx` is true). Returns the starting
+/// `offset_in_compressed_file` for the granule mark.
+priv fn write_wide_stream_payload_blocks(
+    mut stream: WideStreamState,
+    payload: [u8],
+    col_codec: bh_codec.Codec,
+    parsed_spec: Option<bh_codec.CodecSpec>,
+    allow_tx: bool,
+    elem_bytes: u64,
+    mut codec_scratch: bh_codec.CodecScratch,
+    mut comp_buf: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let mark_off = stream.data_len
+    let total = payload.len()
+    if total == 0u64 {
+        comp_buf.clear()
+        compress_column_payload_reusing(
+            payload,
+            col_codec,
+            parsed_spec,
+            allow_tx,
+            mut codec_scratch,
+            mut comp_buf,
+        )?
+        let comp_len = comp_buf.len()
+        stream.writer.write_all(comp_buf.view_of())?
+        stream.data_len = mark_off + comp_len
+        stream.comp_hash.update(comp_buf.view_of())
+        stream.unc_hash.update(payload)
+        return mark_off
+    }
+    let chunk_limit = if allow_tx && elem_bytes > 1u64 && elem_bytes <= MAX_COMPRESS_BLOCK_SIZE {
+        (MAX_COMPRESS_BLOCK_SIZE / elem_bytes) * elem_bytes
+    } else {
+        MAX_COMPRESS_BLOCK_SIZE
+    }
+    let pos: u64 = 0u64
+    while pos < total {
+        let rem = total - pos
+        let take = if rem > chunk_limit { chunk_limit } else { rem }
+        let chunk = payload[pos..pos + take]
+        comp_buf.clear()
+        compress_column_payload_reusing(
+            chunk,
+            col_codec,
+            parsed_spec,
+            allow_tx,
+            mut codec_scratch,
+            mut comp_buf,
+        )?
+        let comp_len = comp_buf.len()
+        stream.writer.write_all(comp_buf.view_of())?
+        stream.data_len += comp_len
+        stream.unc_len += take
+        stream.comp_hash.update(comp_buf.view_of())
+        stream.unc_hash.update(chunk)
+        pos += take
+    }
+    mark_off
+}
+
 /// Appends one granule block to the open Wide stream writer.
 pub fn stream_write_wide_granule(
     mut w: WideStreamPartWriter,
@@ -1783,24 +1877,20 @@ pub fn stream_write_wide_granule(
             while pi < payloads.len() {
                 let s = base + pi
                 let payload = payloads[pi]
-                w.comp_buf.clear()
                 let allow_tx = wide_substream_allows_transform(dt, pi)
-                compress_column_payload_reusing(
+                let col_codec = w.col_codecs[ci]
+                let parsed_spec = w.col_parsed_specs[ci]
+                let elem_bytes = if allow_tx { wide_codec_elem_bytes(dt, parsed_spec) } else { 0u64 }
+                let mark_off = write_wide_stream_payload_blocks(
+                    mut w.streams[s],
                     payload.view_of(),
-                    w.col_codecs[ci],
-                    w.col_parsed_specs[ci],
+                    col_codec,
+                    parsed_spec,
                     allow_tx,
+                    elem_bytes,
                     mut w.codec_scratch,
                     mut w.comp_buf,
                 )?
-                let mark_off = w.streams[s].data_len
-                let comp_len = w.comp_buf.len()
-                let unc_len = payload.len()
-                w.streams[s].writer.write_all(w.comp_buf.view_of())?
-                w.streams[s].data_len = mark_off + comp_len
-                w.streams[s].unc_len += unc_len
-                w.streams[s].comp_hash.update(w.comp_buf.view_of())
-                w.streams[s].unc_hash.update(payload.view_of())
                 let off = bh_part_format.MarkOffset {
                     offset_in_compressed_file: mark_off
                     offset_in_decompressed_block: 0u64
@@ -1845,20 +1935,18 @@ priv fn flush_wide_lc_buffers(
         dict_bytes.push_u64_le(1u64)
         dict_bytes.push_u64_le(dict_len)
         bh_types.write_column_data_native(dv, mut dict_bytes)
-        w.comp_buf.clear()
-        compress_column_payload_reusing(
+        let lc_codec = w.col_codecs[ci]
+        let lc_spec = w.col_parsed_specs[ci]
+        let _dict_off = write_wide_stream_payload_blocks(
+            mut w.streams[dict_stream],
             dict_bytes.view_of(),
-            w.col_codecs[ci],
-            w.col_parsed_specs[ci],
+            lc_codec,
+            lc_spec,
             false,
+            0u64,
             mut w.codec_scratch,
             mut w.comp_buf,
         )?
-        w.streams[dict_stream].writer.write_all(w.comp_buf.view_of())?
-        w.streams[dict_stream].data_len = w.comp_buf.len()
-        w.streams[dict_stream].unc_len = dict_bytes.len()
-        w.streams[dict_stream].comp_hash.update(w.comp_buf.view_of())
-        w.streams[dict_stream].unc_hash.update(dict_bytes.view_of())
         let mgi: u64 = 0u64
         while mgi < w.granule_rows.len() {
             let grow = w.granule_rows[mgi]
@@ -1882,23 +1970,16 @@ priv fn flush_wide_lc_buffers(
             w.payload_buf.push_u64_le(grow)
             t23_append_lc_indices(mut w.payload_buf, ids, row_cursor, row_cursor + grow, idx_type)
             row_cursor += grow
-            w.comp_buf.clear()
-            compress_column_payload_reusing(
+            let off = write_wide_stream_payload_blocks(
+                mut w.streams[idx_stream],
                 w.payload_buf.view_of(),
-                w.col_codecs[ci],
-                w.col_parsed_specs[ci],
+                lc_codec,
+                lc_spec,
                 false,
+                0u64,
                 mut w.codec_scratch,
                 mut w.comp_buf,
             )?
-            let off = w.streams[idx_stream].data_len
-            let clen = w.comp_buf.len()
-            let ulen = w.payload_buf.len()
-            w.streams[idx_stream].writer.write_all(w.comp_buf.view_of())?
-            w.streams[idx_stream].data_len = off + clen
-            w.streams[idx_stream].unc_len += ulen
-            w.streams[idx_stream].comp_hash.update(w.comp_buf.view_of())
-            w.streams[idx_stream].unc_hash.update(w.payload_buf.view_of())
             let imark = bh_part_format.MarkOffset {
                 offset_in_compressed_file: off
                 offset_in_decompressed_block: 0u64
@@ -2265,25 +2346,20 @@ pub fn write_wide_single_column_granule(
             pi += 1u64
             continue
         }
-        cw.comp_buf.clear()
         let allow_tx = wide_substream_allows_transform_sparse(cw.dtype, pi, cw.is_sparse)
-        compress_column_payload_reusing(
+        let elem_bytes = if allow_tx { wide_codec_elem_bytes(cw.dtype, cw.parsed_spec) } else { 0u64 }
+        let written_off = write_wide_stream_payload_blocks(
+            mut cw.streams[pi],
             payload.view_of(),
             cw.codec,
             cw.parsed_spec,
             allow_tx,
+            elem_bytes,
             mut cw.codec_scratch,
             mut cw.comp_buf,
         )?
-        let comp_len = cw.comp_buf.len()
-        let unc_len = payload.len()
-        cw.streams[pi].writer.write_all(cw.comp_buf.view_of())?
-        cw.streams[pi].data_len = mark_off + comp_len
-        cw.streams[pi].unc_len += unc_len
-        cw.streams[pi].comp_hash.update(cw.comp_buf.view_of())
-        cw.streams[pi].unc_hash.update(payload.view_of())
         let off = bh_part_format.MarkOffset {
-            offset_in_compressed_file: mark_off
+            offset_in_compressed_file: written_off
             offset_in_decompressed_block: 0u64
         }
         cw.streams[pi].marks.push(bh_part_format.Mark.single(off, rows))

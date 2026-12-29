@@ -1592,3 +1592,492 @@ pub fn order_chunks_for_topk_hinted(
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Per-granule TopK Condition Cache tracker (exact tie-preserving soundness)
+// ---------------------------------------------------------------------------
+
+/// Final proven global K-th order key bound after Phase-1 completes ALL granules
+/// of ALL active parts with at least `k` surviving rows.
+/// When fewer than `k` rows exist globally (or Phase-1 did not finish cleanly),
+/// use `.None` so no granule is falsely marked empty.
+pub enum TopKFinalBound {
+    None
+    Null
+    Uint(u64)
+    Int(i64)
+    Float(f64)
+    String(Vec<u8>)
+}
+
+/// Best (minimum for ASC, maximum for DESC) order key observed in one granule
+/// among rows passing `pred` that were not already rejected by `SharedTopKBound`.
+pub enum TopKGranuleBest {
+    Empty
+    Null
+    Uint(u64)
+    Int(i64)
+    Float(f64)
+    String { prefix_be8: u64, bytes: Vec<u8> }
+    Conservative
+}
+
+priv fn topk_cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    std.bytes.cmp(a, b)
+}
+
+priv fn topk_orient_ordering(o: Ordering, desc: bool) -> Ordering {
+    if desc { topk_reverse_ordering(o) } else { o }
+}
+
+priv fn topk_cmp_null_vs_non_null(nulls_first: bool) -> Ordering {
+    if nulls_first { .Less } else { .Greater }
+}
+
+/// Returns `true` if key `cand` is strictly better than `cur` for `(desc, nulls_first)`.
+priv fn topk_u64_better(cand: u64, cur: u64, desc: bool) -> bool {
+    if desc { cand > cur } else { cand < cur }
+}
+
+priv fn topk_i64_better(cand: i64, cur: i64, desc: bool) -> bool {
+    if desc { cand > cur } else { cand < cur }
+}
+
+priv fn topk_f64_better(cand: f64, cur: f64, desc: bool) -> bool {
+    if std.f64.is_nan(cand) {
+        return true
+    }
+    if std.f64.is_nan(cur) {
+        return false
+    }
+    if desc { cand > cur } else { cand < cur }
+}
+
+/// Compares a granule's best recorded key against the final global K-th bound `t_final`.
+/// Returns `true` iff the granule may contain a row in Top-K or tied at `T_final`
+/// (strictly inclusive `<=` for ASC / `>=` for DESC).
+pub fn topk_best_may_meet_bound(
+    best: view TopKGranuleBest,
+    t_final: view TopKFinalBound,
+    desc: bool,
+    nulls_first: bool,
+) -> bool {
+    match t_final {
+        .None => return true,
+        _ => (),
+    }
+    match best {
+        .Empty => false,
+        .Conservative => true,
+        .Null => match t_final {
+            .Null => true,
+            _ => nulls_first,
+        },
+        .Uint(v) => match t_final {
+            .Null => !nulls_first,
+            .Uint(b) => if desc { v >= b } else { v <= b },
+            _ => true,
+        },
+        .Int(v) => match t_final {
+            .Null => !nulls_first,
+            .Int(b) => if desc { v >= b } else { v <= b },
+            _ => true,
+        },
+        .Float(x) => match t_final {
+            .Null => !nulls_first,
+            .Float(b) => {
+                if std.f64.is_nan(x) || std.f64.is_nan(b) {
+                    true
+                } else if desc {
+                    x >= b
+                } else {
+                    x <= b
+                }
+            },
+            _ => true,
+        },
+        .String { prefix_be8, bytes } => match t_final {
+            .Null => !nulls_first,
+            .String(bbytes) => {
+                let bp = str_prefix_be8(bbytes.view_of())
+                if desc {
+                    if prefix_be8 > bp {
+                        return true
+                    }
+                    if prefix_be8 < bp {
+                        return false
+                    }
+                } else {
+                    if prefix_be8 < bp {
+                        return true
+                    }
+                    if prefix_be8 > bp {
+                        return false
+                    }
+                }
+                let o = topk_orient_ordering(topk_cmp_bytes(bytes.view_of(), bbytes.view_of()), desc)
+                o != .Greater
+            },
+            _ => true,
+        },
+    }
+}
+
+/// Converts a `TopKGranuleBest` slot to a `TopKFinalBound` for merging across workers.
+priv fn topk_best_is_better(
+    cand: view TopKGranuleBest,
+    cur: view TopKGranuleBest,
+    desc: bool,
+    nulls_first: bool,
+) -> bool {
+    match cur {
+        .Empty => return true,
+        .Conservative => return false,
+        _ => (),
+    }
+    match cand {
+        .Empty => false,
+        .Conservative => true,
+        .Null => match cur {
+            .Null => false,
+            _ => nulls_first,
+        },
+        .Uint(v) => match cur {
+            .Null => !nulls_first,
+            .Uint(c) => topk_u64_better(v, c, desc),
+            _ => true,
+        },
+        .Int(v) => match cur {
+            .Null => !nulls_first,
+            .Int(c) => topk_i64_better(v, c, desc),
+            _ => true,
+        },
+        .Float(x) => match cur {
+            .Null => !nulls_first,
+            .Float(c) => topk_f64_better(x, c, desc),
+            _ => true,
+        },
+        .String { prefix_be8, bytes } => match cur {
+            .Null => !nulls_first,
+            .String { prefix_be8: cp, bytes: cbytes } => {
+                if desc {
+                    if prefix_be8 > cp {
+                        return true
+                    }
+                    if prefix_be8 < cp {
+                        return false
+                    }
+                } else {
+                    if prefix_be8 < cp {
+                        return true
+                    }
+                    if prefix_be8 > cp {
+                        return false
+                    }
+                }
+                topk_orient_ordering(topk_cmp_bytes(bytes.view_of(), cbytes.view_of()), desc) == .Less
+            },
+            _ => true,
+        },
+    }
+}
+
+/// Tracks the single best order key per granule (mark) during Phase-1 Top-K scanning.
+///
+/// Soundness:
+/// - Any row already strictly worse than the monotonic `SharedTopKBound` cannot beat
+///   `T_final` and is skipped with zero allocation.
+/// - For string keys, the 8-byte BE prefix is compared against both `shared_bound` and
+///   the granule's previous best before allocating/copying any bytes. Once `SharedTopKBound`
+///   tightens, rejected granules stay `.Empty` with zero allocations.
+/// - Unsupported types or NaNs mark the granule `.Conservative` (bit `1`).
+pub struct TopKGranuleTracker {
+    pub n_marks: u64
+    pub kind: u8
+    pub desc: bool
+    pub nulls_first: bool
+    pub best: Vec<TopKGranuleBest>
+}
+
+pub fn TopKGranuleTracker.new(
+    n_marks: u64,
+    dt: bh_types.DataType,
+    desc: bool,
+    nulls_first: bool,
+) -> TopKGranuleTracker {
+    TopKGranuleTracker.new_kind(n_marks, topk_bound_kind(dt), desc, nulls_first)
+}
+
+pub fn TopKGranuleTracker.new_kind(
+    n_marks: u64,
+    kind: u8,
+    desc: bool,
+    nulls_first: bool,
+) -> TopKGranuleTracker {
+    let best: Vec<TopKGranuleBest> = Vec.with_capacity(n_marks)
+    let i: u64 = 0u64
+    while i < n_marks {
+        best.push(.Empty)
+        i += 1u64
+    }
+    TopKGranuleTracker {
+        n_marks
+        kind
+        desc
+        nulls_first
+        best
+    }
+}
+
+pub fn TopKGranuleTracker.mark_conservative(mut tr: TopKGranuleTracker, mark: u64) {
+    if mark < tr.best.len() {
+        tr.best[mark] = .Conservative
+    }
+}
+
+pub fn TopKGranuleTracker.record_null(mut tr: TopKGranuleTracker, mark: u64) {
+    if mark >= tr.best.len() {
+        return
+    }
+    if topk_best_is_better(TopKGranuleBest.Null, tr.best[mark], tr.desc, tr.nulls_first) {
+        tr.best[mark] = .Null
+    }
+}
+
+pub fn TopKGranuleTracker.record_u64(
+    mut tr: TopKGranuleTracker,
+    mark: u64,
+    v: u64,
+    shared_bound: TopKBoundSnapshot,
+) {
+    if mark >= tr.best.len() {
+        return
+    }
+    if shared_bound.active && shared_bound.kind == TOPK_BOUND_UINT && shared_bound.desc == tr.desc {
+        if !topk_uint_keep(v, shared_bound.numeric_u64, tr.desc, false) {
+            return
+        }
+    }
+    let cand = TopKGranuleBest.Uint(v)
+    if topk_best_is_better(cand, tr.best[mark], tr.desc, tr.nulls_first) {
+        tr.best[mark] = cand
+    }
+}
+
+pub fn TopKGranuleTracker.record_i64(
+    mut tr: TopKGranuleTracker,
+    mark: u64,
+    v: i64,
+    shared_bound: TopKBoundSnapshot,
+) {
+    if mark >= tr.best.len() {
+        return
+    }
+    if shared_bound.active && shared_bound.kind == TOPK_BOUND_INT && shared_bound.desc == tr.desc {
+        if !topk_int_keep(v, shared_bound.numeric_i64, tr.desc, false) {
+            return
+        }
+    }
+    let cand = TopKGranuleBest.Int(v)
+    if topk_best_is_better(cand, tr.best[mark], tr.desc, tr.nulls_first) {
+        tr.best[mark] = cand
+    }
+}
+
+pub fn TopKGranuleTracker.record_f64(
+    mut tr: TopKGranuleTracker,
+    mark: u64,
+    x: f64,
+    shared_bound: TopKBoundSnapshot,
+) {
+    if mark >= tr.best.len() {
+        return
+    }
+    if std.f64.is_nan(x) {
+        tr.best[mark] = .Conservative
+        return
+    }
+    if shared_bound.active && shared_bound.kind == TOPK_BOUND_FLOAT && shared_bound.desc == tr.desc {
+        if !topk_float_keep(x, shared_bound.numeric_f64, tr.desc, false) {
+            return
+        }
+    }
+    let cand = TopKGranuleBest.Float(x)
+    if topk_best_is_better(cand, tr.best[mark], tr.desc, tr.nulls_first) {
+        tr.best[mark] = cand
+    }
+}
+
+/// Zero-allocation fast path for string order keys: rejects against `shared_bound`
+/// and the mark's previous best prefix before copying any bytes.
+pub fn TopKGranuleTracker.record_string(
+    mut tr: TopKGranuleTracker,
+    mark: u64,
+    s: [u8],
+    shared_bound: TopKBoundSnapshot,
+) {
+    if mark >= tr.best.len() {
+        return
+    }
+    let pfx = str_prefix_be8(s)
+    if shared_bound.active && shared_bound.kind == TOPK_BOUND_STRING && shared_bound.desc == tr.desc {
+        if !topk_string_prefix_may_enter(pfx, shared_bound, tr.desc) {
+            return
+        }
+    }
+    let should_replace = match tr.best[mark] {
+        .Empty => true,
+        .Conservative => false,
+        .Null => !tr.nulls_first,
+        .String { prefix_be8: cp, bytes: cbytes } => {
+            if tr.desc {
+                if pfx > cp {
+                    true
+                } else if pfx < cp {
+                    false
+                } else {
+                    topk_orient_ordering(topk_cmp_bytes(s, cbytes.view_of()), true) == .Less
+                }
+            } else {
+                if pfx < cp {
+                    true
+                } else if pfx > cp {
+                    false
+                } else {
+                    topk_orient_ordering(topk_cmp_bytes(s, cbytes.view_of()), false) == .Less
+                }
+            }
+        },
+        _ => true,
+    }
+    if should_replace {
+        let copied: Vec<u8> = Vec.with_capacity(s.len())
+        let ci: u64 = 0u64
+        while ci < s.len() {
+            copied.push(s[ci])
+            ci += 1u64
+        }
+        tr.best[mark] = .String { prefix_be8: pfx, bytes: copied }
+    }
+}
+
+pub fn TopKGranuleTracker.record_field(
+    mut tr: TopKGranuleTracker,
+    mark: u64,
+    f: bh_types.Field,
+    shared_bound: TopKBoundSnapshot,
+) {
+    match f {
+        .Null => tr.record_null(mark)
+        .UInt64(v) => tr.record_u64(mark, v, shared_bound)
+        .Int64(v) => tr.record_i64(mark, v, shared_bound)
+        .Float64(x) => tr.record_f64(mark, x, shared_bound)
+        .String(s) => {
+            let sb: [u8] = s
+            tr.record_string(mark, sb, shared_bound)
+        }
+        .FixedString(bs) => tr.record_string(mark, bs.view_of(), shared_bound)
+        .Date(d) => tr.record_u64(mark, d.to_u64(), shared_bound)
+        .DateTime(t) => tr.record_u64(mark, t.to_u64(), shared_bound)
+        .Bool(b) => tr.record_u64(mark, if b { 1u64 } else { 0u64 }, shared_bound)
+        .IPv4(v) => tr.record_u64(mark, v.to_u64(), shared_bound)
+        .Date32(d) => tr.record_i64(mark, d.to_i64(), shared_bound)
+        .DateTime64 { ticks, .. } => tr.record_i64(mark, ticks, shared_bound)
+        .Decimal32 { val, .. } => tr.record_i64(mark, val.to_i64(), shared_bound)
+        .Decimal64 { val, .. } => tr.record_i64(mark, val, shared_bound)
+        .Enum8(v) => tr.record_i64(mark, v.to_i64(), shared_bound)
+        .Enum16(v) => tr.record_i64(mark, v.to_i64(), shared_bound)
+        .Interval { value, .. } => tr.record_i64(mark, value, shared_bound)
+        _ => tr.mark_conservative(mark)
+    }
+}
+
+/// Merges another worker's per-granule best-key tracker into `tr`.
+pub fn TopKGranuleTracker.merge_from(mut tr: TopKGranuleTracker, other: TopKGranuleTracker) {
+    let n = if tr.best.len() < other.best.len() { tr.best.len() } else { other.best.len() }
+    let m: u64 = 0u64
+    while m < n {
+        if topk_best_is_better(other.best[m], tr.best[m], tr.desc, tr.nulls_first) {
+            tr.best[m] = other.best[m].clone()
+        }
+        m += 1u64
+    }
+}
+
+/// Produces the exact 1-bit-per-granule bitset for `t_final` (strictly inclusive on ties).
+/// If `t_final` is `.None` (fewer than `k` rows globally), returns all `1`s conservatively.
+pub fn TopKGranuleTracker.finalize_bits(
+    tr: TopKGranuleTracker,
+    t_final: TopKFinalBound,
+) -> Vec<u8> {
+    let nbytes = if tr.n_marks == 0u64 {
+        0u64
+    } else {
+        (tr.n_marks / 8u64) + if (tr.n_marks % 8u64) != 0u64 { 1u64 } else { 0u64 }
+    }
+    if nbytes == 0u64 {
+        return []
+    }
+    let out = Vec.filled<u8>(nbytes, 0xffu8)
+    let rem = tr.n_marks % 8u64
+    if rem != 0u64 {
+        let mask: u8 = ((1u64 << rem) - 1u64).to_u8()
+        out[nbytes - 1u64] = mask
+    }
+    match t_final {
+        .None => return out,
+        _ => (),
+    }
+    let m: u64 = 0u64
+    while m < tr.n_marks && m < tr.best.len() {
+        if !topk_best_may_meet_bound(tr.best[m], t_final, tr.desc, tr.nulls_first) {
+            let bi = m / 8u64
+            let bm: u8 = (1u64 << (m % 8u64)).to_u8()
+            out[bi] = out[bi] & (bm ^ 0xffu8)
+        }
+        m += 1u64
+    }
+    out
+}
+
+/// Converts a `bh_types.Field` heap root into a `TopKFinalBound`.
+pub fn topk_final_bound_from_field(f: bh_types.Field) -> TopKFinalBound {
+    match f {
+        .Null => .Null,
+        .UInt64(v) => .Uint(v),
+        .Int64(v) => .Int(v),
+        .Float64(x) => .Float(x),
+        .String(s) => {
+            let sb: [u8] = s
+            let v: Vec<u8> = Vec.with_capacity(sb.len())
+            let i: u64 = 0u64
+            while i < sb.len() {
+                v.push(sb[i])
+                i += 1u64
+            }
+            .String(v)
+        },
+        .FixedString(bs) => {
+            let bv = bs.view_of()
+            let v: Vec<u8> = Vec.with_capacity(bv.len())
+            let i: u64 = 0u64
+            while i < bv.len() {
+                v.push(bv[i])
+                i += 1u64
+            }
+            .String(v)
+        },
+        .Date(d) => .Uint(d.to_u64()),
+        .DateTime(t) => .Uint(t.to_u64()),
+        .Bool(b) => .Uint(if b { 1u64 } else { 0u64 }),
+        .IPv4(v) => .Uint(v.to_u64()),
+        .Date32(d) => .Int(d.to_i64()),
+        .DateTime64 { ticks, .. } => .Int(ticks),
+        .Decimal32 { val, .. } => .Int(val.to_i64()),
+        .Decimal64 { val, .. } => .Int(val),
+        .Enum8(v) => .Int(v.to_i64()),
+        .Enum16(v) => .Int(v.to_i64()),
+        .Interval { value, .. } => .Int(value),
+        _ => .None,
+    }
+}

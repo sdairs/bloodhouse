@@ -2391,3 +2391,176 @@ test "EvalCol zero-clone regression on LIKE, equality, REGEXP_REPLACE, BETWEEN, 
         }
     }
 }
+
+test "scalar subquery caching, 0/1/>1 row semantics, and WHERE pk constant folding" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    run_query(state, "CREATE TABLE sc_pk (pk UInt64, v String) ENGINE = MergeTree ORDER BY pk")?
+    run_query(state, "INSERT INTO sc_pk VALUES (10, 'a'), (20, 'b'), (30, 'c')")?
+
+    let sel_zero = bx_bind_select(state, "SELECT pk FROM sc_pk WHERE pk = 999")?
+    let sel_one = bx_bind_select(state, "SELECT min(pk) FROM sc_pk")?
+    let sel_many = bx_bind_select(state, "SELECT pk FROM sc_pk ORDER BY pk")?
+    let sel_where_fold = bx_bind_select(state, "SELECT v FROM sc_pk WHERE pk = (SELECT min(pk) FROM sc_pk)")?
+
+    let guard_state = std.sync.Shared.new_mutex<ExecGuardState>(ExecGuardState {
+        current_db: "default"
+        query_id: "bx_scalar_cache"
+        overrides: ExecGuardOverrides { max_block_size: 65_536u64 }
+    })
+    defer std.sync.Shared.release_mutex<ExecGuardState>(move guard_state)
+    let cancel = new_cancel_token()
+    defer cancel_token_release(move cancel)
+    let deadline = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move deadline)
+    let tracker_opt: Option<std.sync.Shared<bh_storage.MemoryTracker>> =
+        .Some(bh_storage.MemoryTracker.new_shared(0u64))
+    defer release_tracker_handle(move tracker_opt)
+
+    let sh = state.share()
+    defer { std.sync.Shared.release_mutex(move sh) }
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 0u64 })
+        ActiveExecGuard(guard_state, cancel, deadline, tracker_opt)
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let block = bh_types.Block {
+                columns: [bx_u64_col("x", [1u64, 2u64])]
+                rows: 2u64
+            }
+
+            // 1. 0 rows -> NULL and cached.
+            let c0 = eval_bound_expr(
+                .ScalarSubquery { subquery: std.Box.new(sel_zero.clone()), dtype: .UInt64 },
+                block.clone(), 2u64, mut stats, mut trace
+            )?
+            assert c0.data.get_field(0u64) == .Null
+            assert ExecGuard.subquery_cache_get_scalar(subquery_cache_key(sel_zero)).is_some()
+
+            // 2. 1 row -> value, cached, and second eval does zero extra table reads.
+            let c1 = eval_bound_expr(
+                .ScalarSubquery { subquery: std.Box.new(sel_one.clone()), dtype: .UInt64 },
+                block.clone(), 2u64, mut stats, mut trace
+            )?
+            assert c1.data.get_field(0u64) == .UInt64(10u64)
+            let reads_after_first = std.sync.Shared.with_mutex(state, { mut st => st.chunk_reads.len() })
+            let c1_cached = eval_bound_expr(
+                .ScalarSubquery { subquery: std.Box.new(sel_one.clone()), dtype: .UInt64 },
+                block, 2u64, mut stats, mut trace
+            )?
+            assert c1_cached.data.get_field(0u64) == .UInt64(10u64)
+            let reads_after_second = std.sync.Shared.with_mutex(state, { mut st => st.chunk_reads.len() })
+            assert reads_after_second == reads_after_first
+
+            // 3. >1 rows -> TOO_MANY_ROWS (code 125).
+            let err_code: u32 = try {
+                let _ = eval_bound_expr(
+                    .ScalarSubquery { subquery: std.Box.new(sel_many), dtype: .UInt64 },
+                    bh_types.Block { columns: [bx_u64_col("x", [1u64])], rows: 1u64 },
+                    1u64, mut stats, mut trace
+                )?
+                0u32
+            } catch {
+                Error { code, .. } => code,
+            }
+            assert err_code == 125u32
+
+            // 4. WHERE pk = (SELECT min(pk) FROM sc_pk) folds to Constant & triggers PK pruning.
+            let pctx = bh_plan.PlanContext { current_db: "default" }
+            let logical = try { bh_plan.build_logical_plan(sel_where_fold.clone())? } catch {
+                bh_plan.PlanError { code, msg } => fail Error { code, msg },
+            }
+            let opt = try { bh_plan.optimize_plan(logical, pctx.clone())? } catch {
+                bh_plan.PlanError { code, msg } => fail Error { code, msg },
+            }
+            let phys = try { bh_plan.lower_to_physical(opt, pctx.clone())? } catch {
+                bh_plan.PlanError { code, msg } => fail Error { code, msg },
+            }
+            assert pipeline_plan_has_scalar_subquery(phys.clone())
+            let (folded, scan_changed) = fold_scalar_subqueries_in_plan(phys, mut stats, mut trace)?
+            assert scan_changed
+            let pruned = try { bh_plan.apply_scan_pruning(folded, pctx)? } catch {
+                bh_plan.PlanError { code, msg } => fail Error { code, msg },
+            }
+            let has_pk_bound = match pruned.clone() {
+                .Project { input, .. } => match input.get().clone() {
+                    .Scan(spec) => spec.scan_req.key_bounds.len() > 0u64,
+                    _ => false,
+                },
+                .Scan(spec) => spec.scan_req.key_bounds.len() > 0u64,
+                _ => false,
+            }
+            assert has_pk_bound
+
+            let out_blk = exec_physical_to_block(
+                pruned, .Some(sel_where_fold.source.clone()), "default", default_query_settings(),
+                mut stats, mut trace
+            )?
+            assert out_blk.rows == 1u64
+            assert out_blk.columns[0u64].data.get_field(0u64) == .String("a")
+        }
+    }
+}
+
+test "eval_uncorrelated_scalar_subquery does not cache non-deterministic rand()" {
+    let state = new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    run_query(state, "CREATE TABLE sc_det (pk UInt64) ENGINE = MergeTree ORDER BY pk")?
+    run_query(state, "INSERT INTO sc_det VALUES (1), (2)")?
+
+    let sel_rand = bx_bind_select(state, "SELECT rand()")?
+    let sel_det = bx_bind_select(state, "SELECT min(pk) FROM sc_det")?
+    assert !bound_query_is_deterministic(sel_rand.clone())
+    assert bound_query_is_deterministic(sel_det)
+
+    let guard_state = std.sync.Shared.new_mutex<ExecGuardState>(ExecGuardState {
+        current_db: "default"
+        query_id: "bx_scalar_nondet"
+        overrides: ExecGuardOverrides { max_block_size: 65_536u64 }
+    })
+    defer std.sync.Shared.release_mutex<ExecGuardState>(move guard_state)
+    let cancel = new_cancel_token()
+    defer cancel_token_release(move cancel)
+    let deadline = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move deadline)
+    let tracker_opt: Option<std.sync.Shared<bh_storage.MemoryTracker>> =
+        .Some(bh_storage.MemoryTracker.new_shared(0u64))
+    defer release_tracker_handle(move tracker_opt)
+
+    let sh = state.share()
+    defer { std.sync.Shared.release_mutex(move sh) }
+    provide {
+        MockStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        ExecRuntimeLayer(ExecOptions { threads: 0u64 })
+        ActiveExecGuard(guard_state, cancel, deadline, tracker_opt)
+        NoopQueryRegistry
+        bh_trace.NoopTracer
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+    } {
+        provide { std.sys.MemFs } {
+            let stats = bh_storage.ScanStats.zero()
+            let trace = bh_trace.TraceMetrics.zero()
+            let r1 = eval_uncorrelated_scalar_subquery(sel_rand.clone(), mut stats, mut trace)?
+            let key = subquery_cache_key(sel_rand.clone())
+            assert ExecGuard.subquery_cache_get_scalar(key.clone()).is_none()
+
+            let r2 = eval_uncorrelated_scalar_subquery(sel_rand, mut stats, mut trace)?
+            assert ExecGuard.subquery_cache_get_scalar(key).is_none()
+            assert r1.dtype == r2.dtype
+            let _ = r1.value
+            let _ = r2.value
+        }
+    }
+}

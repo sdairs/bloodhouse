@@ -2075,3 +2075,1962 @@ pub fn KeyedUniqMergeState.finish(
     }
     dst
 }
+
+// ---------------------------------------------------------------------------
+// 256-bucket hash-partitioned parallel StrGidMap + KeyedU64Flat merge
+// ---------------------------------------------------------------------------
+
+/// Minimum total groups across workers to activate the 256-bucket partitioned
+/// string + keyed `UniqExact` parallel merge.
+pub const STR_PART_MIN_TOTAL_GROUPS: u64 = 16_384u64
+priv const STR_PART_SIDX_MASK: u32 = 0x00ff_ffffu32
+priv const STR_PART_MAX_WORKER_GROUPS: u64 = 0x00ff_ffffu64
+
+/// Optional per-bucket Top-K pushdown specification for `ORDER BY uniq_col`.
+/// When `keep_ties` is `true`, each bucket retains all groups tied with its
+/// `cap`-th winning count so secondary tie-breakers remain exact.
+@derive(Copy)
+pub struct StrPartTopKSpec {
+    pub target_agg_idx: u64
+    pub cap: u64
+    pub desc: bool
+    pub keep_ties: bool
+}
+
+/// Output of the 256-bucket hash-partitioned parallel string + keyed uniq merge.
+pub struct StrPartMergeOut {
+    pub block: bh_types.Block
+    pub total_groups: u64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct StrBucketMsRef {
+    hash: u64
+    worker_idx: u32
+    entry_idx: u32
+    bgid: u32
+    len: u32
+    prefix: u32
+    pad: u32
+}
+
+priv struct StrPartPairShards {
+    pair_off: Vec<u32>
+    slots: Vec<u32>
+    vals: Vec<u64>
+}
+
+priv struct StrPartWorkerData {
+    shards: StrGidShards
+    uniq_shards: Vec<StrPartPairShards>
+    companions: Vec<AggState>
+}
+
+priv struct StrPartPlanMeta {
+    uniq_indices: Vec<u64>
+    uniq_types: Vec<bh_types.DataType>
+    companion_indices: Vec<u64>
+    companion_specs: Vec<AggSpec>
+    companion_types: Vec<bh_types.DataType>
+    agg_is_uniq: Vec<u8>
+    agg_sub_idx: Vec<u64>
+}
+
+priv struct StrPartBucketScratch {
+    m1_tbl: Vec<SlotStr8>
+    m2_tbl: Vec<SlotStr16>
+    m3_tbl: Vec<SlotStr24>
+    ms_dir: Vec<u32>
+    ms_refs: Vec<StrBucketMsRef>
+    remap_buf: Vec<u32>
+    remap_off: Vec<u64>
+    bgid_loc: Vec<u64>
+    uniq_gids: Vec<u32>
+    uniq_vals: Vec<u64>
+    uniq_counts: Vec<Vec<u64>>
+    win_bgids: Vec<u64>
+    win_heap: Vec<(u64, u32)>
+    str_lens: Vec<u64>
+    orig_gids_u64: Vec<u64>
+    dst_gids_u64: Vec<u64>
+}
+
+priv fn str_part_scratch_new(num_uniq: u64, nworkers: u64) -> StrPartBucketScratch {
+    let uniq_counts: Vec<Vec<u64>> = Vec.with_capacity(num_uniq)
+    let i = 0u64
+    while i < num_uniq {
+        uniq_counts.push([])
+        i += 1u64
+    }
+    StrPartBucketScratch {
+        m1_tbl: []
+        m2_tbl: []
+        m3_tbl: []
+        ms_dir: []
+        ms_refs: []
+        remap_buf: []
+        remap_off: Vec.filled(nworkers, 0u64)
+        bgid_loc: []
+        uniq_gids: []
+        uniq_vals: []
+        uniq_counts: uniq_counts
+        win_bgids: []
+        win_heap: []
+        str_lens: []
+        orig_gids_u64: []
+        dst_gids_u64: []
+    }
+}
+
+priv fn str_part_is_supported_companion(st: AggState) -> bool {
+    match st {
+        .Count => true,
+        .SumI => true,
+        .SumU => true,
+        .SumF => true,
+        .Sum128 => true,
+        .AvgI => true,
+        .AvgU => true,
+        .AvgF => true,
+        .MinMaxI => true,
+        .MinMaxU => true,
+        .MinMaxF => true,
+        .AnyI => true,
+        .AnyU => true,
+        .AnyF => true,
+        _ => false,
+    }
+}
+
+priv fn str_part_state_is_keyed_u64(st: AggState, sg: u64) -> bool {
+    match st {
+        .UniqI { sets } => sets.len() == 1u64
+            && U64UniqSet.is_keyed(sets[0u64])
+            && U64UniqSet.keyed_groups(sets[0u64]) == sg,
+        .UniqU { sets } => sets.len() == 1u64
+            && U64UniqSet.is_keyed(sets[0u64])
+            && U64UniqSet.keyed_groups(sets[0u64]) == sg,
+        .UniqF { sets } => sets.len() == 1u64
+            && U64UniqSet.is_keyed(sets[0u64])
+            && U64UniqSet.keyed_groups(sets[0u64]) == sg,
+        _ => false,
+    }
+}
+
+/// Returns true iff `agg_idx` is a `KeyedU64Flat` `UniqExact` state across all
+/// non-empty workers (eligible for bucket Top-K pushdown).
+pub fn str_part_agg_is_keyed_u64_uniq(aggs: [Aggregator], agg_idx: u64) -> bool {
+    if aggs.len() == 0u64 || agg_idx >= aggs[0u64].states.len() {
+        return false
+    }
+    let kind = keyed_uniq_state_kind(aggs[0u64].states[agg_idx])
+    if kind != 1u8 && kind != 2u8 && kind != 3u8 {
+        return false
+    }
+    let wi = 0u64
+    while wi < aggs.len() {
+        if agg_idx >= aggs[wi].states.len() {
+            return false
+        }
+        if keyed_uniq_state_kind(aggs[wi].states[agg_idx]) != kind {
+            return false
+        }
+        let sg = aggs[wi].groups
+        if sg > 0u64 && !str_part_state_is_keyed_u64(aggs[wi].states[agg_idx], sg) {
+            return false
+        }
+        wi += 1u64
+    }
+    true
+}
+
+priv fn str_part_classify(
+    aggs: [Aggregator],
+    min_total_groups: u64
+) -> Option<StrPartPlanMeta> {
+    let nworkers = aggs.len()
+    if nworkers < 2u64 {
+        return .None
+    }
+    let a0 = aggs[0u64]
+    if a0.key_mode != .KeyString || a0.two_level || a0.use_aos || a0.key_types.len() != 1u64 {
+        return .None
+    }
+    let nstates = a0.states.len()
+    if nstates == 0u64 || a0.aggs.len() != nstates {
+        return .None
+    }
+    let total_groups = 0u64
+    let total_ms = 0u64
+    let wi = 0u64
+    while wi < nworkers {
+        let aw = aggs[wi]
+        if aw.key_mode != .KeyString
+            || aw.two_level
+            || aw.use_aos
+            || aw.key_types.len() != 1u64
+            || aw.aggs.len() != nstates
+            || aw.states.len() != nstates
+            || aw.groups > STR_PART_MAX_WORKER_GROUPS
+        {
+            return .None
+        }
+        match aw.keys {
+            .String(m) => {
+                total_ms += m.ms_entries.len()
+            }
+            _ => return .None,
+        }
+        total_groups += aw.groups
+        wi += 1u64
+    }
+    if total_groups == 0u64 || total_groups < min_total_groups || total_ms >= ST_DIR_U32_LIMIT {
+        return .None
+    }
+
+    let uniq_indices: Vec<u64> = []
+    let uniq_types: Vec<bh_types.DataType> = []
+    let companion_indices: Vec<u64> = []
+    let companion_specs: Vec<AggSpec> = []
+    let companion_types: Vec<bh_types.DataType> = []
+    let agg_is_uniq: Vec<u8> = Vec.with_capacity(nstates)
+    let agg_sub_idx: Vec<u64> = Vec.with_capacity(nstates)
+
+    let ai = 0u64
+    while ai < nstates {
+        let kind = keyed_uniq_state_kind(a0.states[ai])
+        if kind == 1u8 || kind == 2u8 || kind == 3u8 {
+            let ok = true
+            let wj = 0u64
+            while wj < nworkers {
+                if keyed_uniq_state_kind(aggs[wj].states[ai]) != kind {
+                    ok = false
+                    break
+                }
+                let sg = aggs[wj].groups
+                if sg > 0u64 && !str_part_state_is_keyed_u64(aggs[wj].states[ai], sg) {
+                    ok = false
+                    break
+                }
+                wj += 1u64
+            }
+            if !ok {
+                return .None
+            }
+            agg_is_uniq.push(1u8)
+            agg_sub_idx.push(uniq_indices.len())
+            uniq_indices.push(ai)
+            uniq_types.push(a0.aggs[ai].return_type.clone())
+        } else if str_part_is_supported_companion(a0.states[ai]) {
+            let wj = 1u64
+            while wj < nworkers {
+                if !str_part_is_supported_companion(aggs[wj].states[ai]) {
+                    return .None
+                }
+                wj += 1u64
+            }
+            agg_is_uniq.push(0u8)
+            agg_sub_idx.push(companion_indices.len())
+            companion_indices.push(ai)
+            companion_specs.push(a0.aggs[ai].clone())
+            companion_types.push(a0.aggs[ai].return_type.clone())
+        } else {
+            return .None
+        }
+        ai += 1u64
+    }
+    if uniq_indices.len() == 0u64 {
+        return .None
+    }
+    .Some(StrPartPlanMeta {
+        uniq_indices: uniq_indices
+        uniq_types: uniq_types
+        companion_indices: companion_indices
+        companion_specs: companion_specs
+        companion_types: companion_types
+        agg_is_uniq: agg_is_uniq
+        agg_sub_idx: agg_sub_idx
+    })
+}
+
+/// Returns whether `aggs` is eligible for the 256-bucket hash-partitioned
+/// parallel `StrGidMap` + `KeyedU64Flat` merge with `STR_PART_MIN_TOTAL_GROUPS`.
+pub fn can_str_part_keyed_uniq_merge(aggs: [Aggregator]) -> bool {
+    str_part_classify(aggs, STR_PART_MIN_TOTAL_GROUPS).is_some()
+}
+
+priv fn str_part_pair_shards_empty() -> StrPartPairShards {
+    StrPartPairShards {
+        pair_off: []
+        slots: []
+        vals: []
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_scatter_keyed_u64(
+    move t: KeyedU64Flat,
+    gid_loc: [u32]
+) -> StrPartPairShards {
+    if t.count == 0u64 {
+        return str_part_pair_shards_empty()
+    }
+    let KeyedU64Flat {
+        gids
+        vals
+        bucket_gids
+        bucket_vals
+        bucket_counts: _bc
+        counts: _counts
+        count: _cnt
+        val_partitioned: _vp
+    } = move t
+    let gl_len = gid_loc.len()
+    if gl_len == 0u64 {
+        return str_part_pair_shards_empty()
+    }
+    let b_counts: [u32; 256] = [0u32; 256]
+    let total = 0u64
+    let is_bucketed = bucket_gids.len() > 0u64
+
+    // Pass 1: exact per-bucket pair counts into stack [u32; 256].
+    if is_bucketed {
+        let nb = bucket_gids.len()
+        let sb = 0u64
+        while sb < nb {
+            let bg = bucket_gids[sb].view_of()
+            let bv_len = bucket_vals[sb].len()
+            let n = if bg.len() < bv_len { bg.len() } else { bv_len }
+            let j = 0u64
+            while j < n {
+                let gp1 = bg[j]
+                if gp1 != 0u32 {
+                    let lg = (gp1 - 1u32).to_u64()
+                    if lg < gl_len {
+                        let b = (gid_loc[lg] >> 24u32).to_u64()
+                        b_counts[b] = b_counts[b] + 1u32
+                        total += 1u64
+                    }
+                }
+                j += 1u64
+            }
+            sb += 1u64
+        }
+    } else {
+        let n = if gids.len() < vals.len() { gids.len() } else { vals.len() }
+        let j = 0u64
+        while j < n {
+            let gp1 = gids[j]
+            if gp1 != 0u32 {
+                let lg = (gp1 - 1u32).to_u64()
+                if lg < gl_len {
+                    let b = (gid_loc[lg] >> 24u32).to_u64()
+                    b_counts[b] = b_counts[b] + 1u32
+                    total += 1u64
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    if total == 0u64 {
+        return str_part_pair_shards_empty()
+    }
+    let cur: [u32; 256] = [0u32; 256]
+    let (pair_off, _) = str_shard_build_off(b_counts, mut cur)
+    let out_slots: Vec<u32> = Vec.filled(total, 0u32)
+    let out_vals: Vec<u64> = Vec.filled(total, 0u64)
+
+    // Pass 2: scatter into exact-sized contiguous arrays (3 allocs total).
+    if is_bucketed {
+        let nb = bucket_gids.len()
+        let sb = 0u64
+        while sb < nb {
+            let bg = std.mem.take(mut bucket_gids[sb])
+            let bv = std.mem.take(mut bucket_vals[sb])
+            let n = if bg.len() < bv.len() { bg.len() } else { bv.len() }
+            let j = 0u64
+            while j < n {
+                let gp1 = bg[j]
+                if gp1 != 0u32 {
+                    let lg = (gp1 - 1u32).to_u64()
+                    if lg < gl_len {
+                        let loc = gid_loc[lg]
+                        let b = (loc >> 24u32).to_u64()
+                        let pos = cur[b].to_u64()
+                        cur[b] = cur[b] + 1u32
+                        out_slots[pos] = loc & STR_PART_SIDX_MASK
+                        out_vals[pos] = bv[j]
+                    }
+                }
+                j += 1u64
+            }
+            sb += 1u64
+        }
+    } else {
+        let n = if gids.len() < vals.len() { gids.len() } else { vals.len() }
+        let j = 0u64
+        while j < n {
+            let gp1 = gids[j]
+            if gp1 != 0u32 {
+                let lg = (gp1 - 1u32).to_u64()
+                if lg < gl_len {
+                    let loc = gid_loc[lg]
+                    let b = (loc >> 24u32).to_u64()
+                    let pos = cur[b].to_u64()
+                    cur[b] = cur[b] + 1u32
+                    out_slots[pos] = loc & STR_PART_SIDX_MASK
+                    out_vals[pos] = vals[j]
+                }
+            }
+            j += 1u64
+        }
+    }
+    StrPartPairShards {
+        pair_off: pair_off
+        slots: out_slots
+        vals: out_vals
+    }
+}
+
+priv fn str_part_partition_worker(
+    sh: view std.sync.Shared<std.sync.Mutex<Vec<Option<Aggregator>>>>,
+    wi: u64,
+    uniq_indices: [u64],
+    companion_indices: [u64]
+) -> StrPartWorkerData {
+    let maybe = std.sync.Shared.with_mutex(sh, { mut slots =>
+        std.mem.replace(mut slots[wi], Option<Aggregator>.None)
+    })
+    let .Some(agg) = maybe else {
+        return StrPartWorkerData {
+            shards: str_gid_shards_empty()
+            uniq_shards: []
+            companions: []
+        }
+    }
+    if agg.groups == 0u64 {
+        return StrPartWorkerData {
+            shards: str_gid_shards_empty()
+            uniq_shards: []
+            companions: []
+        }
+    }
+    let old_keys = std.mem.replace(mut agg.keys, .WithoutKey { has_rows: false })
+    let map = match move old_keys {
+        .String(m) => m,
+        _ => StrGidMap.new(),
+    }
+    let need_orig = companion_indices.len() > 0u64
+    let (shards, gid_loc) = str_gid_map_partition_into_shards(move map, need_orig)
+    let gl = gid_loc.view_of()
+
+    let uniq_shards: Vec<StrPartPairShards> = Vec.with_capacity(uniq_indices.len())
+    let ui = 0u64
+    while ui < uniq_indices.len() {
+        let ai = uniq_indices[ui]
+        let st = std.mem.replace(
+            mut agg.states[ai],
+            .Count { counts: [], skip_null: false }
+        )
+        let tbl = keyed_uniq_take_table(move st)
+        uniq_shards.push(str_part_scatter_keyed_u64(move tbl, gl))
+        ui += 1u64
+    }
+
+    let companions: Vec<AggState> = Vec.with_capacity(companion_indices.len())
+    let ci = 0u64
+    while ci < companion_indices.len() {
+        let ai = companion_indices[ci]
+        let st = std.mem.replace(
+            mut agg.states[ai],
+            .Count { counts: [], skip_null: false }
+        )
+        companions.push(st)
+        ci += 1u64
+    }
+
+    StrPartWorkerData {
+        shards: shards
+        uniq_shards: uniq_shards
+        companions: companions
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_prepare_m1(mut tbl: Vec<SlotStr8>, cap: u64) {
+    if cap == 0u64 {
+        return
+    }
+    if tbl.len() < cap {
+        tbl = Vec.filled(cap, SlotStr8 { w0: 0u64, meta: 0u64 })
+        return
+    }
+    let i = 0u64
+    while i < cap {
+        tbl[i].meta = 0u64
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_prepare_m2(mut tbl: Vec<SlotStr16>, cap: u64) {
+    if cap == 0u64 {
+        return
+    }
+    if tbl.len() < cap {
+        tbl = Vec.filled(cap, SlotStr16 { w0: 0u64, w1: 0u64, meta: 0u64 })
+        return
+    }
+    let i = 0u64
+    while i < cap {
+        tbl[i].meta = 0u64
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_prepare_m3(mut tbl: Vec<SlotStr24>, cap: u64) {
+    if cap == 0u64 {
+        return
+    }
+    if tbl.len() < cap {
+        tbl = Vec.filled(cap, SlotStr24 { w0: 0u64, w1: 0u64, w2: 0u64, meta: 0u64 })
+        return
+    }
+    let i = 0u64
+    while i < cap {
+        tbl[i].meta = 0u64
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_prepare_ms_dir(mut dir: Vec<u32>, cap: u64) {
+    if cap == 0u64 {
+        return
+    }
+    if dir.len() < cap {
+        dir = Vec.filled(cap, 0u32)
+        return
+    }
+    let i = 0u64
+    while i < cap {
+        dir[i] = 0u32
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_prepare_uniq_scratch(
+    mut gids: Vec<u32>,
+    mut vals: Vec<u64>,
+    cap: u64
+) -> bool {
+    if cap == 0u64 {
+        return false
+    }
+    if gids.len() >= cap && vals.len() >= cap {
+        let i = 0u64
+        while i < cap {
+            gids[i] = 0u32
+            i += 1u64
+        }
+        return true
+    }
+    gids = Vec.filled(cap, 0u32)
+    vals = Vec.filled(cap, 0u64)
+    gids.len() >= cap && vals.len() >= cap
+}
+
+@overflow(wrap)
+priv fn str_part_prepare_dense(mut counts: Vec<u64>, bgroups: u64) {
+    if counts.len() < bgroups {
+        counts = Vec.filled(bgroups, 0u64)
+        return
+    }
+    let i = 0u64
+    while i < bgroups {
+        counts[i] = 0u64
+        i += 1u64
+    }
+}
+
+@inline
+priv fn str_part_heap_worse(a: (u64, u32), b: (u64, u32), desc: bool) -> bool {
+    if desc { a.0 < b.0 } else { a.0 > b.0 }
+}
+
+priv fn str_part_heap_sift_down(
+    mut heap: Vec<(u64, u32)>,
+    start: u64,
+    sz: u64,
+    desc: bool
+) {
+    let i = start
+    loop {
+        let left = i * 2u64 + 1u64
+        if left >= sz {
+            return
+        }
+        let pick = left
+        let right = left + 1u64
+        if right < sz && str_part_heap_worse(heap[right], heap[left], desc) {
+            pick = right
+        }
+        if !str_part_heap_worse(heap[pick], heap[i], desc) {
+            return
+        }
+        heap.swap(i, pick)
+        i = pick
+    }
+}
+
+priv fn str_part_select_topk_bgids(
+    counts: [u64],
+    bgroups: u64,
+    tk: StrPartTopKSpec,
+    mut heap: Vec<(u64, u32)>,
+    mut out: Vec<u64>
+) {
+    out.clear()
+    if tk.cap == 0u64 || bgroups == 0u64 {
+        return
+    }
+    if bgroups <= tk.cap {
+        let g = 0u64
+        while g < bgroups {
+            out.push(g)
+            g += 1u64
+        }
+        return
+    }
+    heap.clear()
+    let cap = tk.cap
+    if heap.cap() < cap {
+        heap.reserve(cap)
+    }
+    let g0 = 0u64
+    while g0 < cap {
+        heap.push((counts[g0], g0.to_u32()))
+        g0 += 1u64
+    }
+    let hi = cap / 2u64
+    while hi > 0u64 {
+        hi -= 1u64
+        str_part_heap_sift_down(mut heap, hi, cap, tk.desc)
+    }
+    let g = cap
+    while g < bgroups {
+        let c = counts[g]
+        let root_c = heap[0u64].0
+        let skip = if tk.desc { c <= root_c } else { c >= root_c }
+        if !skip {
+            heap[0u64] = (c, g.to_u32())
+            str_part_heap_sift_down(mut heap, 0u64, cap, tk.desc)
+        }
+        g += 1u64
+    }
+    if tk.keep_ties {
+        let cutoff = heap[0u64].0
+        let gt = 0u64
+        while gt < bgroups {
+            let c = counts[gt]
+            let keep = if tk.desc { c >= cutoff } else { c <= cutoff }
+            if keep {
+                out.push(gt)
+            }
+            gt += 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < cap {
+            out.push(heap[i].1.to_u64())
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn str_part_materialize_selected_strings(
+    win_bgids: [u64],
+    bgid_loc: [u64],
+    m1_tbl: [SlotStr8],
+    m2_tbl: [SlotStr16],
+    m3_tbl: [SlotStr24],
+    ms_refs: [StrBucketMsRef],
+    workers: [StrPartWorkerData]
+) -> bh_types.StringColumn {
+    let n = win_bgids.len()
+    if n == 0u64 {
+        return bh_types.StringColumn.new()
+    }
+    let total = 0u64
+    let r = 0u64
+    while r < n {
+        let lv = bgid_loc[win_bgids[r]]
+        let tag = lv >> 56u64
+        let idx = lv & ST_LOW56
+        if tag == 1u64 {
+            total += m1_tbl[idx].meta >> 56u64
+        } else if tag == 2u64 {
+            total += m2_tbl[idx].meta >> 56u64
+        } else if tag == 3u64 {
+            total += m3_tbl[idx].meta >> 56u64
+        } else if tag == 4u64 {
+            total += ms_refs[idx].len.to_u64()
+        }
+        r += 1u64
+    }
+    let sc = bh_types.StringColumn.with_capacity(n, total)
+    let r2 = 0u64
+    while r2 < n {
+        let lv = bgid_loc[win_bgids[r2]]
+        let tag = lv >> 56u64
+        let idx = lv & ST_LOW56
+        if tag == 1u64 {
+            let s = m1_tbl[idx]
+            strtbl_sc_push_packed(mut sc, s.w0, 0u64, s.meta >> 56u64)
+        } else if tag == 2u64 {
+            let s = m2_tbl[idx]
+            strtbl_sc_push_packed(mut sc, s.w0, s.w1, s.meta >> 56u64)
+        } else if tag == 3u64 {
+            let s = m3_tbl[idx]
+            strtbl_sc_push_packed24(mut sc, s.w0, s.w1, s.w2, s.meta >> 56u64)
+        } else if tag == 4u64 {
+            let re = ms_refs[idx]
+            let sh = workers[re.worker_idx.to_u64()].shards
+            let e = sh.ms_entries[re.entry_idx.to_u64()]
+            sc.push_bytes(sh.ms_arena.slice_at(e.arena_off, e.len.to_u64()))
+        } else {
+            sc.push_bytes([])
+        }
+        r2 += 1u64
+    }
+    sc
+}
+
+@overflow(wrap)
+priv fn str_part_materialize_all_strings(
+    bgroups: u64,
+    mut str_lens: Vec<u64>,
+    m1_tbl: [SlotStr8],
+    m1_cap: u64,
+    m2_tbl: [SlotStr16],
+    m2_cap: u64,
+    m3_tbl: [SlotStr24],
+    m3_cap: u64,
+    ms_refs: [StrBucketMsRef],
+    workers: [StrPartWorkerData]
+) -> bh_types.StringColumn {
+    if bgroups == 0u64 {
+        return bh_types.StringColumn.new()
+    }
+    if str_lens.len() < bgroups {
+        str_lens = Vec.filled(bgroups, 0u64)
+    } else {
+        let z = 0u64
+        while z < bgroups {
+            str_lens[z] = 0u64
+            z += 1u64
+        }
+    }
+    let i1 = 0u64
+    while i1 < m1_cap {
+        let s = m1_tbl[i1]
+        if s.meta != 0u64 {
+            str_lens[(s.meta & ST_LOW56) - 1u64] = s.meta >> 56u64
+        }
+        i1 += 1u64
+    }
+    let i2 = 0u64
+    while i2 < m2_cap {
+        let s = m2_tbl[i2]
+        if s.meta != 0u64 {
+            str_lens[(s.meta & ST_LOW56) - 1u64] = s.meta >> 56u64
+        }
+        i2 += 1u64
+    }
+    let i3 = 0u64
+    while i3 < m3_cap {
+        let s = m3_tbl[i3]
+        if s.meta != 0u64 {
+            str_lens[(s.meta & ST_LOW56) - 1u64] = s.meta >> 56u64
+        }
+        i3 += 1u64
+    }
+    let im = 0u64
+    while im < ms_refs.len() {
+        let re = ms_refs[im]
+        str_lens[re.bgid.to_u64()] = re.len.to_u64()
+        im += 1u64
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(bgroups + 1u64)
+    offsets.push(0u64)
+    let total = 0u64
+    let g = 0u64
+    while g < bgroups {
+        total += str_lens[g]
+        offsets.push(total)
+        g += 1u64
+    }
+    let bytes: Vec<u8> = Vec.filled(total, 0u8)
+    let j1 = 0u64
+    while j1 < m1_cap {
+        let s = m1_tbl[j1]
+        if s.meta != 0u64 {
+            let gid = (s.meta & ST_LOW56) - 1u64
+            strtbl_write_packed(mut bytes.view_of_mut(), offsets[gid], s.w0, 0u64, s.meta >> 56u64)
+        }
+        j1 += 1u64
+    }
+    let j2 = 0u64
+    while j2 < m2_cap {
+        let s = m2_tbl[j2]
+        if s.meta != 0u64 {
+            let gid = (s.meta & ST_LOW56) - 1u64
+            strtbl_write_packed(mut bytes.view_of_mut(), offsets[gid], s.w0, s.w1, s.meta >> 56u64)
+        }
+        j2 += 1u64
+    }
+    let j3 = 0u64
+    while j3 < m3_cap {
+        let s = m3_tbl[j3]
+        if s.meta != 0u64 {
+            let gid = (s.meta & ST_LOW56) - 1u64
+            strtbl_write_packed24(mut bytes.view_of_mut(), offsets[gid], s.w0, s.w1, s.w2, s.meta >> 56u64)
+        }
+        j3 += 1u64
+    }
+    let jm = 0u64
+    while jm < ms_refs.len() {
+        let re = ms_refs[jm]
+        let gid = re.bgid.to_u64()
+        let slen = re.len.to_u64()
+        let sh = workers[re.worker_idx.to_u64()].shards
+        let e = sh.ms_entries[re.entry_idx.to_u64()]
+        let src_bytes = sh.ms_arena.slice_at(e.arena_off, slen)
+        std.Vec.copy_from_slice(mut bytes, offsets[gid], src_bytes, 0u64, slen)
+        jm += 1u64
+    }
+    bh_types.StringColumn { offsets: offsets, bytes: bytes }
+}
+
+/// Inserts the first (largest) non-empty worker's bucket `b` strings into
+/// empty tables. Every key within a single `StrGidMap` is already distinct,
+/// so no length/word/byte equality comparisons are needed and `bgid == sidx`.
+@overflow(wrap)
+priv fn str_part_insert_first_worker_strings(
+    b: u64,
+    w: u64,
+    sh: StrGidShards,
+    roff: u64,
+    m1_cap: u64,
+    m2_cap: u64,
+    m3_cap: u64,
+    ms_cap: u64,
+    need_loc: bool,
+    mut scratch: StrPartBucketScratch
+) -> (u64, u64) {
+    let bgroups = 0u64
+    let empty_bgid = u64.MAX
+    let b_u8 = b.to_u8()
+    let m1_mask = if m1_cap > 0u64 { m1_cap - 1u64 } else { 0u64 }
+    let m2_mask = if m2_cap > 0u64 { m2_cap - 1u64 } else { 0u64 }
+    let m3_mask = if m3_cap > 0u64 { m3_cap - 1u64 } else { 0u64 }
+    let ms_mask = if ms_cap > 0u64 { ms_cap - 1u64 } else { 0u64 }
+
+    if sh.empty_sidx != u32.MAX && sh.empty_bucket == b_u8 {
+        empty_bgid = bgroups
+        bgroups += 1u64
+        scratch.remap_buf[roff + sh.empty_sidx.to_u64()] = empty_bgid.to_u32()
+        if need_loc {
+            scratch.bgid_loc.push(0u64)
+        }
+    }
+
+    if m1_cap > 0u64 && sh.m1_off.len() > 0u64 {
+        let lo = sh.m1_off[b].to_u64()
+        let hi = sh.m1_off[b + 1u64].to_u64()
+        let arr1 = sh.m1_data.view_of()
+        let i1 = lo
+        while i1 < hi {
+            let s = arr1[i1]
+            let slen = s.meta >> 56u64
+            let sidx = (s.meta & ST_LOW56) - 1u64
+            let h = bh_hash.fast_hash_packed8(s.w0, slen)
+            let p = h & m1_mask
+            while scratch.m1_tbl[p].meta != 0u64 {
+                p = (p + 1u64) & m1_mask
+            }
+            let bg = bgroups
+            bgroups += 1u64
+            scratch.m1_tbl[p] = SlotStr8 {
+                w0: s.w0
+                meta: (slen << 56u64) | (bg + 1u64)
+            }
+            scratch.remap_buf[roff + sidx] = bg.to_u32()
+            if need_loc {
+                scratch.bgid_loc.push((1u64 << 56u64) | p)
+            }
+            i1 += 1u64
+        }
+    }
+
+    if m2_cap > 0u64 && sh.m2_off.len() > 0u64 {
+        let lo = sh.m2_off[b].to_u64()
+        let hi = sh.m2_off[b + 1u64].to_u64()
+        let arr2 = sh.m2_data.view_of()
+        let i2 = lo
+        while i2 < hi {
+            let s = arr2[i2]
+            let slen = s.meta >> 56u64
+            let sidx = (s.meta & ST_LOW56) - 1u64
+            let h = bh_hash.fast_hash_packed16(s.w0, s.w1, slen)
+            let p = h & m2_mask
+            while scratch.m2_tbl[p].meta != 0u64 {
+                p = (p + 1u64) & m2_mask
+            }
+            let bg = bgroups
+            bgroups += 1u64
+            scratch.m2_tbl[p] = SlotStr16 {
+                w0: s.w0
+                w1: s.w1
+                meta: (slen << 56u64) | (bg + 1u64)
+            }
+            scratch.remap_buf[roff + sidx] = bg.to_u32()
+            if need_loc {
+                scratch.bgid_loc.push((2u64 << 56u64) | p)
+            }
+            i2 += 1u64
+        }
+    }
+
+    if m3_cap > 0u64 && sh.m3_off.len() > 0u64 {
+        let lo = sh.m3_off[b].to_u64()
+        let hi = sh.m3_off[b + 1u64].to_u64()
+        let arr3 = sh.m3_data.view_of()
+        let i3 = lo
+        while i3 < hi {
+            let s = arr3[i3]
+            let slen = s.meta >> 56u64
+            let sidx = (s.meta & ST_LOW56) - 1u64
+            let h = bh_hash.fast_hash_packed24(s.w0, s.w1, s.w2, slen)
+            let p = h & m3_mask
+            while scratch.m3_tbl[p].meta != 0u64 {
+                p = (p + 1u64) & m3_mask
+            }
+            let bg = bgroups
+            bgroups += 1u64
+            scratch.m3_tbl[p] = SlotStr24 {
+                w0: s.w0
+                w1: s.w1
+                w2: s.w2
+                meta: (slen << 56u64) | (bg + 1u64)
+            }
+            scratch.remap_buf[roff + sidx] = bg.to_u32()
+            if need_loc {
+                scratch.bgid_loc.push((3u64 << 56u64) | p)
+            }
+            i3 += 1u64
+        }
+    }
+
+    if ms_cap > 0u64 && sh.ms_off.len() > 0u64 {
+        let lo = sh.ms_off[b].to_u64()
+        let hi = sh.ms_off[b + 1u64].to_u64()
+        let arrm = sh.ms_data.view_of()
+        let w_u32 = w.to_u32()
+        let im = lo
+        while im < hi {
+            let mref = arrm[im]
+            let ek = mref.entry_idx.to_u64()
+            let e = sh.ms_entries[ek]
+            let h = sh.ms_hashes[ek]
+            let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+            let p = h & ms_mask
+            while scratch.ms_dir[p] != 0u32 {
+                p = (p + 1u64) & ms_mask
+            }
+            let bg = bgroups
+            bgroups += 1u64
+            let ridx = scratch.ms_refs.len()
+            scratch.ms_refs.push(StrBucketMsRef {
+                hash: h
+                worker_idx: w_u32
+                entry_idx: mref.entry_idx
+                bgid: bg.to_u32()
+                len: e.len
+                prefix: e.prefix
+                pad: 0u32
+            })
+            scratch.ms_dir[p] = (salt8 << 24u32) | (ridx + 1u64).to_u32()
+            scratch.remap_buf[roff + mref.shard_slot.to_u64()] = bg.to_u32()
+            if need_loc {
+                scratch.bgid_loc.push((4u64 << 56u64) | ridx)
+            }
+            im += 1u64
+        }
+    }
+    (bgroups, empty_bgid)
+}
+
+@overflow(wrap)
+priv fn str_part_insert_other_worker_strings(
+    b: u64,
+    sh: StrGidShards,
+    workers: [StrPartWorkerData],
+    w: u64,
+    roff: u64,
+    m1_cap: u64,
+    m2_cap: u64,
+    m3_cap: u64,
+    ms_cap: u64,
+    need_loc: bool,
+    bgroups_in: u64,
+    empty_bgid_in: u64,
+    mut scratch: StrPartBucketScratch
+) -> (u64, u64) {
+    let bgroups = bgroups_in
+    let empty_bgid = empty_bgid_in
+    let b_u8 = b.to_u8()
+    let m1_mask = if m1_cap > 0u64 { m1_cap - 1u64 } else { 0u64 }
+    let m2_mask = if m2_cap > 0u64 { m2_cap - 1u64 } else { 0u64 }
+    let m3_mask = if m3_cap > 0u64 { m3_cap - 1u64 } else { 0u64 }
+    let ms_mask = if ms_cap > 0u64 { ms_cap - 1u64 } else { 0u64 }
+
+    if sh.empty_sidx != u32.MAX && sh.empty_bucket == b_u8 {
+        if empty_bgid == u64.MAX {
+            empty_bgid = bgroups
+            bgroups += 1u64
+            if need_loc {
+                scratch.bgid_loc.push(0u64)
+            }
+        }
+        scratch.remap_buf[roff + sh.empty_sidx.to_u64()] = empty_bgid.to_u32()
+    }
+
+    if m1_cap > 0u64 && sh.m1_off.len() > 0u64 {
+        let lo = sh.m1_off[b].to_u64()
+        let hi = sh.m1_off[b + 1u64].to_u64()
+        let arr1 = sh.m1_data.view_of()
+        let i1 = lo
+        while i1 < hi {
+            let s = arr1[i1]
+            let slen = s.meta >> 56u64
+            let sidx = (s.meta & ST_LOW56) - 1u64
+            let h = bh_hash.fast_hash_packed8(s.w0, slen)
+            let p = h & m1_mask
+            loop {
+                let cur = scratch.m1_tbl[p]
+                if cur.meta == 0u64 {
+                    let bg = bgroups
+                    bgroups += 1u64
+                    scratch.m1_tbl[p] = SlotStr8 {
+                        w0: s.w0
+                        meta: (slen << 56u64) | (bg + 1u64)
+                    }
+                    scratch.remap_buf[roff + sidx] = bg.to_u32()
+                    if need_loc {
+                        scratch.bgid_loc.push((1u64 << 56u64) | p)
+                    }
+                    break
+                }
+                if (cur.meta >> 56u64) == slen && cur.w0 == s.w0 {
+                    scratch.remap_buf[roff + sidx] = ((cur.meta & ST_LOW56) - 1u64).to_u32()
+                    break
+                }
+                p = (p + 1u64) & m1_mask
+            }
+            i1 += 1u64
+        }
+    }
+
+    if m2_cap > 0u64 && sh.m2_off.len() > 0u64 {
+        let lo = sh.m2_off[b].to_u64()
+        let hi = sh.m2_off[b + 1u64].to_u64()
+        let arr2 = sh.m2_data.view_of()
+        let i2 = lo
+        while i2 < hi {
+            let s = arr2[i2]
+            let slen = s.meta >> 56u64
+            let sidx = (s.meta & ST_LOW56) - 1u64
+            let h = bh_hash.fast_hash_packed16(s.w0, s.w1, slen)
+            let p = h & m2_mask
+            loop {
+                let cur = scratch.m2_tbl[p]
+                if cur.meta == 0u64 {
+                    let bg = bgroups
+                    bgroups += 1u64
+                    scratch.m2_tbl[p] = SlotStr16 {
+                        w0: s.w0
+                        w1: s.w1
+                        meta: (slen << 56u64) | (bg + 1u64)
+                    }
+                    scratch.remap_buf[roff + sidx] = bg.to_u32()
+                    if need_loc {
+                        scratch.bgid_loc.push((2u64 << 56u64) | p)
+                    }
+                    break
+                }
+                if (cur.meta >> 56u64) == slen && cur.w0 == s.w0 && cur.w1 == s.w1 {
+                    scratch.remap_buf[roff + sidx] = ((cur.meta & ST_LOW56) - 1u64).to_u32()
+                    break
+                }
+                p = (p + 1u64) & m2_mask
+            }
+            i2 += 1u64
+        }
+    }
+
+    if m3_cap > 0u64 && sh.m3_off.len() > 0u64 {
+        let lo = sh.m3_off[b].to_u64()
+        let hi = sh.m3_off[b + 1u64].to_u64()
+        let arr3 = sh.m3_data.view_of()
+        let i3 = lo
+        while i3 < hi {
+            let s = arr3[i3]
+            let slen = s.meta >> 56u64
+            let sidx = (s.meta & ST_LOW56) - 1u64
+            let h = bh_hash.fast_hash_packed24(s.w0, s.w1, s.w2, slen)
+            let p = h & m3_mask
+            loop {
+                let cur = scratch.m3_tbl[p]
+                if cur.meta == 0u64 {
+                    let bg = bgroups
+                    bgroups += 1u64
+                    scratch.m3_tbl[p] = SlotStr24 {
+                        w0: s.w0
+                        w1: s.w1
+                        w2: s.w2
+                        meta: (slen << 56u64) | (bg + 1u64)
+                    }
+                    scratch.remap_buf[roff + sidx] = bg.to_u32()
+                    if need_loc {
+                        scratch.bgid_loc.push((3u64 << 56u64) | p)
+                    }
+                    break
+                }
+                if (cur.meta >> 56u64) == slen
+                    && cur.w0 == s.w0
+                    && cur.w1 == s.w1
+                    && cur.w2 == s.w2
+                {
+                    scratch.remap_buf[roff + sidx] = ((cur.meta & ST_LOW56) - 1u64).to_u32()
+                    break
+                }
+                p = (p + 1u64) & m3_mask
+            }
+            i3 += 1u64
+        }
+    }
+
+    if ms_cap > 0u64 && sh.ms_off.len() > 0u64 {
+        let lo = sh.ms_off[b].to_u64()
+        let hi = sh.ms_off[b + 1u64].to_u64()
+        let arrm = sh.ms_data.view_of()
+        let w_u32 = w.to_u32()
+        let im = lo
+        while im < hi {
+            let mref = arrm[im]
+            let ek = mref.entry_idx.to_u64()
+            let e = sh.ms_entries[ek]
+            let h = sh.ms_hashes[ek]
+            let klen = e.len.to_u64()
+            let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+            let p = h & ms_mask
+            loop {
+                let dw = scratch.ms_dir[p]
+                if dw == 0u32 {
+                    let bg = bgroups
+                    bgroups += 1u64
+                    let ridx = scratch.ms_refs.len()
+                    scratch.ms_refs.push(StrBucketMsRef {
+                        hash: h
+                        worker_idx: w_u32
+                        entry_idx: mref.entry_idx
+                        bgid: bg.to_u32()
+                        len: e.len
+                        prefix: e.prefix
+                        pad: 0u32
+                    })
+                    scratch.ms_dir[p] = (salt8 << 24u32) | (ridx + 1u64).to_u32()
+                    scratch.remap_buf[roff + mref.shard_slot.to_u64()] = bg.to_u32()
+                    if need_loc {
+                        scratch.bgid_loc.push((4u64 << 56u64) | ridx)
+                    }
+                    break
+                }
+                if (dw >> 24u32) == salt8 {
+                    let ridx = (dw & ST_DIR_U32_MASK).to_u64() - 1u64
+                    let re = scratch.ms_refs[ridx]
+                    if re.len == e.len && re.prefix == e.prefix && re.hash == h {
+                        let src_key = sh.ms_arena.slice_at(e.arena_off, klen)
+                        let rsh = workers[re.worker_idx.to_u64()].shards
+                        let re_e = rsh.ms_entries[re.entry_idx.to_u64()]
+                        if rsh.ms_arena.eq_slice_long_same_len(re_e.arena_off, klen, src_key) {
+                            scratch.remap_buf[roff + mref.shard_slot.to_u64()] = re.bgid
+                            break
+                        }
+                    }
+                }
+                p = (p + 1u64) & ms_mask
+            }
+            im += 1u64
+        }
+    }
+    (bgroups, empty_bgid)
+}
+
+@overflow(wrap)
+priv fn str_part_merge_bucket(
+    b: u64,
+    workers: [StrPartWorkerData],
+    meta: StrPartPlanMeta,
+    key_name: str,
+    agg_names: [str],
+    topk_opt: Option<StrPartTopKSpec>,
+    mut scratch: StrPartBucketScratch
+) -> std.Result<(u64, bh_types.Block), Error> {
+    let nworkers = workers.len()
+    let total_m1 = 0u64
+    let total_m2 = 0u64
+    let total_m3 = 0u64
+    let total_ms = 0u64
+    let total_sg = 0u64
+    let best_w = 0u64
+    let best_sg = 0u64
+    let active_str_workers = 0u64
+    let w0 = 0u64
+    while w0 < nworkers {
+        let sh = workers[w0].shards
+        scratch.remap_off[w0] = total_sg
+        let slen_w = sh.shard_lens[b].to_u64()
+        if slen_w > 0u64 {
+            active_str_workers += 1u64
+            if slen_w > best_sg {
+                best_sg = slen_w
+                best_w = w0
+            }
+        }
+        total_sg += slen_w
+        total_m1 += str_shard_range_len(sh.m1_off.view_of(), b)
+        total_m2 += str_shard_range_len(sh.m2_off.view_of(), b)
+        total_m3 += str_shard_range_len(sh.m3_off.view_of(), b)
+        total_ms += str_shard_range_len(sh.ms_off.view_of(), b)
+        w0 += 1u64
+    }
+    if total_sg == 0u64 {
+        return .Ok((0u64, bh_types.Block { columns: [], rows: 0u64 }))
+    }
+    if total_ms >= ST_DIR_U32_LIMIT {
+        return .Err(Error { msg: "bucket long-string directory exceeded u32 limit" })
+    }
+    if scratch.remap_buf.len() < total_sg {
+        scratch.remap_buf = Vec.filled(total_sg, 0u32)
+    }
+
+    let need_loc = topk_opt.is_some()
+    if need_loc {
+        scratch.bgid_loc.clear()
+        if scratch.bgid_loc.cap() < total_sg {
+            scratch.bgid_loc.reserve(total_sg)
+        }
+    }
+
+    let m1_cap = if total_m1 > 0u64 { strtbl_cap_for(total_m1) } else { 0u64 }
+    let m2_cap = if total_m2 > 0u64 { strtbl_cap_for(total_m2) } else { 0u64 }
+    let m3_cap = if total_m3 > 0u64 { strtbl_cap_for(total_m3) } else { 0u64 }
+    let ms_cap = if total_ms > 0u64 { strtbl_cap_for(total_ms) } else { 0u64 }
+    str_part_prepare_m1(mut scratch.m1_tbl, m1_cap)
+    str_part_prepare_m2(mut scratch.m2_tbl, m2_cap)
+    str_part_prepare_m3(mut scratch.m3_tbl, m3_cap)
+    str_part_prepare_ms_dir(mut scratch.ms_dir, ms_cap)
+    scratch.ms_refs.clear()
+    if scratch.ms_refs.cap() < total_ms {
+        scratch.ms_refs.reserve(total_ms)
+    }
+
+    // Insert largest non-empty worker first with zero string equality checks.
+    let (bgroups, empty_bgid) = str_part_insert_first_worker_strings(
+        b,
+        best_w,
+        workers[best_w].shards,
+        scratch.remap_off[best_w],
+        m1_cap,
+        m2_cap,
+        m3_cap,
+        ms_cap,
+        need_loc,
+        mut scratch
+    )
+
+    if active_str_workers > 1u64 {
+        let w = 0u64
+        while w < nworkers {
+            if w != best_w && workers[w].shards.shard_lens[b] > 0u32 {
+                let (ng, neb) = str_part_insert_other_worker_strings(
+                    b,
+                    workers[w].shards,
+                    workers,
+                    w,
+                    scratch.remap_off[w],
+                    m1_cap,
+                    m2_cap,
+                    m3_cap,
+                    ms_cap,
+                    need_loc,
+                    bgroups,
+                    empty_bgid,
+                    mut scratch
+                )
+                bgroups = ng
+                empty_bgid = neb
+            }
+            w += 1u64
+        }
+    }
+
+    // Deduplicate and count every KeyedU64Flat state into L2-hot dense counts.
+    let num_uniq = meta.uniq_indices.len()
+    let ui = 0u64
+    while ui < num_uniq {
+        let dense = std.mem.take(mut scratch.uniq_counts[ui])
+        str_part_prepare_dense(mut dense, bgroups)
+        let total_pairs = 0u64
+        let best_uw = 0u64
+        let best_pairs = 0u64
+        let active_uw = 0u64
+        let wp = 0u64
+        while wp < nworkers {
+            if workers[wp].uniq_shards.len() > ui {
+                let cnt = str_shard_range_len(workers[wp].uniq_shards[ui].pair_off.view_of(), b)
+                if cnt > 0u64 {
+                    total_pairs += cnt
+                    active_uw += 1u64
+                    if cnt > best_pairs {
+                        best_pairs = cnt
+                        best_uw = wp
+                    }
+                }
+            }
+            wp += 1u64
+        }
+        if active_uw == 1u64 {
+            // Single worker in this bucket: every pair is already distinct.
+            let us0 = workers[best_uw].uniq_shards[ui]
+            let p_lo = us0.pair_off[b].to_u64()
+            let p_hi = us0.pair_off[b + 1u64].to_u64()
+            let pg = us0.slots.view_of()
+            if best_uw == best_w {
+                let j = p_lo
+                while j < p_hi {
+                    let gi = pg[j].to_u64()
+                    dense[gi] = dense[gi] + 1u64
+                    j += 1u64
+                }
+            } else {
+                let roff = scratch.remap_off[best_uw]
+                let j = p_lo
+                while j < p_hi {
+                    let gi = scratch.remap_buf[roff + pg[j].to_u64()].to_u64()
+                    dense[gi] = dense[gi] + 1u64
+                    j += 1u64
+                }
+            }
+        } else if total_pairs > 0u64 {
+            let ucap = uniq_slot_cap(0u64, total_pairs)
+            if str_part_prepare_uniq_scratch(mut scratch.uniq_gids, mut scratch.uniq_vals, ucap) {
+                let umask = ucap - 1u64
+                // Insert largest worker first: every (bgid, val) is guaranteed distinct.
+                let us0 = workers[best_uw].uniq_shards[ui]
+                let p_lo0 = us0.pair_off[b].to_u64()
+                let p_hi0 = us0.pair_off[b + 1u64].to_u64()
+                let pg0 = us0.slots.view_of()
+                let pv0 = us0.vals.view_of()
+                if best_uw == best_w {
+                    let j = p_lo0
+                    while j < p_hi0 {
+                        let bgid = pg0[j]
+                        let val = pv0[j]
+                        let h = bh_hash.fast_hash_u64_pair(bgid.to_u64(), val)
+                        let p = h & umask
+                        while scratch.uniq_gids[p] != 0u32 {
+                            p = (p + 1u64) & umask
+                        }
+                        scratch.uniq_gids[p] = bgid + 1u32
+                        scratch.uniq_vals[p] = val
+                        let gi = bgid.to_u64()
+                        dense[gi] = dense[gi] + 1u64
+                        j += 1u64
+                    }
+                } else {
+                    let roff0 = scratch.remap_off[best_uw]
+                    let j = p_lo0
+                    while j < p_hi0 {
+                        let bgid = scratch.remap_buf[roff0 + pg0[j].to_u64()]
+                        let val = pv0[j]
+                        let h = bh_hash.fast_hash_u64_pair(bgid.to_u64(), val)
+                        let p = h & umask
+                        while scratch.uniq_gids[p] != 0u32 {
+                            p = (p + 1u64) & umask
+                        }
+                        scratch.uniq_gids[p] = bgid + 1u32
+                        scratch.uniq_vals[p] = val
+                        let gi = bgid.to_u64()
+                        dense[gi] = dense[gi] + 1u64
+                        j += 1u64
+                    }
+                }
+
+                let ws = 0u64
+                while ws < nworkers {
+                    if ws != best_uw && workers[ws].uniq_shards.len() > ui {
+                        let us = workers[ws].uniq_shards[ui]
+                        if us.pair_off.len() > 0u64 {
+                            let p_lo = us.pair_off[b].to_u64()
+                            let p_hi = us.pair_off[b + 1u64].to_u64()
+                            if p_lo < p_hi {
+                                let pg = us.slots.view_of()
+                                let pv = us.vals.view_of()
+                                if ws == best_w {
+                                    let j = p_lo
+                                    while j < p_hi {
+                                        let bgid = pg[j]
+                                        let gp1 = bgid + 1u32
+                                        let val = pv[j]
+                                        let h = bh_hash.fast_hash_u64_pair(bgid.to_u64(), val)
+                                        let p = h & umask
+                                        loop {
+                                            let cur_g = scratch.uniq_gids[p]
+                                            if cur_g == 0u32 {
+                                                scratch.uniq_gids[p] = gp1
+                                                scratch.uniq_vals[p] = val
+                                                let gi = bgid.to_u64()
+                                                dense[gi] = dense[gi] + 1u64
+                                                break
+                                            }
+                                            if cur_g == gp1 && scratch.uniq_vals[p] == val {
+                                                break
+                                            }
+                                            p = (p + 1u64) & umask
+                                        }
+                                        j += 1u64
+                                    }
+                                } else {
+                                    let roff = scratch.remap_off[ws]
+                                    let j = p_lo
+                                    while j < p_hi {
+                                        let bgid = scratch.remap_buf[roff + pg[j].to_u64()]
+                                        let gp1 = bgid + 1u32
+                                        let val = pv[j]
+                                        let h = bh_hash.fast_hash_u64_pair(bgid.to_u64(), val)
+                                        let p = h & umask
+                                        loop {
+                                            let cur_g = scratch.uniq_gids[p]
+                                            if cur_g == 0u32 {
+                                                scratch.uniq_gids[p] = gp1
+                                                scratch.uniq_vals[p] = val
+                                                let gi = bgid.to_u64()
+                                                dense[gi] = dense[gi] + 1u64
+                                                break
+                                            }
+                                            if cur_g == gp1 && scratch.uniq_vals[p] == val {
+                                                break
+                                            }
+                                            p = (p + 1u64) & umask
+                                        }
+                                        j += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ws += 1u64
+                }
+            }
+        }
+        scratch.uniq_counts[ui] = dense
+        ui += 1u64
+    }
+
+    // Optional bucket Top-K selection.
+    let use_topk = false
+    match topk_opt {
+        .Some(tk) => {
+            if tk.target_agg_idx < meta.agg_is_uniq.len()
+                && meta.agg_is_uniq[tk.target_agg_idx] == 1u8
+            {
+                let p_ui = meta.agg_sub_idx[tk.target_agg_idx]
+                str_part_select_topk_bgids(
+                    scratch.uniq_counts[p_ui].view_of(),
+                    bgroups,
+                    tk,
+                    mut scratch.win_heap,
+                    mut scratch.win_bgids
+                )
+                use_topk = true
+            }
+        }
+        .None => ()
+    }
+
+    let out_rows = if use_topk { scratch.win_bgids.len() } else { bgroups }
+    if out_rows == 0u64 {
+        return .Ok((bgroups, bh_types.Block { columns: [], rows: 0u64 }))
+    }
+
+    let key_sc = if use_topk {
+        str_part_materialize_selected_strings(
+            scratch.win_bgids.view_of(),
+            scratch.bgid_loc.view_of(),
+            scratch.m1_tbl.view_of(),
+            scratch.m2_tbl.view_of(),
+            scratch.m3_tbl.view_of(),
+            scratch.ms_refs.view_of(),
+            workers
+        )
+    } else {
+        str_part_materialize_all_strings(
+            bgroups,
+            mut scratch.str_lens,
+            scratch.m1_tbl.view_of(),
+            m1_cap,
+            scratch.m2_tbl.view_of(),
+            m2_cap,
+            scratch.m3_tbl.view_of(),
+            m3_cap,
+            scratch.ms_refs.view_of(),
+            workers
+        )
+    }
+
+    // Merge companion states only if present.
+    let num_comp = meta.companion_indices.len()
+    let comp_cols: Vec<bh_types.ColumnData> = Vec.with_capacity(num_comp)
+    let ci = 0u64
+    while ci < num_comp {
+        let base_st = try {
+            make_state(meta.companion_specs[ci])?
+        } catch {
+            Error { msg } => return .Err(Error { msg: msg }),
+        }
+        let dst_st = agg_state_append_defaults(base_st, bgroups)
+        let wc = 0u64
+        while wc < nworkers {
+            let slen_w = workers[wc].shards.shard_lens[b].to_u64()
+            if slen_w > 0u64 && workers[wc].companions.len() > ci {
+                let roff = scratch.remap_off[wc]
+                let og_base = workers[wc].shards.orig_off[b].to_u64()
+                let og = workers[wc].shards.orig_gids.view_of()
+                scratch.orig_gids_u64.clear()
+                scratch.dst_gids_u64.clear()
+                if scratch.orig_gids_u64.cap() < slen_w {
+                    scratch.orig_gids_u64.reserve(slen_w)
+                }
+                if scratch.dst_gids_u64.cap() < slen_w {
+                    scratch.dst_gids_u64.reserve(slen_w)
+                }
+                let gi = 0u64
+                while gi < slen_w {
+                    scratch.orig_gids_u64.push(og[og_base + gi].to_u64())
+                    scratch.dst_gids_u64.push(scratch.remap_buf[roff + gi].to_u64())
+                    gi += 1u64
+                }
+                let src_part = agg_state_gather(
+                    workers[wc].companions[ci],
+                    scratch.orig_gids_u64.view_of()
+                )
+                let merged_st = try {
+                    agg_state_merge(
+                        dst_st, move src_part, scratch.dst_gids_u64, slen_w
+                    )?
+                } catch {
+                    Error { msg } => return .Err(Error { msg: msg }),
+                }
+                dst_st = merged_st
+            }
+            wc += 1u64
+        }
+        let final_st = if use_topk {
+            agg_state_gather(dst_st, scratch.win_bgids.view_of())
+        } else {
+            dst_st
+        }
+        comp_cols.push(agg_state_finish(final_st, meta.companion_types[ci]))
+        ci += 1u64
+    }
+
+    let nstates = meta.agg_is_uniq.len()
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(1u64 + nstates)
+    cols.push(bh_types.Column {
+        name: key_name.clone()
+        dtype: .String
+        data: .String(key_sc)
+    })
+    let ai = 0u64
+    while ai < nstates {
+        if meta.agg_is_uniq[ai] == 1u8 {
+            let sub = meta.agg_sub_idx[ai]
+            let rt = meta.uniq_types[sub]
+            let base_rt = dt_base(rt)
+            let col_data: bh_types.ColumnData = if use_topk {
+                let picked: Vec<u64> = Vec.with_capacity(out_rows)
+                let ri = 0u64
+                while ri < out_rows {
+                    picked.push(scratch.uniq_counts[sub][scratch.win_bgids[ri]])
+                    ri += 1u64
+                }
+                match base_rt {
+                    .UInt64 => .UInt64(picked),
+                    _ => column_u64_values(base_rt, picked.view_of()),
+                }
+            } else {
+                let dense_v = scratch.uniq_counts[sub].view_of()
+                column_u64_values(base_rt, dense_v[0u64..bgroups])
+            }
+            cols.push(bh_types.Column {
+                name: agg_names[ai].clone()
+                dtype: rt.clone()
+                data: col_data
+            })
+        } else {
+            let sub = meta.agg_sub_idx[ai]
+            let rt = meta.companion_types[sub]
+            let cdata = std.mem.replace(
+                mut comp_cols[sub],
+                bh_types.ColumnData.new_empty(rt)
+            )
+            cols.push(bh_types.Column {
+                name: agg_names[ai].clone()
+                dtype: rt.clone()
+                data: cdata
+            })
+        }
+        ai += 1u64
+    }
+    .Ok((bgroups, bh_types.Block { columns: cols, rows: out_rows }))
+}
+
+priv fn str_part_bucket_worker(
+    next_bucket: std.sync.Atomic<u64>,
+    shared_workers: view std.sync.Shared<Vec<StrPartWorkerData>>,
+    meta: StrPartPlanMeta,
+    key_name: str,
+    agg_names: Vec<str>,
+    topk_opt: Option<StrPartTopKSpec>
+) -> std.Result<(u64, Vec<(u64, bh_types.Block)>), Error> {
+    let num_uniq = meta.uniq_indices.len()
+    std.sync.Shared.with<Vec<StrPartWorkerData>, std.Result<(u64, Vec<(u64, bh_types.Block)>), Error>>(
+        shared_workers,
+        |workers: Vec<StrPartWorkerData>| -> std.Result<(u64, Vec<(u64, bh_types.Block)>), Error> {
+            let out: Vec<(u64, bh_types.Block)> = []
+            let total_groups = 0u64
+            let scratch = str_part_scratch_new(num_uniq, workers.len())
+            loop {
+                let b = next_bucket.fetch_add(1u64, .Relaxed)
+                if b >= NUM_BUCKETS {
+                    break
+                }
+                match str_part_merge_bucket(
+                    b, workers.view_of(), meta, key_name, agg_names.view_of(), topk_opt, mut scratch
+                ) {
+                    .Ok(pair) => {
+                        let (bg, blk) = pair
+                        total_groups += bg
+                        if blk.rows > 0u64 {
+                            out.push((b, blk))
+                        }
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Ok((total_groups, out))
+        }
+    )
+}
+
+priv fn str_part_concat_blocks(
+    move blocks: Vec<bh_types.Block>,
+    key_name: str,
+    agg_names: [str],
+    agg_types: [bh_types.DataType]
+) -> bh_types.Block {
+    let nblocks = blocks.len()
+    let ncols = 1u64 + agg_names.len()
+    let total_rows = 0u64
+    let total_str_bytes = 0u64
+    let bi = 0u64
+    while bi < nblocks {
+        total_rows += blocks[bi].rows
+        if blocks[bi].rows > 0u64 && blocks[bi].columns.len() > 0u64 {
+            match blocks[bi].columns[0u64].data {
+                .String(sc) => total_str_bytes += sc.bytes.len(),
+                _ => (),
+            }
+        }
+        bi += 1u64
+    }
+    if total_rows == 0u64 {
+        let cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+        cols.push(bh_types.Column {
+            name: key_name.clone()
+            dtype: .String
+            data: .String(bh_types.StringColumn.new())
+        })
+        let ai = 0u64
+        while ai < agg_names.len() {
+            cols.push(bh_types.Column {
+                name: agg_names[ai].clone()
+                dtype: agg_types[ai].clone()
+                data: bh_types.ColumnData.new_empty(agg_types[ai].clone())
+            })
+            ai += 1u64
+        }
+        return bh_types.Block { columns: cols, rows: 0u64 }
+    }
+    if nblocks == 1u64 {
+        return std.mem.replace(mut blocks[0u64], bh_types.Block { columns: [], rows: 0u64 })
+    }
+
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(ncols)
+    let out_sc = bh_types.StringColumn.with_capacity(total_rows, total_str_bytes)
+    let bk = 0u64
+    while bk < nblocks {
+        let b = blocks[bk]
+        if b.rows > 0u64 {
+            match b.columns[0u64].data {
+                .String(sc) => {
+                    let base = out_sc.bytes.len()
+                    out_sc.bytes.push_bytes(sc.bytes.view_of())
+                    let r = 0u64
+                    while r < b.rows {
+                        out_sc.offsets.push(base + sc.offsets[r + 1u64])
+                        r += 1u64
+                    }
+                }
+                _ => (),
+            }
+        }
+        bk += 1u64
+    }
+    cols.push(bh_types.Column {
+        name: key_name.clone()
+        dtype: .String
+        data: .String(out_sc)
+    })
+
+    let ai = 0u64
+    while ai < agg_names.len() {
+        let ci = 1u64 + ai
+        let dt = agg_types[ai]
+        let merged_data: bh_types.ColumnData = match dt {
+            .UInt64 => {
+                let v: Vec<u64> = Vec.with_capacity(total_rows)
+                let bj = 0u64
+                while bj < nblocks {
+                    if blocks[bj].rows > 0u64 {
+                        match blocks[bj].columns[ci].data {
+                            .UInt64(sv) => {
+                                let k = 0u64
+                                while k < sv.len() {
+                                    v.push(sv[k])
+                                    k += 1u64
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    bj += 1u64
+                }
+                .UInt64(v)
+            }
+            .Int64 => {
+                let v: Vec<i64> = Vec.with_capacity(total_rows)
+                let bj = 0u64
+                while bj < nblocks {
+                    if blocks[bj].rows > 0u64 {
+                        match blocks[bj].columns[ci].data {
+                            .Int64(sv) => {
+                                let k = 0u64
+                                while k < sv.len() {
+                                    v.push(sv[k])
+                                    k += 1u64
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    bj += 1u64
+                }
+                .Int64(v)
+            }
+            .Float64 => {
+                let v: Vec<f64> = Vec.with_capacity(total_rows)
+                let bj = 0u64
+                while bj < nblocks {
+                    if blocks[bj].rows > 0u64 {
+                        match blocks[bj].columns[ci].data {
+                            .Float64(sv) => {
+                                let k = 0u64
+                                while k < sv.len() {
+                                    v.push(sv[k])
+                                    k += 1u64
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    bj += 1u64
+                }
+                .Float64(v)
+            }
+            _ => {
+                let acc = bh_types.ColumnData.new_empty(dt)
+                let bj = 0u64
+                while bj < nblocks {
+                    if blocks[bj].rows > 0u64 {
+                        let sdata = std.mem.replace(
+                            mut blocks[bj].columns[ci].data,
+                            bh_types.ColumnData.new_empty(dt)
+                        )
+                        acc = append_column_data_moved(acc, sdata)
+                    }
+                    bj += 1u64
+                }
+                acc
+            }
+        }
+        cols.push(bh_types.Column {
+            name: agg_names[ai].clone()
+            dtype: dt.clone()
+            data: merged_data
+        })
+        ai += 1u64
+    }
+    bh_types.Block { columns: cols, rows: total_rows }
+}
+
+/// Executes the 256-bucket hash-partitioned parallel `StrGidMap` +
+/// `KeyedU64Flat` merge across `threads` workers. Returns `.None` if `aggs`
+/// is not eligible for this fast path (caller falls back to
+/// `prepare_keyed_uniq_merge`).
+pub fn try_run_str_part_keyed_uniq_merge_with_min(
+    move aggs: Vec<Aggregator>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    threads: u64,
+    topk_opt: Option<StrPartTopKSpec>,
+    min_total_groups: u64
+) -> Option<StrPartMergeOut> needs { std.tasks.Tasks } fails { Error } {
+    if key_names.len() != 1u64 {
+        return .None
+    }
+    let meta = match str_part_classify(aggs.view_of(), min_total_groups) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let nworkers = aggs.len()
+    if agg_names.len() != meta.agg_is_uniq.len() {
+        return .None
+    }
+    let agg_types: Vec<bh_types.DataType> = Vec.with_capacity(agg_names.len())
+    let at_i = 0u64
+    while at_i < agg_names.len() {
+        agg_types.push(aggs[0u64].aggs[at_i].return_type.clone())
+        at_i += 1u64
+    }
+    let key_name = key_names[0u64].clone()
+    let eff_threads = if threads == 0u64 { 1u64 } else { threads }
+    let part_threads = if eff_threads < nworkers { eff_threads } else { nworkers }
+
+    // Phase A: parallel per-worker 256-bucket StrGidMap + KeyedU64Flat scatter.
+    let slots: Vec<Option<Aggregator>> = Vec.with_capacity(nworkers)
+    let raw_aggs = std.mem.take(mut aggs)
+    for a in move raw_aggs {
+        slots.push(.Some(a))
+    }
+    let shared_aggs = std.sync.Shared.new_mutex(move slots)
+    let uniq_idx_copy = meta.uniq_indices.clone()
+    let comp_idx_copy = meta.companion_indices.clone()
+    let worker_data: Vec<StrPartWorkerData> =
+        std.tasks.for_n_bounded<StrPartWorkerData>(
+            nworkers,
+            part_threads,
+            |wi: u64| -> StrPartWorkerData {
+                str_part_partition_worker(
+                    shared_aggs, wi, uniq_idx_copy.view_of(), comp_idx_copy.view_of()
+                )
+            }
+        )
+    match std.sync.Shared.try_unwrap_mutex(move shared_aggs) {
+        .Ok(_recovered) => ()
+        .Err(s2) => std.sync.Shared.release_mutex(move s2),
+    }
+
+    // Phase B: lock-free work-stealing across 256 independent buckets.
+    let shared_workers = std.sync.Shared.new(move worker_data)
+    let next_bucket = std.sync.Atomic.new<u64>(0u64)
+    let bucket_threads = if eff_threads < NUM_BUCKETS { eff_threads } else { NUM_BUCKETS }
+    let raw_buckets: Vec<std.Result<(u64, Vec<(u64, bh_types.Block)>), Error>> =
+        std.tasks.for_n_bounded<std.Result<(u64, Vec<(u64, bh_types.Block)>), Error>>(
+            bucket_threads,
+            bucket_threads,
+            |_wi: u64| -> std.Result<(u64, Vec<(u64, bh_types.Block)>), Error> {
+                str_part_bucket_worker(
+                    next_bucket, shared_workers, meta, key_name, agg_names, topk_opt
+                )
+            }
+        )
+    match std.sync.Shared.try_unwrap(move shared_workers) {
+        .Ok(_recovered) => ()
+        .Err(s2) => std.sync.Shared.release(move s2),
+    }
+
+    let total_groups = 0u64
+    let collected: Vec<(u64, bh_types.Block)> = []
+    for rb in move raw_buckets {
+        match rb {
+            .Ok(pair) => {
+                let (bg, items) = pair
+                total_groups += bg
+                for item in move items {
+                    collected.push(move item)
+                }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    collected.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let blocks: Vec<bh_types.Block> = Vec.with_capacity(collected.len())
+    for item in move collected {
+        let (_, blk) = item
+        blocks.push(move blk)
+    }
+
+    // Phase C: exact-sized concatenation of emitted bucket blocks.
+    let block = str_part_concat_blocks(
+        move blocks, key_name, agg_names.view_of(), agg_types.view_of()
+    )
+    .Some(StrPartMergeOut {
+        block: block
+        total_groups: total_groups
+    })
+}
+
+/// Runs the 256-bucket hash-partitioned parallel `StrGidMap` + `KeyedU64Flat`
+/// merge when `aggs` is eligible and has at least `STR_PART_MIN_TOTAL_GROUPS`.
+pub fn try_run_str_part_keyed_uniq_merge(
+    move aggs: Vec<Aggregator>,
+    key_names: Vec<str>,
+    agg_names: Vec<str>,
+    threads: u64,
+    topk_opt: Option<StrPartTopKSpec>
+) -> Option<StrPartMergeOut> needs { std.tasks.Tasks } fails { Error } {
+    try_run_str_part_keyed_uniq_merge_with_min(
+        move aggs, key_names, agg_names, threads, topk_opt, STR_PART_MIN_TOTAL_GROUPS
+    )?
+}

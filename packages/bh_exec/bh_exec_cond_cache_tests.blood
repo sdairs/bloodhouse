@@ -1,0 +1,1357 @@
+// End-to-end integration tests for QueryConditionCache wiring across
+// `TableStore`, `prepare_bound_scan_plan`, fused wide-string count scans,
+// multi-conjunct PREWHERE/WHERE reuse, TopK (distinct & heavy ties), invalidation,
+// and non-deterministic predicate rejection.
+namespace bh_exec
+
+priv struct CcCacheEntry {
+    pub db: str
+    pub table: str
+    pub part_name: str
+    pub cond_key: str
+    pub n_marks: u64
+    pub bits: Vec<u8>
+}
+
+priv struct CcPart {
+    pub db: str
+    pub table: str
+    pub name: str
+    pub marks: Vec<bh_types.Block>
+}
+
+priv struct CcState {
+    pub specs: Vec<bh_storage.TableSpec>
+    pub parts: Vec<CcPart>
+    pub epochs: Map<str, u64>
+    pub cache: Vec<CcCacheEntry>
+    pub next_part: u64
+    pub marks_read: u64
+    pub distinct_marks: Vec<str>
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub cache_puts: u64
+    pub fused_count_calls: u64
+    pub bump_epoch_on_plan: bool
+}
+
+priv fn CcState.new() -> CcState {
+    CcState {
+        specs: []
+        parts: []
+        epochs: Map.new<str, u64>()
+        cache: []
+        next_part: 0u64
+        marks_read: 0u64
+        distinct_marks: []
+        cache_hits: 0u64
+        cache_misses: 0u64
+        cache_puts: 0u64
+        fused_count_calls: 0u64
+        bump_epoch_on_plan: false
+    }
+}
+
+priv fn cc_tbl_key(db: str, table: str) -> str {
+    "$db/$table"
+}
+
+priv fn cc_find_spec(st: CcState, db: str, table: str) -> Option<u64> {
+    let i = 0u64
+    while i < st.specs.len() {
+        if st.specs[i].database == db && st.specs[i].name == table {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cc_epoch(st: CcState, db: str, table: str) -> u64 {
+    match st.epochs.lookup(cc_tbl_key(db, table)) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+priv fn cc_bump_epoch(mut st: CcState, db: str, table: str) {
+    let cur = cc_epoch(st, db, table)
+    st.epochs.insert(cc_tbl_key(db, table), cur + 1u64)
+}
+
+priv fn cc_invalidate_table(mut st: CcState, db: str, table: str) {
+    cc_bump_epoch(mut st, db, table)
+    let kept: Vec<CcCacheEntry> = []
+    let i = 0u64
+    while i < st.cache.len() {
+        if !(st.cache[i].db == db && st.cache[i].table == table) {
+            kept.push(st.cache[i].clone())
+        }
+        i += 1u64
+    }
+    st.cache = kept
+}
+
+priv fn cc_col_index(block: bh_types.Block, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < block.columns.len() {
+        if block.columns[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cc_concat_blocks(blocks: Vec<bh_types.Block>) -> bh_types.Block {
+    if blocks.len() == 0u64 {
+        return bh_types.Block.empty()
+    }
+    let out = blocks[0u64].clone_block()
+    let i = 1u64
+    while i < blocks.len() {
+        let b = blocks[i].clone_block()
+        if b.rows > 0u64 || b.columns.len() > 0u64 {
+            out = bh_types.Block.concat(out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cc_take_rows(block: bh_types.Block, start: u64, end: u64) -> bh_types.Block {
+    let row_end = if end > block.rows { block.rows } else { end }
+    let idxs: Vec<u64> = []
+    let r = start
+    while r < row_end {
+        idxs.push(r)
+        r += 1u64
+    }
+    let cols: Vec<bh_types.Column> = []
+    for c in block.columns.clone() {
+        cols.push(bh_types.Column {
+            name: c.name.clone()
+            dtype: c.dtype.clone()
+            data: c.data.take_indices(idxs.view_of())
+        })
+    }
+    bh_types.Block { columns: cols, rows: idxs.len() }
+}
+
+priv fn cc_align_to_spec(block: bh_types.Block, spec: bh_storage.TableSpec) -> bh_types.Block fails { bh_storage.Error } {
+    let cols: Vec<bh_types.Column> = []
+    for c in spec.columns.clone() {
+        let ci = match cc_col_index(block, c.name.clone()) {
+            .Some(i) => i,
+            .None => fail bh_storage.Error { code: 43u32, msg: "missing column ${c.name}" },
+        }
+        let data = bh_types.ColumnData.new_empty(c.dtype.clone())
+        let r = 0u64
+        while r < block.rows {
+            data.push_field(block.columns[ci].data.get_field(r))
+            r += 1u64
+        }
+        cols.push(bh_types.Column { name: c.name.clone(), dtype: c.dtype.clone(), data: data })
+    }
+    bh_types.Block { columns: cols, rows: block.rows }
+}
+
+priv fn cc_project_mark(block: bh_types.Block, projected: Vec<str>) -> Option<bh_types.Block> {
+    if projected.len() == 0u64 {
+        return .Some(bh_types.Block { columns: [], rows: block.rows })
+    }
+    let cols: Vec<bh_types.Column> = []
+    for name in projected {
+        if name.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
+            let base = name[bh_storage.SIZE_SUBCOL_PREFIX.len()..name.len()].clone()
+            let .Some(ci) = cc_col_index(block, base) else {
+                return .None
+            }
+            let lens: Vec<u64> = Vec.with_capacity(block.rows)
+            match block.columns[ci].data {
+                .String(sc) => {
+                    let r = 0u64
+                    while r < block.rows {
+                        lens.push(sc.get_view(r).len())
+                        r += 1u64
+                    }
+                },
+                _ => return .None,
+            }
+            cols.push(bh_types.Column { name: name.clone(), dtype: .UInt64, data: .UInt64(lens) })
+            continue
+        }
+        let .Some(ci) = cc_col_index(block, name.clone()) else {
+            return .None
+        }
+        cols.push(bh_types.Column {
+            name: block.columns[ci].name.clone()
+            dtype: block.columns[ci].dtype.clone()
+            data: block.columns[ci].data.clone_data()
+        })
+    }
+    .Some(bh_types.Block { columns: cols, rows: block.rows })
+}
+
+priv fn cc_count_empty_bits(bits: [u8], n_marks: u64) -> u64 {
+    let empty = 0u64
+    let m = 0u64
+    while m < n_marks {
+        let bi = m / 8u64
+        if bi < bits.len() {
+            let bm: u8 = (1u64 << (m % 8u64)).to_u8()
+            if (bits[bi] & bm) == 0u8 {
+                empty += 1u64
+            }
+        }
+        m += 1u64
+    }
+    empty
+}
+
+priv fn cc_match_wide_pred(s: [u8], pred: bh_storage.WideStringPred) -> bool {
+    let lit = pred.lit
+    let m = pred.lit_len.to_u64()
+    let matched = match pred.kind {
+        .Exact => {
+            if s.len() != m {
+                false
+            } else {
+                let ok = true
+                let i = 0u64
+                while i < m {
+                    if s[i] != lit[i] {
+                        ok = false
+                        break
+                    }
+                    i += 1u64
+                }
+                ok
+            }
+        },
+        .Prefix => {
+            if s.len() < m {
+                false
+            } else {
+                let ok = true
+                let i = 0u64
+                while i < m {
+                    if s[i] != lit[i] {
+                        ok = false
+                        break
+                    }
+                    i += 1u64
+                }
+                ok
+            }
+        },
+        .Suffix => {
+            if s.len() < m {
+                false
+            } else {
+                let off = s.len() - m
+                let ok = true
+                let i = 0u64
+                while i < m {
+                    if s[off + i] != lit[i] {
+                        ok = false
+                        break
+                    }
+                    i += 1u64
+                }
+                ok
+            }
+        },
+        .Contains => {
+            if m == 0u64 {
+                true
+            } else if s.len() < m {
+                false
+            } else {
+                let found = false
+                let off = 0u64
+                while off + m <= s.len() {
+                    let ok = true
+                    let i = 0u64
+                    while i < m {
+                        if s[off + i] != lit[i] {
+                            ok = false
+                            break
+                        }
+                        i += 1u64
+                    }
+                    if ok {
+                        found = true
+                        break
+                    }
+                    off += 1u64
+                }
+                found
+            }
+        },
+    }
+    if pred.invert { !matched } else { matched }
+}
+
+priv fn CcState.create_table(mut st: CcState, spec: bh_storage.TableSpec) -> bool {
+    if cc_find_spec(st, spec.database, spec.name).is_some() {
+        return false
+    }
+    st.specs.push(spec.clone())
+    true
+}
+
+priv fn CcState.drop_table(mut st: CcState, db: str, table: str, if_exists: bool) -> bool {
+    match cc_find_spec(st, db, table) {
+        .Some(idx) => {
+            let new_specs: Vec<bh_storage.TableSpec> = []
+            let i = 0u64
+            while i < st.specs.len() {
+                if i != idx {
+                    new_specs.push(st.specs[i].clone())
+                }
+                i += 1u64
+            }
+            st.specs = new_specs
+            let new_parts: Vec<CcPart> = []
+            for p in st.parts {
+                if !(p.db == db && p.table == table) {
+                    new_parts.push(p.clone())
+                }
+            }
+            st.parts = new_parts
+            cc_invalidate_table(mut st, db, table)
+            true
+        },
+        .None => if_exists,
+    }
+}
+
+priv fn CcState.truncate_table(mut st: CcState, db: str, table: str, if_exists: bool) -> bool {
+    if cc_find_spec(st, db, table).is_none() {
+        return if_exists
+    }
+    let new_parts: Vec<CcPart> = []
+    for p in st.parts {
+        if !(p.db == db && p.table == table) {
+            new_parts.push(p.clone())
+        }
+    }
+    st.parts = new_parts
+    cc_invalidate_table(mut st, db, table)
+    true
+}
+
+priv fn CcState.insert(mut st: CcState, db: str, table: str, block: bh_types.Block) -> bool fails { bh_storage.Error } {
+    let .Some(si) = cc_find_spec(st, db, table) else {
+        return false
+    }
+    let spec = st.specs[si].clone()
+    let aligned = cc_align_to_spec(block, spec)?
+    let gran = if spec.index_granularity > 0u64 { spec.index_granularity } else { 8192u64 }
+    let marks: Vec<bh_types.Block> = []
+    let r = 0u64
+    while r < aligned.rows {
+        let end = if r + gran > aligned.rows { aligned.rows } else { r + gran }
+        marks.push(cc_take_rows(aligned, r, end))
+        r = end
+    }
+    st.next_part += 1u64
+    let pname = "all_${st.next_part}_${st.next_part}_0"
+    st.parts.push(CcPart { db: db.clone(), table: table.clone(), name: pname, marks })
+    cc_bump_epoch(mut st, db, table)
+    true
+}
+
+priv fn CcState.plan_scan(mut st: CcState, db: str, table: str) -> Option<bh_storage.ScanPlan> {
+    let .Some(si) = cc_find_spec(st, db, table) else {
+        return .None
+    }
+    if st.bump_epoch_on_plan {
+        st.bump_epoch_on_plan = false
+        cc_bump_epoch(mut st, db, table)
+    }
+    let gran = st.specs[si].index_granularity
+    let chunks: Vec<bh_storage.ScanChunkRef> = []
+    let marks_total = 0u64
+    let parts_total = 0u64
+    for p in st.parts {
+        if p.db == db && p.table == table {
+            parts_total += 1u64
+            let n = p.marks.len()
+            marks_total += n
+            if n > 0u64 {
+                // Emit one multi-mark chunk per part so tests verify per-granule
+                // bitset pruning even inside a single multi-granule ScanChunkRef.
+                chunks.push(bh_storage.ScanChunkRef {
+                    part_name: p.name.clone()
+                    mark_start: 0u64
+                    mark_end: n
+                    uniform_granule_rows: gran
+                })
+            }
+        }
+    }
+    .Some(bh_storage.ScanPlan {
+        chunks
+        parts_total
+        marks_total
+        marks_selected: marks_total
+        parts_selected: parts_total
+    })
+}
+
+priv fn CcState.read_chunk(
+    mut st: CcState,
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    projected: Vec<str>,
+) -> Option<bh_storage.ScanResult> {
+    for p in st.parts {
+        if p.db == db && p.table == table && p.name == chunk.part_name {
+            let blks: Vec<bh_types.Block> = []
+            let rows_read = 0u64
+            let marks_read = 0u64
+            let m = chunk.mark_start
+            while m < chunk.mark_end && m < p.marks.len() {
+                let .Some(proj) = cc_project_mark(p.marks[m], projected) else {
+                    return .None
+                }
+                rows_read += proj.rows
+                marks_read += 1u64
+                let dm_key = "${chunk.part_name}:$m"
+                if !st.distinct_marks.contains(dm_key.clone()) {
+                    st.distinct_marks.push(dm_key)
+                }
+                if proj.rows > 0u64 {
+                    blks.push(proj)
+                }
+                m += 1u64
+            }
+            st.marks_read += marks_read
+            let out_blks: Vec<bh_types.Block> = if blks.len() > 0u64 {
+                [cc_concat_blocks(blks)]
+            } else {
+                []
+            }
+            return .Some(bh_storage.ScanResult {
+                blocks: out_blks
+                stats: bh_storage.ScanStats {
+                    parts_read: 1u64
+                    chunks_read: 1u64
+                    marks_total: p.marks.len()
+                    marks_read
+                    rows_read
+                }
+            })
+        }
+    }
+    .None
+}
+
+priv fn CcState.filter_wide_count(
+    mut st: CcState,
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    col_name: str,
+    pred: bh_storage.WideStringPred,
+) -> Option<(u64, u64, u64)> {
+    for p in st.parts {
+        if p.db == db && p.table == table && p.name == chunk.part_name {
+            let matched = 0u64
+            let rows_read = 0u64
+            let marks_read = 0u64
+            let m = chunk.mark_start
+            while m < chunk.mark_end && m < p.marks.len() {
+                let mb = p.marks[m]
+                let .Some(ci) = cc_col_index(mb, col_name) else {
+                    return .None
+                }
+                match mb.columns[ci].data {
+                    .String(sc) => {
+                        let r = 0u64
+                        while r < mb.rows {
+                            if cc_match_wide_pred(sc.get_view(r), pred) {
+                                matched += 1u64
+                            }
+                            r += 1u64
+                        }
+                    },
+                    _ => return .None,
+                }
+                rows_read += mb.rows
+                marks_read += 1u64
+                m += 1u64
+            }
+            st.marks_read += marks_read
+            st.fused_count_calls += 1u64
+            return .Some((matched, rows_read, marks_read))
+        }
+    }
+    .None
+}
+
+priv fn CcState.cond_get(
+    mut st: CcState,
+    db: str,
+    table: str,
+    part_name: str,
+    cond_key: str,
+) -> Option<Vec<u8>> {
+    let i = 0u64
+    while i < st.cache.len() {
+        let e = st.cache[i]
+        if e.db == db && e.table == table && e.part_name == part_name && e.cond_key == cond_key {
+            st.cache_hits += 1u64
+            return .Some(e.bits.clone())
+        }
+        i += 1u64
+    }
+    st.cache_misses += 1u64
+    .None
+}
+
+priv fn CcState.cond_put(
+    mut st: CcState,
+    db: str,
+    table: str,
+    part_name: str,
+    cond_key: str,
+    n_marks: u64,
+    bits: Vec<u8>,
+) {
+    st.cache_puts += 1u64
+    let i = 0u64
+    while i < st.cache.len() {
+        if st.cache[i].db == db
+            && st.cache[i].table == table
+            && st.cache[i].part_name == part_name
+            && st.cache[i].cond_key == cond_key
+        {
+            if st.cache[i].n_marks == n_marks {
+                let n = if st.cache[i].bits.len() < bits.len() {
+                    st.cache[i].bits.len()
+                } else {
+                    bits.len()
+                }
+                let k = 0u64
+                while k < n {
+                    st.cache[i].bits[k] = st.cache[i].bits[k] & bits[k]
+                    k += 1u64
+                }
+                return
+            }
+            st.cache[i] = CcCacheEntry {
+                db: db.clone()
+                table: table.clone()
+                part_name: part_name.clone()
+                cond_key: cond_key.clone()
+                n_marks
+                bits: bits.clone()
+            }
+            return
+        }
+        i += 1u64
+    }
+    st.cache.push(CcCacheEntry {
+        db: db.clone()
+        table: table.clone()
+        part_name: part_name.clone()
+        cond_key: cond_key.clone()
+        n_marks
+        bits: bits.clone()
+    })
+}
+
+priv layer CcStore(state: std.sync.Shared<std.sync.Mutex<CcState>>): bh_storage.TableStore {
+    fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => st.create_table(spec) })
+        if !ok {
+            fail bh_storage.Error { code: 57u32, msg: "table already exists" }
+        }
+        ()
+    }
+
+    fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => st.drop_table(db, table, if_exists) })
+        if !ok {
+            fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" }
+        }
+        ()
+    }
+
+    fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
+        let ok = std.sync.Shared.with_mutex(state, { mut st => st.truncate_table(db, table, if_exists) })
+        if !ok {
+            fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" }
+        }
+        ()
+    }
+
+    fn table_exists(db: str, table: str) -> bool fails { bh_storage.Error } {
+        std.sync.Shared.with_mutex(state, { mut st => cc_find_spec(st, db, table).is_some() })
+    }
+
+    fn table_spec(db: str, table: str) -> bh_storage.TableSpec fails { bh_storage.Error } {
+        let opt: Option<bh_storage.TableSpec> = std.sync.Shared.with_mutex(state, { mut st =>
+            match cc_find_spec(st, db, table) {
+                .Some(i) => .Some(st.specs[i].clone()),
+                .None => .None,
+            }
+        })
+        match opt {
+            .Some(sp) => sp,
+            .None => fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" },
+        }
+    }
+
+    fn list_tables(db: str) -> Vec<bh_storage.TableSpec> fails { bh_storage.Error } {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let out: Vec<bh_storage.TableSpec> = []
+            for sp in st.specs {
+                if sp.database == db {
+                    out.push(sp.clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn list_parts(db: str, table: str) -> Vec<bh_storage.PartInfo> fails { bh_storage.Error } {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let out: Vec<bh_storage.PartInfo> = []
+            for p in st.parts {
+                if p.db == db && p.table == table {
+                    let rows = 0u64
+                    for m in p.marks {
+                        rows += m.rows
+                    }
+                    out.push(bh_storage.PartInfo {
+                        database: db.clone()
+                        table: table.clone()
+                        name: p.name.clone()
+                        part_type: "Wide"
+                        rows
+                        marks: p.marks.len()
+                        bytes_on_disk: rows * 8u64
+                        active: true
+                    })
+                }
+            }
+            out
+        })
+    }
+
+    fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
+        let res: std.Result<bool, bh_storage.Error> = std.sync.Shared.with_mutex(state, { mut st =>
+            let r: std.Result<bool, bh_storage.Error> = try {
+                .Ok(CcState.insert(mut st, db, table, block)?)
+            } catch {
+                bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+            }
+            r
+        })
+        match res {
+            .Ok(true) => (),
+            .Ok(false) => fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" },
+            .Err(bh_storage.Error { code, msg }) => fail bh_storage.Error { code: code, msg: msg.clone() },
+        }
+    }
+
+    fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        let opt: Option<bh_storage.ScanResult> = std.sync.Shared.with_mutex(state, { mut st =>
+            let blks: Vec<bh_types.Block> = []
+            let rows_read = 0u64
+            for p in st.parts {
+                if p.db == db && p.table == table {
+                    for m in p.marks {
+                        let .Some(proj) = cc_project_mark(m, req.projected_columns) else {
+                            return Option.None
+                        }
+                        rows_read += proj.rows
+                        if proj.rows > 0u64 {
+                            blks.push(proj)
+                        }
+                    }
+                }
+            }
+            Option.Some(bh_storage.ScanResult {
+                blocks: blks
+                stats: bh_storage.ScanStats {
+                    parts_read: 1u64
+                    marks_total: 0u64
+                    marks_read: 0u64
+                    rows_read
+                }
+            })
+        })
+        match opt {
+            .Some(r) => r,
+            .None => fail bh_storage.Error { code: 43u32, msg: "scan projection failed" },
+        }
+    }
+
+    fn plan_scan(db: str, table: str, _req: bh_storage.ScanRequest) -> bh_storage.ScanPlan fails { bh_storage.Error } {
+        let opt = std.sync.Shared.with_mutex(state, { mut st => st.plan_scan(db, table) })
+        match opt {
+            .Some(p) => p,
+            .None => fail bh_storage.Error { code: 60u32, msg: "unknown table: $db.$table" },
+        }
+    }
+
+    fn read_chunk(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        projected_columns: Vec<str>,
+    ) -> bh_storage.ScanResult fails { bh_storage.Error } {
+        let opt = std.sync.Shared.with_mutex(state, { mut st =>
+            st.read_chunk(db, table, chunk, projected_columns)
+        })
+        match opt {
+            .Some(r) => r,
+            .None => fail bh_storage.Error { code: 60u32, msg: "unknown chunk: ${chunk.part_name}" },
+        }
+    }
+
+    fn filter_wide_string_chunk_count_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        col_name: str,
+        pred: bh_storage.WideStringPred,
+        mut ctx: bh_storage.WorkerReadCtx,
+    ) -> Option<u64> fails { bh_storage.Error } {
+        let res = std.sync.Shared.with_mutex(state, { mut st =>
+            st.filter_wide_count(db, table, chunk, col_name, pred)
+        })
+        match res {
+            .Some((matched, rows_read, marks_read)) => {
+                ctx.last_filter_stats = bh_storage.ScanStats {
+                    parts_read: 1u64
+                    chunks_read: 1u64
+                    marks_total: marks_read
+                    marks_read
+                    rows_read
+                }
+                ctx.last_filter_io_read_ns = 0u64
+                ctx.last_filter_decompress_ns = 0u64
+                ctx.last_filter_decode_ns = 0u64
+                .Some(matched)
+            },
+            .None => .None,
+        }
+    }
+
+    fn optimize(db: str, table: str, _is_final: bool) -> () fails { bh_storage.Error } {
+        let _ = db.len() + table.len()
+        ()
+    }
+
+    fn optimize_deduplicate(db: str, table: str, _is_final: bool) -> () fails { bh_storage.Error } {
+        let _ = db.len() + table.len()
+        ()
+    }
+
+    fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
+        std.sync.Shared.with_mutex(state, { mut st => cc_find_spec(st, db, table).is_some() })
+    }
+
+    fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
+        let _ = db.len() + table.len() + part_name.len()
+        ()
+    }
+
+    fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
+        let _ = db.len() + table.len() + part_name.len()
+        ()
+    }
+
+    fn cond_cache_get(db: str, table: str, part_name: str, cond_key: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.cond_get(db, table, part_name, cond_key)
+        })
+    }
+
+    fn cond_cache_put(db: str, table: str, part_name: str, cond_key: str, n_marks: u64, bits: Vec<u8>) -> () {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.cond_put(db, table, part_name, cond_key, n_marks, bits)
+        })
+    }
+
+    fn cond_part_set_epoch(db: str, table: str) -> u64 {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            cc_epoch(st, db, table)
+        })
+    }
+}
+
+priv fn cc_reset_counters(state: std.sync.Shared<std.sync.Mutex<CcState>>) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.marks_read = 0u64
+        st.distinct_marks = []
+        st.cache_hits = 0u64
+        st.cache_misses = 0u64
+        st.cache_puts = 0u64
+        st.fused_count_calls = 0u64
+    })
+}
+
+priv fn cc_str_col(xs: Vec<str>) -> bh_types.StringColumn {
+    let sc = bh_types.StringColumn.with_capacity(xs.len(), xs.len() * 16u64)
+    for x in xs {
+        sc.push_str(x)
+    }
+    sc
+}
+
+priv fn cc_make_block(
+    ids: Vec<u64>,
+    urls: Vec<str>,
+    tags: Vec<str>,
+    keys: Vec<str>,
+) -> bh_types.Block {
+    let rows = ids.len()
+    bh_types.Block {
+        columns: [
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64(ids.clone()) }
+            bh_types.Column { name: "url", dtype: .String, data: .String(cc_str_col(urls)) }
+            bh_types.Column { name: "tag", dtype: .String, data: .String(cc_str_col(tags)) }
+            bh_types.Column { name: "s", dtype: .String, data: .String(cc_str_col(keys)) }
+        ]
+        rows
+    }
+}
+
+priv fn cc_table_spec(name: str) -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: name.clone()
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "" }
+            bh_storage.ColumnDef { name: "url", dtype: .String, codec: "" }
+            bh_storage.ColumnDef { name: "tag", dtype: .String, codec: "" }
+            bh_storage.ColumnDef { name: "s", dtype: .String, codec: "" }
+        ]
+        order_by: ["id"]
+        engine: .MergeTree
+        index_granularity: 8192u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+}
+
+priv fn cc_insert_4_granule_selective(
+    state: std.sync.Shared<std.sync.Mutex<CcState>>,
+    table: str,
+) fails { bh_storage.Error } {
+    let rows = 32_768u64
+    let ids: Vec<u64> = Vec.with_capacity(rows)
+    let urls: Vec<str> = Vec.with_capacity(rows)
+    let tags: Vec<str> = Vec.with_capacity(rows)
+    let keys: Vec<str> = Vec.with_capacity(rows)
+    let r = 0u64
+    while r < rows {
+        let g = r / 8192u64
+        ids.push(r)
+        // Only granule 2 contains "needle"; granules 0, 1, 3 are empty for `url LIKE '%needle%'`.
+        if g == 2u64 && (r % 100u64) == 0u64 {
+            urls.push("https://example.com/needle/$r")
+        } else {
+            urls.push("https://example.com/other/$r")
+        }
+        // Only rows with even index inside granule 2 have non-empty tag too.
+        if g == 2u64 && (r % 200u64) == 0u64 {
+            tags.push("hot")
+        } else {
+            tags.push("")
+        }
+        // TopK distinct keys: granule 1 has smallest non-empty keys "aa_0000".."aa_0019",
+        // granules 0, 2, 3 have strictly larger keys "zz_...".
+        if g == 1u64 && (r % 8192u64) < 20u64 {
+            let k = r % 8192u64
+            let ks = if k < 10u64 { "aa_0$k" } else { "aa_$k" }
+            keys.push(ks)
+        } else {
+            keys.push("zz_$r")
+        }
+        r += 1u64
+    }
+    let ins_res: std.Result<(), bh_storage.Error> = std.sync.Shared.with_mutex(state, { mut st =>
+        let r: std.Result<(), bh_storage.Error> = try {
+            let _ = st.create_table(cc_table_spec(table))
+            let _ = st.insert("default", table, cc_make_block(ids, urls, tags, keys))?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        r
+    })
+    ins_res?
+}
+
+priv fn cc_exec_sql(sql: str) -> QueryOutput
+    needs { QueryRunner }
+    fails { Error } {
+    QueryRunner.execute(sql, [], .TabSeparated)?
+}
+
+priv fn cc_body_str(out: QueryOutput) -> str {
+    let s: str = try {
+        std.text.from_utf8(out.body)?
+    } catch {
+        std.Malformed { .. } => "<malformed-utf8>",
+    }
+    s
+}
+
+priv fn cc_single_u64(out: QueryOutput) -> u64 {
+    let line = cc_body_str(out).trim()
+    let parsed: u64 = try {
+        std.num.parse_u64(line)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    parsed
+}
+
+priv fn cc_collect_strs(out: QueryOutput) -> Vec<str> {
+    let res: Vec<str> = []
+    let trimmed = cc_body_str(out).trim()
+    if trimmed.len() == 0u64 {
+        return res
+    }
+    for ln in trimmed.lines() {
+        res.push(ln.clone())
+    }
+    res
+}
+
+test "cond_cache e2e: fused wide-string COUNT(*) populates and hits cache (3/4 empty granules)" {
+    let state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    cc_insert_4_granule_selective(state, "t_cc1")?
+
+    provide {
+        CcStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        cc_reset_counters(state)
+        let r1 = cc_exec_sql("SELECT COUNT(*) FROM t_cc1 WHERE url LIKE '%needle%'")?
+        let c1 = cc_single_u64(r1)
+        // Granule 2 has indices 16384..24576; multiples of 100 in [16384, 24576) = 82 rows.
+        assert c1 == 82u64
+        let (fused1, puts1, marks1, empty_bits_ok) = std.sync.Shared.with_mutex(state, { mut st =>
+            let ok = false
+            if st.cache.len() == 1u64 {
+                let e = st.cache[0u64]
+                ok = e.n_marks == 4u64 && cc_count_empty_bits(e.bits.view_of(), 4u64) == 3u64
+            }
+            (st.fused_count_calls, st.cache_puts, st.marks_read, ok)
+        })
+        assert fused1 == 4u64
+        assert puts1 == 1u64
+        assert marks1 == 4u64
+        assert empty_bits_ok
+
+        cc_reset_counters(state)
+        let r2 = cc_exec_sql("SELECT COUNT(*) FROM t_cc1 WHERE url LIKE '%needle%'")?
+        assert cc_single_u64(r2) == 82u64
+        let (hits2, marks2, puts2) = std.sync.Shared.with_mutex(state, { mut st =>
+            (st.cache_hits, st.marks_read, st.cache_puts)
+        })
+        assert hits2 >= 1u64
+        assert marks2 == 1u64
+        assert puts2 == 0u64
+    }
+}
+
+test "cond_cache e2e: multi-conjunct query reuses cached single-conjunct bitset" {
+    let state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    cc_insert_4_granule_selective(state, "t_cc2")?
+
+    provide {
+        CcStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        let r1 = cc_exec_sql("SELECT COUNT(*) FROM t_cc2 WHERE url LIKE '%needle%'")?
+        assert cc_single_u64(r1) == 82u64
+
+        cc_reset_counters(state)
+        let r2 = cc_exec_sql("SELECT COUNT(*) FROM t_cc2 WHERE url LIKE '%needle%' AND tag <> ''")?
+        let c2 = cc_single_u64(r2)
+        // Multiples of 200 in [16384, 24576) = 41 rows.
+        assert c2 == 41u64
+        let (hits2, marks2, distinct2, only_mark2) = std.sync.Shared.with_mutex(state, { mut st =>
+            let ok = st.distinct_marks.len() == 1u64 && st.distinct_marks[0u64].ends_with(":2")
+            (st.cache_hits, st.marks_read, st.distinct_marks.len(), ok)
+        })
+        assert hits2 >= 1u64
+        assert distinct2 == 1u64
+        assert only_mark2
+        assert marks2 == 2u64
+    }
+}
+
+test "cond_cache e2e: TopK distinct keys and heavy boundary ties return identical top-10" {
+    let state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    cc_insert_4_granule_selective(state, "t_cc3")?
+
+    provide {
+        CcStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        cc_reset_counters(state)
+        let q = "SELECT s FROM t_cc3 WHERE s <> '' ORDER BY s LIMIT 10"
+        let r1 = cc_exec_sql(q)?
+        let v1 = cc_collect_strs(r1)
+        assert v1.len() == 10u64
+        assert v1[0u64] == "aa_00"
+        assert v1[9u64] == "aa_09"
+        let (marks1, puts1, topk_empty_ok) = std.sync.Shared.with_mutex(state, { mut st =>
+            let ok = false
+            for e in st.cache {
+                if e.cond_key.starts_with("v1:topk:") && e.n_marks == 4u64 {
+                    ok = cc_count_empty_bits(e.bits.view_of(), 4u64) == 3u64
+                }
+            }
+            (st.marks_read, st.cache_puts, ok)
+        })
+        assert marks1 == 4u64
+        assert puts1 >= 1u64
+        assert topk_empty_ok
+
+        cc_reset_counters(state)
+        let r2 = cc_exec_sql(q)?
+        let v2 = cc_collect_strs(r2)
+        assert v2 == v1
+        let (hits2, marks2) = std.sync.Shared.with_mutex(state, { mut st =>
+            (st.cache_hits, st.marks_read)
+        })
+        assert hits2 >= 1u64
+        assert marks2 == 1u64
+    }
+
+    // Heavy ties at the K-th boundary across granules 0, 1, 2 (500+ tied "mm"), granule 3 strictly "zz".
+    let t_state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move t_state)
+    let t_sh = t_state.share()
+    defer std.sync.Shared.release_mutex(move t_sh)
+    let rows = 32_768u64
+    let ids: Vec<u64> = Vec.with_capacity(rows)
+    let urls: Vec<str> = Vec.with_capacity(rows)
+    let tags: Vec<str> = Vec.with_capacity(rows)
+    let keys: Vec<str> = Vec.with_capacity(rows)
+    let r = 0u64
+    while r < rows {
+        let g = r / 8192u64
+        ids.push(r)
+        urls.push("")
+        tags.push("")
+        if g == 0u64 && r < 4u64 {
+            keys.push("aa_$r")
+        } else if g < 3u64 && (r % 8192u64) < 200u64 {
+            keys.push("mm")
+        } else {
+            keys.push("zz_$r")
+        }
+        r += 1u64
+    }
+    let ins_res: std.Result<(), bh_storage.Error> = std.sync.Shared.with_mutex(t_state, { mut st =>
+        let res: std.Result<(), bh_storage.Error> = try {
+            let _ = st.create_table(cc_table_spec("t_cc3_ties"))
+            let _ = st.insert("default", "t_cc3_ties", cc_make_block(ids, urls, tags, keys))?
+            .Ok(())
+        } catch {
+            bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+        }
+        res
+    })
+    ins_res?
+
+    provide {
+        CcStore(t_sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        let q = "SELECT s FROM t_cc3_ties WHERE s <> '' ORDER BY s LIMIT 10"
+        let r1 = cc_exec_sql(q)?
+        let v1 = cc_collect_strs(r1)
+        assert v1.len() == 10u64
+        assert v1[0u64] == "aa_0"
+        assert v1[3u64] == "aa_3"
+        assert v1[4u64] == "mm"
+        assert v1[9u64] == "mm"
+        let tied_bits_ok = std.sync.Shared.with_mutex(t_state, { mut st =>
+            let ok = false
+            for e in st.cache {
+                if e.cond_key.starts_with("v1:topk:") && e.n_marks == 4u64 {
+                    // Granules 0, 1, 2 contain "aa_*" / tied "mm" -> kept (bit 1).
+                    // Granule 3 contains only "zz_*" -> pruned (bit 0).
+                    let b = e.bits[0u64]
+                    ok = (b & 0x0fu8) == 0x07u8
+                }
+            }
+            ok
+        })
+        assert tied_bits_ok
+
+        cc_reset_counters(t_state)
+        let r2 = cc_exec_sql(q)?
+        let v2 = cc_collect_strs(r2)
+        assert v2 == v1
+        let marks2 = std.sync.Shared.with_mutex(t_state, { mut st => st.marks_read })
+        assert marks2 == 3u64
+    }
+}
+
+test "cond_cache e2e: INSERT bumps epoch for TopK and TRUNCATE/DROP clear cache" {
+    let state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    cc_insert_4_granule_selective(state, "t_cc4")?
+
+    provide {
+        CcStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        let q = "SELECT s FROM t_cc4 WHERE s <> '' ORDER BY s LIMIT 5"
+        let r1 = cc_exec_sql(q)?
+        let v1 = cc_collect_strs(r1)
+        assert v1[0u64] == "aa_00"
+        let epoch_before = bh_storage.TableStore.cond_part_set_epoch("default", "t_cc4")
+
+        // Insert a new row with strictly smaller key "00_new"; epoch must bump and TopK must see it.
+        let ins2: std.Result<(), bh_storage.Error> = std.sync.Shared.with_mutex(state, { mut st =>
+            let res: std.Result<(), bh_storage.Error> = try {
+                let _ = st.insert(
+                    "default", "t_cc4",
+                    cc_make_block([999_999u64], [""], [""], ["00_new"])
+                )?
+                .Ok(())
+            } catch {
+                bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
+            }
+            res
+        })
+        ins2?
+        let epoch_after = bh_storage.TableStore.cond_part_set_epoch("default", "t_cc4")
+        assert epoch_after == epoch_before + 1u64
+
+        let r2 = cc_exec_sql(q)?
+        let v2 = cc_collect_strs(r2)
+        assert v2[0u64] == "00_new"
+
+        // TRUNCATE clears cache cleanly.
+        let _ = cc_exec_sql("TRUNCATE TABLE t_cc4")?
+        let len_after_trunc = std.sync.Shared.with_mutex(state, { mut st => st.cache.len() })
+        assert len_after_trunc == 0u64
+
+        // Re-insert and populate, then verify DROP clears cache cleanly.
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let _ = st.drop_table("default", "t_cc4", true)
+        })
+        cc_insert_4_granule_selective(state, "t_cc4")?
+        let _ = cc_exec_sql(q)?
+        let len_before_drop = std.sync.Shared.with_mutex(state, { mut st => st.cache.len() })
+        assert len_before_drop > 0u64
+        let _ = cc_exec_sql("DROP TABLE t_cc4")?
+        let len_after_drop = std.sync.Shared.with_mutex(state, { mut st => st.cache.len() })
+        assert len_after_drop == 0u64
+    }
+}
+
+test "cond_cache e2e: non-deterministic predicate rand() % 100 = 0 is never cached" {
+    let state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    cc_insert_4_granule_selective(state, "t_cc5")?
+
+    provide {
+        CcStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        cc_reset_counters(state)
+        let _ = cc_exec_sql("SELECT COUNT(*) FROM t_cc5 WHERE rand() % 100 = 0")?
+        let (puts, cache_len) = std.sync.Shared.with_mutex(state, { mut st =>
+            (st.cache_puts, st.cache.len())
+        })
+        assert puts == 0u64
+        assert cache_len == 0u64
+    }
+}
+
+test "cond_cache TOCTOU: epoch change during plan_scan or before commit skips predicate and TopK cache" {
+    let state = std.sync.Shared.new_mutex<CcState>(CcState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let sh = state.share()
+    defer std.sync.Shared.release_mutex(move sh)
+    cc_insert_4_granule_selective(state, "t_cc_race")?
+
+    provide {
+        CcStore(sh)
+        bh_funcs.DefaultFunctions
+        bh_formats.DefaultFormats
+        NoopExternalFiles
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic
+        std.sys.MemFs
+        ExecRunnerWithOptions(ExecOptions { threads: 2u64 })
+    } {
+        // 1. Epoch changes during plan_scan for a predicate scan: no stale bits committed.
+        cc_reset_counters(state)
+        std.sync.Shared.with_mutex(state, { mut st => st.bump_epoch_on_plan = true })
+        let r1 = cc_exec_sql("SELECT COUNT(*) FROM t_cc_race WHERE url LIKE '%needle%'")?
+        assert cc_single_u64(r1) == 82u64
+        let (puts1, len1) = std.sync.Shared.with_mutex(state, { mut st =>
+            (st.cache_puts, st.cache.len())
+        })
+        assert puts1 == 0u64
+        assert len1 == 0u64
+
+        // 2. Epoch changes during plan_scan for a TopK scan: no stale bits committed.
+        cc_reset_counters(state)
+        std.sync.Shared.with_mutex(state, { mut st => st.bump_epoch_on_plan = true })
+        let r2 = cc_exec_sql("SELECT s FROM t_cc_race WHERE s <> '' ORDER BY s LIMIT 5")?
+        let v2 = cc_collect_strs(r2)
+        assert v2[0u64] == "aa_00"
+        let (puts2, len2) = std.sync.Shared.with_mutex(state, { mut st =>
+            (st.cache_puts, st.cache.len())
+        })
+        assert puts2 == 0u64
+        assert len2 == 0u64
+
+        // 3. Epoch changes AFTER prepare_bound_scan_plan:
+        //    bsn_topk_cond_prepare returns inactive and ScanCondAccumulator.commit skips puts.
+        let pctx = bh_plan.PlanContext { current_db: "default" }
+        let parse_res = try {
+            bh_ast.parse("SELECT s FROM t_cc_race WHERE url LIKE '%needle%' ORDER BY s LIMIT 5")?
+        } catch {
+            bh_ast.ParseError { msg, .. } => fail Error { code: 62u32, msg: msg.clone() },
+        }
+        let .Select(sel_ast) = parse_res else {
+            fail Error { code: 43u32, msg: "expected SELECT" }
+        }
+        let bound_stmt = try {
+            provide { bh_plan.EmptySystemCatalog } {
+                bh_plan.analyze_statement(.Select(sel_ast), pctx)?
+            }
+        } catch {
+            bh_plan.PlanError { code, msg } => fail Error { code, msg },
+        }
+        let .Select(bound) = bound_stmt else {
+            fail Error { code: 43u32, msg: "expected bound SELECT" }
+        }
+        let scan_spec = bh_plan.ScanSpec {
+            source_id: 1u64
+            database: "default"
+            table: "t_cc_race"
+            engine: .MergeTree
+            projected_columns: ["url", "s"]
+            prewhere_expr: .None
+            prewhere_cols: []
+            late_mat_cols: []
+            residual_filter: bound.where_clause.clone()
+            size_subcols: []
+            scan_req: bh_storage.ScanRequest {
+                projected_columns: ["url", "s"]
+                key_bounds: []
+                in_sets: []
+                key_or_branches: []
+                limit: .None
+                partition_ids: .None
+            }
+            pruning_description: ""
+            partition_pruning_description: ""
+        }
+        let guard_state = std.sync.Shared.new_mutex<ExecGuardState>(ExecGuardState {
+            current_db: "default"
+            query_id: "cc_race_direct"
+            overrides: ExecGuardOverrides { max_block_size: 65_536u64 }
+        })
+        defer std.sync.Shared.release_mutex<ExecGuardState>(move guard_state)
+        let cancel = new_cancel_token()
+        defer cancel_token_release(move cancel)
+        let deadline = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move deadline)
+        let tracker_opt: Option<std.sync.Shared<bh_storage.MemoryTracker>> =
+            .Some(bh_storage.MemoryTracker.new_shared(0u64))
+        defer release_tracker_handle(move tracker_opt)
+        provide {
+            ExecRuntimeLayer(ExecOptions { threads: 0u64 })
+            ActiveExecGuard(guard_state, cancel, deadline, tracker_opt)
+            bh_trace.NoopTracer
+        } {
+            let trace = bh_trace.TraceMetrics.zero()
+            let prepared = prepare_bound_scan_plan(
+                scan_spec, [], ["url", "s"], "default", mut trace
+            )?
+            assert prepared.cond_plan.has_cacheable
+            let acc = ScanCondAccumulator.new(prepared.cond_plan.clone())
+            assert acc.active
+            acc.record_chunk(
+                prepared.cond_plan.part_names[0u64],
+                ScanChunkCondMarks {
+                    stage0_empty_marks: [0u64]
+                    full_empty_marks: [0u64]
+                }
+            )
+            // Simulate concurrent DDL/merge/drop between snapshot acquisition and TopK prepare / commit.
+            std.sync.Shared.with_mutex(state, { mut st =>
+                cc_bump_epoch(mut st, "default", "t_cc_race")
+            })
+            let topk_ctx = bsn_topk_cond_prepare(
+                mut prepared, bound.order_by.view_of(), 5u64, 0u64
+            )
+            assert !topk_ctx.active
+            cc_reset_counters(state)
+            acc.commit(prepared)
+            let (puts3, len3) = std.sync.Shared.with_mutex(state, { mut st =>
+                (st.cache_puts, st.cache.len())
+            })
+            assert puts3 == 0u64
+            assert len3 == 0u64
+        }
+    }
+}
