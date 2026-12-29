@@ -81,8 +81,16 @@ pub fn HeapTrimGate.maybe_trim(
     true
 }
 
+/// Maximum hysteresis batching quantum (`4 MiB`) between a child `MemoryTracker` and its parent.
+pub const DEFAULT_SYNC_QUANTUM_MAX_BYTES: u64 = 4_194_304u64
+
 /// Lock-free atomic memory tracker supporting an optional parent tracker hierarchy.
 /// `limit == 0u64` represents an unlimited tracker.
+///
+/// Child trackers with a large (`> 4 MiB`) or unlimited effective limit batch updates
+/// to `parent` with hysteresis quantum `sync_quantum` (capped at `4 MiB`), eliminating
+/// root CAS contention across concurrent queries while flushing exact `parent_reported`
+/// bytes on `release_all()` and `release_node()`.
 pub struct MemoryTracker {
     pub used: std.sync.Atomic<u64>
     pub peak: std.sync.Atomic<u64>
@@ -91,6 +99,32 @@ pub struct MemoryTracker {
     priv active_heavy: std.sync.Atomic<u64>
     priv heavy_depth: std.sync.Atomic<u64>
     priv trim_gate: HeapTrimGate
+    priv parent_reported: std.sync.Atomic<u64>
+    priv sync_quantum: u64
+    priv eff_limit: u64
+    priv sync_busy: std.sync.Atomic<bool>
+}
+
+priv fn compute_child_sync_quantum(eff_limit: u64) -> u64 {
+    if eff_limit > 0u64 && eff_limit <= DEFAULT_SYNC_QUANTUM_MAX_BYTES {
+        0u64
+    } else if eff_limit > 0u64 {
+        std.num.min<u64>(DEFAULT_SYNC_QUANTUM_MAX_BYTES, eff_limit / 128u64)
+    } else {
+        DEFAULT_SYNC_QUANTUM_MAX_BYTES
+    }
+}
+
+priv fn min_nonzero_limit(a: u64, b: u64) -> u64 {
+    if a == 0u64 {
+        b
+    } else if b == 0u64 {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 /// Constructs a root `MemoryTracker` (`limit == 0u64` means unlimited).
@@ -103,11 +137,20 @@ pub fn MemoryTracker.new(limit: u64) -> MemoryTracker {
         active_heavy: std.sync.Atomic.new<u64>(0u64)
         heavy_depth: std.sync.Atomic.new<u64>(0u64)
         trim_gate: HeapTrimGate.new()
+        parent_reported: std.sync.Atomic.new<u64>(0u64)
+        sync_quantum: 0u64
+        eff_limit: limit
+        sync_busy: std.sync.Atomic.new<bool>(false)
     }
 }
 
 /// Constructs a child `MemoryTracker` taking ownership of `parent`.
 pub fn MemoryTracker.new_child(limit: u64, move parent: std.sync.Shared<MemoryTracker>) -> MemoryTracker {
+    let parent_lim: u64 = std.sync.Shared.with<MemoryTracker, u64>(parent, |pm: MemoryTracker| -> u64 {
+        pm.effective_limit()
+    })
+    let eff = min_nonzero_limit(limit, parent_lim)
+    let quantum = compute_child_sync_quantum(eff)
     MemoryTracker {
         used: std.sync.Atomic.new<u64>(0u64)
         peak: std.sync.Atomic.new<u64>(0u64)
@@ -116,6 +159,10 @@ pub fn MemoryTracker.new_child(limit: u64, move parent: std.sync.Shared<MemoryTr
         active_heavy: std.sync.Atomic.new<u64>(0u64)
         heavy_depth: std.sync.Atomic.new<u64>(0u64)
         trim_gate: HeapTrimGate.new()
+        parent_reported: std.sync.Atomic.new<u64>(0u64)
+        sync_quantum: quantum
+        eff_limit: eff
+        sync_busy: std.sync.Atomic.new<bool>(false)
     }
 }
 
@@ -131,21 +178,28 @@ pub fn MemoryTracker.new_child_shared(limit: u64, parent: std.sync.Shared<Memory
 }
 
 /// Explicitly releases a `MemoryTracker` node and its optional `parent` reference.
-/// Any unaccounted `used` bytes or active `heavy_depth` on a child node are cleanly
-/// returned to `parent` so ancestor accounting never leaks on error or cancellation.
+/// Any `parent_reported` bytes or active `heavy_depth` on a child node are cleanly
+/// returned to `parent` so ancestor accounting never drifts or leaks on error or cancellation.
 pub fn MemoryTracker.release_node(move mt: MemoryTracker) {
-    let MemoryTracker { used, peak, limit, parent, active_heavy, heavy_depth, trim_gate } = mt
-    let leftover = used.into_inner()
+    let MemoryTracker {
+        used, peak, limit, parent, active_heavy, heavy_depth, trim_gate,
+        parent_reported, sync_quantum, eff_limit, sync_busy
+    } = mt
+    let _ = used.into_inner()
     let _ = peak.into_inner()
     let _ = limit
     let _ = active_heavy.into_inner()
     let leftover_heavy = heavy_depth.into_inner()
+    let leftover_reported = parent_reported.into_inner()
+    let _ = sync_quantum
+    let _ = eff_limit
+    let _ = sync_busy.into_inner()
     HeapTrimGate.release_node(move trim_gate)
     match parent {
         .Some(p) => {
-            if leftover > 0u64 {
+            if leftover_reported > 0u64 {
                 std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
-                    pm.release(leftover)
+                    pm.release(leftover_reported)
                 })
             }
             if leftover_heavy > 0u64 {
@@ -235,6 +289,87 @@ priv fn exceeds_ratio_pct(used: u64, limit: u64, soft_ratio_pct: u64) -> bool {
     lhs_hi > rhs_hi || (lhs_hi == rhs_hi && lhs_lo >= rhs_lo)
 }
 
+priv fn atomic_sat_add_u64(a: std.sync.Atomic<u64>, delta: u64) {
+    if delta == 0u64 {
+        return
+    }
+    loop {
+        let cur = a.load(.Acquire)
+        let next = sat_add_u64(cur, delta)
+        let (_, won): (u64, bool) = a.compare_exchange(
+            cur,
+            next,
+            .AcqRel,
+            .Acquire,
+        )
+        if won {
+            return
+        }
+    }
+}
+
+priv fn atomic_sat_sub_u64(a: std.sync.Atomic<u64>, delta: u64) -> u64 {
+    if delta == 0u64 {
+        return 0u64
+    }
+    loop {
+        let cur = a.load(.Acquire)
+        let next = sat_sub_u64(cur, delta)
+        let (_, won): (u64, bool) = a.compare_exchange(
+            cur,
+            next,
+            .AcqRel,
+            .Acquire,
+        )
+        if won {
+            return cur - next
+        }
+    }
+}
+
+priv fn MemoryTracker.acquire_sync(mt: MemoryTracker) {
+    loop {
+        if !mt.sync_busy.load(.Relaxed) {
+            let (_, won): (bool, bool) = mt.sync_busy.compare_exchange(
+                false,
+                true,
+                .Acquire,
+                .Relaxed,
+            )
+            if won {
+                return
+            }
+        }
+    }
+}
+
+priv fn MemoryTracker.release_sync(mt: MemoryTracker) {
+    mt.sync_busy.store(false, .Release)
+}
+
+/// Reconciles `parent_reported` toward `used` under `sync_busy` when the signed delta
+/// crosses `sync_quantum`, approaches `eff_limit` (positive delta), or drains `used` to 0.
+priv fn MemoryTracker.flush_parent_sync(mt: MemoryTracker, p: std.sync.Shared<MemoryTracker>) {
+    mt.acquire_sync()
+    let cur = mt.used.load(.Acquire)
+    let rep = mt.parent_reported.load(.Acquire)
+    let near_limit = mt.eff_limit > 0u64 && sat_add_u64(cur, mt.sync_quantum) >= mt.eff_limit
+    if cur > rep && (cur - rep >= mt.sync_quantum || near_limit) {
+        let delta = cur - rep
+        std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+            pm.reserve(delta)
+        })
+        mt.parent_reported.store(cur, .Release)
+    } else if rep > cur && (cur == 0u64 || rep - cur >= mt.sync_quantum) {
+        let delta = rep - cur
+        std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+            pm.release(delta)
+        })
+        mt.parent_reported.store(cur, .Release)
+    }
+    mt.release_sync()
+}
+
 /// Attempts to reserve `bytes` within this tracker and all ancestors.
 /// Returns `false` and leaves all trackers unchanged if any limit would be exceeded.
 pub fn MemoryTracker.try_reserve(mt: MemoryTracker, bytes: u64) -> bool {
@@ -242,95 +377,202 @@ pub fn MemoryTracker.try_reserve(mt: MemoryTracker, bytes: u64) -> bool {
         return true
     }
     match mt.parent {
-        .Some(p) => {
-            let parent_ok = std.sync.Shared.with<MemoryTracker, bool>(p, |pm: MemoryTracker| -> bool {
-                pm.try_reserve(bytes)
-            })
-            if !parent_ok {
-                return false
+        .None => {
+            loop {
+                let cur = mt.used.load(.Acquire)
+                if mt.limit > 0u64 && (cur > mt.limit || bytes > mt.limit - cur) {
+                    return false
+                }
+                let next = sat_add_u64(cur, bytes)
+                let (_, won): (u64, bool) = mt.used.compare_exchange(
+                    cur,
+                    next,
+                    .AcqRel,
+                    .Acquire,
+                )
+                if won {
+                    update_peak_atomic(mt.peak, next)
+                    return true
+                }
             }
-        },
-        .None => (),
-    }
-    loop {
-        let cur = mt.used.load(.Acquire)
-        if mt.limit > 0u64 && (cur > mt.limit || bytes > mt.limit - cur) {
-            match mt.parent {
-                .Some(p) => {
-                    std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
-                        pm.release(bytes)
-                    })
-                },
-                .None => (),
-            }
-            return false
         }
-        let next = sat_add_u64(cur, bytes)
-        let (_, won): (u64, bool) = mt.used.compare_exchange(
-            cur,
-            next,
-            .AcqRel,
-            .Acquire,
-        )
-        if won {
-            update_peak_atomic(mt.peak, next)
-            return true
+        .Some(p) => {
+            if mt.sync_quantum == 0u64 {
+                let parent_ok = std.sync.Shared.with<MemoryTracker, bool>(p, |pm: MemoryTracker| -> bool {
+                    pm.try_reserve(bytes)
+                })
+                if !parent_ok {
+                    return false
+                }
+                atomic_sat_add_u64(mt.parent_reported, bytes)
+                loop {
+                    let cur = mt.used.load(.Acquire)
+                    if mt.limit > 0u64 && (cur > mt.limit || bytes > mt.limit - cur) {
+                        let rep_delta = atomic_sat_sub_u64(mt.parent_reported, bytes)
+                        if rep_delta > 0u64 {
+                            std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+                                pm.release(rep_delta)
+                            })
+                        }
+                        return false
+                    }
+                    let next = sat_add_u64(cur, bytes)
+                    let (_, won): (u64, bool) = mt.used.compare_exchange(
+                        cur,
+                        next,
+                        .AcqRel,
+                        .Acquire,
+                    )
+                    if won {
+                        update_peak_atomic(mt.peak, next)
+                        return true
+                    }
+                }
+            }
+            // Hysteresis fast path: reserve locally if within sync_quantum and not near effective limit.
+            let rep_fast = mt.parent_reported.load(.Relaxed)
+            let need_flush = loop {
+                let cur = mt.used.load(.Acquire)
+                if mt.limit > 0u64 && (cur > mt.limit || bytes > mt.limit - cur) {
+                    return false
+                }
+                let next = sat_add_u64(cur, bytes)
+                let near_limit = mt.eff_limit > 0u64 && sat_add_u64(next, mt.sync_quantum) >= mt.eff_limit
+                let over_quantum = next > rep_fast && next - rep_fast >= mt.sync_quantum
+                if near_limit || over_quantum {
+                    break true
+                }
+                let (_, won): (u64, bool) = mt.used.compare_exchange(
+                    cur,
+                    next,
+                    .AcqRel,
+                    .Acquire,
+                )
+                if won {
+                    update_peak_atomic(mt.peak, next)
+                    break false
+                }
+            }
+            if !need_flush {
+                return true
+            }
+            // Slow path: flush positive delta to parent atomically with respect to sibling flushes.
+            mt.acquire_sync()
+            let ok = loop {
+                let cur = mt.used.load(.Acquire)
+                if mt.limit > 0u64 && (cur > mt.limit || bytes > mt.limit - cur) {
+                    break false
+                }
+                let next = sat_add_u64(cur, bytes)
+                let rep = mt.parent_reported.load(.Acquire)
+                let delta = if next > rep { next - rep } else { 0u64 }
+                if delta > 0u64 {
+                    let parent_ok = std.sync.Shared.with<MemoryTracker, bool>(p, |pm: MemoryTracker| -> bool {
+                        pm.try_reserve(delta)
+                    })
+                    if !parent_ok {
+                        break false
+                    }
+                }
+                let (_, won): (u64, bool) = mt.used.compare_exchange(
+                    cur,
+                    next,
+                    .AcqRel,
+                    .Acquire,
+                )
+                if won {
+                    if delta > 0u64 {
+                        mt.parent_reported.store(sat_add_u64(rep, delta), .Release)
+                    }
+                    update_peak_atomic(mt.peak, next)
+                    break true
+                }
+                if delta > 0u64 {
+                    std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+                        pm.release(delta)
+                    })
+                }
+            }
+            mt.release_sync()
+            ok
         }
     }
 }
 
-/// Unconditionally tracks `bytes` (saturating at `std.u64.MAX`), updating peak and forwarding to `parent`.
+/// Unconditionally tracks `bytes` (saturating at `std.u64.MAX`), updating peak and
+/// forwarding to `parent` (batched by `sync_quantum` when non-zero).
 pub fn MemoryTracker.reserve(mt: MemoryTracker, bytes: u64) {
     if bytes == 0u64 {
         return
     }
-    loop {
+    let next = loop {
         let cur = mt.used.load(.Acquire)
-        let next = sat_add_u64(cur, bytes)
+        let n = sat_add_u64(cur, bytes)
         let (_, won): (u64, bool) = mt.used.compare_exchange(
             cur,
-            next,
+            n,
             .AcqRel,
             .Acquire,
         )
         if won {
-            update_peak_atomic(mt.peak, next)
-            break
+            update_peak_atomic(mt.peak, n)
+            break n
         }
     }
     match mt.parent {
         .Some(p) => {
-            std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
-                pm.reserve(bytes)
-            })
+            if mt.sync_quantum == 0u64 {
+                std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+                    pm.reserve(bytes)
+                })
+                atomic_sat_add_u64(mt.parent_reported, bytes)
+            } else {
+                let rep = mt.parent_reported.load(.Relaxed)
+                let delta_up = if next > rep { next - rep } else { rep - next }
+                let near_limit = mt.eff_limit > 0u64 && sat_add_u64(next, mt.sync_quantum) >= mt.eff_limit
+                if delta_up >= mt.sync_quantum || near_limit {
+                    mt.flush_parent_sync(p)
+                }
+            }
         },
         .None => (),
     }
 }
 
-/// Releases `bytes` (saturating at `0u64` to prevent underflow wrap), forwarding to `parent`.
+/// Releases `bytes` (saturating at `0u64` to prevent underflow wrap), forwarding to `parent`
+/// (batched by `sync_quantum` when non-zero, or immediately when `used` reaches `0u64`).
 pub fn MemoryTracker.release(mt: MemoryTracker, bytes: u64) {
     if bytes == 0u64 {
         return
     }
-    loop {
+    let (actual, next): (u64, u64) = loop {
         let cur = mt.used.load(.Acquire)
-        let next = sat_sub_u64(cur, bytes)
+        let n = sat_sub_u64(cur, bytes)
         let (_, won): (u64, bool) = mt.used.compare_exchange(
             cur,
-            next,
+            n,
             .AcqRel,
             .Acquire,
         )
         if won {
-            break
+            break (cur - n, n)
         }
     }
     match mt.parent {
         .Some(p) => {
-            std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
-                pm.release(bytes)
-            })
+            if mt.sync_quantum == 0u64 {
+                let rep_delta = atomic_sat_sub_u64(mt.parent_reported, actual)
+                if rep_delta > 0u64 {
+                    std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+                        pm.release(rep_delta)
+                    })
+                }
+            } else {
+                let rep = mt.parent_reported.load(.Relaxed)
+                if (next == 0u64 && rep > 0u64) || rep >= sat_add_u64(next, mt.sync_quantum) {
+                    mt.flush_parent_sync(p)
+                }
+            }
         },
         .None => (),
     }
@@ -344,6 +586,16 @@ pub fn MemoryTracker.current(mt: MemoryTracker) -> u64 {
 /// Returns the peak tracked memory usage in bytes.
 pub fn MemoryTracker.peak(mt: MemoryTracker) -> u64 {
     mt.peak.load(.Acquire)
+}
+
+/// Returns the number of bytes currently reported by this child tracker to its `parent`.
+pub fn MemoryTracker.parent_reported(mt: MemoryTracker) -> u64 {
+    mt.parent_reported.load(.Acquire)
+}
+
+/// Returns the hysteresis batching quantum used when syncing this tracker to its `parent`.
+pub fn MemoryTracker.sync_quantum(mt: MemoryTracker) -> u64 {
+    mt.sync_quantum
 }
 
 /// Returns the minimum remaining budget across this tracker and all ancestors.
@@ -394,19 +646,23 @@ pub fn memory_ratio_reached(used: u64, limit: u64, pct: u64) -> bool {
 }
 
 /// Releases all bytes currently tracked by this tracker (atomically swapping `used` to 0)
-/// and forwards the released delta to `parent` if present.
+/// and flushes the exact `parent_reported` delta back to `parent` if present.
 pub fn MemoryTracker.release_all(mt: MemoryTracker) {
-    let leftover = mt.used.swap(0u64, .AcqRel)
-    if leftover == 0u64 {
-        return
-    }
     match mt.parent {
         .Some(p) => {
-            std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
-                pm.release(leftover)
-            })
+            mt.acquire_sync()
+            let _ = mt.used.swap(0u64, .AcqRel)
+            let rep = mt.parent_reported.swap(0u64, .AcqRel)
+            if rep > 0u64 {
+                std.sync.Shared.with<MemoryTracker, ()>(p, |pm: MemoryTracker| {
+                    pm.release(rep)
+                })
+            }
+            mt.release_sync()
         }
-        .None => (),
+        .None => {
+            let _ = mt.used.swap(0u64, .AcqRel)
+        }
     }
 }
 

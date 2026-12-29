@@ -511,6 +511,7 @@ pub struct ColumnPartStats {
     pub total_parts: u64
     pub has_size_stream: bool
     pub size_stream_compressed_bytes: u64
+    pub exact_num_defaults: bool = false
 }
 
 /// Summary metadata for a completed or in-progress merge (`system.merges`).
@@ -677,12 +678,22 @@ pub linear struct WorkerMarksHandle {
 }
 
 /// One cached decompressed ClickHouse block inside a worker-local `WorkerReadCtx`.
+/// When `shared_slot != std.u64.MAX`, the block payload lives zero-copy in
+/// `ctx.shared_blocks[shared_slot]` (backed by the shared uncompressed block cache).
 pub struct StreamBlockEntry {
     pub key: str
     pub offset: u64
     pub block_len: u64
     pub data: bh_codec.DecompressBuf
     pub stamp: u64
+    pub shared_slot: u64 = std.u64.MAX
+    pub uncomp_len: u64 = 0u64
+}
+
+/// Linear handle tying a `Shared<Vec<u8>>` decompressed block to its slot in `ctx.blocks`.
+pub linear struct StreamSharedBlock {
+    pub slot: u64
+    pub data: std.sync.Shared<Vec<u8>>
 }
 
 /// One per-stream `pread` read-ahead buffer slot inside a worker-local `WorkerReadCtx`.
@@ -703,6 +714,7 @@ pub struct StreamIoBuf {
 /// for zero-mutex reuse across chunks.
 pub linear struct WorkerReadCtx {
     pub blocks: Vec<StreamBlockEntry>
+    pub shared_blocks: Vec<StreamSharedBlock>
     pub clock: u64
     pub decompress_scratch: bh_codec.DecompressScratch
     pub io_bufs: Vec<StreamIoBuf>
@@ -729,6 +741,7 @@ pub linear struct WorkerReadCtx {
 pub fn WorkerReadCtx.new() -> WorkerReadCtx {
     WorkerReadCtx {
         blocks: Vec.with_capacity(MAX_WORKER_BLOCK_SLOTS)
+        shared_blocks: Vec.new_linear<StreamSharedBlock>()
         clock: 0u64
         decompress_scratch: bh_codec.DecompressScratch.new()
         io_bufs: Vec.with_capacity(MAX_WORKER_IO_BUF_SLOTS)
@@ -781,10 +794,17 @@ priv fn close_worker_marks_handle(move h: WorkerMarksHandle) {
     std.sync.Shared.release(move marks)
 }
 
-/// Releases all worker-local cached `ReadMap`, `Shared<Fd>`, and `Shared<Vec<Mark>>` handles.
+priv fn close_worker_shared_block(move sb: StreamSharedBlock) {
+    let StreamSharedBlock { slot, data } = sb
+    let _ = slot
+    std.sync.Shared.release(move data)
+}
+
+/// Releases all worker-local cached `ReadMap`, `Shared<Fd>`, `Shared<Vec<Mark>>`, and shared block handles.
 pub fn WorkerReadCtx.close(move ctx: WorkerReadCtx) needs { std.sys.Fs } {
     let WorkerReadCtx {
         blocks,
+        shared_blocks,
         clock,
         decompress_scratch,
         io_bufs,
@@ -826,6 +846,9 @@ pub fn WorkerReadCtx.close(move ctx: WorkerReadCtx) needs { std.sys.Fs } {
     let _ = last_filter_decompress_ns
     let _ = last_filter_decode_ns
     let _ = last_filter_events
+    Vec.drain_with<StreamSharedBlock>(move shared_blocks, |move sb: StreamSharedBlock| {
+        close_worker_shared_block(move sb)
+    })
     Vec.drain_with<WorkerMapHandle>(move map_handles, |move h: WorkerMapHandle| {
         close_worker_map_handle(move h)
     })
@@ -1290,6 +1313,100 @@ pub fn WorkerReadCtx.find_block(mut ctx: WorkerReadCtx, key: str, offset: u64) -
     .None
 }
 
+/// Releases any `Shared<Vec<u8>>` attached to `ctx.blocks[slot]` in O(1).
+pub fn WorkerReadCtx.clear_shared_block(mut ctx: WorkerReadCtx, slot: u64) {
+    let sidx = ctx.blocks[slot].shared_slot
+    if sidx == std.u64.MAX {
+        return ()
+    }
+    ctx.blocks[slot].shared_slot = std.u64.MAX
+    ctx.blocks[slot].uncomp_len = 0u64
+    let n = ctx.shared_blocks.len_linear()
+    if sidx >= n {
+        return ()
+    }
+    let opt_sb: Option<StreamSharedBlock> = try {
+        .Some(std.Vec.swap_remove<StreamSharedBlock>(mut ctx.shared_blocks, sidx)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match move opt_sb {
+        .Some(sb) => close_worker_shared_block(move sb),
+        .None => (),
+    }
+    // Keep the swapped-in entry's back-pointer in sync.
+    if sidx < ctx.shared_blocks.len_linear() {
+        let moved_slot = ctx.shared_blocks.view_linear()[sidx].slot
+        if moved_slot < ctx.blocks.len() {
+            ctx.blocks[moved_slot].shared_slot = sidx
+        }
+    }
+}
+
+/// Attaches a `Shared<Vec<u8>>` payload to `ctx.blocks[slot]`, releasing any prior handle.
+pub fn WorkerReadCtx.put_shared_block(
+    mut ctx: WorkerReadCtx,
+    slot: u64,
+    move data: std.sync.Shared<Vec<u8>>,
+    uncomp_len: u64,
+) {
+    WorkerReadCtx.clear_shared_block(mut ctx, slot)
+    let sidx = ctx.shared_blocks.len_linear()
+    ctx.shared_blocks.push_linear(StreamSharedBlock { slot, data: move data })
+    ctx.blocks[slot].shared_slot = sidx
+    ctx.blocks[slot].uncomp_len = uncomp_len
+    ctx.blocks[slot].data.clear_view()
+}
+
+/// Returns the uncompressed byte length of the decoded block in `ctx.blocks[slot]`.
+pub fn WorkerReadCtx.block_data_len(ctx: WorkerReadCtx, slot: u64) -> u64 {
+    if ctx.blocks[slot].shared_slot != std.u64.MAX {
+        ctx.blocks[slot].uncomp_len
+    } else {
+        ctx.blocks[slot].data.len
+    }
+}
+
+/// Borrows the decompressed bytes of `ctx.blocks[slot]` zero-copy (whether owned in
+/// `DecompressBuf` or shared via `ShardedUncompressedBlockCache`).
+pub fn WorkerReadCtx.with_block_bytes<R: ?Discard>(
+    ctx: WorkerReadCtx,
+    slot: u64,
+    f: |[u8]| -> R from { f },
+) -> R {
+    let sidx = ctx.blocks[slot].shared_slot
+    if sidx != std.u64.MAX {
+        std.sync.Shared.with<Vec<u8>, R>(
+            ctx.shared_blocks.view_linear()[sidx].data,
+            |v: Vec<u8>| -> R { f(v.view_of()) },
+        )
+    } else {
+        f(ctx.blocks[slot].data.view())
+    }
+}
+
+/// Copies `take` bytes from `ctx.blocks[slot]` starting at `cur_d` into `dst`.
+/// Used only on the rare cross-block stitching path to avoid disjoint borrow conflicts.
+pub fn WorkerReadCtx.append_block_slice_to(
+    ctx: WorkerReadCtx,
+    slot: u64,
+    cur_d: u64,
+    take: u64,
+    mut dst: Vec<u8>,
+) {
+    let sidx = ctx.blocks[slot].shared_slot
+    if sidx != std.u64.MAX {
+        std.sync.Shared.with<Vec<u8>, ()>(
+            ctx.shared_blocks.view_linear()[sidx].data,
+            |v: Vec<u8>| {
+                dst.push_bytes(v.view_of()[cur_d..cur_d + take])
+            },
+        )
+    } else {
+        dst.push_bytes(ctx.blocks[slot].data.view()[cur_d..cur_d + take])
+    }
+}
+
 /// Reuses an existing slot for `key` in place (1 active block per stream, keeping the
 /// `DecompressBuf` L2/L3-cache-hot and preventing stale-block RSS blowup), or allocates
 /// a new slot / evicts the least-recently-used slot in place while preserving capacity.
@@ -1298,6 +1415,7 @@ pub fn WorkerReadCtx.alloc_slot_for_stream(mut ctx: WorkerReadCtx, key: str) -> 
     let s: u64 = 0u64
     while s < n {
         if ctx.blocks[s].key == key {
+            WorkerReadCtx.clear_shared_block(mut ctx, s)
             ctx.blocks[s].key = ""
             ctx.blocks[s].offset = 0u64
             ctx.blocks[s].block_len = 0u64
@@ -1313,6 +1431,8 @@ pub fn WorkerReadCtx.alloc_slot_for_stream(mut ctx: WorkerReadCtx, key: str) -> 
             block_len: 0u64
             data: bh_codec.DecompressBuf.new()
             stamp: 0u64
+            shared_slot: std.u64.MAX
+            uncomp_len: 0u64
         })
         return n
     }
@@ -1326,6 +1446,7 @@ pub fn WorkerReadCtx.alloc_slot_for_stream(mut ctx: WorkerReadCtx, key: str) -> 
         }
         i += 1u64
     }
+    WorkerReadCtx.clear_shared_block(mut ctx, best)
     ctx.blocks[best].key = ""
     ctx.blocks[best].offset = 0u64
     ctx.blocks[best].block_len = 0u64

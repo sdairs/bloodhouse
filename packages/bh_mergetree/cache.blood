@@ -58,6 +58,27 @@ pub const MARKS_SHARD_MASK: u64 = 15u64
 pub const N_BIN_SHARDS: u64 = 32u64
 pub const BIN_SHARD_MASK: u64 = 31u64
 
+/// Shard count for `ShardedUncompressedBlockCache` (power of 2).
+pub const N_BLOCK_SHARDS: u64 = 64u64
+pub const BLOCK_SHARD_MASK: u64 = 63u64
+
+/// Maximum single decompressed block size admitted into `ShardedUncompressedBlockCache` (4 MiB).
+pub const MAX_CACHED_BLOCK_BYTES: u64 = 262_144u64
+
+priv const BLOCK_HT_EMPTY: u64 = std.u64.MAX
+priv const BLOCK_HT_TOMB: u64 = std.u64.MAX - 1u64
+
+/// Computes a non-sentinel 64-bit hash of `(stream_key, block_offset)` with zero allocations.
+pub fn block_cache_key_hash(stream_key: str, block_offset: u64) -> u64 {
+    let raw = bh_hash.fast_hash_u64_pair(bh_hash.fast_hash_bytes(stream_key), block_offset)
+    if raw >= BLOCK_HT_TOMB { raw - 2u64 } else { raw }
+}
+
+/// Overflow-safe `(limit * pct) / 100`.
+priv fn pct_of_u64(limit: u64, pct: u64) -> u64 {
+    (limit / 100u64) * pct + ((limit % 100u64) * pct) / 100u64
+}
+
 priv fn path_shard_idx(key: str, mask: u64) -> u64 {
     bh_hash.fast_hash_bytes(std.bytes.of_str(key)) & mask
 }
@@ -2128,6 +2149,805 @@ pub struct PartCacheData {
     pub schema_key_to_id: Map<str, u64>
 }
 
+/// Non-linear metadata parallel to `UncompressedBlockShard.slots`.
+/// Keeping `freq` outside the linear `Shared<Vec<u8>>` allows O(1) in-place 2-bit CLOCK updates.
+pub struct BlockCacheMeta {
+    pub key: str
+    pub offset: u64
+    pub hash: u64
+    pub frame_len: u64
+    pub byte_len: u64
+    pub freq: u8
+}
+
+/// One shard of `ShardedUncompressedBlockCache`.
+/// Uses a compact linear-probing hash table (`ht_hash`/`ht_idx`) for zero-allocation lookups
+/// and 2-bit CLOCK (`freq` in `0..=3`) for scan-resistant eviction.
+pub struct UncompressedBlockShard {
+    pub metas: Vec<BlockCacheMeta>
+    pub slots: Vec<std.sync.Shared<Vec<u8>>>
+    pub ht_hash: Vec<u64>
+    pub ht_idx: Vec<u64>
+    pub ht_tombstones: u64
+    pub used_bytes: u64
+    pub clock_hand: u64
+    pub miss_count: u64
+}
+
+pub fn UncompressedBlockShard.new() -> UncompressedBlockShard {
+    UncompressedBlockShard {
+        metas: []
+        slots: Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+        ht_hash: Vec.filled<u64>(16u64, BLOCK_HT_EMPTY)
+        ht_idx: Vec.filled<u64>(16u64, 0u64)
+        ht_tombstones: 0u64
+        used_bytes: 0u64
+        clock_hand: 0u64
+        miss_count: 0u64
+    }
+}
+
+priv fn release_shared_bytes_vec(move v: Vec<std.sync.Shared<Vec<u8>>>) {
+    Vec.drain_with<std.sync.Shared<Vec<u8>>>(move v, |move s: std.sync.Shared<Vec<u8>>| {
+        std.sync.Shared.release(move s)
+    })
+}
+
+pub fn UncompressedBlockShard.release(move sh: UncompressedBlockShard) {
+    let UncompressedBlockShard {
+        metas,
+        slots,
+        ht_hash,
+        ht_idx,
+        ht_tombstones,
+        used_bytes,
+        clock_hand,
+        miss_count,
+    } = sh
+    let _ = metas
+    let _ = ht_hash
+    let _ = ht_idx
+    let _ = ht_tombstones
+    let _ = used_bytes
+    let _ = clock_hand
+    let _ = miss_count
+    release_shared_bytes_vec(move slots)
+}
+
+priv fn next_pow2_min16(n: u64) -> u64 {
+    let cap: u64 = 16u64
+    while cap < n {
+        if cap >= (1u64 << 62u64) {
+            return cap
+        }
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn UncompressedBlockShard.ht_rebuild(mut sh: UncompressedBlockShard, new_cap: u64) {
+    let cap = next_pow2_min16(new_cap)
+    let mask = cap - 1u64
+    let nh = Vec.filled<u64>(cap, BLOCK_HT_EMPTY)
+    let ni = Vec.filled<u64>(cap, 0u64)
+    let i: u64 = 0u64
+    while i < sh.metas.len() {
+        let h = sh.metas[i].hash
+        let p = h & mask
+        while nh[p] != BLOCK_HT_EMPTY {
+            p = (p + 1u64) & mask
+        }
+        nh[p] = h
+        ni[p] = i
+        i += 1u64
+    }
+    sh.ht_hash = nh
+    sh.ht_idx = ni
+    sh.ht_tombstones = 0u64
+}
+
+priv fn UncompressedBlockShard.ht_find_pos(
+    sh: UncompressedBlockShard,
+    hash: u64,
+    key: str,
+    offset: u64,
+) -> Option<u64> {
+    let cap = sh.ht_hash.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask = cap - 1u64
+    let p = hash & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot_h = sh.ht_hash[p]
+        if slot_h == BLOCK_HT_EMPTY {
+            return .None
+        }
+        if slot_h == hash {
+            let idx = sh.ht_idx[p]
+            if idx < sh.metas.len() && sh.metas[idx].offset == offset && sh.metas[idx].key == key {
+                return .Some(p)
+            }
+        }
+        p = (p + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn UncompressedBlockShard.ht_insert(mut sh: UncompressedBlockShard, hash: u64, idx: u64) {
+    let cap = sh.ht_hash.len()
+    let alive = sh.metas.len()
+    if cap == 0u64 || (alive + sh.ht_tombstones + 1u64) * 4u64 >= cap * 3u64 {
+        let target = if alive * 2u64 + 16u64 > cap && sh.ht_tombstones * 4u64 < cap {
+            cap * 2u64
+        } else {
+            next_pow2_min16(alive * 2u64 + 16u64)
+        }
+        sh.ht_rebuild(target)
+    }
+    let ncap = sh.ht_hash.len()
+    let mask = ncap - 1u64
+    let p = hash & mask
+    let first_tomb: u64 = std.u64.MAX
+    let probes: u64 = 0u64
+    while probes < ncap {
+        let slot_h = sh.ht_hash[p]
+        if slot_h == BLOCK_HT_EMPTY {
+            let dst = if first_tomb != std.u64.MAX {
+                sh.ht_tombstones -= 1u64
+                first_tomb
+            } else {
+                p
+            }
+            sh.ht_hash[dst] = hash
+            sh.ht_idx[dst] = idx
+            return ()
+        }
+        if slot_h == BLOCK_HT_TOMB && first_tomb == std.u64.MAX {
+            first_tomb = p
+        }
+        p = (p + 1u64) & mask
+        probes += 1u64
+    }
+    if first_tomb != std.u64.MAX {
+        sh.ht_tombstones -= 1u64
+        sh.ht_hash[first_tomb] = hash
+        sh.ht_idx[first_tomb] = idx
+        return ()
+    }
+    sh.ht_rebuild(next_pow2_min16(alive * 2u64 + 16u64))
+    let rcap = sh.ht_hash.len()
+    let rmask = rcap - 1u64
+    let rp = hash & rmask
+    let rprobes: u64 = 0u64
+    while rprobes < rcap {
+        if sh.ht_hash[rp] == BLOCK_HT_EMPTY {
+            sh.ht_hash[rp] = hash
+            sh.ht_idx[rp] = idx
+            return ()
+        }
+        rp = (rp + 1u64) & rmask
+        rprobes += 1u64
+    }
+}
+
+priv fn UncompressedBlockShard.ht_update_idx(
+    mut sh: UncompressedBlockShard,
+    hash: u64,
+    key: str,
+    offset: u64,
+    new_idx: u64,
+) {
+    match sh.ht_find_pos(hash, key, offset) {
+        .Some(p) => {
+            sh.ht_idx[p] = new_idx
+        },
+        .None => (),
+    }
+}
+
+/// Evicts entry `victim` in O(1) via swap-remove, appending its `Shared<Vec<u8>>` to `dropped`.
+priv fn UncompressedBlockShard.evict_at(
+    mut sh: UncompressedBlockShard,
+    victim: u64,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    let n = sh.metas.len()
+    if victim >= n {
+        return 0u64
+    }
+    let vm_hash = sh.metas[victim].hash
+    let vm_key = sh.metas[victim].key.clone()
+    let vm_off = sh.metas[victim].offset
+    let vm_bytes = sh.metas[victim].byte_len
+    match sh.ht_find_pos(vm_hash, vm_key, vm_off) {
+        .Some(pos) => {
+            sh.ht_hash[pos] = BLOCK_HT_TOMB
+            sh.ht_idx[pos] = 0u64
+            sh.ht_tombstones += 1u64
+        },
+        .None => (),
+    }
+    let last = n - 1u64
+    // CRITICAL: update `last`'s hash-table index BEFORE `swap_remove` shrinks `sh.metas.len()`,
+    // otherwise `ht_find_pos` checks `idx < sh.metas.len()` (`last < last` == false) and leaks
+    // a zombie occupied slot!
+    if victim < last {
+        let m_hash = sh.metas[last].hash
+        let m_key = sh.metas[last].key.clone()
+        let m_off = sh.metas[last].offset
+        sh.ht_update_idx(m_hash, m_key, m_off, victim)
+    }
+    let opt_meta: Option<BlockCacheMeta> = try {
+        .Some(std.Vec.swap_remove<BlockCacheMeta>(mut sh.metas, victim)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let _ = opt_meta
+    let opt_s: Option<std.sync.Shared<Vec<u8>>> = try {
+        .Some(std.Vec.swap_remove<std.sync.Shared<Vec<u8>>>(mut sh.slots, victim)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match move opt_s {
+        .Some(s) => dropped.push_linear(move s),
+        .None => (),
+    }
+    sh.used_bytes = if sh.used_bytes >= vm_bytes { sh.used_bytes - vm_bytes } else { 0u64 }
+    vm_bytes
+}
+
+/// Evicts up to `max_evict` entries with `freq == 0` starting at `clock_hand`.
+priv fn UncompressedBlockShard.evict_cold_up_to(
+    mut sh: UncompressedBlockShard,
+    max_evict: u64,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    let freed: u64 = 0u64
+    let evicted: u64 = 0u64
+    let scanned: u64 = 0u64
+    let start_n = sh.metas.len()
+    while evicted < max_evict && scanned < start_n && sh.metas.len() > 0u64 {
+        if sh.clock_hand >= sh.metas.len() {
+            sh.clock_hand = 0u64
+        }
+        let idx = sh.clock_hand
+        if sh.metas[idx].freq == 0u8 {
+            freed += sh.evict_at(idx, mut dropped)
+            evicted += 1u64
+            if sh.metas.len() > 0u64 && sh.clock_hand >= sh.metas.len() {
+                sh.clock_hand = 0u64
+            }
+        } else {
+            sh.clock_hand += 1u64
+        }
+        scanned += 1u64
+    }
+    freed
+}
+
+/// CLOCK-evicts entries until `sh.used_bytes <= target_used_bytes`.
+priv fn UncompressedBlockShard.clock_evict_to(
+    mut sh: UncompressedBlockShard,
+    target_used_bytes: u64,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    let freed: u64 = 0u64
+    while sh.used_bytes > target_used_bytes && sh.metas.len() > 0u64 {
+        if sh.clock_hand >= sh.metas.len() {
+            sh.clock_hand = 0u64
+        }
+        let idx = sh.clock_hand
+        if sh.metas[idx].freq == 0u8 {
+            freed += sh.evict_at(idx, mut dropped)
+            if sh.metas.len() > 0u64 {
+                sh.clock_hand = if idx >= sh.metas.len() { 0u64 } else { idx }
+            } else {
+                sh.clock_hand = 0u64
+            }
+        } else {
+            sh.metas[idx].freq -= 1u8
+            sh.clock_hand += 1u64
+        }
+    }
+    freed
+}
+
+priv fn UncompressedBlockShard.clear_all(
+    mut sh: UncompressedBlockShard,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    let freed = sh.used_bytes
+    while sh.slots.len_linear() > 0u64 {
+        let opt_s: Option<std.sync.Shared<Vec<u8>>> = try {
+            .Some(std.Vec.pop_linear<std.sync.Shared<Vec<u8>>>(mut sh.slots)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move opt_s {
+            .Some(s) => dropped.push_linear(move s),
+            .None => break,
+        }
+    }
+    sh.metas.clear()
+    sh.ht_hash = Vec.filled<u64>(16u64, BLOCK_HT_EMPTY)
+    sh.ht_idx = Vec.filled<u64>(16u64, 0u64)
+    sh.ht_tombstones = 0u64
+    sh.used_bytes = 0u64
+    sh.clock_hand = 0u64
+    freed
+}
+
+priv fn UncompressedBlockShard.retain_prefix(
+    move sh: UncompressedBlockShard,
+    prefix: str,
+) -> (UncompressedBlockShard, Vec<std.sync.Shared<Vec<u8>>>, u64) {
+    let UncompressedBlockShard {
+        metas,
+        slots,
+        ht_hash,
+        ht_idx,
+        ht_tombstones,
+        used_bytes,
+        clock_hand,
+        miss_count,
+    } = sh
+    let _ = ht_hash
+    let _ = ht_idx
+    let _ = ht_tombstones
+    let _ = used_bytes
+    let _ = clock_hand
+    let kept_metas: Vec<BlockCacheMeta> = []
+    let kept_slots = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    let dropped = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    let kept_bytes: u64 = 0u64
+    let freed_bytes: u64 = 0u64
+    let idx: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<Vec<u8>>>(
+        move slots,
+        |move s: std.sync.Shared<Vec<u8>>| {
+            if idx < metas.len() && !std.text.starts_with(metas[idx].key, prefix.clone()) {
+                kept_bytes += metas[idx].byte_len
+                kept_metas.push(metas[idx].clone())
+                kept_slots.push_linear(move s)
+            } else {
+                if idx < metas.len() {
+                    freed_bytes += metas[idx].byte_len
+                }
+                dropped.push_linear(move s)
+            }
+            idx += 1u64
+        },
+    )
+    let next = UncompressedBlockShard {
+        metas: kept_metas
+        slots: kept_slots
+        ht_hash: Vec.filled<u64>(16u64, BLOCK_HT_EMPTY)
+        ht_idx: Vec.filled<u64>(16u64, 0u64)
+        ht_tombstones: 0u64
+        used_bytes: kept_bytes
+        clock_hand: 0u64
+        miss_count
+    }
+    next.ht_rebuild(next.metas.len() * 2u64 + 16u64)
+    (move next, move dropped, freed_bytes)
+}
+
+priv fn UncompressedBlockShard.evict_part_dirs(
+    move sh: UncompressedBlockShard,
+    part_dirs: Vec<str>,
+) -> (UncompressedBlockShard, Vec<std.sync.Shared<Vec<u8>>>, u64) {
+    let UncompressedBlockShard {
+        metas,
+        slots,
+        ht_hash,
+        ht_idx,
+        ht_tombstones,
+        used_bytes,
+        clock_hand,
+        miss_count,
+    } = sh
+    let _ = ht_hash
+    let _ = ht_idx
+    let _ = ht_tombstones
+    let _ = used_bytes
+    let _ = clock_hand
+    let prefixes: Vec<str> = []
+    for pd in part_dirs {
+        prefixes.push("${pd}/")
+    }
+    let kept_metas: Vec<BlockCacheMeta> = []
+    let kept_slots = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    let dropped = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    let kept_bytes: u64 = 0u64
+    let freed_bytes: u64 = 0u64
+    let idx: u64 = 0u64
+    Vec.drain_with<std.sync.Shared<Vec<u8>>>(
+        move slots,
+        |move s: std.sync.Shared<Vec<u8>>| {
+            let drop = false
+            if idx < metas.len() {
+                for p in prefixes {
+                    if std.text.starts_with(metas[idx].key, p.clone()) {
+                        drop = true
+                        break
+                    }
+                }
+            } else {
+                drop = true
+            }
+            if !drop {
+                kept_bytes += metas[idx].byte_len
+                kept_metas.push(metas[idx].clone())
+                kept_slots.push_linear(move s)
+            } else {
+                if idx < metas.len() {
+                    freed_bytes += metas[idx].byte_len
+                }
+                dropped.push_linear(move s)
+            }
+            idx += 1u64
+        },
+    )
+    let next = UncompressedBlockShard {
+        metas: kept_metas
+        slots: kept_slots
+        ht_hash: Vec.filled<u64>(16u64, BLOCK_HT_EMPTY)
+        ht_idx: Vec.filled<u64>(16u64, 0u64)
+        ht_tombstones: 0u64
+        used_bytes: kept_bytes
+        clock_hand: 0u64
+        miss_count
+    }
+    next.ht_rebuild(next.metas.len() * 2u64 + 16u64)
+    (move next, move dropped, freed_bytes)
+}
+
+/// 64-shard zero-copy decompressed-block buffer pool keyed by `(stream_key, block_offset)`.
+/// Uses 2-bit CLOCK eviction and non-blocking RSS pressure shedding via `server_tracker`.
+pub struct ShardedUncompressedBlockCache {
+    pub shards: Vec<std.sync.Shared<std.sync.Mutex<UncompressedBlockShard>>>
+    pub cap_bytes: u64
+    pub shard_cap: u64
+    pub total_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+    pub server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>
+}
+
+pub fn ShardedUncompressedBlockCache.new(
+    cap_bytes: u64,
+    move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
+) -> ShardedUncompressedBlockCache {
+    let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<UncompressedBlockShard>>>()
+    let i: u64 = 0u64
+    while i < N_BLOCK_SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex<UncompressedBlockShard>(UncompressedBlockShard.new()))
+        i += 1u64
+    }
+    ShardedUncompressedBlockCache {
+        shards
+        cap_bytes
+        shard_cap: cap_bytes / N_BLOCK_SHARDS
+        total_bytes: std.sync.Shared.new_atomic<u64>(0u64)
+        server_tracker: move server_tracker
+    }
+}
+
+pub fn ShardedUncompressedBlockCache.disabled() -> ShardedUncompressedBlockCache {
+    ShardedUncompressedBlockCache.new(0u64, .None)
+}
+
+pub fn ShardedUncompressedBlockCache.release(move bc: ShardedUncompressedBlockCache) {
+    let ShardedUncompressedBlockCache { shards, cap_bytes, shard_cap, total_bytes, server_tracker } = bc
+    let _ = cap_bytes
+    let _ = shard_cap
+    Vec.drain_with<std.sync.Shared<std.sync.Mutex<UncompressedBlockShard>>>(
+        move shards,
+        |move s: std.sync.Shared<std.sync.Mutex<UncompressedBlockShard>>| {
+            std.sync.Shared.release_mutex_with<UncompressedBlockShard>(move s, |move sh: UncompressedBlockShard| {
+                UncompressedBlockShard.release(move sh)
+            })
+        },
+    )
+    std.sync.Shared.release_atomic<u64>(move total_bytes)
+    match move server_tracker {
+        .Some(mt) => bh_storage.MemoryTracker.release_shared(move mt),
+        .None => (),
+    }
+}
+
+pub fn ShardedUncompressedBlockCache.is_enabled(bc: ShardedUncompressedBlockCache) -> bool {
+    bc.cap_bytes > 0u64 && bc.shard_cap > 0u64
+}
+
+pub fn ShardedUncompressedBlockCache.shard_idx(
+    _bc: ShardedUncompressedBlockCache,
+    stream_key: str,
+    block_offset: u64,
+) -> u64 {
+    block_cache_key_hash(stream_key, block_offset) & BLOCK_SHARD_MASK
+}
+
+pub fn ShardedUncompressedBlockCache.total_cached_bytes(bc: ShardedUncompressedBlockCache) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(bc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(.Relaxed)
+    })
+}
+
+pub fn ShardedUncompressedBlockCache.len(bc: ShardedUncompressedBlockCache) -> u64 {
+    let total: u64 = 0u64
+    let view = bc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        total += std.sync.Shared.with_mutex<UncompressedBlockShard, u64>(
+            view[i],
+            |mut sh: UncompressedBlockShard| -> u64 { sh.metas.len() },
+        )
+        i += 1u64
+    }
+    total
+}
+
+/// Checks non-blocking RSS pressure against `server_tracker`:
+/// - `0`: normal (admit)
+/// - `1`: soft (`root_used + cache_bytes >= 72%` of `root_limit`) -> skip & evict up to 2 cold
+/// - `2`: high (`root_used >= 75%` of `root_limit`) -> skip & shrink shard to half
+/// - `3`: critical (`root_used >= 82%` of `root_limit`) -> skip & clear shard
+priv fn ShardedUncompressedBlockCache.pressure_action(bc: ShardedUncompressedBlockCache) -> u8 {
+    match bc.server_tracker {
+        .Some(mt) => {
+            let (root_used, root_limit) = std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64)>(
+                mt,
+                |t: bh_storage.MemoryTracker| -> (u64, u64) {
+                    (t.root_used(), t.root_limit())
+                },
+            )
+            if root_limit == 0u64 {
+                return 0u8
+            }
+            if root_used >= pct_of_u64(root_limit, 82u64) {
+                return 3u8
+            }
+            if root_used >= pct_of_u64(root_limit, 75u64) {
+                return 2u8
+            }
+            let cur_cache = bc.total_cached_bytes()
+            let combined = if cur_cache > std.u64.MAX - root_used { std.u64.MAX } else { root_used + cur_cache }
+            if combined >= pct_of_u64(root_limit, 72u64) {
+                return 1u8
+            }
+            0u8
+        },
+        .None => 0u8,
+    }
+}
+
+/// Looks up `(frame_len, uncomp_len)` without bumping CLOCK frequency or refcounts.
+/// Used by block-skipping header peeks.
+pub fn ShardedUncompressedBlockCache.peek_meta(
+    bc: ShardedUncompressedBlockCache,
+    stream_key: str,
+    block_offset: u64,
+) -> Option<(u64, u64)> {
+    if !bc.is_enabled() {
+        return .None
+    }
+    let h = block_cache_key_hash(stream_key, block_offset)
+    let sh_handle = bc.shards.view_linear()[h & BLOCK_SHARD_MASK]
+    std.sync.Shared.with_mutex<UncompressedBlockShard, Option<(u64, u64)>>(
+        sh_handle,
+        |mut sh: UncompressedBlockShard| -> Option<(u64, u64)> {
+            match sh.ht_find_pos(h, stream_key, block_offset) {
+                .Some(pos) => {
+                    let idx = sh.ht_idx[pos]
+                    .Some((sh.metas[idx].frame_len, sh.metas[idx].byte_len))
+                },
+                .None => .None,
+            }
+        },
+    )
+}
+
+/// Looks up `(stream_key, block_offset)`. On hit, saturating-increments 2-bit CLOCK `freq`
+/// and returns `(shared_data, frame_len, byte_len)`.
+pub fn ShardedUncompressedBlockCache.get(
+    bc: ShardedUncompressedBlockCache,
+    stream_key: str,
+    block_offset: u64,
+) -> Option<(std.sync.Shared<Vec<u8>>, u64, u64)> {
+    if !bc.is_enabled() {
+        return .None
+    }
+    let h = block_cache_key_hash(stream_key, block_offset)
+    let sh_handle = bc.shards.view_linear()[h & BLOCK_SHARD_MASK]
+    let pressure_needed = false
+    let hit = std.sync.Shared.with_mutex<UncompressedBlockShard, Option<(std.sync.Shared<Vec<u8>>, u64, u64)>>(
+        sh_handle,
+        |mut sh: UncompressedBlockShard| -> Option<(std.sync.Shared<Vec<u8>>, u64, u64)> {
+            match sh.ht_find_pos(h, stream_key, block_offset) {
+                .Some(pos) => {
+                    let idx = sh.ht_idx[pos]
+                    let f = sh.metas[idx].freq
+                    sh.metas[idx].freq = if f < 3u8 { f + 1u8 } else { 3u8 }
+                    let cloned = std.sync.Shared.share(sh.slots.view_linear()[idx])
+                    .Some((move cloned, sh.metas[idx].frame_len, sh.metas[idx].byte_len))
+                },
+                .None => {
+                    sh.miss_count += 1u64
+                    if (sh.miss_count & 15u64) == 0u64 {
+                        pressure_needed = true
+                    }
+                    .None
+                },
+            }
+        },
+    )
+    if pressure_needed {
+        let action = bc.pressure_action()
+        if action >= 2u8 {
+            let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
+                sh_handle,
+                |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
+                    let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+                    let f: u64 = if action == 3u8 {
+                        sh.clear_all(mut out)
+                    } else {
+                        sh.clock_evict_to(sh.used_bytes / 2u64, mut out)
+                    }
+                    (move out, f)
+                },
+            )
+            atomic_sub_sat(bc.total_bytes, freed)
+            release_shared_bytes_vec(move dropped)
+        }
+    }
+    move hit
+}
+
+/// Inserts a decompressed block into the cache if enabled, admissible, and not under pressure.
+/// Returns `true` if inserted (or already present); releases any evicted handles outside lock.
+pub fn ShardedUncompressedBlockCache.insert(
+    bc: ShardedUncompressedBlockCache,
+    stream_key: str,
+    block_offset: u64,
+    frame_len: u64,
+    move data: std.sync.Shared<Vec<u8>>,
+    byte_len: u64,
+) -> bool {
+    if !bc.is_enabled() || byte_len > MAX_CACHED_BLOCK_BYTES || byte_len > bc.shard_cap {
+        std.sync.Shared.release(move data)
+        return false
+    }
+    let action = bc.pressure_action()
+    let h = block_cache_key_hash(stream_key, block_offset)
+    let sh_handle = bc.shards.view_linear()[h & BLOCK_SHARD_MASK]
+    let (dropped, freed, added, inserted) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64, bool)>(
+        sh_handle,
+        |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64, bool) {
+            let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+            if action == 3u8 {
+                let f = sh.clear_all(mut out)
+                out.push_linear(move data)
+                return (move out, f, 0u64, false)
+            }
+            if action == 2u8 {
+                let f = sh.clock_evict_to(sh.used_bytes / 2u64, mut out)
+                out.push_linear(move data)
+                return (move out, f, 0u64, false)
+            }
+            if action == 1u8 {
+                let f = sh.evict_cold_up_to(2u64, mut out)
+                out.push_linear(move data)
+                return (move out, f, 0u64, false)
+            }
+            match sh.ht_find_pos(h, stream_key, block_offset) {
+                .Some(pos) => {
+                    let idx = sh.ht_idx[pos]
+                    let f = sh.metas[idx].freq
+                    sh.metas[idx].freq = if f < 3u8 { f + 1u8 } else { 3u8 }
+                    out.push_linear(move data)
+                    return (move out, 0u64, 0u64, true)
+                },
+                .None => (),
+            }
+            let target_used = bc.shard_cap - byte_len
+            let f = sh.clock_evict_to(target_used, mut out)
+            let new_idx = sh.metas.len()
+            sh.metas.push(BlockCacheMeta {
+                key: stream_key.clone()
+                offset: block_offset
+                hash: h
+                frame_len
+                byte_len
+                freq: 0u8
+            })
+            sh.slots.push_linear(move data)
+            sh.ht_insert(h, new_idx)
+            sh.used_bytes += byte_len
+            (move out, f, byte_len, true)
+        },
+    )
+    if freed > 0u64 {
+        atomic_sub_sat(bc.total_bytes, freed)
+    }
+    if added > 0u64 {
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(bc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 {
+            a.fetch_add(added, .Relaxed)
+        })
+    }
+    release_shared_bytes_vec(move dropped)
+    inserted
+}
+
+/// Evicts every cached block whose stream key starts with `prefix`.
+pub fn ShardedUncompressedBlockCache.evict_prefix(
+    bc: ShardedUncompressedBlockCache,
+    prefix: str,
+) {
+    if !bc.is_enabled() {
+        return ()
+    }
+    let total_freed: u64 = 0u64
+    let view = bc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
+            view[i],
+            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
+                let placeholder = UncompressedBlockShard.new()
+                let prev = std.mem.replace<UncompressedBlockShard>(mut sh, move placeholder)
+                let (next, d, f) = prev.retain_prefix(prefix)
+                let old_ph = std.mem.replace<UncompressedBlockShard>(mut sh, move next)
+                UncompressedBlockShard.release(move old_ph)
+                (move d, f)
+            },
+        )
+        total_freed += freed
+        release_shared_bytes_vec(move dropped)
+        i += 1u64
+    }
+    atomic_sub_sat(bc.total_bytes, total_freed)
+}
+
+/// Evicts every cached block belonging to any directory in `part_dirs`.
+pub fn ShardedUncompressedBlockCache.evict_part_dirs(
+    bc: ShardedUncompressedBlockCache,
+    part_dirs: Vec<str>,
+) {
+    if !bc.is_enabled() || part_dirs.len() == 0u64 {
+        return ()
+    }
+    let total_freed: u64 = 0u64
+    let view = bc.shards.view_linear()
+    let i: u64 = 0u64
+    while i < view.len() {
+        let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
+            view[i],
+            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
+                let placeholder = UncompressedBlockShard.new()
+                let prev = std.mem.replace<UncompressedBlockShard>(mut sh, move placeholder)
+                let (next, d, f) = prev.evict_part_dirs(part_dirs.clone())
+                let old_ph = std.mem.replace<UncompressedBlockShard>(mut sh, move next)
+                UncompressedBlockShard.release(move old_ph)
+                (move d, f)
+            },
+        )
+        total_freed += freed
+        release_shared_bytes_vec(move dropped)
+        i += 1u64
+    }
+    atomic_sub_sat(bc.total_bytes, total_freed)
+}
+
+/// Evicts every cached block belonging to a single part directory `part_dir`.
+pub fn ShardedUncompressedBlockCache.evict_part_dir(
+    bc: ShardedUncompressedBlockCache,
+    part_dir: str,
+) {
+    bc.evict_part_dirs([part_dir.clone()])
+}
+
 /// Thread-safe cache shared by a single `TableStore` layer instance.
 pub struct PartCache {
     pub data: std.sync.Shared<std.sync.Mutex<PartCacheData>>
@@ -2136,10 +2956,14 @@ pub struct PartCache {
     pub part_meta_cache: ShardedPartMetaCache
     pub read_map_cache: ShardedReadMapCache
     pub fd_cache: ShardedFdCache
+    pub block_cache: ShardedUncompressedBlockCache
     pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
-pub fn PartCache.new() -> PartCache {
+pub fn PartCache.new_with_block_cache(
+    uncompressed_cache_bytes: u64,
+    move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
+) -> PartCache {
     let cache_gen = std.sync.Shared.new_atomic<u64>(0u64)
     PartCache {
         data: std.sync.Shared.new_mutex<PartCacheData>(PartCacheData {
@@ -2159,18 +2983,35 @@ pub fn PartCache.new() -> PartCache {
         part_meta_cache: ShardedPartMetaCache.new()
         read_map_cache: ShardedReadMapCache.new_with_gen(std.sync.Shared.share(cache_gen))
         fd_cache: ShardedFdCache.new_with_gen(std.sync.Shared.share(cache_gen), MAX_CACHED_FDS)
+        block_cache: ShardedUncompressedBlockCache.new(uncompressed_cache_bytes, move server_tracker)
         cache_gen
     }
 }
 
+pub fn PartCache.new() -> PartCache {
+    PartCache.new_with_block_cache(0u64, .None)
+}
+
+pub fn PartCache.new_with_cap(cap_bytes: u64) -> PartCache {
+    PartCache.new_with_block_cache(cap_bytes, .None)
+}
+
+pub fn PartCache.new_with_server_tracker(
+    cap_bytes: u64,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+) -> PartCache {
+    PartCache.new_with_block_cache(cap_bytes, .Some(std.sync.Shared.share(tracker)))
+}
+
 pub fn PartCache.release(move cache: PartCache) needs { std.sys.Fs } {
-    let PartCache { data, plan_marks, marks_cache, part_meta_cache, read_map_cache, fd_cache, cache_gen } = cache
+    let PartCache { data, plan_marks, marks_cache, part_meta_cache, read_map_cache, fd_cache, block_cache, cache_gen } = cache
     std.sync.Shared.release_mutex(move data)
     PlanMarksCache.release(move plan_marks)
     ShardedMarksCache.release(move marks_cache)
     ShardedPartMetaCache.release(move part_meta_cache)
     ShardedReadMapCache.release(move read_map_cache)
     ShardedFdCache.release(move fd_cache)
+    ShardedUncompressedBlockCache.release(move block_cache)
     std.sync.Shared.release_atomic<u64>(move cache_gen)
 }
 
@@ -3536,6 +4377,7 @@ pub fn cached_part_col_stats(
         }
         let is_sparse = subs.len() > 0u64 && subs[0u64].ends_with(".sparse.idx")
         let num_defaults: u64 = 0u64
+        let exact_num_defaults = false
         let sci: u64 = 0u64
         while sci < snap.serialization.columns.len() {
             if snap.serialization.columns[sci].name == cname {
@@ -3543,6 +4385,7 @@ pub fn cached_part_col_stats(
                     is_sparse = true
                 }
                 num_defaults = snap.serialization.columns[sci].num_defaults
+                exact_num_defaults = snap.serialization.columns[sci].exact_num_defaults
                 break
             }
             sci += 1u64
@@ -3606,6 +4449,7 @@ pub fn cached_part_col_stats(
             total_parts: 1u64
             has_size_stream
             size_stream_compressed_bytes
+            exact_num_defaults
         })
         ci += 1u64
     }
@@ -3659,6 +4503,7 @@ pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) ne
     }
     drain_prefix_read_maps_sharded(cache.read_map_cache, prefix)
     drain_prefix_fds_sharded(cache.fd_cache, prefix)
+    ShardedUncompressedBlockCache.evict_prefix(cache.block_cache, prefix)
 }
 
 /// Evicts mark-cache entries whose key is a removed part directory or lies under it.
@@ -3768,4 +4613,5 @@ pub fn invalidate_parts_surgical(
     }
     drain_part_dir_read_maps_sharded(cache.read_map_cache, part_dirs)
     drain_part_dir_fds_sharded(cache.fd_cache, part_dirs)
+    ShardedUncompressedBlockCache.evict_part_dirs(cache.block_cache, part_dirs)
 }

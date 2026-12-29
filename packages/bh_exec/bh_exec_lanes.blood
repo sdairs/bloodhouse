@@ -932,7 +932,7 @@ pub fn exec_parallel_scan_to_sink(
     }
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
-    let heavy_slot = enter_heavy_query_slot()
+    let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
     let bs = effective_block_size()
@@ -1400,7 +1400,62 @@ priv fn lane_combine_blocks_cols(
     bh_types.Block { columns: cols, rows: rows }
 }
 
-priv fn lane_agg_feed_block(
+@derive(Copy)
+priv struct LanePressureState {
+    blocks_fed: u64
+    was_under_pressure: bool
+    cached_coop_limit: u64
+    cached_global_pressure: bool
+    cached_coop_pressure: bool
+    cached_emergency: bool
+}
+
+priv fn LanePressureState.new() -> LanePressureState {
+    LanePressureState {
+        blocks_fed: 0u64
+        was_under_pressure: false
+        cached_coop_limit: 0u64
+        cached_global_pressure: false
+        cached_coop_pressure: false
+        cached_emergency: false
+    }
+}
+
+priv fn lane_agg_poll_pressure(
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    high_water_pct: u64,
+    mut pressure: LanePressureState
+) -> (u64, bool, bool, bool) {
+    let should_poll = (pressure.blocks_fed & 7u64) == 0u64 || pressure.was_under_pressure
+    pressure.blocks_fed += 1u64
+    if should_poll {
+        let (eff_limit, cur_used, emergency, root_limit, root_used, root_active): (u64, u64, bool, u64, u64, u64) =
+            std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64, bool, u64, u64, u64)>(
+                tracker,
+                |mt: bh_storage.MemoryTracker| -> (u64, u64, bool, u64, u64, u64) {
+                    let (rl, ru, ra) = mt.root_pressure_snapshot()
+                    (mt.effective_limit(), mt.current(), mt.should_spill(62u64), rl, ru, ra)
+                }
+            )
+        let global_pressure = bh_storage.memory_ratio_reached(root_used, root_limit, 72u64)
+        let coop_limit = cooperative_agg_budget(eff_limit, root_limit, root_active)
+        let coop_pressure = coop_limit > 0u64 && coop_limit < eff_limit
+            && bh_storage.memory_ratio_reached(cur_used, coop_limit, high_water_pct)
+        pressure.was_under_pressure = global_pressure || coop_pressure || emergency
+        pressure.cached_coop_limit = coop_limit
+        pressure.cached_global_pressure = global_pressure
+        pressure.cached_coop_pressure = coop_pressure
+        pressure.cached_emergency = emergency
+    }
+    (
+        pressure.cached_coop_limit,
+        pressure.cached_global_pressure,
+        pressure.cached_coop_pressure,
+        pressure.cached_emergency
+    )
+}
+
+priv fn lane_agg_feed_block_with_pressure(
     mut agg: bh_agg.Aggregator,
     agg_plan: BoundAggPlan,
     move work: bh_types.Block,
@@ -1411,6 +1466,7 @@ priv fn lane_agg_feed_block(
     high_water_pct: u64,
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
+    mut pressure: LanePressureState,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> ()
@@ -1423,18 +1479,9 @@ priv fn lane_agg_feed_block(
     let effective_min_worker = min_worker_spill_bytes
     let n_w = if worker_count > 0u64 { worker_count } else { 1u64 }
     let est_bytes = agg.estimated_bytes()
-    let (eff_limit, cur_used, emergency, root_limit, root_used, root_active): (u64, u64, bool, u64, u64, u64) =
-        std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64, bool, u64, u64, u64)>(
-            tracker,
-            |mt: bh_storage.MemoryTracker| -> (u64, u64, bool, u64, u64, u64) {
-                let (rl, ru, ra) = mt.root_pressure_snapshot()
-                (mt.effective_limit(), mt.current(), mt.should_spill(62u64), rl, ru, ra)
-            }
-        )
-    let global_pressure = bh_storage.memory_ratio_reached(root_used, root_limit, 72u64)
-    let coop_limit = cooperative_agg_budget(eff_limit, root_limit, root_active)
-    let coop_pressure = coop_limit > 0u64 && coop_limit < eff_limit
-        && bh_storage.memory_ratio_reached(cur_used, coop_limit, high_water_pct)
+    let (coop_limit, global_pressure, coop_pressure, emergency) = lane_agg_poll_pressure(
+        tracker, high_water_pct, mut pressure
+    )
     let effective_pct = if global_pressure || coop_pressure { 1u64 } else { high_water_pct }
     let target_bytes = agg_worker_spill_target(
         coop_limit, low_water_pct, n_w, emergency || global_pressure, est_bytes, effective_min_worker
@@ -1454,6 +1501,31 @@ priv fn lane_agg_feed_block(
     }
 }
 
+priv fn lane_agg_feed_block(
+    mut agg: bh_agg.Aggregator,
+    agg_plan: BoundAggPlan,
+    move work: bh_types.Block,
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    worker_count: u64,
+    gate: std.sync.Shared<bh_agg.TopKKeyGate>,
+    mut local_snap: bh_agg.TopKThresholdSnap,
+    high_water_pct: u64,
+    low_water_pct: u64,
+    min_worker_spill_bytes: u64,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics
+) -> ()
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    let pressure = LanePressureState.new()
+    lane_agg_feed_block_with_pressure(
+        mut agg, agg_plan, move work, tracker, worker_count,
+        gate, mut local_snap,
+        high_water_pct, low_water_pct, min_worker_spill_bytes,
+        mut pressure, mut stats, mut trace
+    )?
+}
+
 priv fn lane_agg_feed_selected_block(
     mut agg: bh_agg.Aggregator,
     agg_plan: BoundAggPlan,
@@ -1466,6 +1538,7 @@ priv fn lane_agg_feed_selected_block(
     high_water_pct: u64,
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
+    mut pressure: LanePressureState,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> ()
@@ -1481,18 +1554,9 @@ priv fn lane_agg_feed_selected_block(
     let effective_min_worker = min_worker_spill_bytes
     let n_w = if worker_count > 0u64 { worker_count } else { 1u64 }
     let est_bytes = agg.estimated_bytes()
-    let (eff_limit, cur_used, emergency, root_limit, root_used, root_active): (u64, u64, bool, u64, u64, u64) =
-        std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64, bool, u64, u64, u64)>(
-            tracker,
-            |mt: bh_storage.MemoryTracker| -> (u64, u64, bool, u64, u64, u64) {
-                let (rl, ru, ra) = mt.root_pressure_snapshot()
-                (mt.effective_limit(), mt.current(), mt.should_spill(62u64), rl, ru, ra)
-            }
-        )
-    let global_pressure = bh_storage.memory_ratio_reached(root_used, root_limit, 72u64)
-    let coop_limit = cooperative_agg_budget(eff_limit, root_limit, root_active)
-    let coop_pressure = coop_limit > 0u64 && coop_limit < eff_limit
-        && bh_storage.memory_ratio_reached(cur_used, coop_limit, high_water_pct)
+    let (coop_limit, global_pressure, coop_pressure, emergency) = lane_agg_poll_pressure(
+        tracker, high_water_pct, mut pressure
+    )
     let effective_pct = if global_pressure || coop_pressure { 1u64 } else { high_water_pct }
     let target_bytes = agg_worker_spill_target(
         coop_limit, low_water_pct, n_w, emergency || global_pressure, est_bytes, effective_min_worker
@@ -1608,6 +1672,7 @@ priv fn lane_scan_agg_worker(
     let parts_seen: Vec<str> = []
     let n_stripes = stripes.len()
     let n_chunks = chunks.len()
+    let pressure = LanePressureState.new()
     let feed_err: Option<Error> = try {
         loop {
             let si = next_idx.fetch_add(1u64, .Relaxed)
@@ -1813,7 +1878,7 @@ priv fn lane_scan_agg_worker(
                                     mut agg, agg_plan, move blk, sel, tracker_child, workers,
                                     gate_child, mut local_snap,
                                     high_water_pct, low_water_pct, min_worker_spill_bytes,
-                                    mut stats, mut trace
+                                    mut pressure, mut stats, mut trace
                                 )?
                                 if agg_node_id > 0u64 {
                                     let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
@@ -1860,11 +1925,11 @@ priv fn lane_scan_agg_worker(
                 let agg_in_rows = out.rows
                 let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(out) } else { 0u64 }
                 let agg_snap = op_perf_begin(agg_node_id)
-                lane_agg_feed_block(
+                lane_agg_feed_block_with_pressure(
                     mut agg, agg_plan, move out, tracker_child, workers,
                     gate_child, mut local_snap,
                     high_water_pct, low_water_pct, min_worker_spill_bytes,
-                    mut stats, mut trace
+                    mut pressure, mut stats, mut trace
                 )?
                 if agg_node_id > 0u64 {
                     let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
@@ -1946,6 +2011,7 @@ priv fn lane_numbers_agg_worker(
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
+    let pressure = LanePressureState.new()
     let feed_err: Option<Error> = try {
         loop {
             let idx = next_idx.fetch_add(1u64, .Relaxed)
@@ -1984,11 +2050,11 @@ priv fn lane_numbers_agg_worker(
             let agg_in_rows = out.rows
             let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(out) } else { 0u64 }
             let agg_snap = op_perf_begin(agg_node_id)
-            lane_agg_feed_block(
+            lane_agg_feed_block_with_pressure(
                 mut agg, agg_plan, move out, tracker_child, workers,
                 gate_child, mut local_snap,
                 high_water_pct, low_water_pct, min_worker_spill_bytes,
-                mut stats, mut trace
+                mut pressure, mut stats, mut trace
             )?
             if agg_node_id > 0u64 {
                 let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
@@ -2069,6 +2135,7 @@ priv fn lane_parquet_agg_worker(
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
     let parts_seen: Vec<str> = []
+    let pressure = LanePressureState.new()
     let feed_err: Option<Error> = try {
         loop {
             let idx = next_idx.fetch_add(1u64, .Relaxed)
@@ -2104,11 +2171,11 @@ priv fn lane_parquet_agg_worker(
             let agg_in_rows = out.rows
             let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(out) } else { 0u64 }
             let agg_snap = op_perf_begin(agg_node_id)
-            lane_agg_feed_block(
+            lane_agg_feed_block_with_pressure(
                 mut agg, agg_plan, move out, tracker_child, workers,
                 gate_child, mut local_snap,
                 high_water_pct, low_water_pct, min_worker_spill_bytes,
-                mut stats, mut trace
+                mut pressure, mut stats, mut trace
             )?
             if agg_node_id > 0u64 {
                 let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
@@ -2269,7 +2336,7 @@ pub fn exec_parallel_scan_to_agg(
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
     let stripes = bsn_effective_scan_stripes(prepared.scan_plan, total)
-    let heavy_slot = enter_heavy_query_slot()
+    let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
     let workers = work_proportional_workers(
@@ -2574,6 +2641,7 @@ priv fn lane_scan_join_agg_worker(
     let n_stripes = stripes.len()
     let n_chunks = chunks.len()
     let n_stages = metas.len()
+    let pressure = LanePressureState.new()
     let feed_err: Option<Error> = try {
         let ht_view = my_hts.view_linear()
         loop {
@@ -2678,11 +2746,11 @@ priv fn lane_scan_join_agg_worker(
                         0u64
                     }
                     let agg_snap = op_perf_begin(agg_node_id)
-                    lane_agg_feed_block(
+                    lane_agg_feed_block_with_pressure(
                         mut agg, agg_plan, move cur, tracker_child, workers,
                         gate_child, mut local_snap,
                         high_water_pct, low_water_pct, min_worker_spill_bytes,
-                        mut stats, mut trace
+                        mut pressure, mut stats, mut trace
                     )?
                     if agg_node_id > 0u64 {
                         let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
@@ -2766,7 +2834,7 @@ pub fn exec_parallel_scan_join_to_agg(
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
     let stripes = bsn_effective_scan_stripes(prepared.scan_plan, total)
-    let heavy_slot = enter_heavy_query_slot()
+    let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
     let workers = work_proportional_workers(
@@ -2888,6 +2956,7 @@ pub fn exec_parallel_scan_join_to_agg(
         let tail_cfg = agg_config_for_worker(total_budget, spill_dir, "agg_tail_u${tail_uid}", 0u64, 1u64, trace_on)
         let tail_agg_opt: Option<bh_agg.Aggregator> = .None
         let tail_snap = bh_agg.TopKThresholdSnap.empty()
+        let tail_pressure = LanePressureState.new()
         let tail_err: Option<Error> = try {
             let s_view = stages.view_linear()
             let s = 0u64
@@ -2987,11 +3056,11 @@ pub fn exec_parallel_scan_join_to_agg(
                                 }
                                 let a_snap = op_perf_begin(agg_node_id)
                                 let feed_res: std.Result<(), Error> = try {
-                                    lane_agg_feed_block(
+                                    lane_agg_feed_block_with_pressure(
                                         mut ta, agg_plan, move tail, shared_tracker, 1u64,
                                         shared_gate, mut tail_snap,
                                         high_water_pct, low_water_pct, min_worker_spill_bytes,
-                                        mut stats, mut trace
+                                        mut tail_pressure, mut stats, mut trace
                                     )?
                                     .Ok(())
                                 } catch {
@@ -3442,7 +3511,7 @@ pub fn exec_parallel_scan_spilled_join_to_agg(
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
     let stripes = bsn_effective_scan_stripes(prepared.scan_plan, total)
-    let heavy_slot = enter_heavy_query_slot()
+    let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
     let workers = work_proportional_workers(
@@ -4589,7 +4658,7 @@ pub fn exec_parallel_scan_to_sort(
     let chunks = prepared.scan_plan.chunks.clone()
     let total = chunks.len()
     let stripes = bsn_effective_scan_stripes(prepared.scan_plan, total)
-    let heavy_slot = enter_heavy_query_slot()
+    let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
     let bs = effective_block_size()

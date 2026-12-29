@@ -203,6 +203,294 @@ priv fn pipeline_peel_frame(phys: bh_plan.PhysicalPlan, root_node_id: u64) -> Po
     frame
 }
 
+priv fn pipeline_ts_column_stats(
+    db: str,
+    table: str
+) -> Vec<bh_storage.ColumnPartStats> needs { bh_storage.TableStore } fails { Error } {
+    try {
+        bh_storage.TableStore.column_stats(db, table)?
+    } catch {
+        bh_storage.Error { code: c, msg: m } => fail storage_err(c, m),
+    }
+}
+
+priv fn pipeline_is_zero_int_lit(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Alias { expr, .. } => pipeline_is_zero_int_lit(expr.get().clone()),
+        .Constant { value, .. } => match value {
+            .UInt64(v) => v == 0u64,
+            .Int64(v) => v == 0i64,
+            .Bool(v) => !v,
+            .Date(v) => v == 0u16,
+            .DateTime(v) => v == 0u32,
+            .Date32(v) => v == 0i32,
+            .IPv4(v) => v == 0u32,
+            .Enum8(v) => v == 0i8,
+            .Enum16(v) => v == 0i16,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn pipeline_is_empty_str_lit(e: bh_plan.BoundExpr) -> bool {
+    match e {
+        .Alias { expr, .. } => pipeline_is_empty_str_lit(expr.get().clone()),
+        .Constant { value: .String(s), .. } => s.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn pipeline_extract_default_cmp_side(
+    col_expr: bh_plan.BoundExpr,
+    lit_expr: bh_plan.BoundExpr,
+    op: bh_ast.BinaryOp,
+    col_on_left: bool,
+    spec: bh_storage.TableSpec
+) -> Option<(str, bool)> {
+    match col_expr {
+        .Alias { expr, .. } => pipeline_extract_default_cmp_side(
+            expr.get().clone(), lit_expr, op, col_on_left, spec
+        ),
+        .Column { cref, dtype } => {
+            match dtype {
+                .Nullable(_) | .LowCardinality(_) | .Float32 | .Float64 => return .None,
+                _ => (),
+            }
+            let raw_name = cref.name
+            let pfx_len = bh_storage.SIZE_SUBCOL_PREFIX.len()
+            if raw_name.starts_with(bh_storage.SIZE_SUBCOL_PREFIX) {
+                if raw_name.len() <= pfx_len {
+                    return .None
+                }
+                let base_col = raw_name[pfx_len..raw_name.len()].clone()
+                let is_plain_str = match spec_column_dtype(spec, base_col.clone()) {
+                    .Some(.String) => true,
+                    _ => false,
+                }
+                if !is_plain_str || !pipeline_is_zero_int_lit(lit_expr) {
+                    return .None
+                }
+                return match op {
+                    .Ne => .Some((base_col, true)),
+                    .Eq => .Some((base_col, false)),
+                    .Gt => if col_on_left { .Some((base_col, true)) } else { .None },
+                    .Lt => if !col_on_left { .Some((base_col, true)) } else { .None },
+                    _ => .None,
+                }
+            }
+            let col_name = strip_qualifier(raw_name)
+            let dt = match spec_column_dtype(spec, col_name.clone()) {
+                .Some(d) => d,
+                .None => return .None,
+            }
+            match dt {
+                .UInt8 | .UInt16 | .UInt32 | .UInt64
+                | .Bool | .Date | .DateTime | .IPv4 => {
+                    if !pipeline_is_zero_int_lit(lit_expr) {
+                        return .None
+                    }
+                    match op {
+                        .Ne => .Some((col_name, true)),
+                        .Eq => .Some((col_name, false)),
+                        .Gt => if col_on_left { .Some((col_name, true)) } else { .None },
+                        .Lt => if !col_on_left { .Some((col_name, true)) } else { .None },
+                        _ => .None,
+                    }
+                }
+                .Int8 | .Int16 | .Int32 | .Int64
+                | .Date32 | .Enum8(_) | .Enum16(_) => {
+                    if !pipeline_is_zero_int_lit(lit_expr) {
+                        return .None
+                    }
+                    match op {
+                        .Ne => .Some((col_name, true)),
+                        .Eq => .Some((col_name, false)),
+                        _ => .None,
+                    }
+                }
+                .String => {
+                    if !pipeline_is_empty_str_lit(lit_expr) {
+                        return .None
+                    }
+                    match op {
+                        .Ne => .Some((col_name, true)),
+                        .Eq => .Some((col_name, false)),
+                        _ => .None,
+                    }
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Extracts `(col_name, want_non_default)` when `expr` is a single comparison
+/// of a plain non-Nullable, non-Float column against its exact type default.
+/// Floats are excluded because SQL `-0.0 = 0.0` disagrees with `serialization.json`.
+priv fn pipeline_extract_default_cmp_pred(
+    expr: bh_plan.BoundExpr,
+    spec: bh_storage.TableSpec
+) -> Option<(str, bool)> {
+    match expr {
+        .Alias { expr: inner, .. } => pipeline_extract_default_cmp_pred(
+            inner.get().clone(), spec
+        ),
+        .Binary { op, left, right, .. } => {
+            let l = left.get().clone()
+            let r = right.get().clone()
+            match pipeline_extract_default_cmp_side(l.clone(), r.clone(), op, true, spec.clone()) {
+                .Some(res) => .Some(res),
+                .None => pipeline_extract_default_cmp_side(r, l, op, false, spec),
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn pipeline_scan_has_no_bounds(scan_spec: bh_plan.ScanSpec) -> bool {
+    scan_spec.scan_req.key_bounds.len() == 0u64
+        && scan_spec.scan_req.in_sets.len() == 0u64
+        && scan_spec.scan_req.key_or_branches.len() == 0u64
+        && scan_spec.scan_req.partition_ids.is_none()
+}
+
+priv fn pipeline_extract_single_scan_default_pred(
+    scan_spec: bh_plan.ScanSpec
+) -> Option<bh_plan.BoundExpr> {
+    if !pipeline_scan_has_no_bounds(scan_spec.clone()) {
+        return .None
+    }
+    if scan_spec.prewhere_stages.len() == 0u64 {
+        match (scan_spec.prewhere_expr, scan_spec.residual_filter) {
+            (.Some(e), .None) => .Some(e.clone()),
+            (.None, .Some(e)) => .Some(e.clone()),
+            _ => .None,
+        }
+    } else if scan_spec.prewhere_stages.len() == 1u64
+        && scan_spec.prewhere_expr.is_none()
+        && scan_spec.residual_filter.is_none()
+    {
+        let st = scan_spec.prewhere_stages[0u64]
+        if st.kind == .RuntimeFilter
+            || st.runtime_filter_id != 0u64
+            || st.conjuncts.len() != 1u64
+        {
+            return .None
+        }
+        .Some(st.conjuncts[0u64].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn pipeline_resolve_default_count(
+    col_stats: Vec<bh_storage.ColumnPartStats>,
+    col_name: str,
+    total_rows: u64,
+    want_non_default: bool
+) -> Option<u64> {
+    let i = 0u64
+    while i < col_stats.len() {
+        let cs = col_stats[i]
+        if cs.name == col_name {
+            if !cs.exact_num_defaults || cs.num_defaults > total_rows || cs.rows != total_rows {
+                return .None
+            }
+            return .Some(if want_non_default {
+                total_rows - cs.num_defaults
+            } else {
+                cs.num_defaults
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn try_scalar_count_default_pred(
+    base_input: bh_plan.PhysicalPlan,
+    base_node_id: u64,
+    db: str,
+    mut trace: bh_trace.TraceMetrics
+) -> Option<u64> needs { bh_storage.TableStore, bh_trace.QueryTracer } fails { Error } {
+    let scan_spec_opt: Option<bh_plan.ScanSpec> = .None
+    let pred_opt: Option<bh_plan.BoundExpr> = .None
+    let is_wrapped_filter = false
+    match base_input.clone() {
+        .Scan(scan_spec) => {
+            pred_opt = pipeline_extract_single_scan_default_pred(scan_spec.clone())
+            if pred_opt.is_some() {
+                scan_spec_opt = .Some(scan_spec)
+            }
+        }
+        .Filter { input, predicate } => {
+            match input.get().clone() {
+                .Scan(scan_spec) => {
+                    if pipeline_scan_has_no_bounds(scan_spec.clone())
+                        && scan_spec.prewhere_expr.is_none()
+                        && scan_spec.prewhere_stages.len() == 0u64
+                        && scan_spec.residual_filter.is_none()
+                    {
+                        is_wrapped_filter = true
+                        pred_opt = .Some(predicate)
+                        scan_spec_opt = .Some(scan_spec)
+                    }
+                }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+    let .Some(scan_spec) = scan_spec_opt else { return .None }
+    let .Some(pred) = pred_opt else { return .None }
+    let scan_db = if scan_spec.database.len() > 0u64 {
+        scan_spec.database.clone()
+    } else {
+        db.clone()
+    }
+    let sc_snap = op_perf_begin(base_node_id)
+    let tspec = require_table_spec(scan_db.clone(), scan_spec.table.clone())?
+    let .Some((col_name, want_non_default)) = pipeline_extract_default_cmp_pred(pred, tspec.clone()) else {
+        return .None
+    }
+    let col_stats = pipeline_ts_column_stats(scan_db.clone(), scan_spec.table.clone())?
+    let total_rows = ts_count_rows(scan_db, scan_spec.table)?
+    let .Some(cnt) = pipeline_resolve_default_count(col_stats, col_name, total_rows, want_non_default) else {
+        return .None
+    }
+    trace.cols_total += tspec.columns.len()
+    if base_node_id > 0u64 {
+        if is_wrapped_filter {
+            let scan_nid = op_next_id(base_node_id)
+            if scan_nid > 0u64 {
+                let sd = bh_trace.OperatorDelta.zero(scan_nid)
+                let _ = op_perf_add_into(sc_snap, mut sd, false)
+                sd.rows_in = total_rows
+                sd.rows_out = total_rows
+                sd.blocks_out = 1u64
+                op_record_delta(sd)
+            }
+            let fd = bh_trace.OperatorDelta.zero(base_node_id)
+            fd.wall_ns = 1u64
+            fd.rows_in = total_rows
+            fd.rows_out = cnt
+            fd.blocks_in = 1u64
+            fd.blocks_out = 1u64
+            op_record_delta(fd)
+        } else {
+            let sd = bh_trace.OperatorDelta.zero(base_node_id)
+            let _ = op_perf_add_into(sc_snap, mut sd, false)
+            sd.rows_in = total_rows
+            sd.rows_out = cnt
+            sd.blocks_out = 1u64
+            op_record_delta(sd)
+        }
+    }
+    .Some(cnt)
+}
+
 priv fn phys_under_filters_is_agg_or_window(phys: bh_plan.PhysicalPlan) -> bool {
     let cur = phys.clone()
     let scanning = true
@@ -2405,7 +2693,16 @@ priv fn exec_physical_inner(
                             op_record_delta(sd)
                         }
                         fast_cnt = .Some(cnt)
+                    } else {
+                        fast_cnt = try_scalar_count_default_pred(
+                            frame.base_input.clone(), frame.base_node_id, db, mut trace
+                        )?
                     }
+                }
+                .Filter { .. } => {
+                    fast_cnt = try_scalar_count_default_pred(
+                        frame.base_input.clone(), frame.base_node_id, db, mut trace
+                    )?
                 }
                 _ => ()
             }
