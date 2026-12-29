@@ -218,6 +218,20 @@ print(client.query("SELECT id, name FROM events ORDER BY id").result_rows)
 
 ---
 
+## One Hundred Tiny Ducks
+
+Why a swarm of small workers beats one giant frontier model — rendered in pure Blood with [Bloodshot](https://github.com/anomalyco/bloodshot) ([`tools/media/bloodshot/bloodhouse_ducks/`](tools/media/bloodshot/bloodhouse_ducks/)):
+
+<div align="center">
+
+[![1 Horse-Sized Duck vs. 100 Tiny Ducks](docs/assets/hundred_tiny_ducks.gif)](docs/assets/hundred_tiny_ducks.mp4)
+
+<sub>Click the preview for the <a href="docs/assets/hundred_tiny_ducks.mp4">720p MP4 with synthesized cathedral drums &amp; duck quacks</a>.</sub>
+
+</div>
+
+---
+
 ## Disclaimer
 
 ClickHouse® is a registered trademark of ClickHouse, Inc. BloodHouse is an independent project and is not affiliated with, endorsed by, or sponsored by ClickHouse, Inc. All product names, trademarks, and registered trademarks are the property of their respective owners.
