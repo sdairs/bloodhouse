@@ -13,7 +13,7 @@ description: >-
 
 Scripts handle deterministic mechanics; **you** decide which checks actually buy signal for the change in front of you. Never run an expensive suite purely out of ritual if nothing it tests could have changed — and never skip a check that actually guards the subsystem you touched.
 
-Development runs **directly on `rust-worker`** (18 cores / 47 GiB RAM / 1.2 TB disk). There is no separate remote compute VM — all builds, tests, oracle checks, and 100M benchmarks execute locally.
+Development runs **directly on `rust-worker`** (18 cores / 47 GiB RAM / 1.2 TB disk) for the fast inner loop (builds, unit tests, parity, quick ARM64 100M checks). For **true ClickBench validation** (persistent `bloodhouse-server` HTTP with default flags, BloodHouse-ingested parts, cold `drop_caches` on `gp2` EBS, 10-connection concurrent QPS, and native x86-64 `perf`/`strace` profiling), use the dedicated **`clickbench-ec2`** host (`~/.cursor/skills/clickbench-ec2/SKILL.md`). Do **not** rely solely on local `bench_identical_parts.sh` (`bloodhouse-local` vs fresh-process `clickhouse local` on local NVMe) to predict remote ClickBench numbers.
 
 ## Honest Regression & Parity Policy (Read Before Any Parity Gate)
 

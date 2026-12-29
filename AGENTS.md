@@ -2,15 +2,17 @@
 
 BloodHouse is a pure-Blood ClickHouse-compatible OLAP database engine targeting **ClickHouse `27.1.1.1793`** parity.
 
-## Environment (`rust-worker` — All-Local)
+## Environment (`rust-worker` Local + Optional `clickbench-ec2` Remote)
 
-Development runs **directly on `rust-worker`** (Ubuntu 26.04 aarch64, 18 cores, 47 GiB RAM, 1.2 TB disk). There is **no remote compute VM** — all builds, unit tests, oracle parity tests, and 100M ClickBench benchmarks run locally on this machine.
+Day-to-day development runs **directly on `rust-worker`** (Ubuntu 26.04 aarch64, 18 cores, 47 GiB RAM, 1.2 TB disk) — all builds, unit tests, oracle parity tests, and quick ARM64 100M checks run locally on this machine.
+
+For **ClickBench-faithful performance validation and x86-64 profiling** (real `gp2` EBS cold/hot runs, persistent `bloodhouse-server` HTTP + 10-connection concurrency, native x86-64 `perf`/`strace`), use the dedicated remote **`c6a.4xlarge` EC2 benchmark host** (`ssh clickbench-ec2`; see personal skill `~/.cursor/skills/clickbench-ec2/SKILL.md` for access, wake-up, and shutdown instructions).
 
 - **Blood toolchain:** `blood` (`0.0.25`) is on `PATH` at `~/.blood/bin/blood`.
 - **ClickHouse 27.1 oracle:** `oracle/bin/clickhouse` (symlinked to `~/data/clickbench/bin/clickhouse`).
 - **ClickHouse `0_stateless` suite:** `~/ClickHouse/tests/queries/0_stateless` (symlinked to `~/data/ch_queries/0_stateless`).
 - **Shared 100M ClickBench assets (`~/data/clickbench/`):** **Strictly read-only.** Never modify `ch_100m_db/` or `bh_100m_db/`. Scratch DBs go under `~/builds/bloodhouse/<name>` via `cp -a --reflink=auto` (handled automatically by the bench scripts).
-- **Skills:** Read `.agents/skills/bloodhouse-dev/SKILL.md` for the full verification/benchmarking playbook and `~/.cursor/skills/blood/SKILL.md` for Blood `0.0.25` language/stdlib/CLI guidance.
+- **Skills:** Read `.agents/skills/bloodhouse-dev/SKILL.md` for the full verification/benchmarking playbook, `~/.cursor/skills/clickbench-ec2/SKILL.md` for the EC2 benchmark host, and `~/.cursor/skills/blood/SKILL.md` for Blood `0.0.25` language/stdlib/CLI guidance.
 
 ## Git Conventions
 
