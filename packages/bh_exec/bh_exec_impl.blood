@@ -6158,10 +6158,16 @@ priv fn concat_scan_blocks(blocks: Vec<bh_types.Block>, empty_schema: bh_types.B
 }
 
 priv fn require_table_spec(db: str, table: str) -> bh_storage.TableSpec needs { bh_storage.TableStore } fails { Error } {
-    if !ts_table_exists(db, table)? {
-        fail Error { code: 60u32, msg: "unknown table: $db.$table" }
+    try {
+        bh_storage.TableStore.table_spec(db, table)?
+    } catch {
+        bh_storage.Error { code: c, msg: m } => {
+            if c == 60u32 {
+                fail Error { code: 60u32, msg: "unknown table: $db.$table" }
+            }
+            fail storage_err(c, m)
+        }
     }
-    ts_table_spec(db, table)?
 }
 
 // ---------------------------------------------------------------------------
@@ -6479,13 +6485,46 @@ priv fn w65_agg_parse_max_size(params: str, has_paren: bool) -> u64 {
 }
 
 priv fn agg_spill_policy(total_budget: u64, workers: u64) -> (u64, u64, u64) {
-    let _ = workers
-    if total_budget >= 8_589_934_592u64 {
+    let n_w = if workers > 0u64 { workers } else { 1u64 }
+    let (high_pct, low_pct, tier_floor) = if total_budget >= 8_589_934_592u64 {
         (84u64, 58u64, 33_554_432u64)
     } else if total_budget >= 268_435_456u64 {
         (53u64, 32u64, 25_165_824u64)
     } else {
         (85u64, 45u64, 0u64)
+    }
+    let per_worker_cap = if n_w > std.u64.MAX / 4u64 {
+        0u64
+    } else {
+        total_budget / (4u64 * n_w)
+    }
+    let min_worker = if tier_floor < per_worker_cap { tier_floor } else { per_worker_cap }
+    let effective_floor = if min_worker < 1_048_576u64 { 0u64 } else { min_worker }
+    (high_pct, low_pct, effective_floor)
+}
+
+priv fn cooperative_agg_budget(
+    total_budget: u64,
+    root_limit: u64,
+    root_active_heavy: u64
+) -> u64 {
+    if root_limit == 0u64 {
+        return total_budget
+    }
+    let active = if root_active_heavy > 0u64 { root_active_heavy } else { 1u64 }
+    let pool = if root_limit > std.u64.MAX / 70u64 {
+        (root_limit / 100u64) * 70u64
+    } else {
+        (root_limit * 70u64) / 100u64
+    }
+    let fair_raw = pool / active
+    let fair_budget = if fair_raw < 134_217_728u64 { 134_217_728u64 } else { fair_raw }
+    if total_budget == 0u64 {
+        fair_budget
+    } else if fair_budget < total_budget {
+        fair_budget
+    } else {
+        total_budget
     }
 }
 
@@ -6741,10 +6780,82 @@ priv fn topk_ids_increasing(ids: Vec<u64>) -> bool {
     true
 }
 
+priv fn fair_threads_for_active(base_threads: u64, active: u64) -> u64 {
+    let base = if base_threads == 0u64 { 1u64 } else { base_threads }
+    if active <= 1u64 {
+        return base
+    }
+    let scaled = if base > std.u64.MAX / 3u64 {
+        (base / 2u64) * 3u64
+    } else {
+        (base * 3u64) / 2u64
+    }
+    let fair = scaled / active
+    let clamped = if fair < 1u64 { 1u64 } else { fair }
+    if clamped > base { base } else { clamped }
+}
+
+priv fn enter_heavy_query_slot() -> Option<std.sync.Shared<bh_storage.MemoryTracker>> needs { ExecGuard } {
+    let tracker_opt = ExecGuard.memory_tracker()
+    match tracker_opt {
+        .Some(t) => {
+            std.sync.Shared.with<bh_storage.MemoryTracker, ()>(t, |mt: bh_storage.MemoryTracker| {
+                let _ = mt.enter_heavy()
+            })
+            .Some(t)
+        }
+        .None => .None,
+    }
+}
+
+priv fn leave_heavy_query_slot(move slot: Option<std.sync.Shared<bh_storage.MemoryTracker>>) {
+    match move slot {
+        .Some(t) => {
+            std.sync.Shared.with<bh_storage.MemoryTracker, ()>(t, |mt: bh_storage.MemoryTracker| {
+                mt.leave_heavy()
+            })
+            bh_storage.MemoryTracker.release_shared(move t)
+        }
+        .None => (),
+    }
+}
+
+priv fn physical_plan_has_scan(plan: bh_plan.PhysicalPlan) -> bool {
+    match plan {
+        .Scan(_) => true
+        .TableFuncScan { .. } => true
+        .SystemScan { .. } => false
+        .One => false
+        .Filter { input, .. } => physical_plan_has_scan(input.view())
+        .Project { input, .. } => physical_plan_has_scan(input.view())
+        .ArrayJoin { input, .. } => physical_plan_has_scan(input.view())
+        .Join { left, right, .. } => physical_plan_has_scan(left.view()) || physical_plan_has_scan(right.view())
+        .Aggregate { input, .. } => physical_plan_has_scan(input.view())
+        .Window { input, .. } => physical_plan_has_scan(input.view())
+        .Distinct { input } => physical_plan_has_scan(input.view())
+        .Sort { input, .. } => physical_plan_has_scan(input.view())
+        .LimitBy { input, .. } => physical_plan_has_scan(input.view())
+        .Limit { input, .. } => physical_plan_has_scan(input.view())
+        .Union { left, right, .. } => physical_plan_has_scan(left.view()) || physical_plan_has_scan(right.view())
+    }
+}
+
 priv fn effective_threads() -> u64 needs { ExecRuntime, std.tasks.Tasks, ExecGuard } {
     let raw = ExecGuard.effective_threads(ExecRuntime.threads())
     let w = if raw == 0u64 { std.tasks.Tasks.width() } else { raw }
-    if w == 0u64 { 1u64 } else { w }
+    let base = if w == 0u64 { 1u64 } else { w }
+    let tracker_opt = ExecGuard.memory_tracker()
+    let active = match tracker_opt {
+        .Some(t) => {
+            let a = std.sync.Shared.with<bh_storage.MemoryTracker, u64>(t, |mt: bh_storage.MemoryTracker| -> u64 {
+                mt.root_active_heavy()
+            })
+            bh_storage.MemoryTracker.release_shared(move t)
+            a
+        }
+        .None => 0u64,
+    }
+    fair_threads_for_active(base, active)
 }
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
@@ -8941,6 +9052,12 @@ priv fn exec_planned_select_block(
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> bh_types.Block needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, bh_exec.ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer } fails { Error } {
+    let heavy_slot: Option<std.sync.Shared<bh_storage.MemoryTracker>> = if physical_plan_has_scan(physical) {
+        enter_heavy_query_slot()
+    } else {
+        .None
+    }
+    defer leave_heavy_query_slot(move heavy_slot)
     let sink = pipe_sink_collect(.None, .None)
     let res = exec_planned_select_pipeline(
         bound, physical, db, move sink, mut stats, mut trace
@@ -9515,8 +9632,17 @@ priv fn send_stream_block_chunks(block: bh_types.Block, sink: std.sync.Sink<Stre
         let chunk = bh_types.Block.slice_rows(block, off, len)
         let bytes = estimate_block_mem_bytes(chunk)
         ExecGuard.reserve_memory(bytes)?
-        stream_send(sink, .Block(chunk))?
+        let send_res: std.Result<(), Error> = try {
+            stream_send(sink, .Block(chunk))?
+            .Ok(())
+        } catch {
+            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+        }
         ExecGuard.release_memory(bytes)
+        match send_res {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
         off += len
     }
     total
@@ -9746,35 +9872,50 @@ priv fn execute_script_body(
                                             .None,
                                             .None
                                         )
-                                        let sres: PipeSinkResult = if sel_log_proc == .Some(true) && !bh_trace.QueryTracer.is_operator_enabled() {
-                                            let inner_state = bh_trace.new_active_tracer_state(.Operators)
-                                            defer bh_trace.release_active_tracer_state(move inner_state)
-                                            let inner_ops: Vec<bh_trace.OperatorProfile> = []
-                                            let inner_snap = bh_trace.TraceMetrics.zero()
-                                            let r = provide { bh_trace.ActiveTracer(inner_state) } {
-                                                let pr = exec_planned_select_pipeline(
-                                                    bound, physical, current_db,
-                                                    move pipe_s, mut stmt_stats, mut trace
-                                                )?
-                                                inner_ops = bh_trace.QueryTracer.snapshot_operators()
-                                                inner_snap = bh_trace.QueryTracer.snapshot()
-                                                pr
-                                            }
-                                            trace.accumulate(inner_snap)
-                                            record_operator_profiles_to_registry(inner_ops, qid, now_unix_u32(), 0i32, "")
-                                            r
-                                        } else if sel_log_proc == .Some(false) && bh_trace.QueryTracer.is_operator_enabled() {
-                                            provide { bh_trace.NoopTracer } {
+                                        let heavy_slot: Option<std.sync.Shared<bh_storage.MemoryTracker>> = if physical_plan_has_scan(physical) {
+                                            enter_heavy_query_slot()
+                                        } else {
+                                            .None
+                                        }
+                                        let sres_out: std.Result<PipeSinkResult, Error> = try {
+                                            let r: PipeSinkResult = if sel_log_proc == .Some(true) && !bh_trace.QueryTracer.is_operator_enabled() {
+                                                let inner_state = bh_trace.new_active_tracer_state(.Operators)
+                                                defer bh_trace.release_active_tracer_state(move inner_state)
+                                                let inner_ops: Vec<bh_trace.OperatorProfile> = []
+                                                let inner_snap = bh_trace.TraceMetrics.zero()
+                                                let r0 = provide { bh_trace.ActiveTracer(inner_state) } {
+                                                    let pr = exec_planned_select_pipeline(
+                                                        bound, physical, current_db,
+                                                        move pipe_s, mut stmt_stats, mut trace
+                                                    )?
+                                                    inner_ops = bh_trace.QueryTracer.snapshot_operators()
+                                                    inner_snap = bh_trace.QueryTracer.snapshot()
+                                                    pr
+                                                }
+                                                trace.accumulate(inner_snap)
+                                                record_operator_profiles_to_registry(inner_ops, qid, now_unix_u32(), 0i32, "")
+                                                r0
+                                            } else if sel_log_proc == .Some(false) && bh_trace.QueryTracer.is_operator_enabled() {
+                                                provide { bh_trace.NoopTracer } {
+                                                    exec_planned_select_pipeline(
+                                                        bound, physical, current_db,
+                                                        move pipe_s, mut stmt_stats, mut trace
+                                                    )?
+                                                }
+                                            } else {
                                                 exec_planned_select_pipeline(
                                                     bound, physical, current_db,
                                                     move pipe_s, mut stmt_stats, mut trace
                                                 )?
                                             }
-                                        } else {
-                                            exec_planned_select_pipeline(
-                                                bound, physical, current_db,
-                                                move pipe_s, mut stmt_stats, mut trace
-                                            )?
+                                            .Ok(r)
+                                        } catch {
+                                            Error { code, msg } => .Err(Error { code: code, msg: msg }),
+                                        }
+                                        leave_heavy_query_slot(move heavy_slot)
+                                        let sres: PipeSinkResult = match sres_out {
+                                            .Ok(r) => r,
+                                            .Err(e) => fail e,
                                         }
                                         stats_add(mut stmt_stats, sres.stats)
                                         trace.accumulate(sres.trace)

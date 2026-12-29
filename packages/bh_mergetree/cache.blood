@@ -565,7 +565,7 @@ pub const MAX_CACHED_READ_MAP_SINGLE_BYTES: u64 = 16_777_216u64
 /// Maximum aggregate mapped bytes retained in a `ReadMapCache` (128 MiB).
 pub const MAX_CACHED_READ_MAP_BYTES: u64 = 134_217_728u64
 /// Maximum number of open large-file descriptors retained in an `FdCache`.
-pub const MAX_CACHED_FDS: u64 = 256u64
+pub const MAX_CACHED_FDS: u64 = 4096u64
 
 /// Open read-only `.bin` file descriptor plus its byte size for pooled `pread`.
 pub linear struct OpenBinFile {
@@ -2122,6 +2122,8 @@ pub struct PartCacheData {
     pub part_minmax: Map<str, Vec<CachedMinMax>>
     pub part_entries: Map<str, CachedPartEntry>
     pub part_col_stats: Map<str, Vec<bh_storage.ColumnPartStats>>
+    pub part_rows: Map<str, u64>
+    pub part_bytes_on_disk: Map<str, u64>
     pub schemas: Vec<CachedPartSchema>
     pub schema_key_to_id: Map<str, u64>
 }
@@ -2147,6 +2149,8 @@ pub fn PartCache.new() -> PartCache {
             part_minmax: Map.new<str, Vec<CachedMinMax>>()
             part_entries: Map.new<str, CachedPartEntry>()
             part_col_stats: Map.new<str, Vec<bh_storage.ColumnPartStats>>()
+            part_rows: Map.new<str, u64>()
+            part_bytes_on_disk: Map.new<str, u64>()
             schemas: []
             schema_key_to_id: Map.new<str, u64>()
         })
@@ -3262,8 +3266,8 @@ priv fn cached_part_meta(
     stored
 }
 
-/// Loads and caches `minmax_<col>.idx` ranges for a part, reading only the
-/// min-max files actually present in `part_dir` (never marks or `primary.cidx`).
+/// Loads and caches `minmax_<col>.idx` ranges for a part, scanning `part_dir` once
+/// with `fs_list` instead of probing every column with `fs_exists`.
 priv fn cached_part_minmax_traced(
     cache: PartCache,
     part_dir: str,
@@ -3293,33 +3297,149 @@ priv fn cached_part_minmax_traced(
             }
         },
     }
-    let loaded: Vec<CachedMinMax> = []
-    let ci: u64 = 0
-    while ci < spec.columns.len() {
-        let cname = spec.columns[ci].name.clone()
-        let dt = spec.columns[ci].dtype.clone()
-        let fname = bh_part_format.minmax_idx_filename(cname)
-        let path = "$part_dir/$fname"
-        if fs_exists(path)? {
-            let raw = fs_read(path)?
-            let (min_val, max_val) = try {
-                bh_part_format.read_minmax_idx(raw.view_of(), dt)?
-            } catch {
-                bh_part_format.Error { msg } => fail format_err(msg),
+    let dir_entries = fs_list(part_dir)?
+    let minmax_files: Map<str, bool> = Map.new()
+    let has_any = false
+    for e in dir_entries {
+        if e.kind is .File {
+            let ename = e.name.clone()
+            if ename.starts_with("minmax_") && ename.ends_with(".idx") {
+                minmax_files.insert(ename, true)
+                has_any = true
             }
-            loaded.push(CachedMinMax {
-                col: cname
-                dtype: dt
-                min_val
-                max_val
-            })
         }
-        ci += 1u64
+    }
+    let loaded: Vec<CachedMinMax> = []
+    if has_any {
+        let ci: u64 = 0
+        while ci < spec.columns.len() {
+            let cname = spec.columns[ci].name.clone()
+            let dt = spec.columns[ci].dtype.clone()
+            let fname = bh_part_format.minmax_idx_filename(cname)
+            if minmax_files.get_view_str(fname).is_some() {
+                let path = "$part_dir/$fname"
+                let raw = fs_read(path)?
+                let (min_val, max_val) = try {
+                    bh_part_format.read_minmax_idx(raw.view_of(), dt)?
+                } catch {
+                    bh_part_format.Error { msg } => fail format_err(msg),
+                }
+                loaded.push(CachedMinMax {
+                    col: cname
+                    dtype: dt
+                    min_val
+                    max_val
+                })
+            }
+            ci += 1u64
+        }
     }
     std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
         d.part_minmax.insert(part_dir.clone(), loaded.clone())
     })
     loaded
+}
+
+/// Returns the cached exact byte size on disk for an immutable part directory.
+/// Computes `dir_size_bytes` outside `PartCache.data` mutex on miss.
+pub fn cached_part_dir_size_bytes(
+    cache: PartCache,
+    part_dir: str,
+) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    let hit = std.sync.Shared.with_mutex<PartCacheData, Option<u64>>(
+        cache.data,
+        |mut d: PartCacheData| -> Option<u64> {
+            match d.part_bytes_on_disk.get_view_str(part_dir) {
+                .Some(b) => .Some(b.to_owned()),
+                .None => .None,
+            }
+        },
+    )
+    match hit {
+        .Some(b) => return b,
+        .None => (),
+    }
+    let bytes = dir_size_bytes(part_dir)?
+    std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
+        d.part_bytes_on_disk.insert(part_dir.clone(), bytes)
+    })
+    bytes
+}
+
+/// Returns the cached row count for an immutable part directory, checking both
+/// `part_rows` and already-loaded `part_entries` before reading `count.txt` outside
+/// `PartCache.data` mutex on miss.
+pub fn cached_part_row_count(
+    cache: PartCache,
+    part_dir: str,
+) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    let hit = std.sync.Shared.with_mutex<PartCacheData, Option<u64>>(
+        cache.data,
+        |mut d: PartCacheData| -> Option<u64> {
+            match d.part_rows.get_view_str(part_dir) {
+                .Some(r) => .Some(r.to_owned()),
+                .None => match d.part_entries.get_view_str(part_dir) {
+                    .Some(e) => if e.rows_loaded { .Some(e.rows) } else { .None },
+                    .None => .None,
+                },
+            }
+        },
+    )
+    match hit {
+        .Some(r) => return r,
+        .None => (),
+    }
+    let rows = read_part_row_count(part_dir)?
+    std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
+        d.part_rows.insert(part_dir.clone(), rows)
+    })
+    rows
+}
+
+/// Looks up cached row counts for many part dirs in a single mutex acquisition.
+/// Returns `(cached_sum, miss_dirs)`.
+pub fn cached_part_rows_batch(
+    cache: PartCache,
+    part_dirs: Vec<str>,
+) -> (u64, Vec<str>) {
+    std.sync.Shared.with_mutex<PartCacheData, (u64, Vec<str>)>(
+        cache.data,
+        |mut d: PartCacheData| -> (u64, Vec<str>) {
+            let total: u64 = 0u64
+            let misses: Vec<str> = []
+            for pd in part_dirs {
+                match d.part_rows.get_view_str(pd) {
+                    .Some(r) => total += r.to_owned(),
+                    .None => match d.part_entries.get_view_str(pd) {
+                        .Some(e) => {
+                            if e.rows_loaded {
+                                total += e.rows
+                            } else {
+                                misses.push(pd.clone())
+                            }
+                        },
+                        .None => misses.push(pd.clone()),
+                    },
+                }
+            }
+            (total, misses)
+        },
+    )
+}
+
+/// Inserts a batch of `(part_dir, rows)` entries into `part_rows` in a single mutex acquisition.
+pub fn store_part_row_counts_batch(
+    cache: PartCache,
+    items: Vec<(str, u64)>,
+) {
+    if items.len() == 0u64 {
+        return ()
+    }
+    std.sync.Shared.with_mutex<PartCacheData, ()>(cache.data, |mut d: PartCacheData| {
+        for item in items {
+            d.part_rows.insert(item.0.clone(), item.1)
+        }
+    })
 }
 
 pub fn cached_part_minmax(
@@ -3507,6 +3627,8 @@ pub fn invalidate_table(cache: PartCache, db: str, table: str, data_dir: str) ne
         d.part_minmax.retain(|k: str, _v: Vec<CachedMinMax>| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_entries.retain(|k: str, _v: CachedPartEntry| -> bool { !std.text.starts_with(k, prefix.clone()) })
         d.part_col_stats.retain(|k: str, _v: Vec<bh_storage.ColumnPartStats>| -> bool { !std.text.starts_with(k, prefix.clone()) })
+        d.part_rows.retain(|k: str, _v: u64| -> bool { !std.text.starts_with(k, prefix.clone()) })
+        d.part_bytes_on_disk.retain(|k: str, _v: u64| -> bool { !std.text.starts_with(k, prefix.clone()) })
     })
     let pm_view = cache.plan_marks.shards.view_linear()
     let pi: u64 = 0u64
@@ -3613,6 +3735,8 @@ pub fn invalidate_parts_surgical(
             let _ = d.part_minmax.remove(pd.clone())
             let _ = d.part_entries.remove(pd.clone())
             let _ = d.part_col_stats.remove(pd.clone())
+            let _ = d.part_rows.remove(pd.clone())
+            let _ = d.part_bytes_on_disk.remove(pd.clone())
         }
     })
     let pm_view = cache.plan_marks.shards.view_linear()
