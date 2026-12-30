@@ -1,0 +1,3254 @@
+// General AoS + 2-stage rolling-combiner aggregation engine for 1 String key +
+// 1..4 fixed/string aggregates (`Count`, `SumI/U/F`, `AvgI/U/F`, `MinS`, `MaxS`).
+//
+// Stage 1 keeps ONE L2-resident rolling combiner (`<= 4,096` groups, `<= 512 KiB`
+// arena): every incoming row performs a single hash probe (or skips hashing via
+// the 1-entry last-key cache) and aggregates directly in L2 cache. Whenever the
+// combiner fills, it flushes pre-aggregated group state into 64 coarse x 32 sub =
+// 2,048 fine buckets while recording exact per-flush maxima (`flush_max[fine_b]`)
+// for a tight, mathematically exact `HAVING COUNT(*) >= having_count_min` bound.
+// Stage 2 has zero coordinator HH merge (`< 1ms` prep), prunes dead fine buckets
+// before demuxing, scatters via pre-sized cursor-written sub buffers, and merges
+// pre-aggregated state into reused L2-hot per-worker tables.
+namespace bh_agg
+
+pub const STR_MULTI_COARSE: u64 = 64u64
+pub const STR_MULTI_SUB: u64 = 32u64
+pub const STR_MULTI_FINE: u64 = 2048u64
+pub const STR_MULTI_HH_FREEZE: u64 = 8192u64
+pub const STR_MULTI_HH_MAX_ARENA: u64 = 2_097_152u64
+pub const STR_MULTI_COMB_MAX_GROUPS: u64 = 4096u64
+pub const STR_MULTI_COMB_MAX_ARENA: u64 = 524_288u64
+pub const STR_MULTI_MINMAX_EMPTY: u64 = 0xffff_ffff_ffff_ffffu64
+
+priv const SM_DIR_U32_LIMIT: u64 = 16_000_000u64
+priv const SM_DIR_U32_MASK: u32 = 0x00ff_ffffu32
+priv const SM_ARENA_OFF_MASK: u64 = 0xffff_ffffu64
+priv const SM_LEN_MASK: u64 = 0xffff_ffffu64
+priv const SM_REUSE_MAX_CAP: u64 = 262_144u64
+priv const SM_SLAB_TIER0: u64 = 8_192u64
+priv const SM_SLAB_TIER1: u64 = 32_768u64
+priv const SM_SLAB_TIER2: u64 = 262_144u64
+priv const SM_FLAG_LONG_KEY: u8 = 1u8
+priv const SM_FLAG_MM0_EMPTY: u8 = 2u8
+priv const SM_FLAG_MM1_EMPTY: u8 = 4u8
+priv const SM_HH_MM_EMPTY_LEN: u32 = 0xffff_ffffu32
+priv const SM_PRUNE_MIN_STAGED_RECORDS: u64 = 65_536u64
+priv const SM_DEMUX_MAX_KEEP_CAP: u64 = 1_048_576u64
+
+// ---------------------------------------------------------------------------
+// 1. Plan & Eligibility
+// ---------------------------------------------------------------------------
+
+/// Supported per-aggregate kernels in `StrMultiTable` / `StrMultiStage`.
+@derive(Copy, Eq, Show)
+pub enum StrMultiAggKind {
+    Count
+    SumI
+    SumU
+    SumF
+    AvgI
+    AvgU
+    AvgF
+    MinS
+    MaxS
+}
+
+/// Slot and argument binding for one aggregate inside `StrMultiSpec`.
+@derive(Copy, Eq, Show)
+pub struct StrMultiAggItem {
+    pub kind: StrMultiAggKind
+    /// Primary state word index (`0..3`) for fixed aggs, or minmax slot (`0..1`) for `MinS`/`MaxS`.
+    pub slot: u8
+    /// Shared count word index (`0..3`) for `Avg*` / `Count`.
+    pub count_slot: u8
+    /// Original aggregate index (`0..3`) in the query `aggs` slice.
+    pub agg_idx: u8
+    /// Dense fixed-arg index (`0..num_fixed_args`) for `Sum*`/`Avg*`, minmax slot (`0..1`)
+    /// for `MinS`/`MaxS`, or `0xffu8` for `Count`.
+    pub arg_pos: u8
+}
+
+/// Compile-free `Copy` execution plan for 1 String key + 1..4 fixed/string aggregates.
+/// Supports up to 4 fixed `u64` state words (with all `Count`/`Avg*` sharing one count
+/// word) and up to 2 `MinS`/`MaxS` string aggregate slots.
+@derive(Copy, Eq, Show)
+pub struct StrMultiSpec {
+    pub num_aggs: u8
+    pub items: [StrMultiAggItem; 4]
+    pub num_fixed_words: u8
+    pub fixed_word_is_float: [bool; 4]
+    pub num_fixed_args: u8
+    pub fixed_arg_target_slot: [u8; 4]
+    pub fixed_arg_is_float: [bool; 4]
+    pub fixed_arg_agg_idx: [u8; 4]
+    pub has_count_slot: bool
+    pub count_slot_idx: u8
+    pub num_minmax: u8
+    pub minmax_want_max: [bool; 2]
+    pub minmax_agg_idx: [u8; 2]
+}
+
+@inline
+priv fn sm_default_item() -> StrMultiAggItem {
+    StrMultiAggItem {
+        kind: .Count
+        slot: 0u8
+        count_slot: 0u8
+        agg_idx: 0u8
+        arg_pos: 0xffu8
+    }
+}
+
+/// Returns `.Some(StrMultiSpec)` when `(key_types, aggs)` is eligible for the
+/// `StrMultiStage` engine:
+/// - single non-nullable `.String` key
+/// - 1..=4 non-if, non-distinct, non-nullable aggregates in
+///   `{Count, Sum(int/uint/float), Avg(int/uint/float), Min(String), Max(String)}`
+/// - at most 4 fixed `u64` state words (sharing one count slot across `Count`/`Avg*`)
+///   and at most 2 `MinS`/`MaxS` slots
+/// - at least one `MinS`/`MaxS` OR `aggs.len() >= 2` (single `COUNT(*)` stays on `StrCount`)
+pub fn str_multi_spec_for(
+    key_types: [bh_types.DataType],
+    aggs: [AggSpec]
+) -> Option<StrMultiSpec> {
+    if key_types.len() != 1u64 {
+        return .None
+    }
+    if !(key_types[0u64] is .String) {
+        return .None
+    }
+    let na = aggs.len()
+    if na == 0u64 || na > 4u64 {
+        return .None
+    }
+    let items: [StrMultiAggItem; 4] = [sm_default_item(); 4]
+    let fixed_word_is_float: [bool; 4] = [false; 4]
+    let fixed_arg_target_slot: [u8; 4] = [0u8; 4]
+    let fixed_arg_is_float: [bool; 4] = [false; 4]
+    let fixed_arg_agg_idx: [u8; 4] = [0u8; 4]
+    let minmax_want_max: [bool; 2] = [false; 2]
+    let minmax_agg_idx: [u8; 2] = [0u8; 2]
+    let num_fixed_words = 0u64
+    let num_fixed_args = 0u64
+    let has_count_slot = false
+    let count_slot_idx = 0u8
+    let num_minmax = 0u64
+
+    let ai = 0u64
+    while ai < na {
+        let sp = aggs[ai]
+        if sp.is_if || sp.distinct || agg_spec_is_if(sp) {
+            return .None
+        }
+        match sp.kind {
+            .Count => {
+                if !has_count_slot {
+                    if num_fixed_words >= 4u64 {
+                        return .None
+                    }
+                    count_slot_idx = num_fixed_words.to_u8()
+                    fixed_word_is_float[num_fixed_words] = false
+                    num_fixed_words += 1u64
+                    has_count_slot = true
+                }
+                items[ai] = StrMultiAggItem {
+                    kind: .Count
+                    slot: count_slot_idx
+                    count_slot: count_slot_idx
+                    agg_idx: ai.to_u8()
+                    arg_pos: 0xffu8
+                }
+            }
+            .Sum => {
+                if sp.arg_types.len() < 1u64 || num_fixed_words >= 4u64 || num_fixed_args >= 4u64 {
+                    return .None
+                }
+                let (mkind, is_f) = match sp.arg_types[0u64] {
+                    .Int8 | .Int16 | .Int32 | .Int64 => (StrMultiAggKind.SumI, false),
+                    .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => (StrMultiAggKind.SumU, false),
+                    .Float32 | .Float64 => (StrMultiAggKind.SumF, true),
+                    _ => { return .None }
+                }
+                let sidx = num_fixed_words.to_u8()
+                fixed_word_is_float[num_fixed_words] = is_f
+                num_fixed_words += 1u64
+                let fpos = num_fixed_args.to_u8()
+                fixed_arg_target_slot[num_fixed_args] = sidx
+                fixed_arg_is_float[num_fixed_args] = is_f
+                fixed_arg_agg_idx[num_fixed_args] = ai.to_u8()
+                num_fixed_args += 1u64
+                items[ai] = StrMultiAggItem {
+                    kind: mkind
+                    slot: sidx
+                    count_slot: 0u8
+                    agg_idx: ai.to_u8()
+                    arg_pos: fpos
+                }
+            }
+            .Avg => {
+                if sp.arg_types.len() < 1u64 || num_fixed_args >= 4u64 {
+                    return .None
+                }
+                let (mkind, is_f) = match sp.arg_types[0u64] {
+                    .Int8 | .Int16 | .Int32 | .Int64 => (StrMultiAggKind.AvgI, false),
+                    .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date | .DateTime => (StrMultiAggKind.AvgU, false),
+                    .Float32 | .Float64 => (StrMultiAggKind.AvgF, true),
+                    _ => { return .None }
+                }
+                let extra_words = if has_count_slot { 1u64 } else { 2u64 }
+                if num_fixed_words + extra_words > 4u64 {
+                    return .None
+                }
+                let sidx = num_fixed_words.to_u8()
+                fixed_word_is_float[num_fixed_words] = is_f
+                num_fixed_words += 1u64
+                if !has_count_slot {
+                    count_slot_idx = num_fixed_words.to_u8()
+                    fixed_word_is_float[num_fixed_words] = false
+                    num_fixed_words += 1u64
+                    has_count_slot = true
+                }
+                let fpos = num_fixed_args.to_u8()
+                fixed_arg_target_slot[num_fixed_args] = sidx
+                fixed_arg_is_float[num_fixed_args] = is_f
+                fixed_arg_agg_idx[num_fixed_args] = ai.to_u8()
+                num_fixed_args += 1u64
+                items[ai] = StrMultiAggItem {
+                    kind: mkind
+                    slot: sidx
+                    count_slot: count_slot_idx
+                    agg_idx: ai.to_u8()
+                    arg_pos: fpos
+                }
+            }
+            .Min => {
+                if sp.arg_types.len() < 1u64 || num_minmax >= 2u64 {
+                    return .None
+                }
+                if !(sp.arg_types[0u64] is .String) {
+                    return .None
+                }
+                let mslot = num_minmax.to_u8()
+                minmax_want_max[num_minmax] = false
+                minmax_agg_idx[num_minmax] = ai.to_u8()
+                num_minmax += 1u64
+                items[ai] = StrMultiAggItem {
+                    kind: .MinS
+                    slot: mslot
+                    count_slot: 0u8
+                    agg_idx: ai.to_u8()
+                    arg_pos: mslot
+                }
+            }
+            .Max => {
+                if sp.arg_types.len() < 1u64 || num_minmax >= 2u64 {
+                    return .None
+                }
+                if !(sp.arg_types[0u64] is .String) {
+                    return .None
+                }
+                let mslot = num_minmax.to_u8()
+                minmax_want_max[num_minmax] = true
+                minmax_agg_idx[num_minmax] = ai.to_u8()
+                num_minmax += 1u64
+                items[ai] = StrMultiAggItem {
+                    kind: .MaxS
+                    slot: mslot
+                    count_slot: 0u8
+                    agg_idx: ai.to_u8()
+                    arg_pos: mslot
+                }
+            }
+            _ => { return .None }
+        }
+        ai += 1u64
+    }
+
+    // Keep single `COUNT(*)` on `StrCount`; accept any `MinS`/`MaxS` or multi-agg query.
+    if num_minmax == 0u64 && na < 2u64 {
+        return .None
+    }
+
+    .Some(StrMultiSpec {
+        num_aggs: na.to_u8()
+        items: items
+        num_fixed_words: num_fixed_words.to_u8()
+        fixed_word_is_float: fixed_word_is_float
+        num_fixed_args: num_fixed_args.to_u8()
+        fixed_arg_target_slot: fixed_arg_target_slot
+        fixed_arg_is_float: fixed_arg_is_float
+        fixed_arg_agg_idx: fixed_arg_agg_idx
+        has_count_slot: has_count_slot
+        count_slot_idx: count_slot_idx
+        num_minmax: num_minmax.to_u8()
+        minmax_want_max: minmax_want_max
+        minmax_agg_idx: minmax_agg_idx
+    })
+}
+
+/// Extracts a sound inclusive minimum `COUNT(*)` threshold (`count >= min`) from
+/// `HavingScalarPred` predicates targeting a `.Count` aggregate in `spec`.
+/// Returns `0u64` if no lower bound on `COUNT(*)` is present.
+@overflow(wrap)
+pub fn str_multi_having_count_min_from_preds(
+    spec: StrMultiSpec,
+    preds: [HavingScalarPred]
+) -> u64 {
+    if !spec.has_count_slot {
+        return 0u64
+    }
+    let best = 0u64
+    let i = 0u64
+    let n = preds.len()
+    while i < n {
+        let pr = preds[i]
+        if pr.agg_idx < spec.num_aggs.to_u64() && spec.items[pr.agg_idx].kind == .Count {
+            let lb = match pr.op {
+                .Gt => match pr.rhs {
+                    .U64(b) => if b == std.u64.MAX { std.u64.MAX } else { b + 1u64 },
+                    .I64(b) => if b < 0i64 { 0u64 } else { b.to_u64() + 1u64 },
+                    .F64(b) => {
+                        if b < 0.0f64 {
+                            0u64
+                        } else if b >= 1.844674407370955e19f64 {
+                            std.u64.MAX
+                        } else {
+                            let u = b.to_u64()
+                            if u.to_f64() <= b { u + 1u64 } else { u }
+                        }
+                    }
+                }
+                .Ge | .Eq => match pr.rhs {
+                    .U64(b) => b,
+                    .I64(b) => if b <= 0i64 { 0u64 } else { b.to_u64() },
+                    .F64(b) => {
+                        if b <= 0.0f64 {
+                            0u64
+                        } else if b >= 1.844674407370955e19f64 {
+                            std.u64.MAX
+                        } else {
+                            let u = b.to_u64()
+                            if u.to_f64() < b { u + 1u64 } else { u }
+                        }
+                    }
+                }
+                _ => 0u64,
+            }
+            if lb > best {
+                best = lb
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compact AoS Table (`StrMultiTable`)
+// ---------------------------------------------------------------------------
+
+/// 24-byte string key metadata slot.
+@derive(Copy)
+@repr(C)
+pub struct StrMultiKeySlot {
+    pub hash: u64
+    pub len: u32
+    pub prefix4: u32
+    pub arena_off: u64
+}
+
+/// 32-byte per-group fixed aggregate state (up to 4 `u64` words; floats encoded via `std.f64.to_bits`).
+@derive(Copy)
+@repr(C)
+pub struct StrMultiFixed4 {
+    pub s0: u64
+    pub s1: u64
+    pub s2: u64
+    pub s3: u64
+}
+
+/// 24-byte per-group string min/max state:
+/// - `prefix_be`: first 8 bytes big-endian (zero-padded right)
+/// - `offset`: packed `ChunkedArena` handle
+/// - `len_cap`: `STR_MULTI_MINMAX_EMPTY` (`u64.MAX`) encodes empty (`!has`);
+///   otherwise low 32 bits = `len`, high 32 bits = allocated `cap` at `offset`.
+@derive(Copy)
+@repr(C)
+pub struct StrMinMax24 {
+    pub prefix_be: u64
+    pub offset: u64
+    pub len_cap: u64
+}
+
+@inline(always)
+priv fn sm_zero_fixed4() -> StrMultiFixed4 {
+    StrMultiFixed4 { s0: 0u64, s1: 0u64, s2: 0u64, s3: 0u64 }
+}
+
+@inline(always)
+priv fn sm_empty_mm24() -> StrMinMax24 {
+    StrMinMax24 { prefix_be: 0u64, offset: 0u64, len_cap: STR_MULTI_MINMAX_EMPTY }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    if s < a { std.u64.MAX } else { s }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_prefix4(bytes: [u8], off: u64, len: u64) -> u32 {
+    if len >= 4u64 {
+        std.bytes.load_u32_le(bytes, off)
+    } else if len == 3u64 {
+        std.bytes.load_u16_le(bytes, off).to_u32() | (bytes[off + 2u64].to_u32() << 16u32)
+    } else if len == 2u64 {
+        std.bytes.load_u16_le(bytes, off).to_u32()
+    } else if len == 1u64 {
+        bytes[off].to_u32()
+    } else {
+        0u32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_prefix_be8_at(bytes: [u8], off: u64, len: u64) -> u64 {
+    if len >= 8u64 {
+        std.u64.swap_bytes(std.bytes.load_u64_le(bytes, off))
+    } else if len == 0u64 {
+        0u64
+    } else {
+        str_prefix_be8(bytes[off..off + len])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_better_after_prefix8_at(
+    val_bytes: [u8],
+    val_off: u64,
+    alen: u64,
+    arena: [u8],
+    start: u64,
+    blen: u64,
+    want_max: bool
+) -> bool {
+    if alen <= 8u64 || blen <= 8u64 {
+        return if want_max { alen > blen } else { alen < blen }
+    }
+    if val_off > val_bytes.len() || alen > val_bytes.len() - val_off {
+        return false
+    }
+    if start > arena.len() || blen > arena.len() - start {
+        return false
+    }
+    let min_len = if alen < blen { alen } else { blen }
+    let i = 8u64
+    while i + 8u64 <= min_len {
+        let wa = std.bytes.load_u64_le(val_bytes, val_off + i)
+        let wb = std.bytes.load_u64_le(arena, start + i)
+        if wa != wb {
+            let ba = std.u64.swap_bytes(wa)
+            let bb = std.u64.swap_bytes(wb)
+            return if want_max { ba > bb } else { ba < bb }
+        }
+        i += 8u64
+    }
+    if i + 4u64 <= min_len {
+        let wa = std.bytes.load_u32_le(val_bytes, val_off + i)
+        let wb = std.bytes.load_u32_le(arena, start + i)
+        if wa != wb {
+            let ba = std.u32.swap_bytes(wa)
+            let bb = std.u32.swap_bytes(wb)
+            return if want_max { ba > bb } else { ba < bb }
+        }
+        i += 4u64
+    }
+    while i < min_len {
+        let ca = val_bytes[val_off + i]
+        let cb = arena[start + i]
+        if ca != cb {
+            return if want_max { ca > cb } else { ca < cb }
+        }
+        i += 1u64
+    }
+    if want_max { alen > blen } else { alen < blen }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_fixed_get(r: StrMultiFixed4, slot: u8) -> u64 {
+    if slot == 0u8 {
+        r.s0
+    } else if slot == 1u8 {
+        r.s1
+    } else if slot == 2u8 {
+        r.s2
+    } else {
+        r.s3
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_fixed_add_int(r: StrMultiFixed4, slot: u8, delta: u64) -> StrMultiFixed4 {
+    if slot == 0u8 {
+        StrMultiFixed4 { s0: r.s0 + delta, s1: r.s1, s2: r.s2, s3: r.s3 }
+    } else if slot == 1u8 {
+        StrMultiFixed4 { s0: r.s0, s1: r.s1 + delta, s2: r.s2, s3: r.s3 }
+    } else if slot == 2u8 {
+        StrMultiFixed4 { s0: r.s0, s1: r.s1, s2: r.s2 + delta, s3: r.s3 }
+    } else {
+        StrMultiFixed4 { s0: r.s0, s1: r.s1, s2: r.s2, s3: r.s3 + delta }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_fixed_add_f64(r: StrMultiFixed4, slot: u8, bits: u64) -> StrMultiFixed4 {
+    let dv = std.f64.from_bits(bits)
+    if slot == 0u8 {
+        let nv = std.f64.to_bits(std.f64.from_bits(r.s0) + dv)
+        StrMultiFixed4 { s0: nv, s1: r.s1, s2: r.s2, s3: r.s3 }
+    } else if slot == 1u8 {
+        let nv = std.f64.to_bits(std.f64.from_bits(r.s1) + dv)
+        StrMultiFixed4 { s0: r.s0, s1: nv, s2: r.s2, s3: r.s3 }
+    } else if slot == 2u8 {
+        let nv = std.f64.to_bits(std.f64.from_bits(r.s2) + dv)
+        StrMultiFixed4 { s0: r.s0, s1: r.s1, s2: nv, s3: r.s3 }
+    } else {
+        let nv = std.f64.to_bits(std.f64.from_bits(r.s3) + dv)
+        StrMultiFixed4 { s0: r.s0, s1: r.s1, s2: r.s2, s3: nv }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_fixed_merge(
+    spec: StrMultiSpec,
+    dst: StrMultiFixed4,
+    src: StrMultiFixed4
+) -> StrMultiFixed4 {
+    let s0 = if spec.fixed_word_is_float[0u64] {
+        std.f64.to_bits(std.f64.from_bits(dst.s0) + std.f64.from_bits(src.s0))
+    } else {
+        dst.s0 + src.s0
+    }
+    let s1 = if spec.fixed_word_is_float[1u64] {
+        std.f64.to_bits(std.f64.from_bits(dst.s1) + std.f64.from_bits(src.s1))
+    } else {
+        dst.s1 + src.s1
+    }
+    let s2 = if spec.fixed_word_is_float[2u64] {
+        std.f64.to_bits(std.f64.from_bits(dst.s2) + std.f64.from_bits(src.s2))
+    } else {
+        dst.s2 + src.s2
+    }
+    let s3 = if spec.fixed_word_is_float[3u64] {
+        std.f64.to_bits(std.f64.from_bits(dst.s3) + std.f64.from_bits(src.s3))
+    } else {
+        dst.s3 + src.s3
+    }
+    StrMultiFixed4 { s0: s0, s1: s1, s2: s2, s3: s3 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_mm24_store(
+    mut arena: ChunkedArena,
+    cur: StrMinMax24,
+    src: [u8],
+    lo: u64,
+    vlen: u64,
+    vp0: u64
+) -> StrMinMax24 {
+    let is_empty = cur.len_cap == STR_MULTI_MINMAX_EMPTY
+    let cur_cap = if is_empty { 0u64 } else { cur.len_cap >> 32u64 }
+    if vlen == 0u64 {
+        return StrMinMax24 {
+            prefix_be: 0u64
+            offset: if is_empty { 0u64 } else { cur.offset }
+            len_cap: cur_cap << 32u64
+        }
+    }
+    if !is_empty && vlen <= cur_cap {
+        arena.overwrite_in_place(cur.offset, src[lo..lo + vlen])
+        StrMinMax24 {
+            prefix_be: vp0
+            offset: cur.offset
+            len_cap: (vlen & SM_LEN_MASK) | (cur_cap << 32u64)
+        }
+    } else {
+        let handle = arena.push_bytes(src[lo..lo + vlen])
+        let cap_u32 = if vlen > 0xffff_fffeu64 { 0xffff_fffeu64 } else { vlen }
+        StrMinMax24 {
+            prefix_be: vp0
+            offset: handle
+            len_cap: (vlen & SM_LEN_MASK) | (cap_u32 << 32u64)
+        }
+    }
+}
+
+/// Updates `entries[gid]` with `src[lo..lo + vlen]`.
+/// Returns `(bound_prefix_be, is_empty_str)` for caller's 1-entry RLE cache.
+@inline(always)
+@overflow(wrap)
+priv fn sm_mm24_update_at(
+    mut arena: ChunkedArena,
+    mut entries: [StrMinMax24],
+    gid: u64,
+    src: [u8],
+    lo: u64,
+    vlen: u64,
+    want_max: bool
+) -> (u64, bool) {
+    let cur = entries[gid]
+    let lc = cur.len_cap
+    if lc == STR_MULTI_MINMAX_EMPTY {
+        let vp0 = sm_prefix_be8_at(src, lo, vlen)
+        entries[gid] = sm_mm24_store(mut arena, cur, src, lo, vlen, vp0)
+        return (vp0, vlen == 0u64)
+    }
+    let clen = lc & SM_LEN_MASK
+    if vlen == 0u64 {
+        if !want_max && clen != 0u64 {
+            entries[gid] = sm_mm24_store(mut arena, cur, src, lo, 0u64, 0u64)
+            return (0u64, true)
+        }
+        return (cur.prefix_be, clen == 0u64)
+    }
+    if clen == 0u64 {
+        if want_max {
+            let vp0 = sm_prefix_be8_at(src, lo, vlen)
+            entries[gid] = sm_mm24_store(mut arena, cur, src, lo, vlen, vp0)
+            return (vp0, false)
+        }
+        return (0u64, true)
+    }
+    let vp0 = sm_prefix_be8_at(src, lo, vlen)
+    let cur_p = cur.prefix_be
+    if want_max {
+        if vp0 < cur_p {
+            return (cur_p, false)
+        }
+        if vp0 > cur_p {
+            entries[gid] = sm_mm24_store(mut arena, cur, src, lo, vlen, vp0)
+            return (vp0, false)
+        }
+        let better = sm_better_after_prefix8_at(
+            src, lo, vlen,
+            arena.slab_view(cur.offset),
+            cur.offset & SM_ARENA_OFF_MASK,
+            clen,
+            true
+        )
+        if better {
+            entries[gid] = sm_mm24_store(mut arena, cur, src, lo, vlen, vp0)
+        }
+        (cur_p, false)
+    } else {
+        if vp0 > cur_p {
+            return (cur_p, false)
+        }
+        if vp0 < cur_p {
+            entries[gid] = sm_mm24_store(mut arena, cur, src, lo, vlen, vp0)
+            return (vp0, false)
+        }
+        let better = sm_better_after_prefix8_at(
+            src, lo, vlen,
+            arena.slab_view(cur.offset),
+            cur.offset & SM_ARENA_OFF_MASK,
+            clen,
+            false
+        )
+        if better {
+            entries[gid] = sm_mm24_store(mut arena, cur, src, lo, vlen, vp0)
+        }
+        (cur_p, false)
+    }
+}
+
+/// Compact AoS string-keyed multi-aggregate table.
+pub struct StrMultiTable {
+    pub spec: StrMultiSpec
+    priv dir: Vec<u32>
+    priv dir64: Vec<u64>
+    pub keys: Vec<StrMultiKeySlot>
+    pub key_arena: ChunkedArena
+    pub fixed_rows: Vec<StrMultiFixed4>
+    pub mm0: Vec<StrMinMax24>
+    pub mm1: Vec<StrMinMax24>
+    pub mm_arena: ChunkedArena
+}
+
+pub fn StrMultiTable.new(spec: StrMultiSpec) -> StrMultiTable {
+    StrMultiTable {
+        spec: spec
+        dir: []
+        dir64: []
+        keys: []
+        key_arena: ChunkedArena.new()
+        fixed_rows: []
+        mm0: []
+        mm1: []
+        mm_arena: ChunkedArena.new()
+    }
+}
+
+@inline
+pub fn StrMultiTable.groups(t: StrMultiTable) -> u64 {
+    t.keys.len()
+}
+
+@inline
+@overflow(wrap)
+pub fn StrMultiTable.arena_bytes(t: StrMultiTable) -> u64 {
+    t.key_arena.len() + t.mm_arena.len()
+}
+
+@inline
+@overflow(wrap)
+pub fn StrMultiTable.estimated_bytes(t: StrMultiTable) -> u64 {
+    t.dir.cap() * 4u64
+        + t.dir64.cap() * 8u64
+        + t.keys.cap() * 24u64
+        + t.fixed_rows.cap() * 32u64
+        + t.mm0.cap() * 24u64
+        + t.mm1.cap() * 24u64
+        + t.key_arena.estimated_bytes()
+        + t.mm_arena.estimated_bytes()
+}
+
+@inline
+@overflow(wrap)
+priv fn sm_dir_load_ok(cap: u64, next_len: u64) -> bool {
+    next_len * 3u64 <= cap * 2u64
+}
+
+@overflow(wrap)
+priv fn sm_next_dir_cap(cur: u64, need_entries: u64) -> u64 {
+    let cap = if cur >= 32u64 { cur } else { 32u64 }
+    while !sm_dir_load_ok(cap, need_entries) {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+@overflow(wrap)
+priv fn sm_rehash_dir32(keys: [StrMultiKeySlot], newcap: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(newcap, 0u32)
+    let mask = newcap - 1u64
+    let i = 0u64
+    let n = keys.len()
+    while i < n {
+        let h = keys[i].hash
+        let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+        let pos = h & mask
+        while out[pos] != 0u32 {
+            pos = (pos + 1u64) & mask
+        }
+        out[pos] = (salt8 << 24u32) | (i + 1u64).to_u32()
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sm_rehash_dir64(keys: [StrMultiKeySlot], newcap: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(newcap, 0u64)
+    let mask = newcap - 1u64
+    let i = 0u64
+    let n = keys.len()
+    while i < n {
+        let h = keys[i].hash
+        let salt = (h >> 48u64) & 0xffffu64
+        let pos = h & mask
+        while out[pos] != 0u64 {
+            pos = (pos + 1u64) & mask
+        }
+        out[pos] = (salt << 32u64) | (i + 1u64)
+        i += 1u64
+    }
+    out
+}
+
+/// Read-only zero-allocation probe returning `gid` on hit or `std.u64.MAX` on miss.
+@inline
+@overflow(wrap)
+pub fn StrMultiTable.probe_existing(
+    t: StrMultiTable,
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    h: u64
+) -> u64 {
+    let len_u32 = len.to_u32()
+    let p4 = sm_prefix4(bytes, start, len)
+    if t.dir64.len() > 0u64 {
+        let mask = t.dir64.len() - 1u64
+        let salt = (h >> 48u64) & 0xffffu64
+        let pos = h & mask
+        loop {
+            let dw = t.dir64[pos]
+            if dw == 0u64 {
+                return std.u64.MAX
+            }
+            if (dw >> 32u64) == salt {
+                let gid = (dw & 0xffff_ffffu64) - 1u64
+                let ks = t.keys[gid]
+                if ks.hash == h && ks.len == len_u32 && ks.prefix4 == p4 {
+                    if len <= 4u64 || t.key_arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+            pos = (pos + 1u64) & mask
+        }
+    }
+    let cap = t.dir.len()
+    if cap == 0u64 {
+        return std.u64.MAX
+    }
+    let mask = cap - 1u64
+    let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+    let pos = h & mask
+    loop {
+        let dw = t.dir[pos]
+        if dw == 0u32 {
+            return std.u64.MAX
+        }
+        if (dw >> 24u32) == salt8 {
+            let gid = (dw & SM_DIR_U32_MASK).to_u64() - 1u64
+            let ks = t.keys[gid]
+            if ks.hash == h && ks.len == len_u32 && ks.prefix4 == p4 {
+                if len <= 4u64 || t.key_arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                    return gid
+                }
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+/// Inserts `bytes[start..start + len]` with precomputed hash `h`, or returns
+/// the existing group ID. Initializes zeroed fixed + empty minmax state on insert.
+@inline
+@overflow(wrap)
+pub fn StrMultiTable.insert_or_get(
+    mut t: StrMultiTable,
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    h: u64
+) -> u64 {
+    let len_u32 = len.to_u32()
+    let p4 = sm_prefix4(bytes, start, len)
+    let empty_pos = std.u64.MAX
+    let probe_wide = t.dir64.len() > 0u64
+    if probe_wide {
+        let mask = t.dir64.len() - 1u64
+        let salt = (h >> 48u64) & 0xffffu64
+        let pos = h & mask
+        loop {
+            let dw = t.dir64[pos]
+            if dw == 0u64 {
+                empty_pos = pos
+                break
+            }
+            if (dw >> 32u64) == salt {
+                let gid = (dw & 0xffff_ffffu64) - 1u64
+                let ks = t.keys[gid]
+                if ks.hash == h && ks.len == len_u32 && ks.prefix4 == p4 {
+                    if len <= 4u64 || t.key_arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+            pos = (pos + 1u64) & mask
+        }
+    } else if t.dir.len() > 0u64 {
+        let mask = t.dir.len() - 1u64
+        let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+        let pos = h & mask
+        loop {
+            let dw = t.dir[pos]
+            if dw == 0u32 {
+                empty_pos = pos
+                break
+            }
+            if (dw >> 24u32) == salt8 {
+                let gid = (dw & SM_DIR_U32_MASK).to_u64() - 1u64
+                let ks = t.keys[gid]
+                if ks.hash == h && ks.len == len_u32 && ks.prefix4 == p4 {
+                    if len <= 4u64 || t.key_arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+            pos = (pos + 1u64) & mask
+        }
+    }
+
+    let next_len = t.keys.len() + 1u64
+    let wide = probe_wide || t.keys.len() >= SM_DIR_U32_LIMIT
+    let target = empty_pos
+    if wide {
+        if !probe_wide || t.dir64.len() == 0u64 || !sm_dir_load_ok(t.dir64.len(), next_len) {
+            let cur_cap = if probe_wide { t.dir64.len() } else { t.dir.len() }
+            let newcap = sm_next_dir_cap(cur_cap, next_len)
+            t.dir64 = sm_rehash_dir64(t.keys.view_of(), newcap)
+            t.dir = []
+            let mask2 = newcap - 1u64
+            let p2 = h & mask2
+            while t.dir64[p2] != 0u64 {
+                p2 = (p2 + 1u64) & mask2
+            }
+            target = p2
+        }
+    } else {
+        if t.dir.len() == 0u64 || !sm_dir_load_ok(t.dir.len(), next_len) {
+            let newcap = sm_next_dir_cap(t.dir.len(), next_len)
+            t.dir = sm_rehash_dir32(t.keys.view_of(), newcap)
+            let mask2 = newcap - 1u64
+            let p2 = h & mask2
+            while t.dir[p2] != 0u32 {
+                p2 = (p2 + 1u64) & mask2
+            }
+            target = p2
+        }
+    }
+
+    let gid = t.keys.len()
+    let aoff = if len > 0u64 {
+        t.key_arena.push_bytes(bytes[start..start + len])
+    } else {
+        0u64
+    }
+    t.keys.push(StrMultiKeySlot {
+        hash: h
+        len: len_u32
+        prefix4: p4
+        arena_off: aoff
+    })
+    t.fixed_rows.push(sm_zero_fixed4())
+    if t.spec.num_minmax >= 1u8 {
+        t.mm0.push(sm_empty_mm24())
+    }
+    if t.spec.num_minmax >= 2u8 {
+        t.mm1.push(sm_empty_mm24())
+    }
+    if wide {
+        let salt = (h >> 48u64) & 0xffffu64
+        t.dir64[target] = (salt << 32u64) | (gid + 1u64)
+    } else {
+        let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+        t.dir[target] = (salt8 << 24u32) | (gid + 1u64).to_u32()
+    }
+    gid
+}
+
+/// Resets `t` for reuse across Stage-2 fine sub-buckets without reallocating
+/// normal-sized buffers (drops oversized buffers exceeding `SM_REUSE_MAX_CAP`).
+pub fn StrMultiTable.reset_reuse(mut t: StrMultiTable) {
+    if t.dir64.cap() > 0u64 {
+        t.dir64 = []
+    }
+    if t.dir.len() > 0u64 {
+        if t.dir.len() <= SM_REUSE_MAX_CAP {
+            let i = 0u64
+            let n = t.dir.len()
+            while i < n {
+                t.dir[i] = 0u32
+                i += 1u64
+            }
+        } else {
+            t.dir = []
+        }
+    }
+    if t.keys.cap() > SM_REUSE_MAX_CAP {
+        t.keys = []
+        t.fixed_rows = []
+        t.mm0 = []
+        t.mm1 = []
+    } else {
+        t.keys.clear()
+        t.fixed_rows.clear()
+        t.mm0.clear()
+        t.mm1.clear()
+    }
+    t.key_arena.reset_reuse_coalesce(2_097_152u64)
+    t.mm_arena.reset_reuse_coalesce(2_097_152u64)
+}
+
+/// Merges every group from `src` into `dst` (using precomputed hashes, zero re-hashing).
+@overflow(wrap)
+pub fn StrMultiTable.merge_from(mut dst: StrMultiTable, src: StrMultiTable) {
+    let ng = src.keys.len()
+    if ng == 0u64 {
+        return
+    }
+    let spec = dst.spec
+    let nmm = spec.num_minmax.to_u64()
+    let wm0 = spec.minmax_want_max[0u64]
+    let wm1 = spec.minmax_want_max[1u64]
+    let i = 0u64
+    while i < ng {
+        let ks = src.keys[i]
+        let klen = ks.len.to_u64()
+        let gid = if klen == 0u64 {
+            dst.insert_or_get([], 0u64, 0u64, ks.hash)
+        } else {
+            let slab = src.key_arena.slab_view(ks.arena_off)
+            let off = ks.arena_off & SM_ARENA_OFF_MASK
+            dst.insert_or_get(slab, off, klen, ks.hash)
+        }
+        dst.fixed_rows[gid] = sm_fixed_merge(spec, dst.fixed_rows[gid], src.fixed_rows[i])
+        if nmm >= 1u64 {
+            let sm0 = src.mm0[i]
+            if sm0.len_cap != STR_MULTI_MINMAX_EMPTY {
+                let mlen = sm0.len_cap & SM_LEN_MASK
+                if mlen == 0u64 {
+                    let _ = sm_mm24_update_at(
+                        mut dst.mm_arena, mut dst.mm0.view_of_mut(), gid, [], 0u64, 0u64, wm0
+                    )
+                } else {
+                    let mslab = src.mm_arena.slab_view(sm0.offset)
+                    let moff = sm0.offset & SM_ARENA_OFF_MASK
+                    let _ = sm_mm24_update_at(
+                        mut dst.mm_arena, mut dst.mm0.view_of_mut(), gid, mslab, moff, mlen, wm0
+                    )
+                }
+            }
+        }
+        if nmm >= 2u64 {
+            let sm1 = src.mm1[i]
+            if sm1.len_cap != STR_MULTI_MINMAX_EMPTY {
+                let mlen = sm1.len_cap & SM_LEN_MASK
+                if mlen == 0u64 {
+                    let _ = sm_mm24_update_at(
+                        mut dst.mm_arena, mut dst.mm1.view_of_mut(), gid, [], 0u64, 0u64, wm1
+                    )
+                } else {
+                    let mslab = src.mm_arena.slab_view(sm1.offset)
+                    let moff = sm1.offset & SM_ARENA_OFF_MASK
+                    let _ = sm_mm24_update_at(
+                        mut dst.mm_arena, mut dst.mm1.view_of_mut(), gid, mslab, moff, mlen, wm1
+                    )
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. 2-Stage Rolling-Combiner Engine (`StrMultiStage`)
+// ---------------------------------------------------------------------------
+
+/// Worker-local 2-stage rolling-combiner aggregator for 1 String key + 1..4 fixed/string aggs.
+///
+/// Field names (`hh`, `hh_frozen`, `coarse_slabs`, `cur_slab_pos`, `bucket_row_counts`,
+/// `staged_rows`, `flushed`) are preserved for direct compatibility with `bh_agg.blood`:
+/// - `hh`: L2-resident rolling combiner (`<= 4,096` groups / `<= 512 KiB` arena)
+/// - `bucket_row_counts[fine_b]`: cumulative exact upper bound `sum_flush(max_g(count(g)))`
+/// - `staged_rows`: total pre-aggregated group records flushed to `coarse_slabs`
+pub struct StrMultiStage {
+    pub spec: StrMultiSpec
+    pub hh: StrMultiTable
+    pub hh_frozen: bool
+    pub coarse_slabs: Vec<Vec<Vec<u8>>>
+    priv cur_slab_pos: Vec<u64>
+    pub bucket_row_counts: Vec<u64>
+    pub staged_rows: u64
+    priv flushed: bool
+    priv flush_max: Vec<u64>
+    priv bucket_rec_counts: Vec<u64>
+    priv flush_count: u64
+    priv scratch_f0: Vec<u64>
+    priv scratch_f1: Vec<u64>
+    priv scratch_f2: Vec<u64>
+    priv scratch_f3: Vec<u64>
+}
+
+pub fn StrMultiStage.new(spec: StrMultiSpec) -> StrMultiStage {
+    let slabs: Vec<Vec<Vec<u8>>> = Vec.with_capacity(STR_MULTI_COARSE)
+    let c = 0u64
+    while c < STR_MULTI_COARSE {
+        slabs.push([])
+        c += 1u64
+    }
+    StrMultiStage {
+        spec: spec
+        hh: StrMultiTable.new(spec)
+        hh_frozen: false
+        coarse_slabs: slabs
+        cur_slab_pos: Vec.filled(STR_MULTI_COARSE, 0u64)
+        bucket_row_counts: Vec.filled(STR_MULTI_FINE, 0u64)
+        staged_rows: 0u64
+        flushed: false
+        flush_max: []
+        bucket_rec_counts: []
+        flush_count: 0u64
+        scratch_f0: []
+        scratch_f1: []
+        scratch_f2: []
+        scratch_f3: []
+    }
+}
+
+/// Flushes any remaining combiner entries into `coarse_slabs` and truncates
+/// every active coarse slab to its exact written cursor length.
+pub fn StrMultiStage.flush_all(mut st: StrMultiStage) {
+    if st.hh.keys.len() > 0u64 {
+        sm_flush_comb_to_slabs(mut st)
+    }
+    if st.flushed {
+        return
+    }
+    let c = 0u64
+    while c < STR_MULTI_COARSE {
+        let n = st.coarse_slabs[c].len()
+        if n > 0u64 {
+            let last = n - 1u64
+            let pos = st.cur_slab_pos[c]
+            if pos < st.coarse_slabs[c][last].len() {
+                st.coarse_slabs[c][last].truncate(pos)
+            }
+        }
+        c += 1u64
+    }
+    st.flushed = true
+}
+
+/// Accurate O(slabs) memory estimate for `MemoryTracker`.
+@overflow(wrap)
+pub fn StrMultiStage.estimated_bytes(st: StrMultiStage) -> u64 {
+    let total = st.hh.estimated_bytes()
+        + st.coarse_slabs.cap() * 24u64
+        + st.cur_slab_pos.cap() * 8u64
+        + st.bucket_row_counts.cap() * 8u64
+        + st.flush_max.cap() * 8u64
+        + st.bucket_rec_counts.cap() * 8u64
+        + (st.scratch_f0.cap() + st.scratch_f1.cap() + st.scratch_f2.cap() + st.scratch_f3.cap()) * 8u64
+    let c = 0u64
+    let nc = st.coarse_slabs.len()
+    while c < nc {
+        total += st.coarse_slabs[c].cap() * 24u64
+        let si = 0u64
+        let ns = st.coarse_slabs[c].len()
+        while si < ns {
+            total += st.coarse_slabs[c][si].cap()
+            si += 1u64
+        }
+        c += 1u64
+    }
+    total
+}
+
+@inline
+priv fn sm_slab_tier_bytes(slab_count: u64) -> u64 {
+    if slab_count == 0u64 {
+        SM_SLAB_TIER0
+    } else if slab_count == 1u64 {
+        SM_SLAB_TIER1
+    } else {
+        SM_SLAB_TIER2
+    }
+}
+
+/// Cold slab allocation path when coarse bucket `c`'s active slab is missing or full.
+@inline(never)
+@overflow(wrap)
+priv fn sm_stage_alloc_slab(mut st: StrMultiStage, c: u64, need: u64) -> (u64, u64) {
+    let n = st.coarse_slabs[c].len()
+    if n > 0u64 {
+        let si = n - 1u64
+        let pos = st.cur_slab_pos[c]
+        let cap = st.coarse_slabs[c][si].len()
+        if pos < cap {
+            st.coarse_slabs[c][si].truncate(pos)
+        }
+    }
+    let tier = sm_slab_tier_bytes(n)
+    let new_cap = if need > tier { need } else { tier }
+    let slab: Vec<u8> = Vec.filled(new_cap, 0u8)
+    let si = st.coarse_slabs[c].len()
+    st.coarse_slabs[c].push(move slab)
+    st.cur_slab_pos[c] = need
+    st.flushed = false
+    (si, 0u64)
+}
+
+/// Reserves `need` writable bytes in coarse bucket `c`'s active pre-sized slab,
+/// rotating to a new slab via `sm_stage_alloc_slab` when full. Returns `(slab_idx, start_pos)`.
+@inline(always)
+@overflow(wrap)
+priv fn sm_stage_reserve(mut st: StrMultiStage, c: u64, need: u64) -> (u64, u64) {
+    let n = st.coarse_slabs[c].len()
+    if n > 0u64 {
+        let si = n - 1u64
+        let pos = st.cur_slab_pos[c]
+        let cap = st.coarse_slabs[c][si].len()
+        if pos <= cap && need <= cap - pos {
+            st.cur_slab_pos[c] = pos + need
+            return (si, pos)
+        }
+    }
+    sm_stage_alloc_slab(mut st, c, need)
+}
+
+/// Writes one pre-aggregated group state record into a coarse slab:
+/// `[sub: u8][flags: u8][klen: u16][h: u64][klen_u32?][key_bytes][fixed_words: nfw*8B][mm0?][mm1?]`.
+@inline(always)
+@overflow(wrap)
+priv fn sm_write_comb_rec(
+    mut dst: [u8],
+    pos: u64,
+    sub: u8,
+    flags: u8,
+    h: u64,
+    kbytes: [u8],
+    koff: u64,
+    klen: u64,
+    nfw: u64,
+    fr: StrMultiFixed4,
+    nmm: u64,
+    m0_empty: bool,
+    m0_bytes: [u8],
+    m0_off: u64,
+    m0_len: u64,
+    m1_empty: bool,
+    m1_bytes: [u8],
+    m1_off: u64,
+    m1_len: u64
+) {
+    let long_key = (flags & SM_FLAG_LONG_KEY) != 0u8
+    dst[pos] = sub
+    dst[pos + 1u64] = flags
+    std.bytes.store_u16_le_slice(mut dst, pos + 2u64, if long_key { 0u16 } else { klen.to_u16() })
+    std.bytes.store_u64_le_slice(mut dst, pos + 4u64, h)
+    let cur = pos + 12u64
+    if long_key {
+        std.bytes.store_u32_le_slice(mut dst, cur, klen.to_u32())
+        cur += 4u64
+    }
+    if klen > 0u64 {
+        as_copy_bytes(mut dst, cur, kbytes, koff, klen)
+        cur += klen
+    }
+    if nfw >= 1u64 {
+        std.bytes.store_u64_le_slice(mut dst, cur, fr.s0)
+        cur += 8u64
+    }
+    if nfw >= 2u64 {
+        std.bytes.store_u64_le_slice(mut dst, cur, fr.s1)
+        cur += 8u64
+    }
+    if nfw >= 3u64 {
+        std.bytes.store_u64_le_slice(mut dst, cur, fr.s2)
+        cur += 8u64
+    }
+    if nfw >= 4u64 {
+        std.bytes.store_u64_le_slice(mut dst, cur, fr.s3)
+        cur += 8u64
+    }
+    if nmm >= 1u64 && !m0_empty {
+        std.bytes.store_u32_le_slice(mut dst, cur, m0_len.to_u32())
+        cur += 4u64
+        if m0_len > 0u64 {
+            as_copy_bytes(mut dst, cur, m0_bytes, m0_off, m0_len)
+            cur += m0_len
+        }
+    }
+    if nmm >= 2u64 && !m1_empty {
+        std.bytes.store_u32_le_slice(mut dst, cur, m1_len.to_u32())
+        cur += 4u64
+        if m1_len > 0u64 {
+            as_copy_bytes(mut dst, cur, m1_bytes, m1_off, m1_len)
+        }
+    }
+}
+
+/// Flushes all pre-aggregated groups in the L2 rolling combiner (`st.hh`) into
+/// `st.coarse_slabs`, folds exact per-flush maxima into `st.bucket_row_counts`,
+/// and resets `st.hh` in place for zero-allocation reuse.
+@inline(never)
+@overflow(wrap)
+priv fn sm_flush_comb_to_slabs(mut st: StrMultiStage) {
+    let ng = st.hh.keys.len()
+    if ng == 0u64 {
+        return
+    }
+    let spec = st.spec
+    let nfw = spec.num_fixed_words.to_u64()
+    let fixed_bytes = nfw * 8u64
+    let nmm = spec.num_minmax.to_u64()
+    let has_cnt = spec.has_count_slot
+    let cslot = spec.count_slot_idx
+
+    if st.flush_max.len() < STR_MULTI_FINE {
+        st.flush_max = Vec.filled(STR_MULTI_FINE, 0u64)
+    }
+    if st.bucket_rec_counts.len() < STR_MULTI_FINE {
+        st.bucket_rec_counts = Vec.filled(STR_MULTI_FINE, 0u64)
+    }
+
+    let empty_b: [u8] = []
+    let comb = std.mem.replace(mut st.hh, StrMultiTable.new(spec))
+    let g = 0u64
+    while g < ng {
+        let ks = comb.keys[g]
+        let h = ks.hash
+        let klen = ks.len.to_u64()
+        let fr = comb.fixed_rows[g]
+        let fine_b = h >> 53u64
+        let c = fine_b >> 5u64
+        let sub = (fine_b & 31u64).to_u8()
+
+        // Tight exact per-flush upper bound: each distinct key appears at most once in `comb`.
+        let g_cnt = if has_cnt {
+            let rc = sm_fixed_get(fr, cslot)
+            if rc == 0u64 { 1u64 } else { rc }
+        } else {
+            1u64
+        }
+        if g_cnt > st.flush_max[fine_b] {
+            st.flush_max[fine_b] = g_cnt
+        }
+        st.bucket_rec_counts[fine_b] += 1u64
+
+        let flags: u8 = if klen > 65535u64 { SM_FLAG_LONG_KEY } else { 0u8 }
+        let extra_klen = if klen > 65535u64 { 4u64 } else { 0u64 }
+
+        let m0_empty = true
+        let m0_off = 0u64
+        let m0_len = 0u64
+        let m0_handle = 0u64
+        if nmm >= 1u64 {
+            let m0 = comb.mm0[g]
+            if m0.len_cap == STR_MULTI_MINMAX_EMPTY {
+                flags = flags | SM_FLAG_MM0_EMPTY
+            } else {
+                m0_empty = false
+                m0_len = m0.len_cap & SM_LEN_MASK
+                m0_handle = m0.offset
+                m0_off = m0_handle & SM_ARENA_OFF_MASK
+            }
+        }
+        let m1_empty = true
+        let m1_off = 0u64
+        let m1_len = 0u64
+        let m1_handle = 0u64
+        if nmm >= 2u64 {
+            let m1 = comb.mm1[g]
+            if m1.len_cap == STR_MULTI_MINMAX_EMPTY {
+                flags = flags | SM_FLAG_MM1_EMPTY
+            } else {
+                m1_empty = false
+                m1_len = m1.len_cap & SM_LEN_MASK
+                m1_handle = m1.offset
+                m1_off = m1_handle & SM_ARENA_OFF_MASK
+            }
+        }
+
+        let mm_bytes_need = (if nmm >= 1u64 && !m0_empty { 4u64 + m0_len } else { 0u64 })
+            + (if nmm >= 2u64 && !m1_empty { 4u64 + m1_len } else { 0u64 })
+        let need = 12u64 + extra_klen + klen + fixed_bytes + mm_bytes_need
+        let (si, pos) = sm_stage_reserve(mut st, c, need)
+
+        let kslab: [u8] = if klen > 0u64 { comb.key_arena.slab_view(ks.arena_off) } else { empty_b }
+        let koff = if klen > 0u64 { ks.arena_off & SM_ARENA_OFF_MASK } else { 0u64 }
+        let m0_slab: [u8] = if !m0_empty && m0_len > 0u64 { comb.mm_arena.slab_view(m0_handle) } else { empty_b }
+        let m1_slab: [u8] = if !m1_empty && m1_len > 0u64 { comb.mm_arena.slab_view(m1_handle) } else { empty_b }
+
+        sm_write_comb_rec(
+            mut st.coarse_slabs[c][si].view_of_mut(),
+            pos,
+            sub,
+            flags,
+            h,
+            kslab,
+            koff,
+            klen,
+            nfw,
+            fr,
+            nmm,
+            m0_empty,
+            m0_slab,
+            m0_off,
+            m0_len,
+            m1_empty,
+            m1_slab,
+            m1_off,
+            m1_len
+        )
+        g += 1u64
+    }
+
+    let b = 0u64
+    while b < STR_MULTI_FINE {
+        let fm = st.flush_max[b]
+        if fm > 0u64 {
+            st.bucket_row_counts[b] = sm_sat_add(st.bucket_row_counts[b], fm)
+            st.flush_max[b] = 0u64
+        }
+        b += 1u64
+    }
+
+    st.staged_rows = sm_sat_add(st.staged_rows, ng)
+    st.flush_count += 1u64
+    st.flushed = false
+
+    comb.reset_reuse()
+    st.hh = move comb
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sm_apply_fixed_general(
+    spec: StrMultiSpec,
+    row_in: StrMultiFixed4,
+    fv0: u64,
+    fv1: u64,
+    fv2: u64,
+    fv3: u64
+) -> StrMultiFixed4 {
+    let row = row_in
+    let nfa = spec.num_fixed_args.to_u64()
+    if nfa >= 1u64 {
+        let s = spec.fixed_arg_target_slot[0u64]
+        row = if spec.fixed_arg_is_float[0u64] {
+            sm_fixed_add_f64(row, s, fv0)
+        } else {
+            sm_fixed_add_int(row, s, fv0)
+        }
+    }
+    if nfa >= 2u64 {
+        let s = spec.fixed_arg_target_slot[1u64]
+        row = if spec.fixed_arg_is_float[1u64] {
+            sm_fixed_add_f64(row, s, fv1)
+        } else {
+            sm_fixed_add_int(row, s, fv1)
+        }
+    }
+    if nfa >= 3u64 {
+        let s = spec.fixed_arg_target_slot[2u64]
+        row = if spec.fixed_arg_is_float[2u64] {
+            sm_fixed_add_f64(row, s, fv2)
+        } else {
+            sm_fixed_add_int(row, s, fv2)
+        }
+    }
+    if nfa >= 4u64 {
+        let s = spec.fixed_arg_target_slot[3u64]
+        row = if spec.fixed_arg_is_float[3u64] {
+            sm_fixed_add_f64(row, s, fv3)
+        } else {
+            sm_fixed_add_int(row, s, fv3)
+        }
+    }
+    if spec.has_count_slot {
+        row = sm_fixed_add_int(row, spec.count_slot_idx, 1u64)
+    }
+    row
+}
+
+/// Extracts `n` rows of one fixed numeric argument column into `dst` (as `u64` words;
+/// floats encoded via `std.f64.to_bits`). Reuses `dst` capacity with zero allocation
+/// after the first block.
+@overflow(wrap)
+priv fn sm_extract_fixed_arg_into(
+    cd: bh_types.ColumnData,
+    is_float: bool,
+    is_signed: bool,
+    use_sel: bool,
+    sel: [u64],
+    n: u64,
+    mut dst: Vec<u64>
+) {
+    dst.clear()
+    if n == 0u64 {
+        return
+    }
+    dst.reserve(n)
+    if is_float {
+        match cd {
+            .Float64(xs) => {
+                let xv = xs.view_of()
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(std.f64.to_bits(xv[sel[i]])); i += 1u64 }
+                } else {
+                    while i < n { dst.push(std.f64.to_bits(xv[i])); i += 1u64 }
+                }
+            }
+            .Float32(xs) => {
+                let xv = xs.view_of()
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(std.f64.to_bits(xv[sel[i]].to_f64())); i += 1u64 }
+                } else {
+                    while i < n { dst.push(std.f64.to_bits(xv[i].to_f64())); i += 1u64 }
+                }
+            }
+            _ => {
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(std.f64.to_bits(col_f64_at(cd, sel[i]))); i += 1u64 }
+                } else {
+                    while i < n { dst.push(std.f64.to_bits(col_f64_at(cd, i))); i += 1u64 }
+                }
+            }
+        }
+        return
+    }
+    if is_signed {
+        match cd {
+            .Int64(xs) => {
+                let xv = xs.view_of()
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(xv[sel[i]].to_u64()); i += 1u64 }
+                } else {
+                    while i < n { dst.push(xv[i].to_u64()); i += 1u64 }
+                }
+            }
+            .Int32(xs) => {
+                let xv = xs.view_of()
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(xv[sel[i]].to_i64().to_u64()); i += 1u64 }
+                } else {
+                    while i < n { dst.push(xv[i].to_i64().to_u64()); i += 1u64 }
+                }
+            }
+            .Int16(xs) => {
+                let xv = xs.view_of()
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(xv[sel[i]].to_i64().to_u64()); i += 1u64 }
+                } else {
+                    while i < n { dst.push(xv[i].to_i64().to_u64()); i += 1u64 }
+                }
+            }
+            .Int8(xs) => {
+                let xv = xs.view_of()
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(xv[sel[i]].to_i64().to_u64()); i += 1u64 }
+                } else {
+                    while i < n { dst.push(xv[i].to_i64().to_u64()); i += 1u64 }
+                }
+            }
+            _ => {
+                let i = 0u64
+                if use_sel {
+                    while i < n { dst.push(col_i64_at(cd, sel[i]).to_u64()); i += 1u64 }
+                } else {
+                    while i < n { dst.push(col_i64_at(cd, i).to_u64()); i += 1u64 }
+                }
+            }
+        }
+        return
+    }
+    match cd {
+        .UInt64(xs) => {
+            let xv = xs.view_of()
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(xv[sel[i]]); i += 1u64 }
+            } else {
+                while i < n { dst.push(xv[i]); i += 1u64 }
+            }
+        }
+        .UInt32(xs) => {
+            let xv = xs.view_of()
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(xv[sel[i]].to_u64()); i += 1u64 }
+            } else {
+                while i < n { dst.push(xv[i].to_u64()); i += 1u64 }
+            }
+        }
+        .UInt16(xs) => {
+            let xv = xs.view_of()
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(xv[sel[i]].to_u64()); i += 1u64 }
+            } else {
+                while i < n { dst.push(xv[i].to_u64()); i += 1u64 }
+            }
+        }
+        .UInt8(xs) => {
+            let xv = xs.view_of()
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(xv[sel[i]].to_u64()); i += 1u64 }
+            } else {
+                while i < n { dst.push(xv[i].to_u64()); i += 1u64 }
+            }
+        }
+        .Date(xs) => {
+            let xv = xs.view_of()
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(xv[sel[i]].to_u64()); i += 1u64 }
+            } else {
+                while i < n { dst.push(xv[i].to_u64()); i += 1u64 }
+            }
+        }
+        .DateTime(xs) => {
+            let xv = xs.view_of()
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(xv[sel[i]].to_u64()); i += 1u64 }
+            } else {
+                while i < n { dst.push(xv[i].to_u64()); i += 1u64 }
+            }
+        }
+        _ => {
+            let i = 0u64
+            if use_sel {
+                while i < n { dst.push(col_u64_at(cd, sel[i])); i += 1u64 }
+            } else {
+                while i < n { dst.push(col_u64_at(cd, i)); i += 1u64 }
+            }
+        }
+    }
+}
+
+@inline
+priv fn sm_arg_is_signed(spec: StrMultiSpec, fpos: u64) -> bool {
+    let ai = spec.fixed_arg_agg_idx[fpos].to_u64()
+    match spec.items[ai].kind {
+        .SumI | .AvgI => true,
+        _ => false,
+    }
+}
+
+/// Core zero-copy ingestion loop for byte-span string keys (`base_bytes[span_starts[i]..+span_lens[i]]`)
+/// with pre-extracted fixed `u64` arg slices and borrowed `MinMaxS` `StringColumn` slices.
+@overflow(wrap)
+priv fn StrMultiStage.update_spans_raw(
+    mut st: StrMultiStage,
+    base_bytes: [u8],
+    span_starts: [u64],
+    span_lens: [u32],
+    sel: [u64],
+    n: u64,
+    f0: [u64],
+    f1: [u64],
+    f2: [u64],
+    f3: [u64],
+    mm0_bytes: [u8],
+    mm0_offs: [u64],
+    mm0_use_sel: bool,
+    mm1_bytes: [u8],
+    mm1_offs: [u64],
+    mm1_use_sel: bool
+) {
+    if n == 0u64 {
+        return
+    }
+    let spec = st.spec
+    let nfa = spec.num_fixed_args.to_u64()
+    let nmm = spec.num_minmax.to_u64()
+
+    // Specialized Q28-class fast path: 1 integer fixed arg + shared count slot + 1 MinS/MaxS.
+    // Single-probe L2 rolling combiner (`st.hh`), 1-entry last-key cache, and 1-entry RLE MinMaxS cache.
+    if nfa == 1u64 && !spec.fixed_arg_is_float[0u64] && spec.has_count_slot && nmm == 1u64 {
+        let fslot = spec.fixed_arg_target_slot[0u64]
+        let cslot = spec.count_slot_idx
+        let f0_is_s0 = fslot == 0u8 && cslot == 1u8
+        let f0_is_s1 = fslot == 1u8 && cslot == 0u8
+        let wm0 = spec.minmax_want_max[0u64]
+        let prev_kstart = 0u64
+        let prev_klen = std.u64.MAX
+        let prev_gid = std.u64.MAX
+        let prev_mm_g = std.u64.MAX
+        let prev_mm_p = 0u64
+        let prev_mm_empty = false
+        let prev_mm_lo = 0u64
+        let prev_mm_len = STR_MULTI_MINMAX_EMPTY
+
+        let i = 0u64
+        while i < n {
+            let ks = span_starts[i]
+            let kl = span_lens[i].to_u64()
+            let same_key = kl == prev_klen && prev_klen != std.u64.MAX
+                && (kl == 0u64 || std.bytes.eq(base_bytes[ks..ks + kl], base_bytes[prev_kstart..prev_kstart + kl]))
+            let gid = prev_gid
+            if !same_key {
+                let h = if kl == 0u64 {
+                    bh_hash.fast_hash_bytes([])
+                } else {
+                    bh_hash.fast_hash_bytes(base_bytes[ks..ks + kl])
+                }
+                gid = st.hh.insert_or_get(base_bytes, ks, kl, h)
+                prev_kstart = ks
+                prev_klen = kl
+                prev_gid = gid
+            }
+
+            let fv0 = f0[i]
+            if f0_is_s0 {
+                st.hh.fixed_rows[gid].s0 += fv0
+                st.hh.fixed_rows[gid].s1 += 1u64
+            } else if f0_is_s1 {
+                st.hh.fixed_rows[gid].s1 += fv0
+                st.hh.fixed_rows[gid].s0 += 1u64
+            } else {
+                let r0 = sm_fixed_add_int(st.hh.fixed_rows[gid], fslot, fv0)
+                st.hh.fixed_rows[gid] = sm_fixed_add_int(r0, cslot, 1u64)
+            }
+
+            let mr = if mm0_use_sel { sel[i] } else { i }
+            let mlo = mm0_offs[mr]
+            let mhi = mm0_offs[mr + 1u64]
+            let mlen = mhi - mlo
+
+            // 1-entry RLE bound cache for mm0
+            let skip_mm = false
+            if gid == prev_mm_g {
+                if !wm0 {
+                    if prev_mm_empty {
+                        skip_mm = true
+                    } else if mlen >= 8u64 {
+                        let vp0 = std.u64.swap_bytes(std.bytes.load_u64_le(mm0_bytes, mlo))
+                        if vp0 > prev_mm_p {
+                            skip_mm = true
+                        } else if mlen == prev_mm_len && prev_mm_len != STR_MULTI_MINMAX_EMPTY
+                            && std.bytes.eq(mm0_bytes[mlo..mhi], mm0_bytes[prev_mm_lo..prev_mm_lo + prev_mm_len]) {
+                            skip_mm = true
+                        }
+                    }
+                } else {
+                    if !prev_mm_empty && mlen >= 8u64 {
+                        let vp0 = std.u64.swap_bytes(std.bytes.load_u64_le(mm0_bytes, mlo))
+                        if vp0 < prev_mm_p {
+                            skip_mm = true
+                        } else if mlen == prev_mm_len && prev_mm_len != STR_MULTI_MINMAX_EMPTY
+                            && std.bytes.eq(mm0_bytes[mlo..mhi], mm0_bytes[prev_mm_lo..prev_mm_lo + prev_mm_len]) {
+                            skip_mm = true
+                        }
+                    }
+                }
+            }
+            if !skip_mm {
+                let (bp, bemp) = sm_mm24_update_at(
+                    mut st.hh.mm_arena,
+                    mut st.hh.mm0.view_of_mut(),
+                    gid,
+                    mm0_bytes,
+                    mlo,
+                    mlen,
+                    wm0
+                )
+                prev_mm_g = gid
+                prev_mm_p = bp
+                prev_mm_empty = bemp
+                prev_mm_lo = mlo
+                prev_mm_len = mlen
+            }
+
+            if (!same_key || !skip_mm)
+                && (st.hh.keys.len() >= STR_MULTI_COMB_MAX_GROUPS
+                    || st.hh.arena_bytes() >= STR_MULTI_COMB_MAX_ARENA) {
+                sm_flush_comb_to_slabs(mut st)
+                prev_klen = std.u64.MAX
+                prev_gid = std.u64.MAX
+                prev_mm_g = std.u64.MAX
+                prev_mm_len = STR_MULTI_MINMAX_EMPTY
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    // General path: 0..4 fixed args + 0..2 MinMaxS slots through L2 rolling combiner.
+    let wm0 = spec.minmax_want_max[0u64]
+    let wm1 = spec.minmax_want_max[1u64]
+    let prev_kstart = 0u64
+    let prev_klen = std.u64.MAX
+    let prev_gid = std.u64.MAX
+
+    let i = 0u64
+    while i < n {
+        let ks = span_starts[i]
+        let kl = span_lens[i].to_u64()
+        let same_key = kl == prev_klen && prev_klen != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(base_bytes[ks..ks + kl], base_bytes[prev_kstart..prev_kstart + kl]))
+        let gid = prev_gid
+        if !same_key {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(base_bytes[ks..ks + kl])
+            }
+            gid = st.hh.insert_or_get(base_bytes, ks, kl, h)
+            prev_kstart = ks
+            prev_klen = kl
+            prev_gid = gid
+        }
+
+        let fv0 = if nfa >= 1u64 { f0[i] } else { 0u64 }
+        let fv1 = if nfa >= 2u64 { f1[i] } else { 0u64 }
+        let fv2 = if nfa >= 3u64 { f2[i] } else { 0u64 }
+        let fv3 = if nfa >= 4u64 { f3[i] } else { 0u64 }
+        st.hh.fixed_rows[gid] = sm_apply_fixed_general(
+            spec, st.hh.fixed_rows[gid], fv0, fv1, fv2, fv3
+        )
+
+        if nmm >= 1u64 {
+            let r0 = if mm0_use_sel { sel[i] } else { i }
+            let m0_lo = mm0_offs[r0]
+            let m0_len = mm0_offs[r0 + 1u64] - m0_lo
+            let _ = sm_mm24_update_at(
+                mut st.hh.mm_arena, mut st.hh.mm0.view_of_mut(),
+                gid, mm0_bytes, m0_lo, m0_len, wm0
+            )
+        }
+        if nmm >= 2u64 {
+            let r1 = if mm1_use_sel { sel[i] } else { i }
+            let m1_lo = mm1_offs[r1]
+            let m1_len = mm1_offs[r1 + 1u64] - m1_lo
+            let _ = sm_mm24_update_at(
+                mut st.hh.mm_arena, mut st.hh.mm1.view_of_mut(),
+                gid, mm1_bytes, m1_lo, m1_len, wm1
+            )
+        }
+
+        if st.hh.keys.len() >= STR_MULTI_COMB_MAX_GROUPS
+            || st.hh.arena_bytes() >= STR_MULTI_COMB_MAX_ARENA {
+            sm_flush_comb_to_slabs(mut st)
+            prev_klen = std.u64.MAX
+            prev_gid = std.u64.MAX
+        }
+        i += 1u64
+    }
+}
+
+/// Core ingestion loop for regular `StringColumn` keys (both `.All` and `.Indices` selections).
+@overflow(wrap)
+priv fn StrMultiStage.update_str_col_raw(
+    mut st: StrMultiStage,
+    key_bytes: [u8],
+    key_offs: [u64],
+    key_use_sel: bool,
+    sel: [u64],
+    n: u64,
+    f0: [u64],
+    f1: [u64],
+    f2: [u64],
+    f3: [u64],
+    mm0_bytes: [u8],
+    mm0_offs: [u64],
+    mm0_use_sel: bool,
+    mm1_bytes: [u8],
+    mm1_offs: [u64],
+    mm1_use_sel: bool
+) {
+    if n == 0u64 {
+        return
+    }
+    let spec = st.spec
+    let nfa = spec.num_fixed_args.to_u64()
+    let nmm = spec.num_minmax.to_u64()
+    let wm0 = spec.minmax_want_max[0u64]
+    let wm1 = spec.minmax_want_max[1u64]
+    let prev_kstart = 0u64
+    let prev_klen = std.u64.MAX
+    let prev_gid = std.u64.MAX
+
+    let i = 0u64
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let ks = key_offs[kr]
+        let kl = key_offs[kr + 1u64] - ks
+        let same_key = kl == prev_klen && prev_klen != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(key_bytes[ks..ks + kl], key_bytes[prev_kstart..prev_kstart + kl]))
+        let gid = prev_gid
+        if !same_key {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(key_bytes[ks..ks + kl])
+            }
+            gid = st.hh.insert_or_get(key_bytes, ks, kl, h)
+            prev_kstart = ks
+            prev_klen = kl
+            prev_gid = gid
+        }
+
+        let fv0 = if nfa >= 1u64 { f0[i] } else { 0u64 }
+        let fv1 = if nfa >= 2u64 { f1[i] } else { 0u64 }
+        let fv2 = if nfa >= 3u64 { f2[i] } else { 0u64 }
+        let fv3 = if nfa >= 4u64 { f3[i] } else { 0u64 }
+        st.hh.fixed_rows[gid] = sm_apply_fixed_general(
+            spec, st.hh.fixed_rows[gid], fv0, fv1, fv2, fv3
+        )
+
+        if nmm >= 1u64 {
+            let r0 = if mm0_use_sel { sel[i] } else { i }
+            let m0_lo = mm0_offs[r0]
+            let m0_len = mm0_offs[r0 + 1u64] - m0_lo
+            let _ = sm_mm24_update_at(
+                mut st.hh.mm_arena, mut st.hh.mm0.view_of_mut(),
+                gid, mm0_bytes, m0_lo, m0_len, wm0
+            )
+        }
+        if nmm >= 2u64 {
+            let r1 = if mm1_use_sel { sel[i] } else { i }
+            let m1_lo = mm1_offs[r1]
+            let m1_len = mm1_offs[r1 + 1u64] - m1_lo
+            let _ = sm_mm24_update_at(
+                mut st.hh.mm_arena, mut st.hh.mm1.view_of_mut(),
+                gid, mm1_bytes, m1_lo, m1_len, wm1
+            )
+        }
+
+        if st.hh.keys.len() >= STR_MULTI_COMB_MAX_GROUPS
+            || st.hh.arena_bytes() >= STR_MULTI_COMB_MAX_ARENA {
+            sm_flush_comb_to_slabs(mut st)
+            prev_klen = std.u64.MAX
+            prev_gid = std.u64.MAX
+        }
+        i += 1u64
+    }
+}
+
+/// Helper to prepare reusable fixed scratch buffers for `arg_cols` / `arg_use_sel`.
+priv fn sm_prepare_fixed_scratch(
+    mut st: StrMultiStage,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    arg_use_sel: Vec<Vec<bool>>,
+    sel: [u64],
+    n: u64
+) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let spec = st.spec
+    let nfa = spec.num_fixed_args.to_u64()
+    let b0 = std.mem.take(mut st.scratch_f0)
+    let b1 = std.mem.take(mut st.scratch_f1)
+    let b2 = std.mem.take(mut st.scratch_f2)
+    let b3 = std.mem.take(mut st.scratch_f3)
+    if nfa >= 1u64 {
+        let ai = spec.fixed_arg_agg_idx[0u64].to_u64()
+        let usel = if ai < arg_use_sel.len() && arg_use_sel[ai].len() > 0u64 { arg_use_sel[ai][0u64] } else { false }
+        sm_extract_fixed_arg_into(
+            arg_cols[ai][0u64], spec.fixed_arg_is_float[0u64], sm_arg_is_signed(spec, 0u64),
+            usel, sel, n, mut b0
+        )
+    }
+    if nfa >= 2u64 {
+        let ai = spec.fixed_arg_agg_idx[1u64].to_u64()
+        let usel = if ai < arg_use_sel.len() && arg_use_sel[ai].len() > 0u64 { arg_use_sel[ai][0u64] } else { false }
+        sm_extract_fixed_arg_into(
+            arg_cols[ai][0u64], spec.fixed_arg_is_float[1u64], sm_arg_is_signed(spec, 1u64),
+            usel, sel, n, mut b1
+        )
+    }
+    if nfa >= 3u64 {
+        let ai = spec.fixed_arg_agg_idx[2u64].to_u64()
+        let usel = if ai < arg_use_sel.len() && arg_use_sel[ai].len() > 0u64 { arg_use_sel[ai][0u64] } else { false }
+        sm_extract_fixed_arg_into(
+            arg_cols[ai][0u64], spec.fixed_arg_is_float[2u64], sm_arg_is_signed(spec, 2u64),
+            usel, sel, n, mut b2
+        )
+    }
+    if nfa >= 4u64 {
+        let ai = spec.fixed_arg_agg_idx[3u64].to_u64()
+        let usel = if ai < arg_use_sel.len() && arg_use_sel[ai].len() > 0u64 { arg_use_sel[ai][0u64] } else { false }
+        sm_extract_fixed_arg_into(
+            arg_cols[ai][0u64], spec.fixed_arg_is_float[3u64], sm_arg_is_signed(spec, 3u64),
+            usel, sel, n, mut b3
+        )
+    }
+    (b0, b1, b2, b3)
+}
+
+/// Zero-copy span ingestion matching `Aggregator.update_block_selected_with_str_spans`.
+/// Accepts `base_bytes`, `span_starts: [u64]`, `span_lens: [u32]`, per-agg `arg_cols`
+/// and `arg_use_sel`, and `sel: [u64]`.
+pub fn StrMultiStage.update_spans_selected(
+    mut st: StrMultiStage,
+    base_bytes: [u8],
+    span_starts: [u64],
+    span_lens: [u32],
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    arg_use_sel: Vec<Vec<bool>>,
+    sel: [u64]
+) -> () fails { Error } {
+    let n = sel.len()
+    if n == 0u64 {
+        return
+    }
+    if span_starts.len() < n || span_lens.len() < n {
+        fail Error { msg: "StrMultiStage.update_spans_selected: span arrays shorter than sel" }
+    }
+    let spec = st.spec
+    let nmm = spec.num_minmax.to_u64()
+    let (b0, b1, b2, b3) = sm_prepare_fixed_scratch(mut st, arg_cols, arg_use_sel, sel, n)
+
+    if nmm == 0u64 {
+        st.update_spans_raw(
+            base_bytes, span_starts, span_lens, sel, n,
+            b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+            [], [], false, [], [], false
+        )
+    } else if nmm == 1u64 {
+        let m0_ai = spec.minmax_agg_idx[0u64].to_u64()
+        let m0_usel = if m0_ai < arg_use_sel.len() && arg_use_sel[m0_ai].len() > 0u64 {
+            arg_use_sel[m0_ai][0u64]
+        } else {
+            false
+        }
+        match arg_cols[m0_ai][0u64] {
+            .String(sc0) => {
+                st.update_spans_raw(
+                    base_bytes, span_starts, span_lens, sel, n,
+                    b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+                    sc0.bytes.view_of(), sc0.offsets.view_of(), m0_usel,
+                    [], [], false
+                )
+            }
+            _ => {
+                st.scratch_f0 = move b0
+                st.scratch_f1 = move b1
+                st.scratch_f2 = move b2
+                st.scratch_f3 = move b3
+                fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 0" }
+            }
+        }
+    } else {
+        let m0_ai = spec.minmax_agg_idx[0u64].to_u64()
+        let m1_ai = spec.minmax_agg_idx[1u64].to_u64()
+        let m0_usel = if m0_ai < arg_use_sel.len() && arg_use_sel[m0_ai].len() > 0u64 {
+            arg_use_sel[m0_ai][0u64]
+        } else {
+            false
+        }
+        let m1_usel = if m1_ai < arg_use_sel.len() && arg_use_sel[m1_ai].len() > 0u64 {
+            arg_use_sel[m1_ai][0u64]
+        } else {
+            false
+        }
+        match arg_cols[m0_ai][0u64] {
+            .String(sc0) => {
+                match arg_cols[m1_ai][0u64] {
+                    .String(sc1) => {
+                        st.update_spans_raw(
+                            base_bytes, span_starts, span_lens, sel, n,
+                            b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+                            sc0.bytes.view_of(), sc0.offsets.view_of(), m0_usel,
+                            sc1.bytes.view_of(), sc1.offsets.view_of(), m1_usel
+                        )
+                    }
+                    _ => {
+                        st.scratch_f0 = move b0
+                        st.scratch_f1 = move b1
+                        st.scratch_f2 = move b2
+                        st.scratch_f3 = move b3
+                        fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 1" }
+                    }
+                }
+            }
+            _ => {
+                st.scratch_f0 = move b0
+                st.scratch_f1 = move b1
+                st.scratch_f2 = move b2
+                st.scratch_f3 = move b3
+                fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 0" }
+            }
+        }
+    }
+    st.scratch_f0 = move b0
+    st.scratch_f1 = move b1
+    st.scratch_f2 = move b2
+    st.scratch_f3 = move b3
+}
+
+/// General `StringColumn` selected ingestion for any `GROUP BY str_col` query.
+pub fn StrMultiStage.update_str_col_selected(
+    mut st: StrMultiStage,
+    key_col: bh_types.StringColumn,
+    key_use_sel: bool,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    arg_use_sel: Vec<Vec<bool>>,
+    sel: [u64]
+) -> () fails { Error } {
+    let n = sel.len()
+    if n == 0u64 {
+        return
+    }
+    let spec = st.spec
+    let nmm = spec.num_minmax.to_u64()
+    let (b0, b1, b2, b3) = sm_prepare_fixed_scratch(mut st, arg_cols, arg_use_sel, sel, n)
+
+    if nmm == 0u64 {
+        st.update_str_col_raw(
+            key_col.bytes.view_of(), key_col.offsets.view_of(), key_use_sel, sel, n,
+            b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+            [], [], false, [], [], false
+        )
+    } else if nmm == 1u64 {
+        let m0_ai = spec.minmax_agg_idx[0u64].to_u64()
+        let m0_usel = if m0_ai < arg_use_sel.len() && arg_use_sel[m0_ai].len() > 0u64 {
+            arg_use_sel[m0_ai][0u64]
+        } else {
+            false
+        }
+        match arg_cols[m0_ai][0u64] {
+            .String(sc0) => {
+                st.update_str_col_raw(
+                    key_col.bytes.view_of(), key_col.offsets.view_of(), key_use_sel, sel, n,
+                    b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+                    sc0.bytes.view_of(), sc0.offsets.view_of(), m0_usel,
+                    [], [], false
+                )
+            }
+            _ => {
+                st.scratch_f0 = move b0
+                st.scratch_f1 = move b1
+                st.scratch_f2 = move b2
+                st.scratch_f3 = move b3
+                fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 0" }
+            }
+        }
+    } else {
+        let m0_ai = spec.minmax_agg_idx[0u64].to_u64()
+        let m1_ai = spec.minmax_agg_idx[1u64].to_u64()
+        let m0_usel = if m0_ai < arg_use_sel.len() && arg_use_sel[m0_ai].len() > 0u64 {
+            arg_use_sel[m0_ai][0u64]
+        } else {
+            false
+        }
+        let m1_usel = if m1_ai < arg_use_sel.len() && arg_use_sel[m1_ai].len() > 0u64 {
+            arg_use_sel[m1_ai][0u64]
+        } else {
+            false
+        }
+        match arg_cols[m0_ai][0u64] {
+            .String(sc0) => {
+                match arg_cols[m1_ai][0u64] {
+                    .String(sc1) => {
+                        st.update_str_col_raw(
+                            key_col.bytes.view_of(), key_col.offsets.view_of(), key_use_sel, sel, n,
+                            b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+                            sc0.bytes.view_of(), sc0.offsets.view_of(), m0_usel,
+                            sc1.bytes.view_of(), sc1.offsets.view_of(), m1_usel
+                        )
+                    }
+                    _ => {
+                        st.scratch_f0 = move b0
+                        st.scratch_f1 = move b1
+                        st.scratch_f2 = move b2
+                        st.scratch_f3 = move b3
+                        fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 1" }
+                    }
+                }
+            }
+            _ => {
+                st.scratch_f0 = move b0
+                st.scratch_f1 = move b1
+                st.scratch_f2 = move b2
+                st.scratch_f3 = move b3
+                fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 0" }
+            }
+        }
+    }
+    st.scratch_f0 = move b0
+    st.scratch_f1 = move b1
+    st.scratch_f2 = move b2
+    st.scratch_f3 = move b3
+}
+
+/// Full-block (`Selection.All`) `StringColumn` ingestion.
+pub fn StrMultiStage.update_str_col_batch(
+    mut st: StrMultiStage,
+    key_col: bh_types.StringColumn,
+    arg_cols: Vec<Vec<bh_types.ColumnData>>,
+    n: u64
+) -> () fails { Error } {
+    if n == 0u64 {
+        return
+    }
+    let empty_sel: Vec<u64> = []
+    let empty_use_sel: Vec<Vec<bool>> = []
+    let spec = st.spec
+    let nmm = spec.num_minmax.to_u64()
+    let (b0, b1, b2, b3) = sm_prepare_fixed_scratch(
+        mut st, arg_cols, empty_use_sel, empty_sel.view_of(), n
+    )
+    if nmm == 0u64 {
+        st.update_str_col_raw(
+            key_col.bytes.view_of(), key_col.offsets.view_of(), false, empty_sel.view_of(), n,
+            b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+            [], [], false, [], [], false
+        )
+    } else if nmm == 1u64 {
+        let m0_ai = spec.minmax_agg_idx[0u64].to_u64()
+        match arg_cols[m0_ai][0u64] {
+            .String(sc0) => {
+                st.update_str_col_raw(
+                    key_col.bytes.view_of(), key_col.offsets.view_of(), false, empty_sel.view_of(), n,
+                    b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+                    sc0.bytes.view_of(), sc0.offsets.view_of(), false,
+                    [], [], false
+                )
+            }
+            _ => {
+                st.scratch_f0 = move b0
+                st.scratch_f1 = move b1
+                st.scratch_f2 = move b2
+                st.scratch_f3 = move b3
+                fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 0" }
+            }
+        }
+    } else {
+        let m0_ai = spec.minmax_agg_idx[0u64].to_u64()
+        let m1_ai = spec.minmax_agg_idx[1u64].to_u64()
+        match arg_cols[m0_ai][0u64] {
+            .String(sc0) => {
+                match arg_cols[m1_ai][0u64] {
+                    .String(sc1) => {
+                        st.update_str_col_raw(
+                            key_col.bytes.view_of(), key_col.offsets.view_of(), false, empty_sel.view_of(), n,
+                            b0.view_of(), b1.view_of(), b2.view_of(), b3.view_of(),
+                            sc0.bytes.view_of(), sc0.offsets.view_of(), false,
+                            sc1.bytes.view_of(), sc1.offsets.view_of(), false
+                        )
+                    }
+                    _ => {
+                        st.scratch_f0 = move b0
+                        st.scratch_f1 = move b1
+                        st.scratch_f2 = move b2
+                        st.scratch_f3 = move b3
+                        fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 1" }
+                    }
+                }
+            }
+            _ => {
+                st.scratch_f0 = move b0
+                st.scratch_f1 = move b1
+                st.scratch_f2 = move b2
+                st.scratch_f3 = move b3
+                fail Error { msg: "StrMultiStage: expected String column for MinS/MaxS arg 0" }
+            }
+        }
+    }
+    st.scratch_f0 = move b0
+    st.scratch_f1 = move b1
+    st.scratch_f2 = move b2
+    st.scratch_f3 = move b3
+}
+
+// ---------------------------------------------------------------------------
+// 4. Parallel Stage-2 Merge + Exact `HAVING COUNT(*) >= min` Bucket Pruning
+// ---------------------------------------------------------------------------
+
+/// Partitioned heavy-hitter entries belonging to a single fine sub-bucket.
+pub struct StrMultiHHSub {
+    pub key_bytes: Vec<u8>
+    pub key_lens: Vec<u32>
+    pub hashes: Vec<u64>
+    pub fixed_rows: Vec<StrMultiFixed4>
+    pub mm0_bytes: Vec<u8>
+    /// `SM_HH_MM_EMPTY_LEN` (`u32.MAX`) encodes empty (`!has`).
+    pub mm0_lens: Vec<u32>
+    pub mm1_bytes: Vec<u8>
+    /// `SM_HH_MM_EMPTY_LEN` (`u32.MAX`) encodes empty (`!has`).
+    pub mm1_lens: Vec<u32>
+}
+
+/// Self-contained Stage-2 coarse bucket job (read-only across parallel workers).
+pub struct StrMultiCoarseJob {
+    pub coarse_idx: u64
+    pub surviving_mask: u32
+    pub work_bytes: u64
+    pub hh_subs: Vec<StrMultiHHSub>
+    pub slabs: Vec<Vec<u8>>
+}
+
+/// Prepared Stage-2 merge schedule produced by `str_multi_prepare_merge`.
+pub struct StrMultiMergePrep {
+    pub spec: StrMultiSpec
+    pub having_count_min: u64
+    pub pruning_enabled: bool
+    pub pre_pruned_buckets: u64
+    pub pre_pruned_hh_groups: u64
+    pub jobs: Vec<StrMultiCoarseJob>
+}
+
+/// Reusable per-worker scratch for Stage-2 coarse jobs (zero heap churn across jobs).
+pub struct StrMultiWorkerScratch {
+    pub table: StrMultiTable
+    pub demux_bufs: Vec<Vec<u8>>
+}
+
+pub fn StrMultiWorkerScratch.new(spec: StrMultiSpec) -> StrMultiWorkerScratch {
+    let bufs: Vec<Vec<u8>> = Vec.with_capacity(STR_MULTI_SUB)
+    let i = 0u64
+    while i < STR_MULTI_SUB {
+        bufs.push([])
+        i += 1u64
+    }
+    StrMultiWorkerScratch {
+        table: StrMultiTable.new(spec)
+        demux_bufs: bufs
+    }
+}
+
+/// Emitted groups from one Stage-2 coarse job.
+pub struct StrMultiBucketOut {
+    pub keys: bh_types.StringColumn
+    pub fixed_rows: Vec<StrMultiFixed4>
+    pub mm0: bh_types.StringColumn
+    pub mm0_has: Vec<u8>
+    pub mm1: bh_types.StringColumn
+    pub mm1_has: Vec<u8>
+    pub having_skipped: u64
+}
+
+pub fn StrMultiBucketOut.empty() -> StrMultiBucketOut {
+    StrMultiBucketOut {
+        keys: bh_types.StringColumn.new()
+        fixed_rows: []
+        mm0: bh_types.StringColumn.new()
+        mm0_has: []
+        mm1: bh_types.StringColumn.new()
+        mm1_has: []
+        having_skipped: 0u64
+    }
+}
+
+@derive(Copy)
+priv struct SmJobSortKey {
+    job_idx: u64
+    work_bytes: u64
+}
+
+/// Flushes all worker rolling combiners, sums tight exact per-fine-bucket upper
+/// bounds (`sum_w(bucket_ub[b])`), applies exact `HAVING COUNT(*) >= having_count_min`
+/// fine-bucket pruning (engaged once `total_staged >= 65,536` records), drops dead
+/// coarse slabs immediately, and orders surviving jobs largest-first.
+/// Zero coordinator HH table merge (`< 1ms` wall time).
+@overflow(wrap)
+pub fn str_multi_prepare_merge(
+    spec: StrMultiSpec,
+    move stages: Vec<StrMultiStage>,
+    having_count_min: u64
+) -> StrMultiMergePrep {
+    let nw = stages.len()
+    let staged_ub: Vec<u64> = Vec.filled(STR_MULTI_FINE, 0u64)
+    let staged_recs: Vec<u64> = Vec.filled(STR_MULTI_FINE, 0u64)
+    let total_staged = 0u64
+
+    // 1. Flush each worker's rolling combiner into its coarse slabs and sum
+    //    exact per-fine-bucket upper bounds (`16 x 2048` additions = < 0.05ms).
+    let w = 0u64
+    while w < nw {
+        stages[w].flush_all()
+        total_staged = sm_sat_add(total_staged, stages[w].staged_rows)
+        let bub = stages[w].bucket_row_counts.view_of()
+        let bi = 0u64
+        while bi < STR_MULTI_FINE {
+            let ub = bub[bi]
+            if ub > 0u64 {
+                staged_ub[bi] = sm_sat_add(staged_ub[bi], ub)
+            }
+            bi += 1u64
+        }
+        if stages[w].bucket_rec_counts.len() >= STR_MULTI_FINE {
+            let brc = stages[w].bucket_rec_counts.view_of()
+            let ri = 0u64
+            while ri < STR_MULTI_FINE {
+                let rc = brc[ri]
+                if rc > 0u64 {
+                    staged_recs[ri] = sm_sat_add(staged_recs[ri], rc)
+                }
+                ri += 1u64
+            }
+        }
+        w += 1u64
+    }
+
+    // 2. Exact fine-bucket liveness check.
+    //    Only enable pre-pruning on large queries (`total_staged >= 65,536`) so small
+    //    queries report 100% exact per-group `having_skipped` via `sm_emit_table`.
+    let enable_prune = having_count_min > 0u64
+        && spec.has_count_slot
+        && total_staged >= SM_PRUNE_MIN_STAGED_RECORDS
+    let fine_alive: Vec<bool> = Vec.filled(STR_MULTI_FINE, false)
+    let pre_pruned = 0u64
+    let pre_pruned_groups = 0u64
+    let b = 0u64
+    while b < STR_MULTI_FINE {
+        let ub = staged_ub[b]
+        if ub > 0u64 {
+            if enable_prune && ub < having_count_min {
+                pre_pruned += 1u64
+                let rc = staged_recs[b]
+                pre_pruned_groups = sm_sat_add(pre_pruned_groups, if rc > 0u64 { rc } else { 1u64 })
+            } else {
+                fine_alive[b] = true
+            }
+        }
+        b += 1u64
+    }
+
+    // 3. Assemble surviving coarse jobs and drop dead coarse slabs immediately.
+    let raw_jobs: Vec<Option<StrMultiCoarseJob>> = []
+    let sort_keys: Vec<SmJobSortKey> = []
+    let c = 0u64
+    while c < STR_MULTI_COARSE {
+        let base = c << 5u64
+        let mask = 0u32
+        let sub = 0u64
+        while sub < STR_MULTI_SUB {
+            if fine_alive[base | sub] {
+                mask = mask | (1u32 << sub.to_u32())
+            }
+            sub += 1u64
+        }
+        if mask == 0u32 {
+            // Entire coarse bucket is empty or pruned: release slabs immediately.
+            let dw = 0u64
+            while dw < nw {
+                stages[dw].coarse_slabs[c] = []
+                dw += 1u64
+            }
+            c += 1u64
+            continue
+        }
+        let work_bytes = 0u64
+        let job_slabs: Vec<Vec<u8>> = []
+        let sw = 0u64
+        while sw < nw {
+            let wslabs = std.mem.replace(mut stages[sw].coarse_slabs[c], [])
+            let si = 0u64
+            while si < wslabs.len() {
+                let sl = std.mem.replace(mut wslabs[si], [])
+                if sl.len() > 0u64 {
+                    work_bytes = sm_sat_add(work_bytes, sl.len())
+                    job_slabs.push(move sl)
+                }
+                si += 1u64
+            }
+            sw += 1u64
+        }
+        let jidx = raw_jobs.len()
+        raw_jobs.push(.Some(StrMultiCoarseJob {
+            coarse_idx: c
+            surviving_mask: mask
+            work_bytes: work_bytes
+            hh_subs: []
+            slabs: job_slabs
+        }))
+        sort_keys.push(SmJobSortKey { job_idx: jidx, work_bytes: work_bytes })
+        c += 1u64
+    }
+
+    // Order largest jobs first for balanced parallel scheduling across workers.
+    sort_keys.sort_by { a, b_key =>
+        if a.work_bytes > b_key.work_bytes {
+            .Less
+        } else if a.work_bytes < b_key.work_bytes {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let jobs: Vec<StrMultiCoarseJob> = Vec.with_capacity(sort_keys.len())
+    let oi = 0u64
+    while oi < sort_keys.len() {
+        if std.mem.replace(mut raw_jobs[sort_keys[oi].job_idx], .None) is .Some(job) {
+            jobs.push(move job)
+        }
+        oi += 1u64
+    }
+
+    StrMultiMergePrep {
+        spec: spec
+        having_count_min: having_count_min
+        pruning_enabled: enable_prune
+        pre_pruned_buckets: pre_pruned
+        pre_pruned_hh_groups: pre_pruned_groups
+        jobs: jobs
+    }
+}
+
+/// 2-pass exact-sized demux of one coarse slab of pre-aggregated records into
+/// pre-sized `demux_bufs[0..32]` using a `[u64; 32]` write cursor (stripping
+/// leading `sub: u8`; zero per-record `push_bytes`).
+@overflow(wrap)
+priv fn sm_demux_coarse_slab(
+    spec: StrMultiSpec,
+    data: [u8],
+    surviving_mask: u32,
+    mut demux_bufs: Vec<Vec<u8>>
+) {
+    let len = data.len()
+    if len == 0u64 || surviving_mask == 0u32 {
+        return
+    }
+    let fixed_bytes = spec.num_fixed_words.to_u64() * 8u64
+    let nmm = spec.num_minmax.to_u64()
+
+    // Pass 1: exact per-sub byte counts.
+    let counts: [u64; 32] = [0u64; 32]
+    let p = 0u64
+    while p + 12u64 <= len {
+        let sub = data[p].to_u64()
+        let flags = data[p + 1u64]
+        let cur = p + 12u64
+        let klen = 0u64
+        if (flags & SM_FLAG_LONG_KEY) == 0u8 {
+            klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+        } else {
+            if cur + 4u64 > len {
+                break
+            }
+            klen = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+        }
+        if klen > len - cur || fixed_bytes > len - cur - klen {
+            break
+        }
+        cur += klen + fixed_bytes
+        if nmm >= 1u64 && (flags & SM_FLAG_MM0_EMPTY) == 0u8 {
+            if cur + 4u64 > len {
+                break
+            }
+            let m0 = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+            if m0 > len - cur {
+                break
+            }
+            cur += m0
+        }
+        if nmm >= 2u64 && (flags & SM_FLAG_MM1_EMPTY) == 0u8 {
+            if cur + 4u64 > len {
+                break
+            }
+            let m1 = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+            if m1 > len - cur {
+                break
+            }
+            cur += m1
+        }
+        if sub < STR_MULTI_SUB && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+            counts[sub] += cur - (p + 1u64)
+        }
+        p = cur
+    }
+
+    let cursors: [u64; 32] = [0u64; 32]
+    let total = 0u64
+    let si = 0u64
+    while si < STR_MULTI_SUB {
+        let cb = counts[si]
+        if cb > 0u64 {
+            let old_len = demux_bufs[si].len()
+            cursors[si] = old_len
+            std.Vec.resize_u8(mut demux_bufs[si], old_len + cb, 0u8)
+            total += cb
+        }
+        si += 1u64
+    }
+    if total == 0u64 {
+        return
+    }
+
+    // Pass 2: direct cursor-written scatter into pre-sized sub buffers.
+    p = 0u64
+    while p + 12u64 <= len {
+        let sub = data[p].to_u64()
+        let flags = data[p + 1u64]
+        let cur = p + 12u64
+        let klen = 0u64
+        if (flags & SM_FLAG_LONG_KEY) == 0u8 {
+            klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+        } else {
+            if cur + 4u64 > len {
+                break
+            }
+            klen = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+        }
+        if klen > len - cur || fixed_bytes > len - cur - klen {
+            break
+        }
+        cur += klen + fixed_bytes
+        if nmm >= 1u64 && (flags & SM_FLAG_MM0_EMPTY) == 0u8 {
+            if cur + 4u64 > len {
+                break
+            }
+            let m0 = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+            if m0 > len - cur {
+                break
+            }
+            cur += m0
+        }
+        if nmm >= 2u64 && (flags & SM_FLAG_MM1_EMPTY) == 0u8 {
+            if cur + 4u64 > len {
+                break
+            }
+            let m1 = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+            if m1 > len - cur {
+                break
+            }
+            cur += m1
+        }
+        if sub < STR_MULTI_SUB && (surviving_mask & (1u32 << sub.to_u32())) != 0u32 {
+            let rec_len = cur - (p + 1u64)
+            let wpos = cursors[sub]
+            as_copy_bytes(mut demux_bufs[sub].view_of_mut(), wpos, data, p + 1u64, rec_len)
+            cursors[sub] = wpos + rec_len
+        }
+        p = cur
+    }
+}
+
+/// Seeds one fine sub-bucket's pre-merged HH entries into freshly reset `table`.
+@overflow(wrap)
+priv fn sm_seed_hh_sub(mut table: StrMultiTable, hh_sub: StrMultiHHSub) {
+    let n = hh_sub.hashes.len()
+    if n == 0u64 {
+        return
+    }
+    let spec = table.spec
+    let nmm = spec.num_minmax.to_u64()
+    let wm0 = spec.minmax_want_max[0u64]
+    let wm1 = spec.minmax_want_max[1u64]
+    let kb = hh_sub.key_bytes.view_of()
+    let m0b = hh_sub.mm0_bytes.view_of()
+    let m1b = hh_sub.mm1_bytes.view_of()
+    let koff = 0u64
+    let m0off = 0u64
+    let m1off = 0u64
+    let i = 0u64
+    while i < n {
+        let klen = hh_sub.key_lens[i].to_u64()
+        let h = hh_sub.hashes[i]
+        let gid = table.insert_or_get(kb, koff, klen, h)
+        koff += klen
+        table.fixed_rows[gid] = sm_fixed_merge(spec, table.fixed_rows[gid], hh_sub.fixed_rows[i])
+        if nmm >= 1u64 {
+            let ml0 = hh_sub.mm0_lens[i]
+            if ml0 != SM_HH_MM_EMPTY_LEN {
+                let l0 = ml0.to_u64()
+                let _ = sm_mm24_update_at(
+                    mut table.mm_arena, mut table.mm0.view_of_mut(),
+                    gid, m0b, m0off, l0, wm0
+                )
+                m0off += l0
+            }
+        }
+        if nmm >= 2u64 {
+            let ml1 = hh_sub.mm1_lens[i]
+            if ml1 != SM_HH_MM_EMPTY_LEN {
+                let l1 = ml1.to_u64()
+                let _ = sm_mm24_update_at(
+                    mut table.mm_arena, mut table.mm1.view_of_mut(),
+                    gid, m1b, m1off, l1, wm1
+                )
+                m1off += l1
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Drains fine-bucket pre-aggregated state records (without leading `sub: u8`)
+/// directly into `table`, merging fixed state words and MinMaxS bounds.
+/// Uses precomputed `hash` from each record (zero re-hashing of keys).
+@overflow(wrap)
+priv fn sm_drain_fine_bytes(mut table: StrMultiTable, data: [u8]) {
+    let len = data.len()
+    if len == 0u64 {
+        return
+    }
+    let spec = table.spec
+    let nfw = spec.num_fixed_words.to_u64()
+    let fixed_bytes = nfw * 8u64
+    let any_float = spec.fixed_word_is_float[0u64]
+        || spec.fixed_word_is_float[1u64]
+        || spec.fixed_word_is_float[2u64]
+        || spec.fixed_word_is_float[3u64]
+    let nmm = spec.num_minmax.to_u64()
+    let wm0 = spec.minmax_want_max[0u64]
+    let wm1 = spec.minmax_want_max[1u64]
+    let p = 0u64
+    while p + 11u64 <= len {
+        let flags = data[p]
+        let h = std.bytes.load_u64_le(data, p + 3u64)
+        let cur = p + 11u64
+        let klen = 0u64
+        if (flags & SM_FLAG_LONG_KEY) == 0u8 {
+            klen = std.bytes.load_u16_le(data, p + 1u64).to_u64()
+        } else {
+            if cur + 4u64 > len {
+                break
+            }
+            klen = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+        }
+        if klen > len - cur || fixed_bytes > len - cur - klen {
+            break
+        }
+        let koff = cur
+        cur += klen
+        let s0 = 0u64
+        let s1 = 0u64
+        let s2 = 0u64
+        let s3 = 0u64
+        if nfw >= 1u64 {
+            s0 = std.bytes.load_u64_le(data, cur)
+            cur += 8u64
+        }
+        if nfw >= 2u64 {
+            s1 = std.bytes.load_u64_le(data, cur)
+            cur += 8u64
+        }
+        if nfw >= 3u64 {
+            s2 = std.bytes.load_u64_le(data, cur)
+            cur += 8u64
+        }
+        if nfw >= 4u64 {
+            s3 = std.bytes.load_u64_le(data, cur)
+            cur += 8u64
+        }
+        let has_m0 = nmm >= 1u64 && (flags & SM_FLAG_MM0_EMPTY) == 0u8
+        let m0_off = 0u64
+        let m0_len = 0u64
+        if has_m0 {
+            if cur + 4u64 > len {
+                break
+            }
+            m0_len = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+            if m0_len > len - cur {
+                break
+            }
+            m0_off = cur
+            cur += m0_len
+        }
+        let has_m1 = nmm >= 2u64 && (flags & SM_FLAG_MM1_EMPTY) == 0u8
+        let m1_off = 0u64
+        let m1_len = 0u64
+        if has_m1 {
+            if cur + 4u64 > len {
+                break
+            }
+            m1_len = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+            if m1_len > len - cur {
+                break
+            }
+            m1_off = cur
+            cur += m1_len
+        }
+        let gid = table.insert_or_get(data, koff, klen, h)
+        if nfw > 0u64 {
+            if !any_float {
+                table.fixed_rows[gid].s0 += s0
+                if nfw >= 2u64 {
+                    table.fixed_rows[gid].s1 += s1
+                }
+                if nfw >= 3u64 {
+                    table.fixed_rows[gid].s2 += s2
+                }
+                if nfw >= 4u64 {
+                    table.fixed_rows[gid].s3 += s3
+                }
+            } else {
+                let rec_fixed = StrMultiFixed4 { s0: s0, s1: s1, s2: s2, s3: s3 }
+                table.fixed_rows[gid] = sm_fixed_merge(spec, table.fixed_rows[gid], rec_fixed)
+            }
+        }
+        if has_m0 {
+            let _ = sm_mm24_update_at(
+                mut table.mm_arena, mut table.mm0.view_of_mut(),
+                gid, data, m0_off, m0_len, wm0
+            )
+        }
+        if has_m1 {
+            let _ = sm_mm24_update_at(
+                mut table.mm_arena, mut table.mm1.view_of_mut(),
+                gid, data, m1_off, m1_len, wm1
+            )
+        }
+        p = cur
+    }
+}
+
+/// Emits groups from `table` into `out`, applying exact `HAVING COUNT(*) >= having_count_min`
+/// filtering when `having_count_min > 0 && spec.has_count_slot`.
+@overflow(wrap)
+priv fn sm_emit_table(
+    table: StrMultiTable,
+    having_count_min: u64,
+    mut out: StrMultiBucketOut
+) {
+    let ng = table.keys.len()
+    if ng == 0u64 {
+        return
+    }
+    let spec = table.spec
+    let filter_cnt = having_count_min > 0u64 && spec.has_count_slot
+    let cslot = spec.count_slot_idx
+    let nmm = spec.num_minmax.to_u64()
+    let i = 0u64
+    while i < ng {
+        let fr = table.fixed_rows[i]
+        if filter_cnt && sm_fixed_get(fr, cslot) < having_count_min {
+            out.having_skipped += 1u64
+            i += 1u64
+            continue
+        }
+        let ks = table.keys[i]
+        let klen = ks.len.to_u64()
+        if klen == 0u64 {
+            out.keys.push_bytes([])
+        } else {
+            out.keys.push_bytes(table.key_arena.slice_at(ks.arena_off, klen))
+        }
+        out.fixed_rows.push(fr)
+        if nmm >= 1u64 {
+            let m0 = table.mm0[i]
+            if m0.len_cap == STR_MULTI_MINMAX_EMPTY {
+                out.mm0.push_bytes([])
+                out.mm0_has.push(0u8)
+            } else {
+                let ml = m0.len_cap & SM_LEN_MASK
+                if ml == 0u64 {
+                    out.mm0.push_bytes([])
+                } else {
+                    out.mm0.push_bytes(table.mm_arena.slice_at(m0.offset, ml))
+                }
+                out.mm0_has.push(1u8)
+            }
+        }
+        if nmm >= 2u64 {
+            let m1 = table.mm1[i]
+            if m1.len_cap == STR_MULTI_MINMAX_EMPTY {
+                out.mm1.push_bytes([])
+                out.mm1_has.push(0u8)
+            } else {
+                let ml = m1.len_cap & SM_LEN_MASK
+                if ml == 0u64 {
+                    out.mm1.push_bytes([])
+                } else {
+                    out.mm1.push_bytes(table.mm_arena.slice_at(m1.offset, ml))
+                }
+                out.mm1_has.push(1u8)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Runs one Stage-2 coarse job (borrows `prep` read-only for lock-free parallel workers).
+pub fn str_multi_run_coarse_job(
+    prep: StrMultiMergePrep,
+    job_idx: u64,
+    mut ws: StrMultiWorkerScratch
+) -> StrMultiBucketOut {
+    if job_idx >= prep.jobs.len() {
+        return StrMultiBucketOut.empty()
+    }
+    str_multi_run_job(prep.spec, prep.jobs[job_idx], prep.having_count_min, mut ws)
+}
+
+/// Runs a single `StrMultiCoarseJob` directly using reusable `ws`.
+@overflow(wrap)
+pub fn str_multi_run_job(
+    spec: StrMultiSpec,
+    job: StrMultiCoarseJob,
+    having_count_min: u64,
+    mut ws: StrMultiWorkerScratch
+) -> StrMultiBucketOut {
+    let mask = job.surviving_mask
+    if mask == 0u32 {
+        return StrMultiBucketOut.empty()
+    }
+    let s0 = 0u64
+    while s0 < STR_MULTI_SUB {
+        if ws.demux_bufs[s0].cap() > SM_DEMUX_MAX_KEEP_CAP {
+            ws.demux_bufs[s0] = []
+        } else {
+            ws.demux_bufs[s0].clear()
+        }
+        s0 += 1u64
+    }
+    let si = 0u64
+    let ns = job.slabs.len()
+    while si < ns {
+        sm_demux_coarse_slab(spec, job.slabs[si].view_of(), mask, mut ws.demux_bufs)
+        si += 1u64
+    }
+
+    let out = StrMultiBucketOut.empty()
+    let nhh_subs = job.hh_subs.len()
+    let sub = 0u64
+    while sub < STR_MULTI_SUB {
+        if (mask & (1u32 << sub.to_u32())) != 0u32 {
+            let has_hh = sub < nhh_subs && job.hh_subs[sub].hashes.len() > 0u64
+            let has_staged = ws.demux_bufs[sub].len() > 0u64
+            if has_hh || has_staged {
+                ws.table.reset_reuse()
+                if has_hh {
+                    sm_seed_hh_sub(mut ws.table, job.hh_subs[sub])
+                }
+                if has_staged {
+                    sm_drain_fine_bytes(mut ws.table, ws.demux_bufs[sub].view_of())
+                }
+                sm_emit_table(ws.table, having_count_min, mut out)
+            }
+        }
+        sub += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5. Finalization into `Vec<bh_types.Column>`
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn sm_append_string_col(mut dst: bh_types.StringColumn, src: bh_types.StringColumn) {
+    let nr = src.len()
+    if nr == 0u64 {
+        return
+    }
+    let base_off = dst.bytes.len()
+    if src.bytes.len() > 0u64 {
+        dst.bytes.push_bytes(src.bytes.view_of())
+    }
+    let r = 1u64
+    while r <= nr {
+        dst.offsets.push(base_off + src.offsets[r])
+        r += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn sm_concat_string_cols(
+    outs: [StrMultiBucketOut],
+    total_rows: u64,
+    which: u8
+) -> bh_types.StringColumn {
+    let total_bytes = 0u64
+    let oi = 0u64
+    while oi < outs.len() {
+        if which == 0u8 {
+            total_bytes += outs[oi].keys.bytes.len()
+        } else if which == 1u8 {
+            total_bytes += outs[oi].mm0.bytes.len()
+        } else {
+            total_bytes += outs[oi].mm1.bytes.len()
+        }
+        oi += 1u64
+    }
+    let sc = bh_types.StringColumn.with_capacity(total_rows, total_bytes)
+    oi = 0u64
+    while oi < outs.len() {
+        if which == 0u8 {
+            sm_append_string_col(mut sc, outs[oi].keys)
+        } else if which == 1u8 {
+            sm_append_string_col(mut sc, outs[oi].mm0)
+        } else {
+            sm_append_string_col(mut sc, outs[oi].mm1)
+        }
+        oi += 1u64
+    }
+    sc
+}
+
+@overflow(wrap)
+priv fn sm_finish_minmax_col(
+    move sc: bh_types.StringColumn,
+    has: Vec<u8>,
+    return_type: bh_types.DataType
+) -> bh_types.ColumnData {
+    let dt_u = finish_unwrap_lc(return_type)
+    let nullable = dt_nullable(dt_u)
+    let inner: bh_types.ColumnData = .String(sc)
+    let res = if nullable {
+        let nulls: Vec<u8> = Vec.with_capacity(has.len())
+        let i = 0u64
+        while i < has.len() {
+            nulls.push(if has[i] == 0u8 { 1u8 } else { 0u8 })
+            i += 1u64
+        }
+        wrap_nullable_output(dt_u, move inner, move nulls)
+    } else {
+        inner
+    }
+    finish_wrap_lc(return_type, move res)
+}
+
+@overflow(wrap)
+priv fn sm_finish_fixed_agg_col(
+    rows: [StrMultiFixed4],
+    item: StrMultiAggItem,
+    return_type: bh_types.DataType
+) -> bh_types.ColumnData {
+    let n = rows.len()
+    let dt_u = finish_unwrap_lc(return_type)
+    let nullable = dt_nullable(dt_u)
+    let base = dt_base(dt_u)
+    match item.kind {
+        .Count => {
+            let counts: Vec<u64> = Vec.with_capacity(n)
+            let r = 0u64
+            while r < n {
+                counts.push(sm_fixed_get(rows[r], item.slot))
+                r += 1u64
+            }
+            aos_finish_count_data(move counts, return_type)
+        }
+        .SumI => {
+            let sums: Vec<i64> = Vec.with_capacity(n)
+            let r = 0u64
+            while r < n {
+                sums.push(sm_fixed_get(rows[r], item.slot).to_i64())
+                r += 1u64
+            }
+            let inner: bh_types.ColumnData = if base is .Int64 {
+                .Int64(sums)
+            } else {
+                column_i64_values(base, sums.view_of())
+            }
+            let res: bh_types.ColumnData = if nullable {
+                .Nullable { inner: std.Box.new(inner), nulls: Vec.filled(n, 0u8) }
+            } else {
+                inner
+            }
+            finish_wrap_lc(return_type, move res)
+        }
+        .SumU => {
+            let sums: Vec<u64> = Vec.with_capacity(n)
+            let r = 0u64
+            while r < n {
+                sums.push(sm_fixed_get(rows[r], item.slot))
+                r += 1u64
+            }
+            let inner: bh_types.ColumnData = if base is .UInt64 {
+                .UInt64(sums)
+            } else {
+                column_u64_values(base, sums.view_of())
+            }
+            let res: bh_types.ColumnData = if nullable {
+                .Nullable { inner: std.Box.new(inner), nulls: Vec.filled(n, 0u8) }
+            } else {
+                inner
+            }
+            finish_wrap_lc(return_type, move res)
+        }
+        .SumF => {
+            let sums: Vec<f64> = Vec.with_capacity(n)
+            let r = 0u64
+            while r < n {
+                sums.push(std.f64.from_bits(sm_fixed_get(rows[r], item.slot)))
+                r += 1u64
+            }
+            let inner: bh_types.ColumnData = if base is .Float64 {
+                .Float64(sums)
+            } else {
+                column_f64_values(base, sums.view_of())
+            }
+            let res: bh_types.ColumnData = if nullable {
+                .Nullable { inner: std.Box.new(inner), nulls: Vec.filled(n, 0u8) }
+            } else {
+                inner
+            }
+            finish_wrap_lc(return_type, move res)
+        }
+        .AvgI => {
+            let results: Vec<f64> = Vec.with_capacity(n)
+            let nulls: Vec<u8> = if nullable { Vec.with_capacity(n) } else { [] }
+            let r = 0u64
+            while r < n {
+                let c = sm_fixed_get(rows[r], item.count_slot)
+                if c == 0u64 {
+                    if nullable {
+                        nulls.push(1u8)
+                        results.push(0.0f64)
+                    } else {
+                        results.push(nan_f64())
+                    }
+                } else {
+                    if nullable {
+                        nulls.push(0u8)
+                    }
+                    let s = sm_fixed_get(rows[r], item.slot).to_i64()
+                    results.push(s.to_f64() / c.to_f64())
+                }
+                r += 1u64
+            }
+            let inner: bh_types.ColumnData = if base is .Float64 {
+                .Float64(results)
+            } else {
+                column_f64_values(base, results.view_of())
+            }
+            let res = wrap_nullable_output(dt_u, move inner, move nulls)
+            finish_wrap_lc(return_type, move res)
+        }
+        .AvgU => {
+            let results: Vec<f64> = Vec.with_capacity(n)
+            let nulls: Vec<u8> = if nullable { Vec.with_capacity(n) } else { [] }
+            let r = 0u64
+            while r < n {
+                let c = sm_fixed_get(rows[r], item.count_slot)
+                if c == 0u64 {
+                    if nullable {
+                        nulls.push(1u8)
+                        results.push(0.0f64)
+                    } else {
+                        results.push(nan_f64())
+                    }
+                } else {
+                    if nullable {
+                        nulls.push(0u8)
+                    }
+                    let s = sm_fixed_get(rows[r], item.slot)
+                    results.push(s.to_f64() / c.to_f64())
+                }
+                r += 1u64
+            }
+            let inner: bh_types.ColumnData = if base is .Float64 {
+                .Float64(results)
+            } else {
+                column_f64_values(base, results.view_of())
+            }
+            let res = wrap_nullable_output(dt_u, move inner, move nulls)
+            finish_wrap_lc(return_type, move res)
+        }
+        .AvgF => {
+            let results: Vec<f64> = Vec.with_capacity(n)
+            let nulls: Vec<u8> = if nullable { Vec.with_capacity(n) } else { [] }
+            let r = 0u64
+            while r < n {
+                let c = sm_fixed_get(rows[r], item.count_slot)
+                if c == 0u64 {
+                    if nullable {
+                        nulls.push(1u8)
+                        results.push(0.0f64)
+                    } else {
+                        results.push(nan_f64())
+                    }
+                } else {
+                    if nullable {
+                        nulls.push(0u8)
+                    }
+                    let s = std.f64.from_bits(sm_fixed_get(rows[r], item.slot))
+                    results.push(s / c.to_f64())
+                }
+                r += 1u64
+            }
+            let inner: bh_types.ColumnData = if base is .Float64 {
+                .Float64(results)
+            } else {
+                column_f64_values(base, results.view_of())
+            }
+            let res = wrap_nullable_output(dt_u, move inner, move nulls)
+            finish_wrap_lc(return_type, move res)
+        }
+        _ => .String(bh_types.StringColumn.new()),
+    }
+}
+
+/// Materializes `[key_col, agg_col_0, ...]` from Stage-2 coarse bucket outputs.
+@overflow(wrap)
+pub fn str_multi_finalize_columns(
+    spec: StrMultiSpec,
+    outs: Vec<StrMultiBucketOut>,
+    key_type: bh_types.DataType,
+    agg_types: [bh_types.DataType]
+) -> Vec<bh_types.Column> {
+    let total_rows = 0u64
+    let oi = 0u64
+    while oi < outs.len() {
+        total_rows += outs[oi].fixed_rows.len()
+        oi += 1u64
+    }
+    let key_sc = sm_concat_string_cols(outs.view_of(), total_rows, 0u8)
+    let key_dt_u = finish_unwrap_lc(key_type)
+    let key_inner: bh_types.ColumnData = .String(key_sc)
+    let key_data: bh_types.ColumnData = if dt_nullable(key_dt_u) {
+        let key_null_col: bh_types.ColumnData = .Nullable {
+            inner: std.Box.new(key_inner)
+            nulls: Vec.filled(total_rows, 0u8)
+        }
+        finish_wrap_lc(key_type, move key_null_col)
+    } else {
+        finish_wrap_lc(key_type, move key_inner)
+    }
+
+    let fixed_all: Vec<StrMultiFixed4> = Vec.with_capacity(total_rows)
+    oi = 0u64
+    while oi < outs.len() {
+        let j = 0u64
+        let nr = outs[oi].fixed_rows.len()
+        while j < nr {
+            fixed_all.push(outs[oi].fixed_rows[j])
+            j += 1u64
+        }
+        oi += 1u64
+    }
+
+    let na = spec.num_aggs.to_u64()
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(1u64 + na)
+    cols.push(bh_types.Column {
+        name: ""
+        dtype: key_type.clone()
+        data: key_data
+    })
+
+    let ai = 0u64
+    while ai < na {
+        let item = spec.items[ai]
+        let rt: bh_types.DataType = if ai < agg_types.len() {
+            agg_types[ai].clone()
+        } else {
+            .UInt64
+        }
+        let cdata = match item.kind {
+            .MinS | .MaxS => {
+                let which = if item.slot == 0u8 { 1u8 } else { 2u8 }
+                let msc = sm_concat_string_cols(outs.view_of(), total_rows, which)
+                let mhas: Vec<u8> = Vec.with_capacity(total_rows)
+                let k = 0u64
+                while k < outs.len() {
+                    let src_has = if item.slot == 0u8 {
+                        outs[k].mm0_has.view_of()
+                    } else {
+                        outs[k].mm1_has.view_of()
+                    }
+                    if src_has.len() > 0u64 {
+                        mhas.push_bytes(src_has)
+                    }
+                    k += 1u64
+                }
+                sm_finish_minmax_col(move msc, mhas, rt)
+            }
+            _ => sm_finish_fixed_agg_col(fixed_all.view_of(), item, rt),
+        }
+        cols.push(bh_types.Column {
+            name: ""
+            dtype: rt
+            data: cdata
+        })
+        ai += 1u64
+    }
+    cols
+}

@@ -9,6 +9,15 @@ namespace bh_agg
 
 priv const KEYED_U64_PROMOTE_THRESHOLD: u64 = 262_144u64
 priv const KEYED_U64_VAL_PART_MIN_BUCKETS: u64 = 64u64
+priv const KEYED_RADIX_COARSE: u64 = 64u64
+priv const KEYED_RADIX_FINE_PER_COARSE: u64 = 16u64
+priv const KEYED_RADIX_SWITCH_THRESHOLD: u64 = 65_536u64
+// Keep legacy white-box tests with 6/8 groups on the classic flat->bucketed path.
+priv const KEYED_RADIX_MIN_GROUPS: u64 = 16u64
+priv const KEYED_RADIX_MAX_GROUPS: u64 = 65_536u64
+priv const KEYED_RADIX_L1_CACHE_LEN: u64 = 4096u64
+priv const KEYED_RADIX_L1_CACHE_MASK: u64 = 4095u64
+priv const KEYED_RADIX_COMPACT_LIMIT: u64 = 1_048_576u64
 
 @repr(C)
 @derive(Copy, Eq)
@@ -249,6 +258,16 @@ pub struct KeyedU64Flat {
     priv all_overflowed: bool
     priv counts_dirty: bool
     priv group_counts_dirty: bool
+    // Cache-blocked 64-coarse radix-staged mode (with 4096-entry L1/L2 dedup cache).
+    // While `radix_staged` is true, all live pairs reside exclusively in
+    // `staged_gids`/`staged_vals`, and `groups` only tracks valid group-id range.
+    priv radix_staged: bool
+    priv staged_gids: Vec<Vec<u32>>
+    priv staged_vals: Vec<Vec<u64>>
+    priv staged_compact_at: Vec<u64>
+    priv l1_cache_gids: Vec<u32>
+    priv l1_cache_vals: Vec<u64>
+    priv staged_count: u64
 }
 
 pub fn KeyedU64Flat.new() -> KeyedU64Flat {
@@ -267,10 +286,20 @@ pub fn KeyedU64Flat.new() -> KeyedU64Flat {
         all_overflowed: false
         counts_dirty: false
         group_counts_dirty: false
+        radix_staged: false
+        staged_gids: []
+        staged_vals: []
+        staged_compact_at: []
+        l1_cache_gids: []
+        l1_cache_vals: []
+        staged_count: 0u64
     }
 }
 
 pub fn KeyedU64Flat.len(t: KeyedU64Flat) -> u64 {
+    if t.radix_staged {
+        return keyed_radix_exact_count(t)
+    }
     t.count
 }
 
@@ -284,6 +313,10 @@ pub fn KeyedU64Flat.is_bucketed(t: KeyedU64Flat) -> bool {
 
 pub fn KeyedU64Flat.is_val_partitioned(t: KeyedU64Flat) -> bool {
     t.val_partitioned
+}
+
+pub fn KeyedU64Flat.is_radix_staged(t: KeyedU64Flat) -> bool {
+    t.radix_staged
 }
 
 @inline
@@ -514,13 +547,561 @@ priv fn keyed_promote(mut t: KeyedU64Flat) {
     t.bucket_counts = bc
 }
 
+/// Switches a flat `KeyedU64Flat` into 64-coarse cache-blocked radix-staged mode
+/// with a 4096-entry direct-mapped L1/L2 dedup cache.
+/// Flushes all existing inline (`count == 1`/`2`) and flat table entries into the
+/// 64 coarse buffers by `c = (fast_hash_u64(v) >> 58) & 63`, clears `groups` slots
+/// (keeping `groups.len()` as the valid group-id bound), and frees `gids`/`vals`.
+@overflow(wrap)
+priv fn keyed_switch_to_radix_staged(mut t: KeyedU64Flat) {
+    if t.radix_staged || t.bucket_gids.len() > 0u64 {
+        return
+    }
+    let seen_mask = 0u64
+    let chk_lim = if t.gids.len() < t.vals.len() { t.gids.len() } else { t.vals.len() }
+    let ci_chk = 0u64
+    while ci_chk < chk_lim {
+        if t.gids[ci_chk] != 0u32 {
+            let c = (bh_hash.fast_hash_u64(t.vals[ci_chk]) >> 58u64) & 63u64
+            seen_mask = seen_mask | (1u64 << c)
+            if seen_mask == 0xffff_ffff_ffff_ffffu64 {
+                break
+            }
+        }
+        ci_chk += 1u64
+    }
+    if seen_mask.popcount() < 32u64 {
+        // Low-cardinality values would skew value-only radix buckets; use pair-partitioned promote.
+        keyed_promote(mut t)
+        return
+    }
+    let est_per = t.table_count / KEYED_RADIX_COARSE + 64u64
+    let init_cap = if est_per > 2048u64 { est_per } else { 2048u64 }
+    let sg: Vec<Vec<u32>> = Vec.with_capacity(KEYED_RADIX_COARSE)
+    let sv: Vec<Vec<u64>> = Vec.with_capacity(KEYED_RADIX_COARSE)
+    let c0 = 0u64
+    while c0 < KEYED_RADIX_COARSE {
+        sg.push(Vec.with_capacity(init_cap))
+        sv.push(Vec.with_capacity(init_cap))
+        c0 += 1u64
+    }
+    let flushed = 0u64
+    let ng = t.groups.len()
+    if t.overflow_groups < ng {
+        let g = 0u64
+        while g < ng {
+            let gs = t.groups[g]
+            if gs.count == 1u64 {
+                let g1 = (g + 1u64).to_u32()
+                let c = (bh_hash.fast_hash_u64(gs.v0) >> 58u64) & 63u64
+                sg[c].push(g1)
+                sv[c].push(gs.v0)
+                flushed += 1u64
+            } else if gs.count == 2u64 {
+                let g1 = (g + 1u64).to_u32()
+                let c1 = (bh_hash.fast_hash_u64(gs.v0) >> 58u64) & 63u64
+                sg[c1].push(g1)
+                sv[c1].push(gs.v0)
+                let c2 = (bh_hash.fast_hash_u64(gs.v1) >> 58u64) & 63u64
+                sg[c2].push(g1)
+                sv[c2].push(gs.v1)
+                flushed += 2u64
+            }
+            if gs.count != 0u64 {
+                t.groups[g] = uniq_zero_group_slot()
+            }
+            g += 1u64
+        }
+    } else {
+        let g = 0u64
+        while g < ng {
+            t.groups[g] = uniq_zero_group_slot()
+            g += 1u64
+        }
+    }
+    let old_gids = std.mem.take(mut t.gids)
+    let old_vals = std.mem.take(mut t.vals)
+    let lim = if old_gids.len() < old_vals.len() { old_gids.len() } else { old_vals.len() }
+    let i = 0u64
+    while i < lim {
+        let gp1 = old_gids[i]
+        if gp1 != 0u32 {
+            let v = old_vals[i]
+            let c = (bh_hash.fast_hash_u64(v) >> 58u64) & 63u64
+            sg[c].push(gp1)
+            sv[c].push(v)
+            flushed += 1u64
+        }
+        i += 1u64
+    }
+    t.staged_gids = sg
+    t.staged_vals = sv
+    t.staged_compact_at = Vec.filled(KEYED_RADIX_COARSE, KEYED_RADIX_COMPACT_LIMIT)
+    t.l1_cache_gids = Vec.filled(KEYED_RADIX_L1_CACHE_LEN, 0u32)
+    t.l1_cache_vals = Vec.filled(KEYED_RADIX_L1_CACHE_LEN, 0u64)
+    t.staged_count = flushed
+    t.table_count = 0u64
+    t.count = 0u64
+    t.overflow_groups = 0u64
+    t.all_overflowed = false
+    t.counts_dirty = true
+    t.group_counts_dirty = true
+    t.radix_staged = true
+}
+
+/// Deduplicates coarse bucket `c` in place using 16 L2-resident fine sub-buckets
+/// (`sub = (fast_hash_u64(v) >> 54) & 15`). Keeps memory bounded on large or skewed
+/// inputs while doubling `staged_compact_at[c]` if unique count stays high.
+@cold
+@overflow(wrap)
+priv fn keyed_compact_radix_coarse(mut t: KeyedU64Flat, c: u64) {
+    let old_g = std.mem.take(mut t.staged_gids[c])
+    let old_v = std.mem.take(mut t.staged_vals[c])
+    let old_len = if old_g.len() < old_v.len() { old_g.len() } else { old_v.len() }
+    if old_len == 0u64 {
+        t.staged_gids[c] = old_g
+        t.staged_vals[c] = old_v
+        return
+    }
+    let est_fine = old_len / KEYED_RADIX_FINE_PER_COARSE + 64u64
+    let fg: Vec<Vec<u32>> = Vec.with_capacity(KEYED_RADIX_FINE_PER_COARSE)
+    let fv: Vec<Vec<u64>> = Vec.with_capacity(KEYED_RADIX_FINE_PER_COARSE)
+    let fi = 0u64
+    while fi < KEYED_RADIX_FINE_PER_COARSE {
+        fg.push(Vec.with_capacity(est_fine))
+        fv.push(Vec.with_capacity(est_fine))
+        fi += 1u64
+    }
+    let i = 0u64
+    while i < old_len {
+        let gp1 = old_g[i]
+        if gp1 != 0u32 {
+            let v = old_v[i]
+            let sub = (bh_hash.fast_hash_u64(v) >> 54u64) & 15u64
+            fg[sub].push(gp1)
+            fv[sub].push(v)
+        }
+        i += 1u64
+    }
+    let out_g = old_g
+    let out_v = old_v
+    out_g.clear()
+    out_v.clear()
+    let tbl_g: Vec<u32> = []
+    let tbl_v: Vec<u64> = []
+    let sub = 0u64
+    while sub < KEYED_RADIX_FINE_PER_COARSE {
+        let sg = std.mem.take(mut fg[sub])
+        let sv = std.mem.take(mut fv[sub])
+        let sn = if sg.len() < sv.len() { sg.len() } else { sv.len() }
+        if sn > 0u64 {
+            let cap = uniq_slot_cap(0u64, sn)
+            if tbl_g.len() < cap || tbl_v.len() < cap {
+                tbl_g = Vec.filled(cap, 0u32)
+                tbl_v = Vec.filled(cap, 0u64)
+            } else {
+                let z = 0u64
+                while z < cap {
+                    tbl_g[z] = 0u32
+                    z += 1u64
+                }
+            }
+            let mask = cap - 1u64
+            let j = 0u64
+            while j < sn {
+                let gp1 = sg[j]
+                let v = sv[j]
+                let gid = (gp1 - 1u32).to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, gid)
+                let p = h & mask
+                loop {
+                    let cur_g = tbl_g[p]
+                    if cur_g == 0u32 {
+                        tbl_g[p] = gp1
+                        tbl_v[p] = v
+                        out_g.push(gp1)
+                        out_v.push(v)
+                        break
+                    }
+                    if cur_g == gp1 && tbl_v[p] == v {
+                        break
+                    }
+                    p = (p + 1u64) & mask
+                }
+                j += 1u64
+            }
+        }
+        sub += 1u64
+    }
+    let new_len = out_g.len()
+    t.staged_gids[c] = out_g
+    t.staged_vals[c] = out_v
+    if t.staged_count >= old_len {
+        t.staged_count = t.staged_count - old_len + new_len
+    } else {
+        let total = 0u64
+        let k = 0u64
+        while k < t.staged_gids.len() {
+            total += t.staged_gids[k].len()
+            k += 1u64
+        }
+        t.staged_count = total
+    }
+    let next_limit = new_len * 2u64
+    t.staged_compact_at[c] = if next_limit > KEYED_RADIX_COMPACT_LIMIT {
+        next_limit
+    } else {
+        KEYED_RADIX_COMPACT_LIMIT
+    }
+}
+
+/// Counts exact distinct `(gid, val)` pairs across all 64 coarse buffers
+/// using 16 reusable L2-resident fine sub-buckets per coarse bucket.
+@overflow(wrap)
+priv fn keyed_radix_exact_count(t: KeyedU64Flat) -> u64 {
+    let total = 0u64
+    let fg: Vec<Vec<u32>> = Vec.with_capacity(KEYED_RADIX_FINE_PER_COARSE)
+    let fv: Vec<Vec<u64>> = Vec.with_capacity(KEYED_RADIX_FINE_PER_COARSE)
+    let fi = 0u64
+    while fi < KEYED_RADIX_FINE_PER_COARSE {
+        fg.push([])
+        fv.push([])
+        fi += 1u64
+    }
+    let tbl_g: Vec<u32> = []
+    let tbl_v: Vec<u64> = []
+    let c = 0u64
+    while c < t.staged_gids.len() {
+        let cg = t.staged_gids[c].view_of()
+        let cv = t.staged_vals[c].view_of()
+        let n = if cg.len() < cv.len() { cg.len() } else { cv.len() }
+        if n > 0u64 {
+            let fi2 = 0u64
+            while fi2 < KEYED_RADIX_FINE_PER_COARSE {
+                fg[fi2].clear()
+                fv[fi2].clear()
+                fi2 += 1u64
+            }
+            let i = 0u64
+            while i < n {
+                let gp1 = cg[i]
+                if gp1 != 0u32 {
+                    let v = cv[i]
+                    let sub = (bh_hash.fast_hash_u64(v) >> 54u64) & 15u64
+                    fg[sub].push(gp1)
+                    fv[sub].push(v)
+                }
+                i += 1u64
+            }
+            let sub = 0u64
+            while sub < KEYED_RADIX_FINE_PER_COARSE {
+                let sg = std.mem.take(mut fg[sub])
+                let sv = std.mem.take(mut fv[sub])
+                let sn = if sg.len() < sv.len() { sg.len() } else { sv.len() }
+                if sn > 0u64 {
+                    let cap = uniq_slot_cap(0u64, sn)
+                    if tbl_g.len() < cap || tbl_v.len() < cap {
+                        tbl_g = Vec.filled(cap, 0u32)
+                        tbl_v = Vec.filled(cap, 0u64)
+                    } else {
+                        let z = 0u64
+                        while z < cap {
+                            tbl_g[z] = 0u32
+                            z += 1u64
+                        }
+                    }
+                    let mask = cap - 1u64
+                    let j = 0u64
+                    while j < sn {
+                        let gp1 = sg[j]
+                        let v = sv[j]
+                        let gid = (gp1 - 1u32).to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let h = keyed_mix_gid(hv, gid)
+                        let p = h & mask
+                        loop {
+                            let cur_g = tbl_g[p]
+                            if cur_g == 0u32 {
+                                tbl_g[p] = gp1
+                                tbl_v[p] = v
+                                total += 1u64
+                                break
+                            }
+                            if cur_g == gp1 && tbl_v[p] == v {
+                                break
+                            }
+                            p = (p + 1u64) & mask
+                        }
+                        j += 1u64
+                    }
+                }
+                sg.clear()
+                sv.clear()
+                fg[sub] = sg
+                fv[sub] = sv
+                sub += 1u64
+            }
+        }
+        c += 1u64
+    }
+    total
+}
+
+/// Calls `f(gid, val)` once for every unique `(gid, val)` pair across all 64 coarse buffers.
+@overflow(wrap)
+priv fn keyed_radix_for_each_unique(t: KeyedU64Flat, f: (u64, u64) -> ()) {
+    let fg: Vec<Vec<u32>> = Vec.with_capacity(KEYED_RADIX_FINE_PER_COARSE)
+    let fv: Vec<Vec<u64>> = Vec.with_capacity(KEYED_RADIX_FINE_PER_COARSE)
+    let fi = 0u64
+    while fi < KEYED_RADIX_FINE_PER_COARSE {
+        fg.push([])
+        fv.push([])
+        fi += 1u64
+    }
+    let tbl_g: Vec<u32> = []
+    let tbl_v: Vec<u64> = []
+    let c = 0u64
+    while c < t.staged_gids.len() {
+        let cg = t.staged_gids[c].view_of()
+        let cv = t.staged_vals[c].view_of()
+        let n = if cg.len() < cv.len() { cg.len() } else { cv.len() }
+        if n > 0u64 {
+            let fi2 = 0u64
+            while fi2 < KEYED_RADIX_FINE_PER_COARSE {
+                fg[fi2].clear()
+                fv[fi2].clear()
+                fi2 += 1u64
+            }
+            let i = 0u64
+            while i < n {
+                let gp1 = cg[i]
+                if gp1 != 0u32 {
+                    let v = cv[i]
+                    let sub = (bh_hash.fast_hash_u64(v) >> 54u64) & 15u64
+                    fg[sub].push(gp1)
+                    fv[sub].push(v)
+                }
+                i += 1u64
+            }
+            let sub = 0u64
+            while sub < KEYED_RADIX_FINE_PER_COARSE {
+                let sg = std.mem.take(mut fg[sub])
+                let sv = std.mem.take(mut fv[sub])
+                let sn = if sg.len() < sv.len() { sg.len() } else { sv.len() }
+                if sn > 0u64 {
+                    let cap = uniq_slot_cap(0u64, sn)
+                    if tbl_g.len() < cap || tbl_v.len() < cap {
+                        tbl_g = Vec.filled(cap, 0u32)
+                        tbl_v = Vec.filled(cap, 0u64)
+                    } else {
+                        let z = 0u64
+                        while z < cap {
+                            tbl_g[z] = 0u32
+                            z += 1u64
+                        }
+                    }
+                    let mask = cap - 1u64
+                    let j = 0u64
+                    while j < sn {
+                        let gp1 = sg[j]
+                        let v = sv[j]
+                        let gid = (gp1 - 1u32).to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let h = keyed_mix_gid(hv, gid)
+                        let p = h & mask
+                        loop {
+                            let cur_g = tbl_g[p]
+                            if cur_g == 0u32 {
+                                tbl_g[p] = gp1
+                                tbl_v[p] = v
+                                f(gid, v)
+                                break
+                            }
+                            if cur_g == gp1 && tbl_v[p] == v {
+                                break
+                            }
+                            p = (p + 1u64) & mask
+                        }
+                        j += 1u64
+                    }
+                }
+                sg.clear()
+                sv.clear()
+                fg[sub] = sg
+                fv[sub] = sv
+                sub += 1u64
+            }
+        }
+        c += 1u64
+    }
+}
+
+/// Counts exact distinct values for a single `gid` across the 64 coarse buffers
+/// (coarse buckets have disjoint value hashes so each coarse bucket is independent).
+@overflow(wrap)
+priv fn keyed_radix_group_count(t: KeyedU64Flat, gid: u64) -> u64 {
+    let g1 = (gid + 1u64).to_u32()
+    let total = 0u64
+    let vals: Vec<u64> = []
+    let tbl_used: Vec<u8> = []
+    let tbl_vals: Vec<u64> = []
+    let c = 0u64
+    while c < t.staged_gids.len() {
+        vals.clear()
+        let cg = t.staged_gids[c].view_of()
+        let cv = t.staged_vals[c].view_of()
+        let n = if cg.len() < cv.len() { cg.len() } else { cv.len() }
+        let i = 0u64
+        while i < n {
+            if cg[i] == g1 {
+                vals.push(cv[i])
+            }
+            i += 1u64
+        }
+        let vn = vals.len()
+        if vn == 1u64 {
+            total += 1u64
+        } else if vn > 1u64 {
+            let cap = uniq_slot_cap(0u64, vn)
+            if tbl_used.len() < cap || tbl_vals.len() < cap {
+                tbl_used = Vec.filled(cap, 0u8)
+                tbl_vals = Vec.filled(cap, 0u64)
+            } else {
+                let z = 0u64
+                while z < cap {
+                    tbl_used[z] = 0u8
+                    z += 1u64
+                }
+            }
+            let mask = cap - 1u64
+            let j = 0u64
+            while j < vn {
+                let v = vals[j]
+                let p = bh_hash.fast_hash_u64(v) & mask
+                loop {
+                    if tbl_used[p] == 0u8 {
+                        tbl_used[p] = 1u8
+                        tbl_vals[p] = v
+                        total += 1u64
+                        break
+                    }
+                    if tbl_vals[p] == v {
+                        break
+                    }
+                    p = (p + 1u64) & mask
+                }
+                j += 1u64
+            }
+        }
+        c += 1u64
+    }
+    total
+}
+
+/// Materializes a `radix_staged` table back into a normal `KeyedU64Flat`
+/// (value-partitioned 256 buckets when large, or flat when small), preserving
+/// exact `Empty -> Inline1 -> Inline2 -> Overflow` invariants for all groups.
+@overflow(wrap)
+priv fn keyed_materialize_radix_staged(mut t: KeyedU64Flat) {
+    if !t.radix_staged {
+        return
+    }
+    let old_sg = std.mem.take(mut t.staged_gids)
+    let old_sv = std.mem.take(mut t.staged_vals)
+    let est_total = t.staged_count
+    t.staged_compact_at = []
+    t.l1_cache_gids = []
+    t.l1_cache_vals = []
+    t.staged_count = 0u64
+    t.radix_staged = false
+    t.gids = []
+    t.vals = []
+    t.table_count = 0u64
+    t.count = 0u64
+    t.overflow_groups = 0u64
+    t.all_overflowed = false
+    t.counts_dirty = true
+    t.group_counts_dirty = false
+
+    let ng = t.groups.len()
+    let g0 = 0u64
+    while g0 < ng {
+        t.groups[g0] = uniq_zero_group_slot()
+        g0 += 1u64
+    }
+
+    if est_total >= KEYED_U64_PROMOTE_THRESHOLD {
+        // Pre-initialize 256 value-partitioned buckets so coarse-bucket-ordered
+        // inserts touch only 4 consecutive L2-hot buckets at a time.
+        let bg: Vec<Vec<u32>> = Vec.with_capacity(NUM_BUCKETS)
+        let bv: Vec<Vec<u64>> = Vec.with_capacity(NUM_BUCKETS)
+        let b0 = 0u64
+        while b0 < NUM_BUCKETS {
+            bg.push([])
+            bv.push([])
+            b0 += 1u64
+        }
+        t.bucket_gids = bg
+        t.bucket_vals = bv
+        t.bucket_counts = Vec.filled(NUM_BUCKETS, 0u32)
+        t.val_partitioned = true
+    } else {
+        t.bucket_gids = []
+        t.bucket_vals = []
+        t.bucket_counts = []
+        t.val_partitioned = false
+    }
+
+    let c = 0u64
+    while c < old_sg.len() {
+        let cg = std.mem.take(mut old_sg[c])
+        let cv = std.mem.take(mut old_sv[c])
+        let n = if cg.len() < cv.len() { cg.len() } else { cv.len() }
+        let i = 0u64
+        while i < n {
+            let gp1 = cg[i]
+            if gp1 != 0u32 {
+                let gid = (gp1 - 1u32).to_u64()
+                if gid < ng {
+                    let _ = keyed_insert_fast_nocount(mut t, gid, cv[i])
+                }
+            }
+            i += 1u64
+        }
+        c += 1u64
+    }
+}
+
+/// Stages a single `(g, v)` pair into the L1-cached 64-coarse radix buffers.
+/// Caller guarantees `t.radix_staged == true` and `g < t.groups.len()`.
+@inline
+@overflow(wrap)
+priv fn keyed_radix_stage_row(mut t: KeyedU64Flat, g: u64, v: u64) {
+    let hv = bh_hash.fast_hash_u64(v)
+    let h = keyed_mix_gid(hv, g)
+    let g1 = (g + 1u64).to_u32()
+    let ci = h & KEYED_RADIX_L1_CACHE_MASK
+    if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+        t.l1_cache_gids[ci] = g1
+        t.l1_cache_vals[ci] = v
+        let c = (hv >> 58u64) & 63u64
+        t.staged_gids[c].push(g1)
+        t.staged_vals[c].push(v)
+        t.staged_count += 1u64
+        if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+            keyed_compact_radix_coarse(mut t, c)
+        }
+    }
+}
+
 /// Pre-sizes `t`'s overflow hash table for approximately `total_expected` overflow entries.
 /// In flat mode, promotes immediately when `total_expected >= KEYED_U64_PROMOTE_THRESHOLD`
 /// and `t.table_count > 0`; otherwise grows `t.gids`/`t.vals` once up to `KEYED_U64_PROMOTE_THRESHOLD`.
 /// In bucketed mode, ensures every bucket is allocated and sized for `total_expected / NUM_BUCKETS`.
 @overflow(wrap)
 pub fn KeyedU64Flat.reserve_entries(mut t: KeyedU64Flat, total_expected: u64) {
-    if total_expected == 0u64 {
+    if total_expected == 0u64 || t.radix_staged {
         return
     }
     if t.bucket_gids.len() == 0u64 {
@@ -689,6 +1270,9 @@ priv fn keyed_table_insert_raw(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool 
 /// Fast O(1) no-op when both dirty flags are false.
 @overflow(wrap)
 pub fn KeyedU64Flat.sync_counts(mut t: KeyedU64Flat) {
+    if t.radix_staged {
+        keyed_materialize_radix_staged(mut t)
+    }
     if !t.counts_dirty && !t.group_counts_dirty {
         return
     }
@@ -1032,13 +1616,31 @@ pub fn KeyedU64Flat.merge_from_remapped(
     remap: [u64]
 ) {
     let n = remap.len()
-    if src.count == 0u64 || n == 0u64 {
+    if n == 0u64 || (!src.radix_staged && src.count == 0u64) || (src.radix_staged && src.staged_count == 0u64) {
         return
+    }
+    if dst.radix_staged {
+        keyed_materialize_radix_staged(mut dst)
     }
     if dst.group_counts_dirty {
         KeyedU64Flat.sync_counts(mut dst)
     }
     let dst_groups = dst.groups.len()
+    if src.radix_staged {
+        let c = 0u64
+        while c < src.staged_gids.len() {
+            keyed_merge_slots_remapped(
+                mut dst,
+                src.staged_gids[c].view_of(),
+                src.staged_vals[c].view_of(),
+                remap,
+                n,
+                dst_groups
+            )
+            c += 1u64
+        }
+        return
+    }
     // Pass 1: merge inline groups (count == 1 and count == 2) with ZERO hashing and inlined state checks!
     let sg_lim = if src.groups.len() < n { src.groups.len() } else { n }
     if src.overflow_groups < src.groups.len() {
@@ -1113,6 +1715,9 @@ pub fn KeyedU64Flat.group_count(t: KeyedU64Flat, gid: u64) -> u64 {
     if gid >= t.groups.len() {
         return 0u64
     }
+    if t.radix_staged {
+        return keyed_radix_group_count(t, gid)
+    }
     let c = t.groups[gid].count
     if t.group_counts_dirty && c >= 3u64 {
         let g1 = (gid + 1u64).to_u32()
@@ -1148,6 +1753,9 @@ pub fn KeyedU64Flat.group_count(t: KeyedU64Flat, gid: u64) -> u64 {
 @inline
 @overflow(wrap)
 pub fn KeyedU64Flat.insert(mut t: KeyedU64Flat, gid: u64, val: u64) -> bool {
+    if t.radix_staged {
+        keyed_materialize_radix_staged(mut t)
+    }
     if t.group_counts_dirty {
         KeyedU64Flat.sync_counts(mut t)
     }
@@ -1327,17 +1935,59 @@ pub fn KeyedU64Flat.insert_u64_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let g = gids[i]
             if g < sl {
                 let _ = keyed_insert_fast_nocount(mut t, g, xs[i])
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let g = gids[i]
+                    if g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[i])
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
+    }
+    if t.radix_staged {
+        let added = 0u64
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                let v = xs[i]
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t.staged_count += added
+        return
     }
     if i < n {
         keyed_ensure_all_buckets(mut t)
@@ -1416,17 +2066,59 @@ pub fn KeyedU64Flat.insert_i64_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let g = gids[i]
             if g < sl {
                 let _ = keyed_insert_fast_nocount(mut t, g, xs[i].to_u64())
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let g = gids[i]
+                    if g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[i].to_u64())
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
+    }
+    if t.radix_staged {
+        let added = 0u64
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                let v = xs[i].to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t.staged_count += added
+        return
     }
     if i < n {
         keyed_ensure_all_buckets(mut t)
@@ -1505,27 +2197,111 @@ pub fn KeyedU64Flat.insert_u32_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let g = gids[i]
             if g < sl {
                 let _ = keyed_insert_fast_nocount(mut t, g, xs[i].to_u64())
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let g = gids[i]
+                    if g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[i].to_u64())
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
+    }
+    if t.radix_staged {
+        let added = 0u64
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                let v = xs[i].to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t.staged_count += added
+        return
     }
     if i < n {
         keyed_ensure_all_buckets(mut t)
         if t.val_partitioned {
-            while i < n {
-                let g = gids[i]
-                if g < sl {
-                    keyed_insert_val_bucketed_row(mut t, g, xs[i].to_u64())
+            if !t.all_overflowed {
+                while i < n && !t.all_overflowed {
+                    let g = gids[i]
+                    if g < sl {
+                        keyed_insert_val_bucketed_row(mut t, g, xs[i].to_u64())
+                    }
+                    i += 1u64
                 }
-                i += 1u64
+            }
+            if i < n {
+                t.group_counts_dirty = true
+                t.counts_dirty = true
+                let total_new = 0u64
+                while i < n {
+                    let g = gids[i]
+                    if g < sl {
+                        let v = xs[i].to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let b = bucket_of_hash(hv)
+                        let h = keyed_mix_gid(hv, g)
+                        let g1 = (g + 1u64).to_u32()
+                        let bcap = t.bucket_gids[b].len()
+                        let mask = bcap - 1u64
+                        let pos = h & mask
+                        loop {
+                            let cur_g = t.bucket_gids[b][pos]
+                            if cur_g == 0u32 {
+                                let bc = t.bucket_counts[b].to_u64()
+                                if !uniq_load_too_high(bc + 1u64, bcap) {
+                                    t.bucket_gids[b][pos] = g1
+                                    t.bucket_vals[b][pos] = v
+                                    t.bucket_counts[b] = (bc + 1u64).to_u32()
+                                    total_new += 1u64
+                                } else if keyed_grow_and_insert_bucket_nocount(mut t, b, g1, v, h) {
+                                    total_new += 1u64
+                                }
+                                break
+                            }
+                            if cur_g == g1 && t.bucket_vals[b][pos] == v {
+                                break
+                            }
+                            pos = (pos + 1u64) & mask
+                        }
+                    }
+                    i += 1u64
+                }
+                t.table_count += total_new
+                t.count += total_new
             }
         } else {
             while i < n {
@@ -1549,27 +2325,111 @@ pub fn KeyedU64Flat.insert_i32_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let g = gids[i]
             if g < sl {
                 let _ = keyed_insert_fast_nocount(mut t, g, xs[i].to_i64().to_u64())
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let g = gids[i]
+                    if g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[i].to_i64().to_u64())
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
+    }
+    if t.radix_staged {
+        let added = 0u64
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                let v = xs[i].to_i64().to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t.staged_count += added
+        return
     }
     if i < n {
         keyed_ensure_all_buckets(mut t)
         if t.val_partitioned {
-            while i < n {
-                let g = gids[i]
-                if g < sl {
-                    keyed_insert_val_bucketed_row(mut t, g, xs[i].to_i64().to_u64())
+            if !t.all_overflowed {
+                while i < n && !t.all_overflowed {
+                    let g = gids[i]
+                    if g < sl {
+                        keyed_insert_val_bucketed_row(mut t, g, xs[i].to_i64().to_u64())
+                    }
+                    i += 1u64
                 }
-                i += 1u64
+            }
+            if i < n {
+                t.group_counts_dirty = true
+                t.counts_dirty = true
+                let total_new = 0u64
+                while i < n {
+                    let g = gids[i]
+                    if g < sl {
+                        let v = xs[i].to_i64().to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let b = bucket_of_hash(hv)
+                        let h = keyed_mix_gid(hv, g)
+                        let g1 = (g + 1u64).to_u32()
+                        let bcap = t.bucket_gids[b].len()
+                        let mask = bcap - 1u64
+                        let pos = h & mask
+                        loop {
+                            let cur_g = t.bucket_gids[b][pos]
+                            if cur_g == 0u32 {
+                                let bc = t.bucket_counts[b].to_u64()
+                                if !uniq_load_too_high(bc + 1u64, bcap) {
+                                    t.bucket_gids[b][pos] = g1
+                                    t.bucket_vals[b][pos] = v
+                                    t.bucket_counts[b] = (bc + 1u64).to_u32()
+                                    total_new += 1u64
+                                } else if keyed_grow_and_insert_bucket_nocount(mut t, b, g1, v, h) {
+                                    total_new += 1u64
+                                }
+                                break
+                            }
+                            if cur_g == g1 && t.bucket_vals[b][pos] == v {
+                                break
+                            }
+                            pos = (pos + 1u64) & mask
+                        }
+                    }
+                    i += 1u64
+                }
+                t.table_count += total_new
+                t.count += total_new
             }
         } else {
             while i < n {
@@ -1593,6 +2453,16 @@ pub fn KeyedU64Flat.insert_u16_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                keyed_radix_stage_row(mut t, g, xs[i].to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let g = gids[i]
@@ -1627,6 +2497,16 @@ pub fn KeyedU64Flat.insert_i16_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                keyed_radix_stage_row(mut t, g, xs[i].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let g = gids[i]
@@ -1661,6 +2541,16 @@ pub fn KeyedU64Flat.insert_u8_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                keyed_radix_stage_row(mut t, g, xs[i].to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let g = gids[i]
@@ -1695,6 +2585,16 @@ pub fn KeyedU64Flat.insert_i8_batch(
     if n > xs.len() || n > gids.len() { return }
     let sl = t.groups.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let g = gids[i]
+            if g < sl {
+                keyed_radix_stage_row(mut t, g, xs[i].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let g = gids[i]
@@ -1731,8 +2631,8 @@ pub fn KeyedU64Flat.insert_u64_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let r = idxs[i]
             let g = gids[i]
             if r < xl && g < sl {
@@ -1759,20 +2659,107 @@ pub fn KeyedU64Flat.insert_u64_selected(
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[r])
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
+    }
+    if t.radix_staged {
+        let added = 0u64
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let v = xs[r]
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t.staged_count += added
+        return
     }
     if i < n {
         keyed_ensure_all_buckets(mut t)
         if t.val_partitioned {
-            while i < n {
-                let r = idxs[i]
-                let g = gids[i]
-                if r < xl && g < sl {
-                    keyed_insert_val_bucketed_row(mut t, g, xs[r])
+            if !t.all_overflowed {
+                while i < n && !t.all_overflowed {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        keyed_insert_val_bucketed_row(mut t, g, xs[r])
+                    }
+                    i += 1u64
                 }
-                i += 1u64
+            }
+            if i < n {
+                t.group_counts_dirty = true
+                t.counts_dirty = true
+                let total_new = 0u64
+                while i < n {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let v = xs[r]
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let b = bucket_of_hash(hv)
+                        let h = keyed_mix_gid(hv, g)
+                        let g1 = (g + 1u64).to_u32()
+                        let bcap = t.bucket_gids[b].len()
+                        let mask = bcap - 1u64
+                        let pos = h & mask
+                        loop {
+                            let cur_g = t.bucket_gids[b][pos]
+                            if cur_g == 0u32 {
+                                let bc = t.bucket_counts[b].to_u64()
+                                if !uniq_load_too_high(bc + 1u64, bcap) {
+                                    t.bucket_gids[b][pos] = g1
+                                    t.bucket_vals[b][pos] = v
+                                    t.bucket_counts[b] = (bc + 1u64).to_u32()
+                                    total_new += 1u64
+                                } else if keyed_grow_and_insert_bucket_nocount(mut t, b, g1, v, h) {
+                                    total_new += 1u64
+                                }
+                                break
+                            }
+                            if cur_g == g1 && t.bucket_vals[b][pos] == v {
+                                break
+                            }
+                            pos = (pos + 1u64) & mask
+                        }
+                    }
+                    i += 1u64
+                }
+                t.table_count += total_new
+                t.count += total_new
             }
         } else {
             while i < n {
@@ -1799,8 +2786,8 @@ pub fn KeyedU64Flat.insert_i64_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let r = idxs[i]
             let g = gids[i]
             if r < xl && g < sl {
@@ -1827,20 +2814,107 @@ pub fn KeyedU64Flat.insert_i64_selected(
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[r].to_u64())
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
+    }
+    if t.radix_staged {
+        let added = 0u64
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                let v = xs[r].to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t.staged_count += added
+        return
     }
     if i < n {
         keyed_ensure_all_buckets(mut t)
         if t.val_partitioned {
-            while i < n {
-                let r = idxs[i]
-                let g = gids[i]
-                if r < xl && g < sl {
-                    keyed_insert_val_bucketed_row(mut t, g, xs[r].to_u64())
+            if !t.all_overflowed {
+                while i < n && !t.all_overflowed {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        keyed_insert_val_bucketed_row(mut t, g, xs[r].to_u64())
+                    }
+                    i += 1u64
                 }
-                i += 1u64
+            }
+            if i < n {
+                t.group_counts_dirty = true
+                t.counts_dirty = true
+                let total_new = 0u64
+                while i < n {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let v = xs[r].to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let b = bucket_of_hash(hv)
+                        let h = keyed_mix_gid(hv, g)
+                        let g1 = (g + 1u64).to_u32()
+                        let bcap = t.bucket_gids[b].len()
+                        let mask = bcap - 1u64
+                        let pos = h & mask
+                        loop {
+                            let cur_g = t.bucket_gids[b][pos]
+                            if cur_g == 0u32 {
+                                let bc = t.bucket_counts[b].to_u64()
+                                if !uniq_load_too_high(bc + 1u64, bcap) {
+                                    t.bucket_gids[b][pos] = g1
+                                    t.bucket_vals[b][pos] = v
+                                    t.bucket_counts[b] = (bc + 1u64).to_u32()
+                                    total_new += 1u64
+                                } else if keyed_grow_and_insert_bucket_nocount(mut t, b, g1, v, h) {
+                                    total_new += 1u64
+                                }
+                                break
+                            }
+                            if cur_g == g1 && t.bucket_vals[b][pos] == v {
+                                break
+                            }
+                            pos = (pos + 1u64) & mask
+                        }
+                    }
+                    i += 1u64
+                }
+                t.table_count += total_new
+                t.count += total_new
             }
         } else {
             while i < n {
@@ -1867,8 +2941,8 @@ pub fn KeyedU64Flat.insert_u32_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let r = idxs[i]
             let g = gids[i]
             if r < xl && g < sl {
@@ -1876,19 +2950,117 @@ pub fn KeyedU64Flat.insert_u32_selected(
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[r].to_u64())
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
     }
-    if i < n {
-        keyed_ensure_all_buckets(mut t)
+    if t.radix_staged {
+        let added = 0u64
         while i < n {
             let r = idxs[i]
             let g = gids[i]
             if r < xl && g < sl {
-                let _ = keyed_insert_fast_nocount(mut t, g, xs[r].to_u64())
+                let v = xs[r].to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
             }
             i += 1u64
+        }
+        t.staged_count += added
+        return
+    }
+    if i < n {
+        keyed_ensure_all_buckets(mut t)
+        if t.val_partitioned {
+            if !t.all_overflowed {
+                while i < n && !t.all_overflowed {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        keyed_insert_val_bucketed_row(mut t, g, xs[r].to_u64())
+                    }
+                    i += 1u64
+                }
+            }
+            if i < n {
+                t.group_counts_dirty = true
+                t.counts_dirty = true
+                let total_new = 0u64
+                while i < n {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let v = xs[r].to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let b = bucket_of_hash(hv)
+                        let h = keyed_mix_gid(hv, g)
+                        let g1 = (g + 1u64).to_u32()
+                        let bcap = t.bucket_gids[b].len()
+                        let mask = bcap - 1u64
+                        let pos = h & mask
+                        loop {
+                            let cur_g = t.bucket_gids[b][pos]
+                            if cur_g == 0u32 {
+                                let bc = t.bucket_counts[b].to_u64()
+                                if !uniq_load_too_high(bc + 1u64, bcap) {
+                                    t.bucket_gids[b][pos] = g1
+                                    t.bucket_vals[b][pos] = v
+                                    t.bucket_counts[b] = (bc + 1u64).to_u32()
+                                    total_new += 1u64
+                                } else if keyed_grow_and_insert_bucket_nocount(mut t, b, g1, v, h) {
+                                    total_new += 1u64
+                                }
+                                break
+                            }
+                            if cur_g == g1 && t.bucket_vals[b][pos] == v {
+                                break
+                            }
+                            pos = (pos + 1u64) & mask
+                        }
+                    }
+                    i += 1u64
+                }
+                t.table_count += total_new
+                t.count += total_new
+            }
+        } else {
+            while i < n {
+                let r = idxs[i]
+                let g = gids[i]
+                if r < xl && g < sl {
+                    keyed_insert_pair_bucketed_row(mut t, g, xs[r].to_u64())
+                }
+                i += 1u64
+            }
         }
     }
 }
@@ -1905,8 +3077,8 @@ pub fn KeyedU64Flat.insert_i32_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
-    if t.bucket_gids.len() == 0u64 {
-        while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+    if t.bucket_gids.len() == 0u64 && !t.radix_staged {
+        while i < n && t.table_count < KEYED_RADIX_SWITCH_THRESHOLD {
             let r = idxs[i]
             let g = gids[i]
             if r < xl && g < sl {
@@ -1914,19 +3086,117 @@ pub fn KeyedU64Flat.insert_i32_selected(
             }
             i += 1u64
         }
-        if i < n && t.bucket_gids.len() == 0u64 {
-            keyed_promote(mut t)
+        if i < n && t.bucket_gids.len() == 0u64 && !t.radix_staged {
+            if t.groups.len() >= KEYED_RADIX_MIN_GROUPS && t.groups.len() <= KEYED_RADIX_MAX_GROUPS {
+                keyed_switch_to_radix_staged(mut t)
+            } else {
+                while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let _ = keyed_insert_fast_nocount(mut t, g, xs[r].to_i64().to_u64())
+                    }
+                    i += 1u64
+                }
+                if i < n && t.bucket_gids.len() == 0u64 {
+                    keyed_promote(mut t)
+                }
+            }
         }
     }
-    if i < n {
-        keyed_ensure_all_buckets(mut t)
+    if t.radix_staged {
+        let added = 0u64
         while i < n {
             let r = idxs[i]
             let g = gids[i]
             if r < xl && g < sl {
-                let _ = keyed_insert_fast_nocount(mut t, g, xs[r].to_i64().to_u64())
+                let v = xs[r].to_i64().to_u64()
+                let hv = bh_hash.fast_hash_u64(v)
+                let h = keyed_mix_gid(hv, g)
+                let g1 = (g + 1u64).to_u32()
+                let ci = h & KEYED_RADIX_L1_CACHE_MASK
+                if t.l1_cache_gids[ci] != g1 || t.l1_cache_vals[ci] != v {
+                    t.l1_cache_gids[ci] = g1
+                    t.l1_cache_vals[ci] = v
+                    let c = (hv >> 58u64) & 63u64
+                    t.staged_gids[c].push(g1)
+                    t.staged_vals[c].push(v)
+                    added += 1u64
+                    if t.staged_gids[c].len() >= t.staged_compact_at[c] {
+                        t.staged_count += added
+                        added = 0u64
+                        keyed_compact_radix_coarse(mut t, c)
+                    }
+                }
             }
             i += 1u64
+        }
+        t.staged_count += added
+        return
+    }
+    if i < n {
+        keyed_ensure_all_buckets(mut t)
+        if t.val_partitioned {
+            if !t.all_overflowed {
+                while i < n && !t.all_overflowed {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        keyed_insert_val_bucketed_row(mut t, g, xs[r].to_i64().to_u64())
+                    }
+                    i += 1u64
+                }
+            }
+            if i < n {
+                t.group_counts_dirty = true
+                t.counts_dirty = true
+                let total_new = 0u64
+                while i < n {
+                    let r = idxs[i]
+                    let g = gids[i]
+                    if r < xl && g < sl {
+                        let v = xs[r].to_i64().to_u64()
+                        let hv = bh_hash.fast_hash_u64(v)
+                        let b = bucket_of_hash(hv)
+                        let h = keyed_mix_gid(hv, g)
+                        let g1 = (g + 1u64).to_u32()
+                        let bcap = t.bucket_gids[b].len()
+                        let mask = bcap - 1u64
+                        let pos = h & mask
+                        loop {
+                            let cur_g = t.bucket_gids[b][pos]
+                            if cur_g == 0u32 {
+                                let bc = t.bucket_counts[b].to_u64()
+                                if !uniq_load_too_high(bc + 1u64, bcap) {
+                                    t.bucket_gids[b][pos] = g1
+                                    t.bucket_vals[b][pos] = v
+                                    t.bucket_counts[b] = (bc + 1u64).to_u32()
+                                    total_new += 1u64
+                                } else if keyed_grow_and_insert_bucket_nocount(mut t, b, g1, v, h) {
+                                    total_new += 1u64
+                                }
+                                break
+                            }
+                            if cur_g == g1 && t.bucket_vals[b][pos] == v {
+                                break
+                            }
+                            pos = (pos + 1u64) & mask
+                        }
+                    }
+                    i += 1u64
+                }
+                t.table_count += total_new
+                t.count += total_new
+            }
+        } else {
+            while i < n {
+                let r = idxs[i]
+                let g = gids[i]
+                if r < xl && g < sl {
+                    keyed_insert_pair_bucketed_row(mut t, g, xs[r].to_i64().to_u64())
+                }
+                i += 1u64
+            }
         }
     }
 }
@@ -1943,6 +3213,17 @@ pub fn KeyedU64Flat.insert_u16_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                keyed_radix_stage_row(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let r = idxs[i]
@@ -1981,6 +3262,17 @@ pub fn KeyedU64Flat.insert_i16_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                keyed_radix_stage_row(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let r = idxs[i]
@@ -2019,6 +3311,17 @@ pub fn KeyedU64Flat.insert_u8_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                keyed_radix_stage_row(mut t, g, xs[r].to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let r = idxs[i]
@@ -2057,6 +3360,17 @@ pub fn KeyedU64Flat.insert_i8_selected(
     let sl = t.groups.len()
     let xl = xs.len()
     let i = 0u64
+    if t.radix_staged {
+        while i < n {
+            let r = idxs[i]
+            let g = gids[i]
+            if r < xl && g < sl {
+                keyed_radix_stage_row(mut t, g, xs[r].to_i64().to_u64())
+            }
+            i += 1u64
+        }
+        return
+    }
     if t.bucket_gids.len() == 0u64 {
         while i < n && t.table_count < KEYED_U64_PROMOTE_THRESHOLD {
             let r = idxs[i]
@@ -2084,6 +3398,10 @@ pub fn KeyedU64Flat.insert_i8_selected(
 }
 
 pub fn KeyedU64Flat.for_each_entry(t: KeyedU64Flat, f: (u64, u64) -> ()) {
+    if t.radix_staged {
+        keyed_radix_for_each_unique(t, f)
+        return
+    }
     // Emit inline groups (count == 1 and count == 2).
     if t.overflow_groups < t.groups.len() {
         let g = 0u64
@@ -2139,7 +3457,7 @@ pub fn KeyedU64Flat.gather_groups(t: KeyedU64Flat, idxs: [u64]) -> KeyedU64Flat 
     let out = KeyedU64Flat.new()
     let ng = idxs.len()
     KeyedU64Flat.append_groups(mut out, ng)
-    if ng == 0u64 || t.count == 0u64 {
+    if ng == 0u64 || (!t.radix_staged && t.count == 0u64) || (t.radix_staged && t.staged_count == 0u64) {
         return out
     }
     let old_ng = t.groups.len()
@@ -2149,15 +3467,41 @@ pub fn KeyedU64Flat.gather_groups(t: KeyedU64Flat, idxs: [u64]) -> KeyedU64Flat 
         let oldg = idxs[k]
         if oldg < old_ng {
             remap[oldg] = k.to_u32()
-            let gs = t.groups[oldg]
-            if gs.count == 1u64 {
-                let _ = keyed_insert_fast_nocount(mut out, k, gs.v0)
-            } else if gs.count == 2u64 {
-                let _ = keyed_insert_fast_nocount(mut out, k, gs.v0)
-                let _ = keyed_insert_fast_nocount(mut out, k, gs.v1)
+            if !t.radix_staged {
+                let gs = t.groups[oldg]
+                if gs.count == 1u64 {
+                    let _ = keyed_insert_fast_nocount(mut out, k, gs.v0)
+                } else if gs.count == 2u64 {
+                    let _ = keyed_insert_fast_nocount(mut out, k, gs.v0)
+                    let _ = keyed_insert_fast_nocount(mut out, k, gs.v1)
+                }
             }
         }
         k += 1u64
+    }
+    if t.radix_staged {
+        let c = 0u64
+        while c < t.staged_gids.len() {
+            let bg = t.staged_gids[c].view_of()
+            let bv = t.staged_vals[c].view_of()
+            let lim = if bg.len() < bv.len() { bg.len() } else { bv.len() }
+            let i = 0u64
+            while i < lim {
+                let gp1 = bg[i]
+                if gp1 != 0u32 {
+                    let oldg = (gp1 - 1u32).to_u64()
+                    if oldg < old_ng {
+                        let newg = remap[oldg]
+                        if newg != 0xffff_ffffu32 {
+                            let _ = keyed_insert_fast_nocount(mut out, newg.to_u64(), bv[i])
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            c += 1u64
+        }
+        return out
     }
     if t.table_count == 0u64 {
         return out
@@ -2231,12 +3575,37 @@ pub fn KeyedU64Flat.split_into_key_buckets(
         out.push(kt)
         b0 += 1u64
     }
-    if t.count == 0u64 {
+    if (!t.radix_staged && t.count == 0u64) || (t.radix_staged && t.staged_count == 0u64) {
         return out
     }
     let map_len = gid_to_bucket.len()
     let loc_len = gid_to_local.len()
     let limit = if map_len < loc_len { map_len } else { loc_len }
+    if t.radix_staged {
+        let c = 0u64
+        while c < t.staged_gids.len() {
+            let bg = t.staged_gids[c].view_of()
+            let bv = t.staged_vals[c].view_of()
+            let lim = if bg.len() < bv.len() { bg.len() } else { bv.len() }
+            let i = 0u64
+            while i < lim {
+                let gp1 = bg[i]
+                if gp1 != 0u32 {
+                    let og = (gp1 - 1u32).to_u64()
+                    if og < limit {
+                        let dst_b = gid_to_bucket[og].to_u64()
+                        if dst_b < nb {
+                            let local_g = gid_to_local[og].to_u64()
+                            let _ = keyed_insert_fast_nocount(mut out[dst_b], local_g, bv[i])
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            c += 1u64
+        }
+        return out
+    }
     let g_lim = if t.groups.len() < limit { t.groups.len() } else { limit }
 
     // Pass 1: copy inline groups (count == 1 / 2) in O(1) with zero hashing,
@@ -2360,12 +3729,51 @@ priv fn keyed_take_val_buckets_remapped(
         all_overflowed: _ao
         counts_dirty: _cd
         group_counts_dirty: _gcd
+        radix_staged
+        staged_gids
+        staged_vals
+        staged_compact_at: _sca
+        l1_cache_gids: _lcg
+        l1_cache_vals: _lcv
+        staged_count: _sc
     } = move t
     let nb = bucket_gids.len()
     let ng = groups.len()
     let out: Vec<KeyedSoABucket> = Vec.with_capacity(NUM_BUCKETS)
     let is_id = keyed_remap_is_identity(remap, ng)
     let rlen = remap.len()
+    if radix_staged {
+        let b0 = 0u64
+        while b0 < NUM_BUCKETS {
+            out.push(uniq_empty_soa_bucket())
+            b0 += 1u64
+        }
+        let c = 0u64
+        while c < staged_gids.len() {
+            let cg = std.mem.take(mut staged_gids[c])
+            let cv = std.mem.take(mut staged_vals[c])
+            let lim = if cg.len() < cv.len() { cg.len() } else { cv.len() }
+            let i = 0u64
+            while i < lim {
+                let gp1 = cg[i]
+                if gp1 != 0u32 {
+                    let sgid = (gp1 - 1u32).to_u64()
+                    let dg_ok = is_id || sgid < rlen
+                    if dg_ok {
+                        let dg1 = if is_id { gp1 } else { (remap[sgid] + 1u64).to_u32() }
+                        let v = cv[i]
+                        let bk = bucket_of_hash(bh_hash.fast_hash_u64(v))
+                        out[bk].gids.push(dg1)
+                        out[bk].vals.push(v)
+                        out[bk].live_count += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            c += 1u64
+        }
+        return out
+    }
     let b = 0u64
     while b < NUM_BUCKETS {
         if b < nb {
@@ -2433,7 +3841,8 @@ priv fn keyed_take_val_buckets_remapped(
 @overflow(wrap)
 priv fn keyed_scatter_remap_val_soa(t: KeyedU64Flat, remap: [u64]) -> Vec<KeyedSoABucket> {
     let buckets: Vec<KeyedSoABucket> = Vec.with_capacity(NUM_BUCKETS)
-    let est = t.count / NUM_BUCKETS + 16u64
+    let base_count = if t.radix_staged { t.staged_count } else { t.count }
+    let est = base_count / NUM_BUCKETS + 16u64
     let b0 = 0u64
     while b0 < NUM_BUCKETS {
         buckets.push(KeyedSoABucket {
@@ -2444,6 +3853,32 @@ priv fn keyed_scatter_remap_val_soa(t: KeyedU64Flat, remap: [u64]) -> Vec<KeyedS
         b0 += 1u64
     }
     let rlen = remap.len()
+    if t.radix_staged {
+        let c = 0u64
+        while c < t.staged_gids.len() {
+            let bg = t.staged_gids[c].view_of()
+            let bv = t.staged_vals[c].view_of()
+            let lim = if bg.len() < bv.len() { bg.len() } else { bv.len() }
+            let i = 0u64
+            while i < lim {
+                let gp1 = bg[i]
+                if gp1 != 0u32 {
+                    let sgid = (gp1 - 1u32).to_u64()
+                    if sgid < rlen {
+                        let dg = remap[sgid]
+                        let v = bv[i]
+                        let b = bucket_of_hash(bh_hash.fast_hash_u64(v))
+                        buckets[b].gids.push((dg + 1u64).to_u32())
+                        buckets[b].vals.push(v)
+                        buckets[b].live_count += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            c += 1u64
+        }
+        return buckets
+    }
     // Inline groups (count == 1 / count == 2).
     if t.overflow_groups < t.groups.len() {
         let g = 0u64
@@ -2522,7 +3957,8 @@ priv fn keyed_scatter_remap_val_soa(t: KeyedU64Flat, remap: [u64]) -> Vec<KeyedS
 @overflow(wrap)
 priv fn keyed_scatter_remap_soa(t: KeyedU64Flat, remap: [u64]) -> Vec<KeyedSoABucket> {
     let buckets: Vec<KeyedSoABucket> = Vec.with_capacity(NUM_BUCKETS)
-    let est = t.count / NUM_BUCKETS + 16u64
+    let base_count = if t.radix_staged { t.staged_count } else { t.count }
+    let est = base_count / NUM_BUCKETS + 16u64
     let b0 = 0u64
     while b0 < NUM_BUCKETS {
         buckets.push(KeyedSoABucket {
@@ -2533,6 +3969,33 @@ priv fn keyed_scatter_remap_soa(t: KeyedU64Flat, remap: [u64]) -> Vec<KeyedSoABu
         b0 += 1u64
     }
     let rlen = remap.len()
+    if t.radix_staged {
+        let c = 0u64
+        while c < t.staged_gids.len() {
+            let bg = t.staged_gids[c].view_of()
+            let bv = t.staged_vals[c].view_of()
+            let lim = if bg.len() < bv.len() { bg.len() } else { bv.len() }
+            let i = 0u64
+            while i < lim {
+                let gp1 = bg[i]
+                if gp1 != 0u32 {
+                    let sgid = (gp1 - 1u32).to_u64()
+                    if sgid < rlen {
+                        let dg = remap[sgid]
+                        let v = bv[i]
+                        let h = keyed_mix_gid(bh_hash.fast_hash_u64(v), dg)
+                        let b = bucket_of_hash(h)
+                        buckets[b].gids.push((dg + 1u64).to_u32())
+                        buckets[b].vals.push(v)
+                        buckets[b].live_count += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            c += 1u64
+        }
+        return buckets
+    }
     // Inline groups (count == 1 / count == 2).
     if t.overflow_groups < t.groups.len() {
         let g = 0u64
@@ -2659,7 +4122,7 @@ pub fn U64UniqSet.is_counts(s: U64UniqSet) -> bool {
 
 pub fn U64UniqSet.keyed_total(s: U64UniqSet) -> u64 {
     match s {
-        .Keyed { table } => table.count,
+        .Keyed { table } => KeyedU64Flat.len(table),
         _ => 0u64,
     }
 }
@@ -2683,9 +4146,18 @@ pub fn U64UniqSet.keyed_estimated_bytes(s: U64UniqSet) -> u64 {
                     + table.bucket_vals[b].cap() * 8u64
                 b += 1u64
             }
+            let c = 0u64
+            while c < table.staged_gids.len() {
+                total += table.staged_gids[c].cap() * 4u64
+                    + table.staged_vals[c].cap() * 8u64
+                c += 1u64
+            }
             total
                 + table.bucket_counts.cap() * 4u64
                 + table.counts.cap() * 8u64
+                + table.staged_compact_at.cap() * 8u64
+                + table.l1_cache_gids.cap() * 4u64
+                + table.l1_cache_vals.cap() * 8u64
         }
         _ => 0u64,
     }
@@ -2703,7 +4175,7 @@ pub fn U64UniqSet.len(s: U64UniqSet) -> u64 {
         .Inline { len, has_zero, .. } => len.to_u64() + (if has_zero { 1u64 } else { 0u64 }),
         .Flat { count, has_zero, .. } => count + (if has_zero { 1u64 } else { 0u64 }),
         .TwoLevel { count, has_zero, .. } => count + (if has_zero { 1u64 } else { 0u64 }),
-        .Keyed { table } => table.count,
+        .Keyed { table } => KeyedU64Flat.len(table),
         .Counts { counts } => counts.len(),
     }
 }
@@ -3993,6 +5465,27 @@ pub fn keyed_sets_expand(mut sets: Vec<U64UniqSet>, groups: u64) -> Vec<U64UniqS
                 while g < groups {
                     out.push(U64UniqSet.new())
                     g += 1u64
+                }
+                if table.radix_staged {
+                    let c = 0u64
+                    while c < table.staged_gids.len() {
+                        let bg = table.staged_gids[c].view_of()
+                        let bv = table.staged_vals[c].view_of()
+                        let lim = if bg.len() < bv.len() { bg.len() } else { bv.len() }
+                        let i = 0u64
+                        while i < lim {
+                            let gp1 = bg[i]
+                            if gp1 != 0u32 {
+                                let gid = (gp1 - 1u32).to_u64()
+                                if gid < groups {
+                                    let _ = out[gid].insert(bv[i])
+                                }
+                            }
+                            i += 1u64
+                        }
+                        c += 1u64
+                    }
+                    return out
                 }
                 if table.overflow_groups < table.groups.len() {
                     let g0 = 0u64

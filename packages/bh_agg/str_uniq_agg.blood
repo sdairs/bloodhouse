@@ -1,0 +1,3722 @@
+// Fused AoS + 2-stage adaptive aggregation engine for
+// `GROUP BY str` + `COUNT(DISTINCT int64/uint64/int32/uint32/...)`.
+//
+// Stage 1 maintains an L2-resident heavy-hitter table (`<= 8,192` groups, `<= 2 MiB`
+// arena) with 48-byte slots storing BOTH string key metadata AND inline `(v0, v1, count)`
+// small sets (handling >85% of groups without touching the overflow table).
+// Misses after freeze stage into 64 coarse x 32 sub = 2,048 fine buckets using
+// pre-sized cursor-written slabs (zero `write_spare_u8`).
+// Stage 2 merges all worker HH tables, computes exact per-bucket upper bounds
+// `fine_ub[b] = hh_bucket_max[b] + staged_rows[b]`, supports sound Bucket Top-K
+// pruning (`ORDER BY u DESC LIMIT K`), and drains each surviving fine bucket
+// (~250 KiB, 100% L2-resident) with zero string re-hashing.
+namespace bh_agg
+
+pub const STR_UNIQ_COARSE: u64 = 64u64
+pub const STR_UNIQ_SUB: u64 = 32u64
+pub const STR_UNIQ_FINE: u64 = 2048u64
+pub const STR_UNIQ_HH_FREEZE: u64 = 2048u64
+pub const STR_UNIQ_HH_MAX_ARENA: u64 = 524_288u64
+
+priv const SU_DIR_U32_LIMIT: u64 = 16_000_000u64
+priv const SU_DIR_U32_MASK: u32 = 0x00ff_ffffu32
+priv const SU_ARENA_OFF_MASK: u64 = 0xffff_ffffu64
+priv const SU_LEN_MASK: u64 = 0xffff_ffffu64
+priv const SU_REUSE_MAX_SLOTS: u64 = 1_048_576u64
+priv const SU_SLAB_TIER0: u64 = 8_192u64
+priv const SU_SLAB_TIER1: u64 = 32_768u64
+priv const SU_SLAB_TIER2: u64 = 262_144u64
+priv const SU_FLAG_LONG_KEY: u8 = 1u8
+priv const SU_VR_OV_TRIGGER: u64 = 32_768u64
+priv const SU_VR_COARSE: u64 = 64u64
+priv const SU_VR_FINE_SUB: u64 = 16u64
+priv const SU_VR_L1_SLOTS: u64 = 4096u64
+priv const SU_EXACT_MERGE_OV_LIMIT: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// 1. Eligibility
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `(key_types, aggs)` is eligible for `StrUniqStage`:
+/// single non-nullable `.String` key + single non-if, non-nullable `UniqExact`
+/// over an integer/date/IPv4 column (mapped losslessly to `u64`).
+pub fn str_uniq_eligible(
+    key_types: [bh_types.DataType],
+    aggs: [AggSpec]
+) -> bool {
+    if key_types.len() != 1u64 || aggs.len() != 1u64 {
+        return false
+    }
+    if !(key_types[0u64] is .String) {
+        return false
+    }
+    let sp = aggs[0u64]
+    if sp.is_if || sp.distinct || agg_spec_is_if(sp) {
+        return false
+    }
+    if !(sp.kind is .UniqExact) || sp.arg_types.len() < 1u64 {
+        return false
+    }
+    match sp.arg_types[0u64] {
+        .Int64 | .UInt64 | .Int32 | .UInt32 | .Int16 | .UInt16
+        | .Int8 | .UInt8 | .Date | .DateTime | .Date32 | .IPv4 => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compact Fused Table (`StrUniqTable`)
+// ---------------------------------------------------------------------------
+
+/// 48-byte fused key + inline small-set slot (`Empty -> Inline1 -> Inline2 -> Overflow`):
+/// - `len_prefix`: low 32 bits = key byte length, high 32 bits = LE `prefix4`
+/// - `count == 1`: `{ v0 }` inline
+/// - `count == 2`: `{ v0, v1 }` inline (`v0 != v1`)
+/// - `count >= 3`: exact distinct count stored in `(ov_gids, ov_vals)`
+@derive(Copy)
+@repr(C)
+pub struct StrUniqSlot {
+    pub hash: u64
+    pub arena_off: u64
+    pub len_prefix: u64
+    pub v0: u64
+    pub v1: u64
+    pub count: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    if s < a { std.u64.MAX } else { s }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_prefix4(bytes: [u8], off: u64, len: u64) -> u32 {
+    if len >= 4u64 {
+        std.bytes.load_u32_le(bytes, off)
+    } else if len == 3u64 {
+        std.bytes.load_u16_le(bytes, off).to_u32() | (bytes[off + 2u64].to_u32() << 16u32)
+    } else if len == 2u64 {
+        std.bytes.load_u16_le(bytes, off).to_u32()
+    } else if len == 1u64 {
+        bytes[off].to_u32()
+    } else {
+        0u32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_pack_len_prefix(len: u64, p4: u32) -> u64 {
+    (len & SU_LEN_MASK) | (p4.to_u64() << 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_mix_gid(hv: u64, gid: u64) -> u64 {
+    hv ^ (gid * 0x9e37_79b9_7f4a_7c15u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_load_ok(cap: u64, next_len: u64) -> bool {
+    next_len * 3u64 <= cap * 2u64
+}
+
+@overflow(wrap)
+priv fn su_next_cap(cur: u64, need: u64) -> u64 {
+    let cap = if cur >= 32u64 { cur } else { 32u64 }
+    while !su_load_ok(cap, need) {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+/// Fused string-key + inline-2/SoA-overflow `COUNT(DISTINCT u64)` hash table.
+pub struct StrUniqTable {
+    priv dir: Vec<u32>
+    priv dir64: Vec<u64>
+    pub keys: Vec<StrUniqSlot>
+    pub arena: ChunkedArena
+    priv ov_gids: Vec<u32>
+    priv ov_vals: Vec<u64>
+    priv ov_count: u64
+}
+
+pub fn StrUniqTable.new() -> StrUniqTable {
+    StrUniqTable {
+        dir: []
+        dir64: []
+        keys: []
+        arena: ChunkedArena.new()
+        ov_gids: []
+        ov_vals: []
+        ov_count: 0u64
+    }
+}
+
+@inline
+pub fn StrUniqTable.groups(t: StrUniqTable) -> u64 {
+    t.keys.len()
+}
+
+@inline
+pub fn StrUniqTable.arena_bytes(t: StrUniqTable) -> u64 {
+    t.arena.len()
+}
+
+@inline
+pub fn StrUniqTable.overflow_len(t: StrUniqTable) -> u64 {
+    t.ov_count
+}
+
+@inline
+@overflow(wrap)
+pub fn StrUniqTable.estimated_bytes(t: StrUniqTable) -> u64 {
+    t.dir.cap() * 4u64
+        + t.dir64.cap() * 8u64
+        + t.keys.cap() * 48u64
+        + t.arena.estimated_bytes()
+        + t.ov_gids.cap() * 4u64
+        + t.ov_vals.cap() * 8u64
+}
+
+@overflow(wrap)
+priv fn su_rehash_dir32(keys: [StrUniqSlot], newcap: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(newcap, 0u32)
+    let mask = newcap - 1u64
+    let i = 0u64
+    let n = keys.len()
+    while i < n {
+        let h = keys[i].hash
+        let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+        let pos = h & mask
+        while out[pos] != 0u32 {
+            pos = (pos + 1u64) & mask
+        }
+        out[pos] = (salt8 << 24u32) | (i + 1u64).to_u32()
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn su_rehash_dir64(keys: [StrUniqSlot], newcap: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(newcap, 0u64)
+    let mask = newcap - 1u64
+    let i = 0u64
+    let n = keys.len()
+    while i < n {
+        let h = keys[i].hash
+        let salt = (h >> 48u64) & 0xffffu64
+        let pos = h & mask
+        while out[pos] != 0u64 {
+            pos = (pos + 1u64) & mask
+        }
+        out[pos] = (salt << 32u64) | (i + 1u64)
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn su_ov_rehash(mut t: StrUniqTable, newcap: u64) {
+    let old_gids = std.mem.replace(mut t.ov_gids, Vec.filled(newcap, 0u32))
+    let old_vals = std.mem.replace(mut t.ov_vals, Vec.filled(newcap, 0u64))
+    let ncap = t.ov_gids.len()
+    if ncap == 0u64 {
+        return
+    }
+    let mask = ncap - 1u64
+    let i = 0u64
+    let n = old_gids.len()
+    while i < n {
+        let gp1 = old_gids[i]
+        if gp1 != 0u32 {
+            let gid = (gp1 - 1u32).to_u64()
+            let val = old_vals[i]
+            let h = su_mix_gid(bh_hash.fast_hash_u64(val), gid)
+            let p = h & mask
+            loop {
+                if t.ov_gids[p] == 0u32 {
+                    t.ov_gids[p] = gp1
+                    t.ov_vals[p] = val
+                    break
+                }
+                p = (p + 1u64) & mask
+            }
+        }
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn su_ov_ensure_cap(mut t: StrUniqTable, needed: u64) {
+    let cur = t.ov_gids.len()
+    if cur == 0u64 || !su_load_ok(cur, needed) {
+        let newcap = su_next_cap(cur, needed)
+        su_ov_rehash(mut t, newcap)
+    }
+}
+
+/// Inserts `(gid, val)` into overflow table assuming capacity is already sufficient.
+/// Returns `true` if newly inserted, `false` if duplicate.
+@inline(always)
+@overflow(wrap)
+priv fn su_ov_insert_raw(mut t: StrUniqTable, gid: u64, val: u64) -> bool {
+    let mask = t.ov_gids.len() - 1u64
+    let gp1 = (gid + 1u64).to_u32()
+    let h = su_mix_gid(bh_hash.fast_hash_u64(val), gid)
+    let p = h & mask
+    loop {
+        let eg = t.ov_gids[p]
+        if eg == 0u32 {
+            t.ov_gids[p] = gp1
+            t.ov_vals[p] = val
+            t.ov_count += 1u64
+            return true
+        }
+        if eg == gp1 && t.ov_vals[p] == val {
+            return false
+        }
+        p = (p + 1u64) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn su_ov_insert_one(mut t: StrUniqTable, gid: u64, val: u64) -> bool {
+    su_ov_ensure_cap(mut t, t.ov_count + 1u64)
+    su_ov_insert_raw(mut t, gid, val)
+}
+
+/// Inserts one distinct value `val` into existing group `gid`.
+@inline(always)
+@overflow(wrap)
+pub fn StrUniqTable.insert_val_for_gid(mut t: StrUniqTable, gid: u64, val: u64) {
+    let sl = t.keys[gid]
+    let cnt = sl.count
+    if cnt == 1u64 {
+        if val != sl.v0 {
+            t.keys[gid].v1 = val
+            t.keys[gid].count = 2u64
+        }
+    } else if cnt == 2u64 {
+        if val != sl.v0 && val != sl.v1 {
+            su_ov_ensure_cap(mut t, t.ov_count + 3u64)
+            let _ = su_ov_insert_raw(mut t, gid, sl.v0)
+            let _ = su_ov_insert_raw(mut t, gid, sl.v1)
+            let _ = su_ov_insert_raw(mut t, gid, val)
+            t.keys[gid].count = 3u64
+        }
+    } else if cnt == 0u64 {
+        t.keys[gid].v0 = val
+        t.keys[gid].count = 1u64
+    } else {
+        if su_ov_insert_one(mut t, gid, val) {
+            t.keys[gid].count = cnt + 1u64
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_probe_dir64(
+    t: StrUniqTable,
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    h: u64
+) -> u64 {
+    let mask = t.dir64.len() - 1u64
+    let salt = (h >> 48u64) & 0xffffu64
+    let pos = h & mask
+    loop {
+        let dw = t.dir64[pos]
+        if dw == 0u64 {
+            return std.u64.MAX
+        }
+        if (dw >> 32u64) == salt {
+            let gid = (dw & 0xffff_ffffu64) - 1u64
+            let ks = t.keys[gid]
+            if ks.hash == h && (ks.len_prefix & SU_LEN_MASK) == len {
+                let p4 = su_prefix4(bytes, start, len)
+                if (ks.len_prefix >> 32u64).to_u32() == p4 {
+                    if len <= 4u64 || t.arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+/// Read-only zero-allocation key probe returning `gid` on hit or `std.u64.MAX` on miss.
+@inline(always)
+@overflow(wrap)
+pub fn StrUniqTable.probe_existing(
+    t: StrUniqTable,
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    h: u64
+) -> u64 {
+    if t.dir64.len() > 0u64 {
+        return su_probe_dir64(t, bytes, start, len, h)
+    }
+    let cap = t.dir.len()
+    if cap == 0u64 {
+        return std.u64.MAX
+    }
+    let mask = cap - 1u64
+    let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+    let pos = h & mask
+    loop {
+        let dw = t.dir[pos]
+        if dw == 0u32 {
+            return std.u64.MAX
+        }
+        if (dw >> 24u32) == salt8 {
+            let gid = (dw & SU_DIR_U32_MASK).to_u64() - 1u64
+            let ks = t.keys[gid]
+            if ks.hash == h && (ks.len_prefix & SU_LEN_MASK) == len {
+                let p4 = su_prefix4(bytes, start, len)
+                if (ks.len_prefix >> 32u64).to_u32() == p4 {
+                    if len <= 4u64 || t.arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+/// Inserts `bytes[start..start + len]` with precomputed hash `h`, or returns
+/// the existing group ID. Newly inserted slots have `count == 0`.
+@inline
+@overflow(wrap)
+pub fn StrUniqTable.insert_or_get(
+    mut t: StrUniqTable,
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    h: u64
+) -> u64 {
+    let lp = su_pack_len_prefix(len, su_prefix4(bytes, start, len))
+    let empty_pos = std.u64.MAX
+    let probe_wide = t.dir64.len() > 0u64
+    if probe_wide {
+        let mask = t.dir64.len() - 1u64
+        let salt = (h >> 48u64) & 0xffffu64
+        let pos = h & mask
+        loop {
+            let dw = t.dir64[pos]
+            if dw == 0u64 {
+                empty_pos = pos
+                break
+            }
+            if (dw >> 32u64) == salt {
+                let gid = (dw & 0xffff_ffffu64) - 1u64
+                let ks = t.keys[gid]
+                if ks.hash == h && ks.len_prefix == lp {
+                    if len <= 4u64 || t.arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+            pos = (pos + 1u64) & mask
+        }
+    } else if t.dir.len() > 0u64 {
+        let mask = t.dir.len() - 1u64
+        let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+        let pos = h & mask
+        loop {
+            let dw = t.dir[pos]
+            if dw == 0u32 {
+                empty_pos = pos
+                break
+            }
+            if (dw >> 24u32) == salt8 {
+                let gid = (dw & SU_DIR_U32_MASK).to_u64() - 1u64
+                let ks = t.keys[gid]
+                if ks.hash == h && ks.len_prefix == lp {
+                    if len <= 4u64 || t.arena.eq_slice(ks.arena_off, len, bytes[start..start + len]) {
+                        return gid
+                    }
+                }
+            }
+            pos = (pos + 1u64) & mask
+        }
+    }
+
+    let next_len = t.keys.len() + 1u64
+    let wide = probe_wide || t.keys.len() >= SU_DIR_U32_LIMIT
+    let target = empty_pos
+    if wide {
+        if !probe_wide || t.dir64.len() == 0u64 || !su_load_ok(t.dir64.len(), next_len) {
+            let cur_cap = if probe_wide { t.dir64.len() } else { t.dir.len() }
+            let newcap = su_next_cap(cur_cap, next_len)
+            t.dir64 = su_rehash_dir64(t.keys.view_of(), newcap)
+            t.dir = []
+            let mask2 = newcap - 1u64
+            let p2 = h & mask2
+            while t.dir64[p2] != 0u64 {
+                p2 = (p2 + 1u64) & mask2
+            }
+            target = p2
+        }
+    } else {
+        if t.dir.len() == 0u64 || !su_load_ok(t.dir.len(), next_len) {
+            let newcap = su_next_cap(t.dir.len(), next_len)
+            t.dir = su_rehash_dir32(t.keys.view_of(), newcap)
+            let mask2 = newcap - 1u64
+            let p2 = h & mask2
+            while t.dir[p2] != 0u32 {
+                p2 = (p2 + 1u64) & mask2
+            }
+            target = p2
+        }
+    }
+
+    let gid = t.keys.len()
+    let aoff = if len > 0u64 {
+        t.arena.push_bytes(bytes[start..start + len])
+    } else {
+        0u64
+    }
+    t.keys.push(StrUniqSlot {
+        hash: h
+        arena_off: aoff
+        len_prefix: lp
+        v0: 0u64
+        v1: 0u64
+        count: 0u64
+    })
+    if wide {
+        let salt = (h >> 48u64) & 0xffffu64
+        t.dir64[target] = (salt << 32u64) | (gid + 1u64)
+    } else {
+        let salt8 = ((h >> 48u64) & 0xffu64).to_u32()
+        t.dir[target] = (salt8 << 24u32) | (gid + 1u64).to_u32()
+    }
+    gid
+}
+
+/// Inserts `(key, val)` in one call and returns `gid`.
+@inline(always)
+@overflow(wrap)
+pub fn StrUniqTable.insert_key_val(
+    mut t: StrUniqTable,
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    h: u64,
+    val: u64
+) -> u64 {
+    let gid = t.insert_or_get(bytes, start, len, h)
+    t.insert_val_for_gid(gid, val)
+    gid
+}
+
+/// Resets `t` for reuse across Stage-2 fine sub-buckets, preserving allocated
+/// capacity up to `SU_REUSE_MAX_SLOTS` (`1M` slots) to eliminate allocator churn.
+pub fn StrUniqTable.reset_reuse(mut t: StrUniqTable) {
+    if t.dir64.cap() > 0u64 {
+        t.dir64 = []
+    }
+    if t.dir.len() > 0u64 {
+        if t.dir.len() <= SU_REUSE_MAX_SLOTS {
+            let i = 0u64
+            let n = t.dir.len()
+            while i < n {
+                t.dir[i] = 0u32
+                i += 1u64
+            }
+        } else {
+            t.dir = []
+        }
+    }
+    if t.keys.cap() > SU_REUSE_MAX_SLOTS {
+        t.keys = []
+    } else {
+        t.keys.clear()
+    }
+    t.arena.reset_reuse_coalesce(2_097_152u64)
+    if t.ov_gids.len() > 0u64 {
+        if t.ov_gids.len() <= SU_REUSE_MAX_SLOTS {
+            let j = 0u64
+            let m = t.ov_gids.len()
+            while j < m {
+                t.ov_gids[j] = 0u32
+                j += 1u64
+            }
+        } else {
+            t.ov_gids = []
+            t.ov_vals = []
+        }
+    }
+    t.ov_count = 0u64
+}
+
+/// Merges all groups (both inline and overflow distinct values) from `src` into `dst`.
+@overflow(wrap)
+pub fn StrUniqTable.merge_from(mut dst: StrUniqTable, src: StrUniqTable) {
+    let ng = src.keys.len()
+    if ng == 0u64 {
+        return
+    }
+    let remap: Vec<u64> = Vec.with_capacity(ng)
+    let sg = 0u64
+    while sg < ng {
+        let sl = src.keys[sg]
+        let klen = sl.len_prefix & SU_LEN_MASK
+        let dg = if klen == 0u64 {
+            dst.insert_or_get([], 0u64, 0u64, sl.hash)
+        } else {
+            let slab = src.arena.slab_view(sl.arena_off)
+            let off = sl.arena_off & SU_ARENA_OFF_MASK
+            dst.insert_or_get(slab, off, klen, sl.hash)
+        }
+        remap.push(dg)
+        if sl.count == 1u64 {
+            dst.insert_val_for_gid(dg, sl.v0)
+        } else if sl.count == 2u64 {
+            dst.insert_val_for_gid(dg, sl.v0)
+            dst.insert_val_for_gid(dg, sl.v1)
+        }
+        sg += 1u64
+    }
+    if src.ov_count > 0u64 {
+        let p = 0u64
+        let cap = src.ov_gids.len()
+        while p < cap {
+            let gp1 = src.ov_gids[p]
+            if gp1 != 0u32 {
+                let dg = remap[(gp1 - 1u32).to_u64()]
+                dst.insert_val_for_gid(dg, src.ov_vals[p])
+            }
+            p += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. 2-Stage Adaptive Engine (`StrUniqStage`)
+// ---------------------------------------------------------------------------
+
+/// Worker-local 2-stage adaptive aggregator for `GROUP BY str` + `COUNT(DISTINCT int)`.
+pub struct StrUniqStage {
+    pub hh: StrUniqTable
+    pub hh_frozen: bool
+    pub coarse_slabs: Vec<Vec<Vec<u8>>>
+    priv cur_slab_pos: Vec<u64>
+    pub bucket_row_counts: Vec<u64>
+    pub staged_rows: u64
+    priv flushed: bool
+    pub val_radix: bool
+    pub vr_gids: Vec<Vec<u32>>
+    pub vr_vals: Vec<Vec<u64>>
+    priv vr_l1_gids: Vec<u32>
+    priv vr_l1_vals: Vec<u64>
+    pub vr_count: u64
+}
+
+pub fn StrUniqStage.new() -> StrUniqStage {
+    let slabs: Vec<Vec<Vec<u8>>> = Vec.with_capacity(STR_UNIQ_COARSE)
+    let c = 0u64
+    while c < STR_UNIQ_COARSE {
+        slabs.push([])
+        c += 1u64
+    }
+    StrUniqStage {
+        hh: StrUniqTable.new()
+        hh_frozen: false
+        coarse_slabs: slabs
+        cur_slab_pos: Vec.filled(STR_UNIQ_COARSE, 0u64)
+        bucket_row_counts: Vec.filled(STR_UNIQ_FINE, 0u64)
+        staged_rows: 0u64
+        flushed: false
+        val_radix: false
+        vr_gids: []
+        vr_vals: []
+        vr_l1_gids: []
+        vr_l1_vals: []
+        vr_count: 0u64
+    }
+}
+
+/// Truncates every active coarse slab to its exact written cursor length.
+pub fn StrUniqStage.flush_all(mut st: StrUniqStage) {
+    if st.flushed {
+        return
+    }
+    let c = 0u64
+    while c < STR_UNIQ_COARSE {
+        let n = st.coarse_slabs[c].len()
+        if n > 0u64 {
+            let last = n - 1u64
+            let pos = st.cur_slab_pos[c]
+            if pos < st.coarse_slabs[c][last].len() {
+                st.coarse_slabs[c][last].truncate(pos)
+            }
+        }
+        c += 1u64
+    }
+    st.flushed = true
+}
+
+/// Accurate O(slabs) memory estimate for `MemoryTracker`.
+@overflow(wrap)
+pub fn StrUniqStage.estimated_bytes(st: StrUniqStage) -> u64 {
+    let total = st.hh.estimated_bytes()
+        + st.coarse_slabs.cap() * 24u64
+        + st.cur_slab_pos.cap() * 8u64
+        + st.bucket_row_counts.cap() * 8u64
+        + st.vr_gids.cap() * 24u64
+        + st.vr_vals.cap() * 24u64
+        + st.vr_l1_gids.cap() * 4u64
+        + st.vr_l1_vals.cap() * 8u64
+    let c = 0u64
+    let nc = st.coarse_slabs.len()
+    while c < nc {
+        total += st.coarse_slabs[c].cap() * 24u64
+        let si = 0u64
+        let ns = st.coarse_slabs[c].len()
+        while si < ns {
+            total += st.coarse_slabs[c][si].cap()
+            si += 1u64
+        }
+        c += 1u64
+    }
+    let vc = 0u64
+    let nvc = st.vr_gids.len()
+    while vc < nvc {
+        total += st.vr_gids[vc].cap() * 4u64
+        vc += 1u64
+    }
+    let vv = 0u64
+    let nvv = st.vr_vals.len()
+    while vv < nvv {
+        total += st.vr_vals[vv].cap() * 8u64
+        vv += 1u64
+    }
+    total
+}
+
+@inline
+priv fn su_slab_tier_bytes(slab_count: u64) -> u64 {
+    if slab_count == 0u64 {
+        SU_SLAB_TIER0
+    } else if slab_count == 1u64 {
+        SU_SLAB_TIER1
+    } else {
+        SU_SLAB_TIER2
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_stage_reserve_cold(mut st: StrUniqStage, c: u64, need: u64) -> (u64, u64) {
+    let n = st.coarse_slabs[c].len()
+    if n > 0u64 {
+        let si = n - 1u64
+        let pos = st.cur_slab_pos[c]
+        let cap = st.coarse_slabs[c][si].len()
+        if pos < cap {
+            st.coarse_slabs[c][si].truncate(pos)
+        }
+    }
+    let tier = su_slab_tier_bytes(n)
+    let new_cap = if need > tier { need } else { tier }
+    let slab: Vec<u8> = Vec.filled(new_cap, 0u8)
+    let si = st.coarse_slabs[c].len()
+    st.coarse_slabs[c].push(move slab)
+    st.cur_slab_pos[c] = need
+    st.flushed = false
+    (si, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_stage_reserve(mut st: StrUniqStage, c: u64, need: u64) -> (u64, u64) {
+    let n = st.coarse_slabs[c].len()
+    if n > 0u64 {
+        let si = n - 1u64
+        let pos = st.cur_slab_pos[c]
+        let cap = st.coarse_slabs[c][si].len()
+        if pos <= cap && need <= cap - pos {
+            st.cur_slab_pos[c] = pos + need
+            return (si, pos)
+        }
+    }
+    su_stage_reserve_cold(mut st, c, need)
+}
+
+/// Switches a low-cardinality, high-distinct-value stage (e.g. Q10) into
+/// value-radix mode: flushes all existing `(gid, val)` pairs into 64 coarse
+/// value buckets, frees `hh.ov_*`, keeps the tiny L1/L2 string key directory
+/// intact, and allocates a 48 KiB direct-mapped `(gid, val)` L1 dedup cache.
+@inline(never)
+@overflow(wrap)
+priv fn su_switch_to_val_radix(mut st: StrUniqStage) {
+    let vg: Vec<Vec<u32>> = Vec.with_capacity(SU_VR_COARSE)
+    let vv: Vec<Vec<u64>> = Vec.with_capacity(SU_VR_COARSE)
+    let init_cap = (st.hh.ov_count / SU_VR_COARSE) + 64u64
+    let c = 0u64
+    while c < SU_VR_COARSE {
+        vg.push(Vec.with_capacity(init_cap))
+        vv.push(Vec.with_capacity(init_cap))
+        c += 1u64
+    }
+    let total = 0u64
+    let ng = st.hh.keys.len()
+    let g = 0u64
+    while g < ng {
+        let sl = st.hh.keys[g]
+        if sl.count == 1u64 {
+            let bc = bh_hash.fast_hash_u64(sl.v0) >> 58u64
+            vg[bc].push(g.to_u32())
+            vv[bc].push(sl.v0)
+            total += 1u64
+        } else if sl.count == 2u64 {
+            let bc0 = bh_hash.fast_hash_u64(sl.v0) >> 58u64
+            vg[bc0].push(g.to_u32())
+            vv[bc0].push(sl.v0)
+            let bc1 = bh_hash.fast_hash_u64(sl.v1) >> 58u64
+            vg[bc1].push(g.to_u32())
+            vv[bc1].push(sl.v1)
+            total += 2u64
+        }
+        st.hh.keys[g].count = 0u64
+        g += 1u64
+    }
+    if st.hh.ov_count > 0u64 {
+        let p = 0u64
+        let cap = st.hh.ov_gids.len()
+        while p < cap {
+            let gp1 = st.hh.ov_gids[p]
+            if gp1 != 0u32 {
+                let val = st.hh.ov_vals[p]
+                let bc = bh_hash.fast_hash_u64(val) >> 58u64
+                vg[bc].push(gp1 - 1u32)
+                vv[bc].push(val)
+                total += 1u64
+            }
+            p += 1u64
+        }
+    }
+    st.hh.ov_gids = []
+    st.hh.ov_vals = []
+    st.hh.ov_count = 0u64
+    st.vr_gids = vg
+    st.vr_vals = vv
+    st.vr_l1_gids = Vec.filled(SU_VR_L1_SLOTS, 0u32)
+    st.vr_l1_vals = Vec.filled(SU_VR_L1_SLOTS, 0u64)
+    st.vr_count = total
+    st.val_radix = true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_vr_push(mut st: StrUniqStage, gid: u64, v: u64) {
+    let hv = bh_hash.fast_hash_u64(v)
+    let ci = su_mix_gid(hv, gid) & (SU_VR_L1_SLOTS - 1u64)
+    let gp1 = (gid + 1u64).to_u32()
+    if st.vr_l1_gids[ci] == gp1 && st.vr_l1_vals[ci] == v {
+        return
+    }
+    st.vr_l1_gids[ci] = gp1
+    st.vr_l1_vals[ci] = v
+    let c = hv >> 58u64
+    st.vr_gids[c].push(gid.to_u32())
+    st.vr_vals[c].push(v)
+    st.vr_count += 1u64
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_u64_batch(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    vals: [u64],
+    start: u64,
+    n: u64
+) {
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i]
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_i64_batch(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    vals: [i64],
+    start: u64,
+    n: u64
+) {
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i].to_u64()
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_u32_batch(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    vals: [u32],
+    start: u64,
+    n: u64
+) {
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i].to_u64()
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_i32_batch(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    vals: [i32],
+    start: u64,
+    n: u64
+) {
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i].to_i64().to_u64()
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_u64_selected(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    key_use_sel: bool,
+    vals: [u64],
+    val_use_sel: bool,
+    sel: [u64],
+    start: u64
+) {
+    let n = sel.len()
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr]
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_i64_selected(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    key_use_sel: bool,
+    vals: [i64],
+    val_use_sel: bool,
+    sel: [u64],
+    start: u64
+) {
+    let n = sel.len()
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr].to_u64()
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_u32_selected(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    key_use_sel: bool,
+    vals: [u32],
+    val_use_sel: bool,
+    sel: [u64],
+    start: u64
+) {
+    let n = sel.len()
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr].to_u64()
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn su_update_vr_i32_selected(
+    mut st: StrUniqStage,
+    kb: [u8],
+    ko: [u64],
+    key_use_sel: bool,
+    vals: [i32],
+    val_use_sel: bool,
+    sel: [u64],
+    start: u64
+) {
+    let n = sel.len()
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_gid = 0u64
+    let i = start
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr].to_i64().to_u64()
+        let gid = if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            prev_gid
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let g = st.hh.insert_or_get(kb, lo, kl, h)
+            prev_lo = lo
+            prev_len = kl
+            prev_gid = g
+            g
+        }
+        su_vr_push(mut st, gid, v)
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_write_staged_rec(
+    mut dst: [u8],
+    pos: u64,
+    sub: u8,
+    h: u64,
+    val: u64,
+    kbytes: [u8],
+    koff: u64,
+    klen: u64
+) {
+    let long_key = klen > 65535u64
+    dst[pos] = sub
+    dst[pos + 1u64] = if long_key { SU_FLAG_LONG_KEY } else { 0u8 }
+    std.bytes.store_u16_le_slice(mut dst, pos + 2u64, if long_key { 0u16 } else { klen.to_u16() })
+    std.bytes.store_u64_le_slice(mut dst, pos + 4u64, h)
+    std.bytes.store_u64_le_slice(mut dst, pos + 12u64, val)
+    let cur = pos + 20u64
+    if long_key {
+        std.bytes.store_u32_le_slice(mut dst, cur, klen.to_u32())
+        cur += 4u64
+    }
+    if klen > 0u64 {
+        as_copy_bytes(mut dst, cur, kbytes, koff, klen)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn su_maybe_freeze_hh(mut st: StrUniqStage) {
+    if !st.hh_frozen {
+        if st.hh.keys.len() >= STR_UNIQ_HH_FREEZE
+            || st.hh.arena_bytes() >= STR_UNIQ_HH_MAX_ARENA {
+            st.hh_frozen = true
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn su_stage_miss(
+    mut st: StrUniqStage,
+    h: u64,
+    val: u64,
+    kbytes: [u8],
+    koff: u64,
+    klen: u64
+) {
+    let fine_b = h >> 53u64
+    let c = fine_b >> 5u64
+    let sub = (fine_b & 31u64).to_u8()
+    let extra_klen = if klen > 65535u64 { 4u64 } else { 0u64 }
+    let need = 20u64 + extra_klen + klen
+    let (si, pos) = su_stage_reserve(mut st, c, need)
+    su_write_staged_rec(
+        mut st.coarse_slabs[c][si].view_of_mut(),
+        pos,
+        sub,
+        h,
+        val,
+        kbytes,
+        koff,
+        klen
+    )
+    st.bucket_row_counts[fine_b] += 1u64
+    st.staged_rows += 1u64
+}
+
+/// Full-batch (`Selection.All`) ingestion for `(StringColumn, [u64])`.
+@overflow(wrap)
+pub fn StrUniqStage.update_str_u64_batch(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    vals: [u64],
+    n: u64
+) {
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_u64_batch(mut st, kb, ko, vals, 0u64, n)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i]
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u64_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u64_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Full-batch (`Selection.All`) ingestion for `(StringColumn, [i64])`.
+@overflow(wrap)
+pub fn StrUniqStage.update_str_i64_batch(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    vals: [i64],
+    n: u64
+) {
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_i64_batch(mut st, kb, ko, vals, 0u64, n)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i].to_u64()
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i64_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i64_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Full-batch (`Selection.All`) ingestion for `(StringColumn, [u32])`.
+@overflow(wrap)
+pub fn StrUniqStage.update_str_u32_batch(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    vals: [u32],
+    n: u64
+) {
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_u32_batch(mut st, kb, ko, vals, 0u64, n)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i].to_u64()
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u32_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u32_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Full-batch (`Selection.All`) ingestion for `(StringColumn, [i32])`.
+@overflow(wrap)
+pub fn StrUniqStage.update_str_i32_batch(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    vals: [i32],
+    n: u64
+) {
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_i32_batch(mut st, kb, ko, vals, 0u64, n)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let lo = ko[i]
+        let kl = ko[i + 1u64] - lo
+        let v = vals[i].to_i64().to_u64()
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i32_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i32_batch(mut st, kb, ko, vals, i + 1u64, n)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Selected ingestion for `(StringColumn, [u64])` supporting both compact and `sel`-indexed inputs.
+@overflow(wrap)
+priv fn StrUniqStage.update_str_u64_selected(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    key_use_sel: bool,
+    vals: [u64],
+    val_use_sel: bool,
+    sel: [u64]
+) {
+    let n = sel.len()
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_u64_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, 0u64)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr]
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u64_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u64_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Selected ingestion for `(StringColumn, [i64])` supporting both compact and `sel`-indexed inputs.
+@overflow(wrap)
+priv fn StrUniqStage.update_str_i64_selected(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    key_use_sel: bool,
+    vals: [i64],
+    val_use_sel: bool,
+    sel: [u64]
+) {
+    let n = sel.len()
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_i64_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, 0u64)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr].to_u64()
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i64_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i64_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Selected ingestion for `(StringColumn, [u32])`.
+@overflow(wrap)
+priv fn StrUniqStage.update_str_u32_selected(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    key_use_sel: bool,
+    vals: [u32],
+    val_use_sel: bool,
+    sel: [u64]
+) {
+    let n = sel.len()
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_u32_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, 0u64)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr].to_u64()
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u32_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_u32_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// Selected ingestion for `(StringColumn, [i32])`.
+@overflow(wrap)
+priv fn StrUniqStage.update_str_i32_selected(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    key_use_sel: bool,
+    vals: [i32],
+    val_use_sel: bool,
+    sel: [u64]
+) {
+    let n = sel.len()
+    if n == 0u64 {
+        return
+    }
+    let kb = key_col.bytes.view_of()
+    let ko = key_col.offsets.view_of()
+    if st.val_radix {
+        su_update_vr_i32_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, 0u64)
+        return
+    }
+    let prev_lo = 0u64
+    let prev_len = std.u64.MAX
+    let prev_hash = 0u64
+    let prev_gid = std.u64.MAX
+    let i = 0u64
+    while i < n {
+        let kr = if key_use_sel { sel[i] } else { i }
+        let lo = ko[kr]
+        let kl = ko[kr + 1u64] - lo
+        let vr = if val_use_sel { sel[i] } else { i }
+        let v = vals[vr].to_i64().to_u64()
+        if kl == prev_len && prev_len != std.u64.MAX
+            && (kl == 0u64 || std.bytes.eq(kb[lo..lo + kl], kb[prev_lo..prev_lo + kl])) {
+            if prev_gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(prev_gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i32_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, prev_hash, v, kb, lo, kl)
+            }
+        } else {
+            let h = if kl == 0u64 {
+                bh_hash.fast_hash_bytes([])
+            } else {
+                bh_hash.fast_hash_bytes(kb[lo..lo + kl])
+            }
+            let gid = if st.hh_frozen {
+                st.hh.probe_existing(kb, lo, kl, h)
+            } else {
+                let g = st.hh.insert_or_get(kb, lo, kl, h)
+                su_maybe_freeze_hh(mut st)
+                g
+            }
+            if gid != std.u64.MAX {
+                st.hh.insert_val_for_gid(gid, v)
+                if !st.hh_frozen && st.hh.ov_count >= SU_VR_OV_TRIGGER {
+                    su_switch_to_val_radix(mut st)
+                    su_update_vr_i32_selected(mut st, kb, ko, key_use_sel, vals, val_use_sel, sel, i + 1u64)
+                    return
+                }
+            } else {
+                su_stage_miss(mut st, h, v, kb, lo, kl)
+            }
+            prev_lo = lo
+            prev_len = kl
+            prev_hash = h
+            prev_gid = gid
+        }
+        i += 1u64
+    }
+}
+
+/// General `ColumnData` full-batch dispatcher. Returns `false` if `val_col` is unsupported.
+@overflow(wrap)
+pub fn StrUniqStage.update_col_batch(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    val_col: bh_types.ColumnData,
+    n: u64
+) -> bool {
+    match val_col {
+        .UInt64(xs) => { st.update_str_u64_batch(key_col, xs.view_of(), n); true }
+        .Int64(xs) => { st.update_str_i64_batch(key_col, xs.view_of(), n); true }
+        .UInt32(xs) | .DateTime(xs) | .IPv4(xs) => { st.update_str_u32_batch(key_col, xs.view_of(), n); true }
+        .Int32(xs) | .Date32(xs) => { st.update_str_i32_batch(key_col, xs.view_of(), n); true }
+        .UInt16(_) | .Int16(_) | .UInt8(_) | .Int8(_) | .Date(_) => {
+            let tmp: Vec<u64> = Vec.with_capacity(n)
+            let i = 0u64
+            while i < n {
+                tmp.push(col_u64_at(val_col, i))
+                i += 1u64
+            }
+            st.update_str_u64_batch(key_col, tmp.view_of(), n)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// General `ColumnData` selected dispatcher. Returns `false` if `val_col` is unsupported.
+@overflow(wrap)
+priv fn str_uniq_stage_update_col_selected(
+    mut st: StrUniqStage,
+    key_col: bh_types.StringColumn,
+    key_use_sel: bool,
+    val_col: bh_types.ColumnData,
+    val_use_sel: bool,
+    sel: [u64]
+) -> bool {
+    match val_col {
+        .UInt64(xs) => { st.update_str_u64_selected(key_col, key_use_sel, xs.view_of(), val_use_sel, sel); true }
+        .Int64(xs) => { st.update_str_i64_selected(key_col, key_use_sel, xs.view_of(), val_use_sel, sel); true }
+        .UInt32(xs) | .DateTime(xs) | .IPv4(xs) => {
+            st.update_str_u32_selected(key_col, key_use_sel, xs.view_of(), val_use_sel, sel)
+            true
+        }
+        .Int32(xs) | .Date32(xs) => {
+            st.update_str_i32_selected(key_col, key_use_sel, xs.view_of(), val_use_sel, sel)
+            true
+        }
+        .UInt16(_) | .Int16(_) | .UInt8(_) | .Int8(_) | .Date(_) => {
+            let n = sel.len()
+            let tmp: Vec<u64> = Vec.with_capacity(n)
+            let i = 0u64
+            while i < n {
+                let r = if val_use_sel { sel[i] } else { i }
+                tmp.push(col_u64_at(val_col, r))
+                i += 1u64
+            }
+            st.update_str_u64_selected(key_col, key_use_sel, tmp.view_of(), false, sel)
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Parallel Stage-2 Merge + Bucket Top-K Pushdown (`ORDER BY u DESC LIMIT K`)
+// ---------------------------------------------------------------------------
+
+/// Partitioned heavy-hitter entries (both inline and overflow values) for one fine sub-bucket.
+pub struct StrUniqHHSub {
+    pub key_bytes: Vec<u8>
+    pub key_lens: Vec<u32>
+    pub hashes: Vec<u64>
+    pub v0s: Vec<u64>
+    pub v1s: Vec<u64>
+    /// `1` => `{ v0 }`, `2` => `{ v0, v1 }`, `0` => overflowed (values in `ov_local_gids`/`ov_vals`).
+    pub inline_cnts: Vec<u8>
+    pub ov_local_gids: Vec<u32>
+    pub ov_vals: Vec<u64>
+}
+
+/// Zero-copy per-worker overflow chunk scattered in parallel for one coarse bucket.
+pub struct StrUniqOvChunk {
+    pub subs: Vec<u8>
+    pub local_gids: Vec<u32>
+    pub vals: Vec<u64>
+}
+
+priv fn su_empty_hh_sub() -> StrUniqHHSub {
+    StrUniqHHSub {
+        key_bytes: []
+        key_lens: []
+        hashes: []
+        v0s: []
+        v1s: []
+        inline_cnts: []
+        ov_local_gids: []
+        ov_vals: []
+    }
+}
+
+/// Self-contained Stage-2 coarse job (immutable across parallel workers).
+pub struct StrUniqCoarseJob {
+    pub coarse_idx: u64
+    pub coarse_ub: u64
+    pub work_bytes: u64
+    pub surviving_mask: u32
+    pub fine_ub: Vec<u64>
+    pub hh_subs: Vec<StrUniqHHSub>
+    pub slabs: Vec<Vec<u8>>
+    pub ov_chunks: Vec<StrUniqOvChunk>
+    pub is_val_radix: bool
+    pub vr_gids: Vec<Vec<u32>>
+    pub vr_vals: Vec<Vec<u64>>
+    pub vr_wids: Vec<u32>
+}
+
+/// Prepared Stage-2 schedule produced by `str_uniq_prepare_merge` / `str_uniq_prepare_merge_par`.
+pub struct StrUniqMergePrep {
+    pub topk_limit: u64
+    pub seed_threshold: u64
+    pub pruning_enabled: bool
+    pub pre_pruned_buckets: u64
+    pub jobs: Vec<StrUniqCoarseJob>
+    pub is_val_radix: bool
+    pub vr_key_bytes: Vec<u8>
+    pub vr_key_offs: Vec<u64>
+    pub vr_remaps: Vec<Vec<u32>>
+}
+
+/// Reusable per-worker Stage-2 scratch (zero allocator churn across coarse jobs).
+pub struct StrUniqWorkerScratch {
+    pub table: StrUniqTable
+    pub demux_bufs: Vec<Vec<u8>>
+    priv ov_local_gids: Vec<Vec<u32>>
+    priv ov_vals: Vec<Vec<u64>>
+    priv vr_fine_gids: Vec<Vec<u32>>
+    priv vr_fine_vals: Vec<Vec<u64>>
+    priv vr_ht_gids: Vec<u32>
+    priv vr_ht_vals: Vec<u64>
+}
+
+pub fn StrUniqWorkerScratch.new() -> StrUniqWorkerScratch {
+    let bufs: Vec<Vec<u8>> = Vec.with_capacity(STR_UNIQ_SUB)
+    let ov_g: Vec<Vec<u32>> = Vec.with_capacity(STR_UNIQ_SUB)
+    let ov_v: Vec<Vec<u64>> = Vec.with_capacity(STR_UNIQ_SUB)
+    let i = 0u64
+    while i < STR_UNIQ_SUB {
+        bufs.push([])
+        ov_g.push([])
+        ov_v.push([])
+        i += 1u64
+    }
+    StrUniqWorkerScratch {
+        table: StrUniqTable.new()
+        demux_bufs: bufs
+        ov_local_gids: ov_g
+        ov_vals: ov_v
+        vr_fine_gids: []
+        vr_fine_vals: []
+        vr_ht_gids: []
+        vr_ht_vals: []
+    }
+}
+
+/// Emitted `(key, distinct_count)` entries from one Stage-2 coarse job.
+/// When `topk_limit > 0`, `kth_count` is the K-th largest count emitted by this job
+/// (`0` if fewer than `topk_limit` groups), enabling dynamic global threshold tightening.
+/// When `is_val_radix` is true, `counts` is a length-`global_groups` partial count vector
+/// to be summed across all coarse jobs, and `keys` is populated by the `coarse_idx == 0` job.
+pub struct StrUniqTopKOut {
+    pub keys: bh_types.StringColumn
+    pub counts: Vec<u64>
+    pub kth_count: u64
+    pub is_val_radix: bool
+}
+
+pub fn StrUniqTopKOut.empty() -> StrUniqTopKOut {
+    StrUniqTopKOut {
+        keys: bh_types.StringColumn.new()
+        counts: []
+        kth_count: 0u64
+        is_val_radix: false
+    }
+}
+
+@derive(Copy)
+priv struct SuJobSortKey {
+    job_idx: u64
+    coarse_ub: u64
+    work_bytes: u64
+}
+
+@derive(Copy)
+priv struct SuCandEntry {
+    gid: u64
+    count: u64
+}
+
+priv struct SuOvScatterIn {
+    ov_gids: Vec<u32>
+    ov_vals: Vec<u64>
+    w_fb: Vec<i32>
+    w_local: Vec<u32>
+}
+
+priv fn su_empty_ov_scatter_in() -> SuOvScatterIn {
+    SuOvScatterIn {
+        ov_gids: []
+        ov_vals: []
+        w_fb: []
+        w_local: []
+    }
+}
+
+@overflow(wrap)
+priv fn su_sum_staged_rows(stages: [StrUniqStage]) -> Vec<u64> {
+    let staged_rows: Vec<u64> = Vec.filled(STR_UNIQ_FINE, 0u64)
+    let nw = stages.len()
+    let w = 0u64
+    while w < nw {
+        let brc = stages[w].bucket_row_counts.view_of()
+        let bi = 0u64
+        while bi < STR_UNIQ_FINE {
+            staged_rows[bi] = su_sat_add(staged_rows[bi], brc[bi])
+            bi += 1u64
+        }
+        w += 1u64
+    }
+    staged_rows
+}
+
+@overflow(wrap)
+priv fn su_any_val_radix(stages: [StrUniqStage]) -> bool {
+    let w = 0u64
+    let nw = stages.len()
+    while w < nw {
+        if stages[w].val_radix {
+            return true
+        }
+        w += 1u64
+    }
+    false
+}
+
+/// Builds a 64-job value-radix Stage-2 schedule (zero copying of worker `vr_gids`/`vr_vals`).
+@overflow(wrap)
+priv fn su_prepare_val_radix(
+    move stages: Vec<StrUniqStage>,
+    topk_limit: u64
+) -> StrUniqMergePrep {
+    let nw = stages.len()
+    let global_keys = StrUniqTable.new()
+    let remaps: Vec<Vec<u32>> = Vec.with_capacity(nw)
+
+    // 1. Merge ONLY string key directories across all workers and build per-worker gid remaps.
+    let w = 0u64
+    while w < nw {
+        let ng = stages[w].hh.keys.len()
+        let rmap: Vec<u32> = Vec.with_capacity(ng)
+        let lg = 0u64
+        while lg < ng {
+            let sl = stages[w].hh.keys[lg]
+            let klen = sl.len_prefix & SU_LEN_MASK
+            let gg = if klen == 0u64 {
+                global_keys.insert_or_get([], 0u64, 0u64, sl.hash)
+            } else {
+                let slab = stages[w].hh.arena.slab_view(sl.arena_off)
+                let off = sl.arena_off & SU_ARENA_OFF_MASK
+                global_keys.insert_or_get(slab, off, klen, sl.hash)
+            }
+            rmap.push(gg.to_u32())
+            lg += 1u64
+        }
+        remaps.push(move rmap)
+        w += 1u64
+    }
+
+    // 2. For any small non-`val_radix` worker in the same merge, flush its hh + staged slabs
+    //    into `extra_vr_gids`/`extra_vr_vals` using global gids.
+    let extra_vr_gids: Vec<Vec<u32>> = Vec.with_capacity(SU_VR_COARSE)
+    let extra_vr_vals: Vec<Vec<u64>> = Vec.with_capacity(SU_VR_COARSE)
+    let c0 = 0u64
+    while c0 < SU_VR_COARSE {
+        extra_vr_gids.push([])
+        extra_vr_vals.push([])
+        c0 += 1u64
+    }
+    w = 0u64
+    while w < nw {
+        if !stages[w].val_radix {
+            let rmap = remaps[w].view_of()
+            let ng = stages[w].hh.keys.len()
+            let lg = 0u64
+            while lg < ng {
+                let sl = stages[w].hh.keys[lg]
+                let gg = rmap[lg]
+                if sl.count == 1u64 {
+                    let bc = bh_hash.fast_hash_u64(sl.v0) >> 58u64
+                    extra_vr_gids[bc].push(gg)
+                    extra_vr_vals[bc].push(sl.v0)
+                } else if sl.count == 2u64 {
+                    let bc0 = bh_hash.fast_hash_u64(sl.v0) >> 58u64
+                    extra_vr_gids[bc0].push(gg)
+                    extra_vr_vals[bc0].push(sl.v0)
+                    let bc1 = bh_hash.fast_hash_u64(sl.v1) >> 58u64
+                    extra_vr_gids[bc1].push(gg)
+                    extra_vr_vals[bc1].push(sl.v1)
+                }
+                lg += 1u64
+            }
+            if stages[w].hh.ov_count > 0u64 {
+                let p = 0u64
+                let cap = stages[w].hh.ov_gids.len()
+                while p < cap {
+                    let gp1 = stages[w].hh.ov_gids[p]
+                    if gp1 != 0u32 {
+                        let gg = rmap[(gp1 - 1u32).to_u64()]
+                        let val = stages[w].hh.ov_vals[p]
+                        let bc = bh_hash.fast_hash_u64(val) >> 58u64
+                        extra_vr_gids[bc].push(gg)
+                        extra_vr_vals[bc].push(val)
+                    }
+                    p += 1u64
+                }
+            }
+            let sl_c = 0u64
+            while sl_c < STR_UNIQ_COARSE {
+                let nsl = stages[w].coarse_slabs[sl_c].len()
+                let si = 0u64
+                while si < nsl {
+                    let data = stages[w].coarse_slabs[sl_c][si].view_of()
+                    let dlen = data.len()
+                    let p = 0u64
+                    while p + 20u64 <= dlen {
+                        let flags = data[p + 1u64]
+                        let h = std.bytes.load_u64_le(data, p + 4u64)
+                        let val = std.bytes.load_u64_le(data, p + 12u64)
+                        let cur = p + 20u64
+                        let klen = 0u64
+                        if (flags & SU_FLAG_LONG_KEY) == 0u8 {
+                            klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+                        } else {
+                            if cur + 4u64 > dlen {
+                                break
+                            }
+                            klen = std.bytes.load_u32_le(data, cur).to_u64()
+                            cur += 4u64
+                        }
+                        if cur + klen > dlen {
+                            break
+                        }
+                        let gg = if klen == 0u64 {
+                            global_keys.insert_or_get([], 0u64, 0u64, h)
+                        } else {
+                            global_keys.insert_or_get(data, cur, klen, h)
+                        }
+                        let bc = bh_hash.fast_hash_u64(val) >> 58u64
+                        extra_vr_gids[bc].push(gg.to_u32())
+                        extra_vr_vals[bc].push(val)
+                        p = cur + klen
+                    }
+                    si += 1u64
+                }
+                stages[w].coarse_slabs[sl_c] = []
+                sl_c += 1u64
+            }
+        }
+        stages[w].hh = StrUniqTable.new()
+        w += 1u64
+    }
+
+    let n_global = global_keys.keys.len()
+    if n_global == 0u64 {
+        return StrUniqMergePrep {
+            topk_limit: topk_limit
+            seed_threshold: 0u64
+            pruning_enabled: false
+            pre_pruned_buckets: 0u64
+            jobs: []
+            is_val_radix: true
+            vr_key_bytes: []
+            vr_key_offs: []
+            vr_remaps: []
+        }
+    }
+
+    // 3. Serialize global keys once (after any mixed-worker staged slabs inserted new keys).
+    let vr_key_bytes: Vec<u8> = Vec.with_capacity(global_keys.arena.len())
+    let vr_key_offs: Vec<u64> = Vec.with_capacity(n_global + 1u64)
+    vr_key_offs.push(0u64)
+    let gg = 0u64
+    while gg < n_global {
+        let sl = global_keys.keys[gg]
+        let klen = sl.len_prefix & SU_LEN_MASK
+        if klen > 0u64 {
+            vr_key_bytes.push_bytes(global_keys.arena.slice_at(sl.arena_off, klen))
+        }
+        vr_key_offs.push(vr_key_bytes.len())
+        gg += 1u64
+    }
+
+    // 4. Emit 64 parallel coarse value-radix jobs (zero-copy move of worker buckets).
+    let jobs: Vec<StrUniqCoarseJob> = Vec.with_capacity(SU_VR_COARSE)
+    let c = 0u64
+    while c < SU_VR_COARSE {
+        let j_gids: Vec<Vec<u32>> = []
+        let j_vals: Vec<Vec<u64>> = []
+        let j_wids: Vec<u32> = []
+        let work_bytes = 0u64
+        w = 0u64
+        while w < nw {
+            if stages[w].val_radix {
+                let vg = std.mem.replace(mut stages[w].vr_gids[c], [])
+                let vv = std.mem.replace(mut stages[w].vr_vals[c], [])
+                if vg.len() > 0u64 {
+                    work_bytes = su_sat_add(work_bytes, vg.len() * 12u64)
+                    j_gids.push(move vg)
+                    j_vals.push(move vv)
+                    j_wids.push(w.to_u32())
+                }
+            }
+            w += 1u64
+        }
+        let ex_g = std.mem.replace(mut extra_vr_gids[c], [])
+        let ex_v = std.mem.replace(mut extra_vr_vals[c], [])
+        if ex_g.len() > 0u64 {
+            work_bytes = su_sat_add(work_bytes, ex_g.len() * 12u64)
+            j_gids.push(move ex_g)
+            j_vals.push(move ex_v)
+            j_wids.push(std.u32.MAX)
+        }
+        jobs.push(StrUniqCoarseJob {
+            coarse_idx: c
+            coarse_ub: std.u64.MAX
+            work_bytes: work_bytes
+            surviving_mask: 1u32
+            fine_ub: []
+            hh_subs: []
+            slabs: []
+            ov_chunks: []
+            is_val_radix: true
+            vr_gids: j_gids
+            vr_vals: j_vals
+            vr_wids: j_wids
+        })
+        c += 1u64
+    }
+
+    StrUniqMergePrep {
+        topk_limit: topk_limit
+        seed_threshold: 0u64
+        pruning_enabled: false
+        pre_pruned_buckets: 0u64
+        jobs: jobs
+        is_val_radix: true
+        vr_key_bytes: vr_key_bytes
+        vr_key_offs: vr_key_offs
+        vr_remaps: remaps
+    }
+}
+
+/// Builds Stage-2 schedule from an exact merged `hh_merged` table and flushed `stages`.
+@overflow(wrap)
+priv fn su_finalize_from_exact_hh(
+    move hh_merged: StrUniqTable,
+    move stages: Vec<StrUniqStage>,
+    staged_rows: Vec<u64>,
+    topk_limit: u64
+) -> StrUniqMergePrep {
+    let nw = stages.len()
+
+    // 3. Scan `hh_merged` for per-fine-bucket max distinct count & seed Top-K threshold.
+    let hh_present: Vec<bool> = Vec.filled(STR_UNIQ_FINE, false)
+    let hh_bucket_max: Vec<u64> = Vec.filled(STR_UNIQ_FINE, 0u64)
+    let nhh = hh_merged.keys.len()
+    let all_hh_counts: Vec<u64> = if topk_limit > 0u64 && nhh >= topk_limit {
+        Vec.with_capacity(nhh)
+    } else {
+        []
+    }
+    let hi = 0u64
+    while hi < nhh {
+        let sl = hh_merged.keys[hi]
+        let fb = sl.hash >> 53u64
+        hh_present[fb] = true
+        if sl.count > hh_bucket_max[fb] {
+            hh_bucket_max[fb] = sl.count
+        }
+        if topk_limit > 0u64 && nhh >= topk_limit {
+            all_hh_counts.push(sl.count)
+        }
+        hi += 1u64
+    }
+
+    let seed_threshold = 0u64
+    let pruning_enabled = false
+    if topk_limit > 0u64 && nhh >= topk_limit {
+        all_hh_counts.sort_by { a, b =>
+            if a > b { .Less } else if a < b { .Greater } else { .Equal }
+        }
+        seed_threshold = all_hh_counts[topk_limit - 1u64]
+        if seed_threshold > 0u64 {
+            pruning_enabled = true
+        }
+    }
+
+    // 4. Compute fine upper bounds & exact liveness (strict `<` preserves all ties).
+    let fine_ub: Vec<u64> = Vec.filled(STR_UNIQ_FINE, 0u64)
+    let fine_alive: Vec<bool> = Vec.filled(STR_UNIQ_FINE, false)
+    let pre_pruned = 0u64
+    let b = 0u64
+    while b < STR_UNIQ_FINE {
+        let ub = su_sat_add(hh_bucket_max[b], staged_rows[b])
+        fine_ub[b] = ub
+        let non_empty = hh_present[b] || staged_rows[b] > 0u64
+        if non_empty {
+            if pruning_enabled && ub < seed_threshold {
+                pre_pruned += 1u64
+            } else {
+                fine_alive[b] = true
+            }
+        }
+        b += 1u64
+    }
+
+    // 5. Partition surviving `hh_merged` groups (both inline and overflow!) into fine buckets.
+    let hh_by_fine: Vec<StrUniqHHSub> = Vec.with_capacity(STR_UNIQ_FINE)
+    b = 0u64
+    while b < STR_UNIQ_FINE {
+        hh_by_fine.push(su_empty_hh_sub())
+        b += 1u64
+    }
+    let g_to_fb: Vec<i32> = Vec.filled(nhh, -1i32)
+    let g_to_local: Vec<u32> = Vec.filled(nhh, 0u32)
+    hi = 0u64
+    while hi < nhh {
+        let sl = hh_merged.keys[hi]
+        let fb = sl.hash >> 53u64
+        if fine_alive[fb] {
+            let local_idx = hh_by_fine[fb].hashes.len().to_u32()
+            g_to_fb[hi] = fb.to_i32()
+            g_to_local[hi] = local_idx
+            let klen = sl.len_prefix & SU_LEN_MASK
+            if klen > 0u64 {
+                hh_by_fine[fb].key_bytes.push_bytes(hh_merged.arena.slice_at(sl.arena_off, klen))
+            }
+            hh_by_fine[fb].key_lens.push(klen.to_u32())
+            hh_by_fine[fb].hashes.push(sl.hash)
+            if sl.count == 1u64 {
+                hh_by_fine[fb].v0s.push(sl.v0)
+                hh_by_fine[fb].v1s.push(0u64)
+                hh_by_fine[fb].inline_cnts.push(1u8)
+            } else if sl.count == 2u64 {
+                hh_by_fine[fb].v0s.push(sl.v0)
+                hh_by_fine[fb].v1s.push(sl.v1)
+                hh_by_fine[fb].inline_cnts.push(2u8)
+            } else {
+                hh_by_fine[fb].v0s.push(0u64)
+                hh_by_fine[fb].v1s.push(0u64)
+                hh_by_fine[fb].inline_cnts.push(0u8)
+            }
+        }
+        hi += 1u64
+    }
+    if hh_merged.ov_count > 0u64 {
+        let p = 0u64
+        let cap = hh_merged.ov_gids.len()
+        while p < cap {
+            let gp1 = hh_merged.ov_gids[p]
+            if gp1 != 0u32 {
+                let g = (gp1 - 1u32).to_u64()
+                let fb_i = g_to_fb[g]
+                if fb_i >= 0i32 {
+                    let fb = fb_i.to_u64()
+                    hh_by_fine[fb].ov_local_gids.push(g_to_local[g])
+                    hh_by_fine[fb].ov_vals.push(hh_merged.ov_vals[p])
+                }
+            }
+            p += 1u64
+        }
+    }
+
+    // 6. Build surviving coarse jobs, drop pruned coarse slabs immediately.
+    let raw_jobs: Vec<Option<StrUniqCoarseJob>> = []
+    let sort_keys: Vec<SuJobSortKey> = []
+    let c = 0u64
+    while c < STR_UNIQ_COARSE {
+        let base = c << 5u64
+        let mask = 0u32
+        let coarse_ub = 0u64
+        let sub_ubs: Vec<u64> = Vec.with_capacity(STR_UNIQ_SUB)
+        let sub = 0u64
+        while sub < STR_UNIQ_SUB {
+            let fb = base | sub
+            let ub = fine_ub[fb]
+            sub_ubs.push(ub)
+            if fine_alive[fb] {
+                mask = mask | (1u32 << sub.to_u32())
+                if ub > coarse_ub {
+                    coarse_ub = ub
+                }
+            }
+            sub += 1u64
+        }
+        if mask == 0u32 || (pruning_enabled && coarse_ub < seed_threshold) {
+            let dw = 0u64
+            while dw < nw {
+                stages[dw].coarse_slabs[c] = []
+                dw += 1u64
+            }
+            c += 1u64
+            continue
+        }
+        let hh_subs: Vec<StrUniqHHSub> = Vec.with_capacity(STR_UNIQ_SUB)
+        let work_bytes = 0u64
+        sub = 0u64
+        while sub < STR_UNIQ_SUB {
+            let entry = std.mem.replace(mut hh_by_fine[base | sub], su_empty_hh_sub())
+            work_bytes = su_sat_add(work_bytes, entry.hashes.len() * 48u64 + entry.ov_vals.len() * 12u64)
+            hh_subs.push(move entry)
+            sub += 1u64
+        }
+        let job_slabs: Vec<Vec<u8>> = []
+        let sw = 0u64
+        while sw < nw {
+            let wslabs = std.mem.replace(mut stages[sw].coarse_slabs[c], [])
+            let si = 0u64
+            while si < wslabs.len() {
+                let sl = std.mem.replace(mut wslabs[si], [])
+                if sl.len() > 0u64 {
+                    work_bytes = su_sat_add(work_bytes, sl.len())
+                    job_slabs.push(move sl)
+                }
+                si += 1u64
+            }
+            sw += 1u64
+        }
+        let jidx = raw_jobs.len()
+        raw_jobs.push(.Some(StrUniqCoarseJob {
+            coarse_idx: c
+            coarse_ub: coarse_ub
+            work_bytes: work_bytes
+            surviving_mask: mask
+            fine_ub: sub_ubs
+            hh_subs: hh_subs
+            slabs: job_slabs
+            ov_chunks: []
+            is_val_radix: false
+            vr_gids: []
+            vr_vals: []
+            vr_wids: []
+        }))
+        sort_keys.push(SuJobSortKey {
+            job_idx: jidx
+            coarse_ub: coarse_ub
+            work_bytes: work_bytes
+        })
+        c += 1u64
+    }
+
+    // Order surviving coarse jobs by `(coarse_ub DESC, work_bytes DESC)`.
+    sort_keys.sort_by { a, b_key =>
+        if a.coarse_ub > b_key.coarse_ub {
+            .Less
+        } else if a.coarse_ub < b_key.coarse_ub {
+            .Greater
+        } else if a.work_bytes > b_key.work_bytes {
+            .Less
+        } else if a.work_bytes < b_key.work_bytes {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let jobs: Vec<StrUniqCoarseJob> = Vec.with_capacity(sort_keys.len())
+    let oi = 0u64
+    while oi < sort_keys.len() {
+        if std.mem.replace(mut raw_jobs[sort_keys[oi].job_idx], .None) is .Some(job) {
+            jobs.push(move job)
+        }
+        oi += 1u64
+    }
+
+    StrUniqMergePrep {
+        topk_limit: topk_limit
+        seed_threshold: seed_threshold
+        pruning_enabled: pruning_enabled
+        pre_pruned_buckets: pre_pruned
+        jobs: jobs
+        is_val_radix: false
+        vr_key_bytes: []
+        vr_key_offs: []
+        vr_remaps: []
+    }
+}
+
+/// Flushes all worker stages, merges all worker HH tables, computes sound per-bucket
+/// upper bounds `fine_ub[b] = hh_bucket_max[b] + staged_rows[b]`, seeds an exact Top-K
+/// threshold when `topk_limit > 0 && hh_merged.groups >= topk_limit`, drops pruned
+/// coarse slabs early, and sorts surviving jobs by `(coarse_ub DESC, work DESC)`.
+@overflow(wrap)
+pub fn str_uniq_prepare_merge(
+    move stages: Vec<StrUniqStage>,
+    topk_limit: u64
+) -> StrUniqMergePrep {
+    let nw = stages.len()
+    let w = 0u64
+    while w < nw {
+        stages[w].flush_all()
+        w += 1u64
+    }
+    if su_any_val_radix(stages.view_of()) {
+        return su_prepare_val_radix(move stages, topk_limit)
+    }
+    let staged_rows = su_sum_staged_rows(stages.view_of())
+
+    // Merge all worker HH tables into `hh_merged`.
+    let hh_merged = StrUniqTable.new()
+    let have_base = false
+    w = 0u64
+    while w < nw {
+        if stages[w].hh.keys.len() > 0u64 {
+            if !have_base {
+                hh_merged = std.mem.replace(mut stages[w].hh, StrUniqTable.new())
+                have_base = true
+            } else {
+                hh_merged.merge_from(stages[w].hh)
+                stages[w].hh = StrUniqTable.new()
+            }
+        }
+        w += 1u64
+    }
+    su_finalize_from_exact_hh(move hh_merged, move stages, staged_rows, topk_limit)
+}
+
+/// Parallel pairwise tree-merge of `StrUniqTable`s across `max_g` tasks.
+@overflow(wrap)
+priv fn su_parallel_merge_hh(
+    move hh_tables: Vec<StrUniqTable>,
+    max_g: u64
+) -> StrUniqTable needs { std.tasks.Tasks } {
+    let cur = hh_tables
+    while cur.len() >= 2u64 && max_g >= 2u64 {
+        let n = cur.len()
+        let pairs = n / 2u64
+        let g = if pairs < max_g { pairs } else { max_g }
+        let pair_slots: Vec<(StrUniqTable, StrUniqTable)> = Vec.with_capacity(pairs)
+        let i = 0u64
+        while i + 1u64 < n {
+            let a = std.mem.replace(mut cur[i], StrUniqTable.new())
+            let b = std.mem.replace(mut cur[i + 1u64], StrUniqTable.new())
+            pair_slots.push((a, b))
+            i += 2u64
+        }
+        let carry: Option<StrUniqTable> = if i < n {
+            .Some(std.mem.replace(mut cur[i], StrUniqTable.new()))
+        } else {
+            .None
+        }
+        let shared_pairs = std.sync.Shared.new_mutex(pair_slots)
+        let merged: Vec<StrUniqTable> = std.tasks.for_n_bounded<StrUniqTable>(
+            pairs,
+            g,
+            |idx: u64| -> StrUniqTable {
+                let (a, b) = std.sync.Shared.with_mutex(shared_pairs, { mut slots => {
+                    std.mem.replace(mut slots[idx], (StrUniqTable.new(), StrUniqTable.new()))
+                } })
+                if a.keys.len() == 0u64 {
+                    b
+                } else if b.keys.len() == 0u64 {
+                    a
+                } else if a.keys.len() >= b.keys.len() {
+                    a.merge_from(b)
+                    a
+                } else {
+                    b.merge_from(a)
+                    b
+                }
+            }
+        )
+        match std.sync.Shared.try_unwrap_mutex(move shared_pairs) {
+            .Ok(_recovered) => ()
+            .Err(s2) => {
+                std.sync.Shared.release_mutex(move s2)
+            }
+        }
+        if carry is .Some(ct) {
+            merged.push(move ct)
+        }
+        cur = merged
+    }
+    let out = StrUniqTable.new()
+    let have_base = false
+    let wi = 0u64
+    while wi < cur.len() {
+        if cur[wi].keys.len() > 0u64 {
+            if !have_base {
+                out = std.mem.replace(mut cur[wi], StrUniqTable.new())
+                have_base = true
+            } else {
+                out.merge_from(cur[wi])
+                cur[wi] = StrUniqTable.new()
+            }
+        }
+        wi += 1u64
+    }
+    out
+}
+
+/// Key-only HH merge + sound `lb`/`ub` Top-K bounds + parallel per-worker overflow scatter.
+/// Eliminates the serial coordinator overflow merge/rehash completely when `total_ov` is large.
+@overflow(wrap)
+priv fn su_prepare_key_only_par(
+    move stages: Vec<StrUniqStage>,
+    staged_rows: Vec<u64>,
+    topk_limit: u64,
+    max_g: u64
+) -> StrUniqMergePrep needs { std.tasks.Tasks } {
+    let nw = stages.len()
+    let hh_merged = StrUniqTable.new()
+    let remaps: Vec<Vec<u32>> = Vec.with_capacity(nw)
+
+    // 1. Merge ONLY string keys (~2,048 per worker -> < 1ms).
+    let w = 0u64
+    while w < nw {
+        let ng = stages[w].hh.keys.len()
+        let rmap: Vec<u32> = Vec.with_capacity(ng)
+        let lg = 0u64
+        while lg < ng {
+            let sl = stages[w].hh.keys[lg]
+            let klen = sl.len_prefix & SU_LEN_MASK
+            let gg = if klen == 0u64 {
+                hh_merged.insert_or_get([], 0u64, 0u64, sl.hash)
+            } else {
+                let slab = stages[w].hh.arena.slab_view(sl.arena_off)
+                let off = sl.arena_off & SU_ARENA_OFF_MASK
+                hh_merged.insert_or_get(slab, off, klen, sl.hash)
+            }
+            rmap.push(gg.to_u32())
+            lg += 1u64
+        }
+        remaps.push(move rmap)
+        w += 1u64
+    }
+
+    // 2. Compute sound per-group lower (`max_w`) and upper (`sum_w`) bounds.
+    let nhh = hh_merged.keys.len()
+    let g_sum_cnt: Vec<u64> = Vec.filled(nhh, 0u64)
+    let g_max_cnt: Vec<u64> = Vec.filled(nhh, 0u64)
+    w = 0u64
+    while w < nw {
+        let ng = stages[w].hh.keys.len()
+        let rmap = remaps[w].view_of()
+        let lg = 0u64
+        while lg < ng {
+            let gg = rmap[lg].to_u64()
+            let cnt = stages[w].hh.keys[lg].count
+            g_sum_cnt[gg] = su_sat_add(g_sum_cnt[gg], cnt)
+            if cnt > g_max_cnt[gg] {
+                g_max_cnt[gg] = cnt
+            }
+            lg += 1u64
+        }
+        w += 1u64
+    }
+
+    let hh_present: Vec<bool> = Vec.filled(STR_UNIQ_FINE, false)
+    let hh_bucket_max: Vec<u64> = Vec.filled(STR_UNIQ_FINE, 0u64)
+    let all_hh_lb: Vec<u64> = if topk_limit > 0u64 && nhh >= topk_limit {
+        Vec.with_capacity(nhh)
+    } else {
+        []
+    }
+    let hi = 0u64
+    while hi < nhh {
+        let fb = hh_merged.keys[hi].hash >> 53u64
+        hh_present[fb] = true
+        if g_sum_cnt[hi] > hh_bucket_max[fb] {
+            hh_bucket_max[fb] = g_sum_cnt[hi]
+        }
+        if topk_limit > 0u64 && nhh >= topk_limit {
+            all_hh_lb.push(g_max_cnt[hi])
+        }
+        hi += 1u64
+    }
+
+    let seed_threshold = 0u64
+    let pruning_enabled = false
+    if topk_limit > 0u64 && nhh >= topk_limit {
+        all_hh_lb.sort_by { a, b =>
+            if a > b { .Less } else if a < b { .Greater } else { .Equal }
+        }
+        seed_threshold = all_hh_lb[topk_limit - 1u64]
+        if seed_threshold > 0u64 {
+            pruning_enabled = true
+        }
+    }
+
+    let fine_ub: Vec<u64> = Vec.filled(STR_UNIQ_FINE, 0u64)
+    let fine_alive: Vec<bool> = Vec.filled(STR_UNIQ_FINE, false)
+    let pre_pruned = 0u64
+    let b = 0u64
+    while b < STR_UNIQ_FINE {
+        let ub = su_sat_add(hh_bucket_max[b], staged_rows[b])
+        fine_ub[b] = ub
+        let non_empty = hh_present[b] || staged_rows[b] > 0u64
+        if non_empty {
+            if pruning_enabled && ub < seed_threshold {
+                pre_pruned += 1u64
+            } else {
+                fine_alive[b] = true
+            }
+        }
+        b += 1u64
+    }
+
+    // 3. Partition surviving global HH keys into fine buckets (`inline_cnts = 0`).
+    let hh_by_fine: Vec<StrUniqHHSub> = Vec.with_capacity(STR_UNIQ_FINE)
+    b = 0u64
+    while b < STR_UNIQ_FINE {
+        hh_by_fine.push(su_empty_hh_sub())
+        b += 1u64
+    }
+    let g_to_fb: Vec<i32> = Vec.filled(nhh, -1i32)
+    let g_to_local: Vec<u32> = Vec.filled(nhh, 0u32)
+    hi = 0u64
+    while hi < nhh {
+        let sl = hh_merged.keys[hi]
+        let fb = sl.hash >> 53u64
+        if fine_alive[fb] {
+            let local_idx = hh_by_fine[fb].hashes.len().to_u32()
+            g_to_fb[hi] = fb.to_i32()
+            g_to_local[hi] = local_idx
+            let klen = sl.len_prefix & SU_LEN_MASK
+            if klen > 0u64 {
+                hh_by_fine[fb].key_bytes.push_bytes(hh_merged.arena.slice_at(sl.arena_off, klen))
+            }
+            hh_by_fine[fb].key_lens.push(klen.to_u32())
+            hh_by_fine[fb].hashes.push(sl.hash)
+            hh_by_fine[fb].v0s.push(0u64)
+            hh_by_fine[fb].v1s.push(0u64)
+            hh_by_fine[fb].inline_cnts.push(0u8)
+        }
+        hi += 1u64
+    }
+
+    // 4. Push all workers' inline values for surviving groups into `hh_by_fine`,
+    //    and prepare parallel overflow scatter inputs.
+    let scatter_ins: Vec<SuOvScatterIn> = []
+    w = 0u64
+    while w < nw {
+        let ng = stages[w].hh.keys.len()
+        let rmap = remaps[w].view_of()
+        let has_ov = stages[w].hh.ov_count > 0u64
+        let w_fb: Vec<i32> = if has_ov { Vec.with_capacity(ng) } else { [] }
+        let w_local: Vec<u32> = if has_ov { Vec.with_capacity(ng) } else { [] }
+        let lg = 0u64
+        while lg < ng {
+            let gg = rmap[lg].to_u64()
+            let fb_i = g_to_fb[gg]
+            let loc = g_to_local[gg]
+            if has_ov {
+                w_fb.push(fb_i)
+                w_local.push(loc)
+            }
+            if fb_i >= 0i32 {
+                let fb = fb_i.to_u64()
+                let sl = stages[w].hh.keys[lg]
+                if sl.count == 1u64 {
+                    hh_by_fine[fb].ov_local_gids.push(loc)
+                    hh_by_fine[fb].ov_vals.push(sl.v0)
+                } else if sl.count == 2u64 {
+                    hh_by_fine[fb].ov_local_gids.push(loc)
+                    hh_by_fine[fb].ov_vals.push(sl.v0)
+                    hh_by_fine[fb].ov_local_gids.push(loc)
+                    hh_by_fine[fb].ov_vals.push(sl.v1)
+                }
+            }
+            lg += 1u64
+        }
+        if has_ov {
+            let og = std.mem.replace(mut stages[w].hh.ov_gids, [])
+            let ov = std.mem.replace(mut stages[w].hh.ov_vals, [])
+            stages[w].hh.ov_count = 0u64
+            scatter_ins.push(SuOvScatterIn {
+                ov_gids: og
+                ov_vals: ov
+                w_fb: w_fb
+                w_local: w_local
+            })
+        }
+        stages[w].hh = StrUniqTable.new()
+        w += 1u64
+    }
+
+    // 5. Parallel scatter of worker overflow arrays into 64 coarse `StrUniqOvChunk`s.
+    let n_sc = scatter_ins.len()
+    let coarse_ov_chunks: Vec<Vec<StrUniqOvChunk>> = Vec.with_capacity(STR_UNIQ_COARSE)
+    let c0 = 0u64
+    while c0 < STR_UNIQ_COARSE {
+        coarse_ov_chunks.push([])
+        c0 += 1u64
+    }
+    if n_sc > 0u64 {
+        let g_sc = if n_sc < max_g { n_sc } else { max_g }
+        let shared_sc = std.sync.Shared.new_mutex(scatter_ins)
+        let worker_chunks: Vec<Vec<StrUniqOvChunk>> = std.tasks.for_n_bounded<Vec<StrUniqOvChunk>>(
+            n_sc,
+            g_sc,
+            |idx: u64| -> Vec<StrUniqOvChunk> {
+                let inp = std.sync.Shared.with_mutex(shared_sc, { mut slots => {
+                    std.mem.replace(mut slots[idx], su_empty_ov_scatter_in())
+                } })
+                let chunks: Vec<StrUniqOvChunk> = Vec.with_capacity(STR_UNIQ_COARSE)
+                let ci = 0u64
+                while ci < STR_UNIQ_COARSE {
+                    chunks.push(StrUniqOvChunk { subs: [], local_gids: [], vals: [] })
+                    ci += 1u64
+                }
+                let og = inp.ov_gids.view_of()
+                let ov = inp.ov_vals.view_of()
+                let wf = inp.w_fb.view_of()
+                let wl = inp.w_local.view_of()
+                let p = 0u64
+                let cap = og.len()
+                while p < cap {
+                    let gp1 = og[p]
+                    if gp1 != 0u32 {
+                        let lg = (gp1 - 1u32).to_u64()
+                        let fb_i = wf[lg]
+                        if fb_i >= 0i32 {
+                            let fb = fb_i.to_u64()
+                            let cc = fb >> 5u64
+                            let sb = (fb & 31u64).to_u8()
+                            chunks[cc].subs.push(sb)
+                            chunks[cc].local_gids.push(wl[lg])
+                            chunks[cc].vals.push(ov[p])
+                        }
+                    }
+                    p += 1u64
+                }
+                chunks
+            }
+        )
+        match std.sync.Shared.try_unwrap_mutex(move shared_sc) {
+            .Ok(_recovered) => ()
+            .Err(s2) => {
+                std.sync.Shared.release_mutex(move s2)
+            }
+        }
+        let wi = 0u64
+        while wi < worker_chunks.len() {
+            let cc = 0u64
+            while cc < STR_UNIQ_COARSE {
+                let ch = std.mem.replace(
+                    mut worker_chunks[wi][cc],
+                    StrUniqOvChunk { subs: [], local_gids: [], vals: [] }
+                )
+                if ch.subs.len() > 0u64 {
+                    coarse_ov_chunks[cc].push(move ch)
+                }
+                cc += 1u64
+            }
+            wi += 1u64
+        }
+    }
+
+    // 6. Build surviving coarse jobs, drop pruned coarse slabs immediately.
+    let raw_jobs: Vec<Option<StrUniqCoarseJob>> = []
+    let sort_keys: Vec<SuJobSortKey> = []
+    let c = 0u64
+    while c < STR_UNIQ_COARSE {
+        let base = c << 5u64
+        let mask = 0u32
+        let coarse_ub = 0u64
+        let sub_ubs: Vec<u64> = Vec.with_capacity(STR_UNIQ_SUB)
+        let sub = 0u64
+        while sub < STR_UNIQ_SUB {
+            let fb = base | sub
+            let ub = fine_ub[fb]
+            sub_ubs.push(ub)
+            if fine_alive[fb] {
+                mask = mask | (1u32 << sub.to_u32())
+                if ub > coarse_ub {
+                    coarse_ub = ub
+                }
+            }
+            sub += 1u64
+        }
+        if mask == 0u32 || (pruning_enabled && coarse_ub < seed_threshold) {
+            let dw = 0u64
+            while dw < nw {
+                stages[dw].coarse_slabs[c] = []
+                dw += 1u64
+            }
+            coarse_ov_chunks[c] = []
+            c += 1u64
+            continue
+        }
+        let hh_subs: Vec<StrUniqHHSub> = Vec.with_capacity(STR_UNIQ_SUB)
+        let work_bytes = 0u64
+        sub = 0u64
+        while sub < STR_UNIQ_SUB {
+            let entry = std.mem.replace(mut hh_by_fine[base | sub], su_empty_hh_sub())
+            work_bytes = su_sat_add(work_bytes, entry.hashes.len() * 48u64 + entry.ov_vals.len() * 12u64)
+            hh_subs.push(move entry)
+            sub += 1u64
+        }
+        let job_ov = std.mem.replace(mut coarse_ov_chunks[c], [])
+        let ovi = 0u64
+        while ovi < job_ov.len() {
+            work_bytes = su_sat_add(work_bytes, job_ov[ovi].vals.len() * 13u64)
+            ovi += 1u64
+        }
+        let job_slabs: Vec<Vec<u8>> = []
+        let sw = 0u64
+        while sw < nw {
+            let wslabs = std.mem.replace(mut stages[sw].coarse_slabs[c], [])
+            let si = 0u64
+            while si < wslabs.len() {
+                let sl = std.mem.replace(mut wslabs[si], [])
+                if sl.len() > 0u64 {
+                    work_bytes = su_sat_add(work_bytes, sl.len())
+                    job_slabs.push(move sl)
+                }
+                si += 1u64
+            }
+            sw += 1u64
+        }
+        let jidx = raw_jobs.len()
+        raw_jobs.push(.Some(StrUniqCoarseJob {
+            coarse_idx: c
+            coarse_ub: coarse_ub
+            work_bytes: work_bytes
+            surviving_mask: mask
+            fine_ub: sub_ubs
+            hh_subs: hh_subs
+            slabs: job_slabs
+            ov_chunks: job_ov
+            is_val_radix: false
+            vr_gids: []
+            vr_vals: []
+            vr_wids: []
+        }))
+        sort_keys.push(SuJobSortKey {
+            job_idx: jidx
+            coarse_ub: coarse_ub
+            work_bytes: work_bytes
+        })
+        c += 1u64
+    }
+
+    sort_keys.sort_by { a, b_key =>
+        if a.coarse_ub > b_key.coarse_ub {
+            .Less
+        } else if a.coarse_ub < b_key.coarse_ub {
+            .Greater
+        } else if a.work_bytes > b_key.work_bytes {
+            .Less
+        } else if a.work_bytes < b_key.work_bytes {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let jobs: Vec<StrUniqCoarseJob> = Vec.with_capacity(sort_keys.len())
+    let oi = 0u64
+    while oi < sort_keys.len() {
+        if std.mem.replace(mut raw_jobs[sort_keys[oi].job_idx], .None) is .Some(job) {
+            jobs.push(move job)
+        }
+        oi += 1u64
+    }
+
+    StrUniqMergePrep {
+        topk_limit: topk_limit
+        seed_threshold: seed_threshold
+        pruning_enabled: pruning_enabled
+        pre_pruned_buckets: pre_pruned
+        jobs: jobs
+        is_val_radix: false
+        vr_key_bytes: []
+        vr_key_offs: []
+        vr_remaps: []
+    }
+}
+
+/// Parallel Stage-2 preparation:
+/// 1. Parallel `flush_all()` across workers.
+/// 2. If any worker entered `val_radix`, emits 64 zero-copy parallel value-radix jobs.
+/// 3. Otherwise, if `total_ov <= SU_EXACT_MERGE_OV_LIMIT`, runs parallel pairwise tree-merge
+///    of `hh` tables for exact Top-K seeding; if `total_ov > SU_EXACT_MERGE_OV_LIMIT`, merges
+///    keys only + scatters overflow arrays across workers in parallel (eliminating the serial
+///    coordinator tail completely!).
+@overflow(wrap)
+pub fn str_uniq_prepare_merge_par(
+    move stages: Vec<StrUniqStage>,
+    topk_limit: u64,
+    threads: u64
+) -> StrUniqMergePrep needs { std.tasks.Tasks } {
+    let nw = stages.len()
+    let max_g = std.tasks.Tasks.width()
+    if max_g > 64u64 { max_g = 64u64 }
+    if threads > 0u64 && threads < max_g { max_g = threads }
+    if max_g < 1u64 { max_g = 1u64 }
+
+    // 1. Parallel flush_all().
+    let flushed_stages: Vec<StrUniqStage> = if nw >= 2u64 && max_g >= 2u64 {
+        let g = if nw < max_g { nw } else { max_g }
+        let shared_stages = std.sync.Shared.new_mutex(stages)
+        let out: Vec<StrUniqStage> = std.tasks.for_n_bounded<StrUniqStage>(
+            nw,
+            g,
+            |idx: u64| -> StrUniqStage {
+                let st = std.sync.Shared.with_mutex(shared_stages, { mut slots => {
+                    std.mem.replace(mut slots[idx], StrUniqStage.new())
+                } })
+                st.flush_all()
+                st
+            }
+        )
+        match std.sync.Shared.try_unwrap_mutex(move shared_stages) {
+            .Ok(_recovered) => ()
+            .Err(s2) => {
+                std.sync.Shared.release_mutex(move s2)
+            }
+        }
+        out
+    } else {
+        let w = 0u64
+        while w < nw {
+            stages[w].flush_all()
+            w += 1u64
+        }
+        stages
+    }
+
+    if su_any_val_radix(flushed_stages.view_of()) {
+        return su_prepare_val_radix(move flushed_stages, topk_limit)
+    }
+    let staged_rows = su_sum_staged_rows(flushed_stages.view_of())
+
+    let total_ov = 0u64
+    let w = 0u64
+    while w < nw {
+        total_ov = su_sat_add(total_ov, flushed_stages[w].hh.ov_count)
+        w += 1u64
+    }
+
+    if total_ov > SU_EXACT_MERGE_OV_LIMIT && nw >= 2u64 && max_g >= 2u64 {
+        return su_prepare_key_only_par(move flushed_stages, staged_rows, topk_limit, max_g)
+    }
+
+    let hh_tables: Vec<StrUniqTable> = Vec.with_capacity(nw)
+    w = 0u64
+    while w < nw {
+        hh_tables.push(std.mem.replace(mut flushed_stages[w].hh, StrUniqTable.new()))
+        w += 1u64
+    }
+    let hh_merged = su_parallel_merge_hh(move hh_tables, max_g)
+    su_finalize_from_exact_hh(move hh_merged, move flushed_stages, staged_rows, topk_limit)
+}
+
+/// 2-pass exact-sized demux of one coarse slab into `demux_bufs[0..32]` (stripping
+/// leading `sub: u8`). Uses pre-sized buffers + `[u64; 32]` write cursors + `as_copy_bytes`
+/// (zero per-record `Vec` len/cap checks, zero `write_spare_u8`).
+@overflow(wrap)
+priv fn su_demux_coarse_slab(
+    data: [u8],
+    active_mask: u32,
+    mut demux_bufs: Vec<Vec<u8>>
+) {
+    let len = data.len()
+    if len == 0u64 || active_mask == 0u32 {
+        return
+    }
+    // Pass 1: exact per-sub byte histogram.
+    let counts: [u64; 32] = [0u64; 32]
+    let p = 0u64
+    while p + 20u64 <= len {
+        let sub = data[p].to_u64()
+        let flags = data[p + 1u64]
+        let cur = p + 20u64
+        let klen = 0u64
+        if (flags & SU_FLAG_LONG_KEY) == 0u8 {
+            klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+        } else {
+            if cur + 4u64 > len {
+                break
+            }
+            klen = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+        }
+        cur += klen
+        if cur > len {
+            break
+        }
+        if sub < STR_UNIQ_SUB && (active_mask & (1u32 << sub.to_u32())) != 0u32 {
+            counts[sub] += cur - (p + 1u64)
+        }
+        p = cur
+    }
+
+    let cursors: [u64; 32] = [0u64; 32]
+    let total = 0u64
+    let si = 0u64
+    while si < STR_UNIQ_SUB {
+        let cb = counts[si]
+        if cb > 0u64 {
+            let base = demux_bufs[si].len()
+            cursors[si] = base
+            std.Vec.resize_u8(mut demux_bufs[si], base + cb, 0u8)
+            total += cb
+        }
+        si += 1u64
+    }
+    if total == 0u64 {
+        return
+    }
+
+    // Pass 2: direct cursor-written scatter (zero per-record Vec len/cap checks).
+    p = 0u64
+    while p + 20u64 <= len {
+        let sub = data[p].to_u64()
+        let flags = data[p + 1u64]
+        let cur = p + 20u64
+        let klen = 0u64
+        if (flags & SU_FLAG_LONG_KEY) == 0u8 {
+            klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+        } else {
+            if cur + 4u64 > len {
+                break
+            }
+            klen = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+        }
+        cur += klen
+        if cur > len {
+            break
+        }
+        if sub < STR_UNIQ_SUB && (active_mask & (1u32 << sub.to_u32())) != 0u32 {
+            let rec_len = cur - (p + 1u64)
+            let dst_off = cursors[sub]
+            as_copy_bytes(mut demux_bufs[sub].view_of_mut(), dst_off, data, p + 1u64, rec_len)
+            cursors[sub] = dst_off + rec_len
+        }
+        p = cur
+    }
+}
+
+/// Seeds one fine sub-bucket's pre-merged HH entries (inline, overflow, and optional extra
+/// scattered worker overflow entries) into `table`.
+@overflow(wrap)
+priv fn su_seed_hh_sub_with_extra(
+    mut table: StrUniqTable,
+    hh_sub: StrUniqHHSub,
+    extra_lg: [u32],
+    extra_v: [u64]
+) {
+    let n = hh_sub.hashes.len()
+    if n == 0u64 {
+        return
+    }
+    let kb = hh_sub.key_bytes.view_of()
+    let local_to_dst: Vec<u64> = Vec.with_capacity(n)
+    let koff = 0u64
+    let i = 0u64
+    while i < n {
+        let klen = hh_sub.key_lens[i].to_u64()
+        let h = hh_sub.hashes[i]
+        let dg = table.insert_or_get(kb, koff, klen, h)
+        koff += klen
+        local_to_dst.push(dg)
+        let ic = hh_sub.inline_cnts[i]
+        if ic == 1u8 {
+            table.insert_val_for_gid(dg, hh_sub.v0s[i])
+        } else if ic == 2u8 {
+            table.insert_val_for_gid(dg, hh_sub.v0s[i])
+            table.insert_val_for_gid(dg, hh_sub.v1s[i])
+        }
+        i += 1u64
+    }
+    let nov = hh_sub.ov_local_gids.len()
+    let j = 0u64
+    while j < nov {
+        let dg = local_to_dst[hh_sub.ov_local_gids[j].to_u64()]
+        table.insert_val_for_gid(dg, hh_sub.ov_vals[j])
+        j += 1u64
+    }
+    let nex = extra_lg.len()
+    let e = 0u64
+    while e < nex {
+        let dg = local_to_dst[extra_lg[e].to_u64()]
+        table.insert_val_for_gid(dg, extra_v[e])
+        e += 1u64
+    }
+}
+
+/// Drains fine-bucket staged bytes (without leading `sub: u8`) into `table`.
+/// Uses precomputed `hash` from the staged record (zero string re-hashing in Stage 2).
+@overflow(wrap)
+priv fn su_drain_fine_bytes(mut table: StrUniqTable, data: [u8]) {
+    let len = data.len()
+    if len == 0u64 {
+        return
+    }
+    let p = 0u64
+    while p + 19u64 <= len {
+        let flags = data[p]
+        let h = std.bytes.load_u64_le(data, p + 3u64)
+        let val = std.bytes.load_u64_le(data, p + 11u64)
+        let cur = p + 19u64
+        let klen = 0u64
+        if (flags & SU_FLAG_LONG_KEY) == 0u8 {
+            klen = std.bytes.load_u16_le(data, p + 1u64).to_u64()
+        } else {
+            if cur + 4u64 > len {
+                break
+            }
+            klen = std.bytes.load_u32_le(data, cur).to_u64()
+            cur += 4u64
+        }
+        if cur + klen > len {
+            break
+        }
+        let _ = table.insert_key_val(data, cur, klen, h, val)
+        p = cur + klen
+    }
+}
+
+@overflow(wrap)
+priv fn su_build_vr_keys(prep: StrUniqMergePrep) -> bh_types.StringColumn {
+    let n_global = if prep.vr_key_offs.len() > 0u64 {
+        prep.vr_key_offs.len() - 1u64
+    } else {
+        0u64
+    }
+    let key_sc = bh_types.StringColumn.with_capacity(n_global, prep.vr_key_bytes.len())
+    if prep.vr_key_bytes.len() > 0u64 {
+        key_sc.bytes.push_bytes(prep.vr_key_bytes.view_of())
+    }
+    let i = 1u64
+    while i <= n_global {
+        key_sc.offsets.push(prep.vr_key_offs[i])
+        i += 1u64
+    }
+    key_sc
+}
+
+/// Runs one value-radix coarse job: remaps local gids -> global gids, partitions into
+/// 16 fine L2-resident sub-buckets (`64 * 16 = 1,024` fine buckets total), deduplicates
+/// each sub-bucket in a reused SoA `(gids, vals)` table, and emits partial `vr_counts`.
+@overflow(wrap)
+priv fn su_run_vr_job(
+    prep: StrUniqMergePrep,
+    job: StrUniqCoarseJob,
+    mut ws: StrUniqWorkerScratch
+) -> StrUniqTopKOut {
+    let n_global = if prep.vr_key_offs.len() > 0u64 {
+        prep.vr_key_offs.len() - 1u64
+    } else {
+        0u64
+    }
+    if n_global == 0u64 {
+        return StrUniqTopKOut.empty()
+    }
+    let n_chunks = job.vr_gids.len()
+    if n_chunks == 0u64 {
+        if job.coarse_idx == 0u64 {
+            return StrUniqTopKOut {
+                keys: su_build_vr_keys(prep)
+                counts: Vec.filled(n_global, 0u64)
+                kth_count: 0u64
+                is_val_radix: true
+            }
+        }
+        return StrUniqTopKOut.empty()
+    }
+
+    if ws.vr_fine_gids.len() < SU_VR_FINE_SUB {
+        ws.vr_fine_gids = Vec.with_capacity(SU_VR_FINE_SUB)
+        ws.vr_fine_vals = Vec.with_capacity(SU_VR_FINE_SUB)
+        let s0 = 0u64
+        while s0 < SU_VR_FINE_SUB {
+            ws.vr_fine_gids.push([])
+            ws.vr_fine_vals.push([])
+            s0 += 1u64
+        }
+    } else {
+        let s0 = 0u64
+        while s0 < SU_VR_FINE_SUB {
+            ws.vr_fine_gids[s0].clear()
+            ws.vr_fine_vals[s0].clear()
+            s0 += 1u64
+        }
+    }
+
+    let ci = 0u64
+    while ci < n_chunks {
+        let gids = job.vr_gids[ci].view_of()
+        let vals = job.vr_vals[ci].view_of()
+        let wid = job.vr_wids[ci]
+        let m = gids.len()
+        if wid == std.u32.MAX {
+            let k = 0u64
+            while k < m {
+                let g = gids[k]
+                let v = vals[k]
+                let sub = (bh_hash.fast_hash_u64(v) >> 54u64) & (SU_VR_FINE_SUB - 1u64)
+                ws.vr_fine_gids[sub].push(g)
+                ws.vr_fine_vals[sub].push(v)
+                k += 1u64
+            }
+        } else {
+            let rmap = prep.vr_remaps[wid.to_u64()].view_of()
+            let k = 0u64
+            while k < m {
+                let g = rmap[gids[k].to_u64()]
+                let v = vals[k]
+                let sub = (bh_hash.fast_hash_u64(v) >> 54u64) & (SU_VR_FINE_SUB - 1u64)
+                ws.vr_fine_gids[sub].push(g)
+                ws.vr_fine_vals[sub].push(v)
+                k += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    let vr_counts: Vec<u64> = Vec.filled(n_global, 0u64)
+    let sub = 0u64
+    while sub < SU_VR_FINE_SUB {
+        let fg = ws.vr_fine_gids[sub].view_of()
+        let fv = ws.vr_fine_vals[sub].view_of()
+        let m = fg.len()
+        if m > 0u64 {
+            let cap = 32u64
+            while cap < m * 2u64 {
+                cap = cap * 2u64
+            }
+            if ws.vr_ht_gids.len() < cap {
+                ws.vr_ht_gids = Vec.filled(cap, 0u32)
+                ws.vr_ht_vals = Vec.filled(cap, 0u64)
+            } else {
+                let z = 0u64
+                while z < cap {
+                    ws.vr_ht_gids[z] = 0u32
+                    z += 1u64
+                }
+            }
+            let mask = cap - 1u64
+            let k = 0u64
+            while k < m {
+                let g = fg[k].to_u64()
+                let gp1 = (g + 1u64).to_u32()
+                let v = fv[k]
+                let p = su_mix_gid(bh_hash.fast_hash_u64(v), g) & mask
+                loop {
+                    let eg = ws.vr_ht_gids[p]
+                    if eg == 0u32 {
+                        ws.vr_ht_gids[p] = gp1
+                        ws.vr_ht_vals[p] = v
+                        vr_counts[g] += 1u64
+                        break
+                    }
+                    if eg == gp1 && ws.vr_ht_vals[p] == v {
+                        break
+                    }
+                    p = (p + 1u64) & mask
+                }
+                k += 1u64
+            }
+        }
+        sub += 1u64
+    }
+
+    let out_keys = if job.coarse_idx == 0u64 {
+        su_build_vr_keys(prep)
+    } else {
+        bh_types.StringColumn.new()
+    }
+    StrUniqTopKOut {
+        keys: out_keys
+        counts: vr_counts
+        kth_count: 0u64
+        is_val_radix: true
+    }
+}
+
+/// Runs one Stage-2 coarse job (read-only borrow of `prep` for lock-free parallel workers).
+/// Pass `min_keep_count` from a shared atomic Top-K bound (`0u64` when no dynamic bound).
+pub fn str_uniq_run_coarse_job(
+    prep: StrUniqMergePrep,
+    job_idx: u64,
+    mut ws: StrUniqWorkerScratch,
+    min_keep_count: u64
+) -> StrUniqTopKOut {
+    if job_idx >= prep.jobs.len() {
+        return StrUniqTopKOut.empty()
+    }
+    if prep.is_val_radix || prep.jobs[job_idx].is_val_radix {
+        return su_run_vr_job(prep, prep.jobs[job_idx], mut ws)
+    }
+    let eff_min = if prep.topk_limit > 0u64 {
+        if min_keep_count > prep.seed_threshold { min_keep_count } else { prep.seed_threshold }
+    } else {
+        0u64
+    }
+    str_uniq_run_job(prep.jobs[job_idx], prep.topk_limit, mut ws, eff_min)
+}
+
+/// Runs a single non-`val_radix` `StrUniqCoarseJob` directly using reusable `ws`.
+@overflow(wrap)
+pub fn str_uniq_run_job(
+    job: StrUniqCoarseJob,
+    topk_limit: u64,
+    mut ws: StrUniqWorkerScratch,
+    min_keep_count: u64
+) -> StrUniqTopKOut {
+    let active_mask = 0u32
+    let sub = 0u64
+    while sub < STR_UNIQ_SUB {
+        let bit = 1u32 << sub.to_u32()
+        if (job.surviving_mask & bit) != 0u32 {
+            if topk_limit == 0u64 || job.fine_ub[sub] >= min_keep_count {
+                active_mask = active_mask | bit
+            }
+        }
+        sub += 1u64
+    }
+    if active_mask == 0u32 {
+        return StrUniqTopKOut.empty()
+    }
+
+    let s0 = 0u64
+    while s0 < STR_UNIQ_SUB {
+        ws.demux_bufs[s0].clear()
+        s0 += 1u64
+    }
+    let si = 0u64
+    let ns = job.slabs.len()
+    while si < ns {
+        su_demux_coarse_slab(job.slabs[si].view_of(), active_mask, mut ws.demux_bufs)
+        si += 1u64
+    }
+
+    let has_ov_chunks = job.ov_chunks.len() > 0u64
+    if has_ov_chunks {
+        let os = 0u64
+        while os < STR_UNIQ_SUB {
+            ws.ov_local_gids[os].clear()
+            ws.ov_vals[os].clear()
+            os += 1u64
+        }
+        let oci = 0u64
+        let n_oc = job.ov_chunks.len()
+        while oci < n_oc {
+            let subs = job.ov_chunks[oci].subs.view_of()
+            let lgids = job.ov_chunks[oci].local_gids.view_of()
+            let ovvs = job.ov_chunks[oci].vals.view_of()
+            let k = 0u64
+            let nk = subs.len()
+            while k < nk {
+                let sb = subs[k].to_u64()
+                if sb < STR_UNIQ_SUB && (active_mask & (1u32 << sb.to_u32())) != 0u32 {
+                    ws.ov_local_gids[sb].push(lgids[k])
+                    ws.ov_vals[sb].push(ovvs[k])
+                }
+                k += 1u64
+            }
+            oci += 1u64
+        }
+    }
+
+    let out_keys = bh_types.StringColumn.new()
+    let out_counts: Vec<u64> = []
+    let local_min = if topk_limit > 0u64 { min_keep_count } else { 0u64 }
+
+    sub = 0u64
+    while sub < STR_UNIQ_SUB {
+        if (active_mask & (1u32 << sub.to_u32())) != 0u32 {
+            if topk_limit == 0u64 || job.fine_ub[sub] >= local_min {
+                let has_hh = job.hh_subs[sub].hashes.len() > 0u64
+                let has_staged = ws.demux_bufs[sub].len() > 0u64
+                if has_hh || has_staged {
+                    ws.table.reset_reuse()
+                    if has_hh {
+                        let extra_lg = if has_ov_chunks { ws.ov_local_gids[sub].view_of() } else { [] }
+                        let extra_v = if has_ov_chunks { ws.ov_vals[sub].view_of() } else { [] }
+                        su_seed_hh_sub_with_extra(mut ws.table, job.hh_subs[sub], extra_lg, extra_v)
+                    }
+                    if has_staged {
+                        su_drain_fine_bytes(mut ws.table, ws.demux_bufs[sub].view_of())
+                    }
+                    let ng = ws.table.keys.len()
+                    if topk_limit == 0u64 {
+                        let g = 0u64
+                        while g < ng {
+                            let sl = ws.table.keys[g]
+                            let kl = sl.len_prefix & SU_LEN_MASK
+                            if kl == 0u64 {
+                                out_keys.push_bytes([])
+                            } else {
+                                out_keys.push_bytes(ws.table.arena.slice_at(sl.arena_off, kl))
+                            }
+                            out_counts.push(sl.count)
+                            g += 1u64
+                        }
+                    } else {
+                        // Collect entries >= local_min, then keep all entries >= sub K-th count
+                        // (preserving ties at the K-th count for exact secondary tie-breaking).
+                        let cands: Vec<SuCandEntry> = []
+                        let g = 0u64
+                        while g < ng {
+                            let cnt = ws.table.keys[g].count
+                            if cnt >= local_min {
+                                cands.push(SuCandEntry { gid: g, count: cnt })
+                            }
+                            g += 1u64
+                        }
+                        let nc = cands.len()
+                        if nc > 0u64 {
+                            let keep_cut = local_min
+                            if nc >= topk_limit {
+                                cands.sort_by { a, b =>
+                                    if a.count > b.count { .Less } else if a.count < b.count { .Greater } else { .Equal }
+                                }
+                                let sub_kth = cands[topk_limit - 1u64].count
+                                if sub_kth > keep_cut {
+                                    keep_cut = sub_kth
+                                }
+                                if sub_kth > local_min {
+                                    local_min = sub_kth
+                                }
+                            }
+                            let ci = 0u64
+                            while ci < nc {
+                                let ce = cands[ci]
+                                if ce.count >= keep_cut {
+                                    let sl = ws.table.keys[ce.gid]
+                                    let kl = sl.len_prefix & SU_LEN_MASK
+                                    if kl == 0u64 {
+                                        out_keys.push_bytes([])
+                                    } else {
+                                        out_keys.push_bytes(ws.table.arena.slice_at(sl.arena_off, kl))
+                                    }
+                                    out_counts.push(ce.count)
+                                }
+                                ci += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sub += 1u64
+    }
+
+    // If `topk_limit > 0` and multiple sub-buckets contributed, trim coarse output to
+    // all rows with `count >= kth_count` (preserving all ties at the K-th count).
+    if topk_limit > 0u64 && out_counts.len() >= topk_limit {
+        let sorted_cnts: Vec<u64> = Vec.with_capacity(out_counts.len())
+        let ci = 0u64
+        while ci < out_counts.len() {
+            sorted_cnts.push(out_counts[ci])
+            ci += 1u64
+        }
+        sorted_cnts.sort_by { a, b =>
+            if a > b { .Less } else if a < b { .Greater } else { .Equal }
+        }
+        let kth = sorted_cnts[topk_limit - 1u64]
+        let trimmed_keys = bh_types.StringColumn.new()
+        let trimmed_counts: Vec<u64> = []
+        let ri = 0u64
+        let nr = out_counts.len()
+        while ri < nr {
+            if out_counts[ri] >= kth {
+                trimmed_keys.push_bytes(out_keys.get_view(ri))
+                trimmed_counts.push(out_counts[ri])
+            }
+            ri += 1u64
+        }
+        return StrUniqTopKOut {
+            keys: trimmed_keys
+            counts: trimmed_counts
+            kth_count: kth
+            is_val_radix: false
+        }
+    }
+
+    StrUniqTopKOut {
+        keys: out_keys
+        counts: out_counts
+        kth_count: 0u64
+        is_val_radix: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Finalization into `[StringColumn, U64Column]`
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn su_append_string_col(mut dst: bh_types.StringColumn, src: bh_types.StringColumn) {
+    let nr = src.len()
+    if nr == 0u64 {
+        return
+    }
+    let base_off = dst.bytes.len()
+    if src.bytes.len() > 0u64 {
+        dst.bytes.push_bytes(src.bytes.view_of())
+    }
+    let r = 1u64
+    while r <= nr {
+        dst.offsets.push(base_off + src.offsets[r])
+        r += 1u64
+    }
+}
+
+/// Materializes `[key_col, count_col]` from Stage-2 coarse outputs (handles both
+/// standard key-radix outputs and `val_radix` partial-count summation).
+@overflow(wrap)
+pub fn str_uniq_finalize_columns(
+    outs: Vec<StrUniqTopKOut>,
+    key_type: bh_types.DataType,
+    agg_type: bh_types.DataType
+) -> Vec<bh_types.Column> {
+    let is_vr = outs.len() > 0u64 && outs[0u64].is_val_radix
+    let key_sc = bh_types.StringColumn.new()
+    let counts: Vec<u64> = []
+    let total_rows = 0u64
+
+    if is_vr {
+        let key_idx = std.u64.MAX
+        let oi = 0u64
+        while oi < outs.len() {
+            if outs[oi].keys.len() > 0u64 {
+                key_idx = oi
+                break
+            }
+            oi += 1u64
+        }
+        total_rows = outs[0u64].counts.len()
+        counts = Vec.filled(total_rows, 0u64)
+        oi = 0u64
+        while oi < outs.len() {
+            let cs = outs[oi].counts.view_of()
+            let g = 0u64
+            while g < total_rows {
+                counts[g] += cs[g]
+                g += 1u64
+            }
+            oi += 1u64
+        }
+        if key_idx != std.u64.MAX {
+            let src = outs[key_idx].keys
+            key_sc = bh_types.StringColumn.with_capacity(src.len(), src.bytes.len())
+            su_append_string_col(mut key_sc, src)
+        }
+    } else {
+        let total_bytes = 0u64
+        let oi = 0u64
+        while oi < outs.len() {
+            total_rows += outs[oi].counts.len()
+            total_bytes += outs[oi].keys.bytes.len()
+            oi += 1u64
+        }
+        key_sc = bh_types.StringColumn.with_capacity(total_rows, total_bytes)
+        counts = Vec.with_capacity(total_rows)
+        oi = 0u64
+        while oi < outs.len() {
+            su_append_string_col(mut key_sc, outs[oi].keys)
+            let j = 0u64
+            let nr = outs[oi].counts.len()
+            while j < nr {
+                counts.push(outs[oi].counts[j])
+                j += 1u64
+            }
+            oi += 1u64
+        }
+    }
+
+    let key_dt_u = finish_unwrap_lc(key_type)
+    let key_inner: bh_types.ColumnData = .String(key_sc)
+    let key_data: bh_types.ColumnData = if dt_nullable(key_dt_u) {
+        let key_null_col: bh_types.ColumnData = .Nullable {
+            inner: std.Box.new(key_inner)
+            nulls: Vec.filled(total_rows, 0u8)
+        }
+        finish_wrap_lc(key_type, move key_null_col)
+    } else {
+        finish_wrap_lc(key_type, move key_inner)
+    }
+    let cnt_data = aos_finish_count_data(move counts, agg_type)
+
+    let cols: Vec<bh_types.Column> = Vec.with_capacity(2u64)
+    cols.push(bh_types.Column {
+        name: ""
+        dtype: key_type.clone()
+        data: key_data
+    })
+    cols.push(bh_types.Column {
+        name: ""
+        dtype: agg_type.clone()
+        data: cnt_data
+    })
+    cols
+}
