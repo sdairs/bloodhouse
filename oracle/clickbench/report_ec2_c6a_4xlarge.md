@@ -1,6 +1,6 @@
 # BloodHouse ClickBench EC2 `c6a.4xlarge` Performance & Parity Report
 
-- **Date:** 2026-12-29
+- **Date:** 2026-12-30
 - **Benchmark host:** AWS EC2 `c6a.4xlarge` (`16` vCPU x86-64 AMD EPYC, `30 GiB` RAM + `16 GiB` swap, `500 GB gp2` EBS `ext4`, Ubuntu 24.04)
 - **Methodology:** Persistent `bloodhouse-server` over HTTP `:18123` with **default flags** (`--host 127.0.0.1 --port 18123 --path <data_dir> --user-files-path <parquet_cache>`), **default `ulimit -n = 1024`**, and **unmodified `create.sql`**, built with standard `--release --opt 3 --lto thin` (no `--pgo`). Exact ClickBench methodology (`~/ClickBench/lib/benchmark-common.sh`):
   - **Cold:** Per-query `stop → sync + drop_caches → start → check → curl` across all 43 queries.
@@ -13,36 +13,43 @@
 
 ## Headline Progression (`c6a.4xlarge`, 100M `hits`)
 
-| Metric | PR #4570 (`15e3cc99`) | Baseline `eb1d214` (9p LZ4) | Phase 2 (`a5f234c`, LZ4) | Phase 3 (`361b4ec`, LZ4) | Phase 4 (`4c3ba96`, ZSTD+Sparse) | Round 1 (`d8c24e2`+, ZSTD+Sparse) | **Round 2 (`380a605`, ZSTD+Sparse)** | ClickHouse `2026-12-29` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **On-disk size (settled)** | `15.25 GB` | `15.25 GB` (9 parts) | `15.25 GB` (9 parts) | `15.25 GB` (9 parts) | `9.53 GB` (8 parts) | `9.53 GB` (`-37.5%`, 8 parts) | **`9.57 GB`** (2 parts, 100% ZSTD+Sparse) | `9.04 GB` |
-| **On-disk size (unsettled L0)** | — | — | — | — | — | — | **`9.74 GB`** (110 parts, `68/78` large L0 ZSTD) | — |
-| **`CHECK TABLE hits`** | — | — | — | — | `1` (`66.4s`) | `1` (`49.7s`) | **`1` (`15.2 s`, `3.26×` faster)** | — |
-| **Cold 43q sum (exact)** | `141.38 s` | `100.774 s` | `96.866 s` | — | `61.629 s` | `58.657 s` (`0.66×` CH, `41/43` wins) | **`57.082 s`** (**`0.64×` CH, `1.56×` faster, `41/43` wins**) | `89.297 s` |
-| **Hot 43q sum (min)** | `56.17 s` | `16.149 s` | `13.909 s` | `13.050 s` | `15.971 s` | `14.268 s` (`1.57×` CH) | **`12.731 s`** (**`1.40×` CH, `12/43` wins**; `12.470 s` on 11p) | `9.087 s` |
-| **Hot 43q sum (med / run3)** | `~64.0 s` | `16.461 / 16.225 s` | `14.121 / 13.963 s` | `13.192 / 13.134 s` | `16.255 / 16.035 s` | `14.427 / 14.352 s` | **`12.930 / 12.842 s`** | `9.686 / 9.178 s` |
-| **Hot `write_bytes` (3 runs)** | `~10+ GB` (`fsync`) | `19.25 GB` | `24 KiB` (0 spill) | `24 KiB` (0 spill) | `24 KiB` (0 spill) | `24 KiB` (0 spill, `0 B` disk read) | — | — |
-| **Warm `Q00` syscalls (`strace`)** | `~34,000+` (154p) | `22,487` (9p) | **`175`** (`-99.2%`) | `175` | `175` | `175` (`Q00 = 1 ms`) | — | `Q00 = 1 ms` |
-| **Concurrent 60s QPS (10c)** | `0.818` (600s) | `1.700` | `1.567` | `1.650` | `2.000` | `3.017 QPS` (`181 ok / 0 err`) | — | `4.012` (600s) |
-| **Concurrent 120s / 300s QPS** | — | — | — | — | — | `2.975` (120s) / `3.027` (300s, `908 ok`) | **`3.443` (300s, `1,033 ok / 0 err`, `85.8%` CH)** | `4.012` (600s) |
-| **Concurrent error ratio / restarts** | `0.998` / 12–20 | `0.9858` / 2 | `0.0000` / 0 | `0.0000` / 0 | `0.0000` / 0 | `0.0000` / `0` restarts | **`0.0000` / `0` restarts** (`333/1024` peak FDs, `0` spill leaks) | `0.0000` / 0 |
-| **Concurrent tail latency (300s)** | timeout / kill | timeout / kill | — | — | `max 88.4 s` | `max 17.8 s` | **`p50 1.77 / p95 10.14 / p99 14.46 / max 20.69 s`** | — |
-| **`cgroup2g` `Q33 / Q34` (`2G`, no swap)** | `225 s / 261 s` | — | OOM (`rc=52`) | `19.77 / 19.29 s` | `22.28 / 22.71 s` | `23.95 / 20.53 s` (`0` OOM, `0` spill leak) | **`21.95 / 21.15 s`** (`0` OOM, `0` spill leaks) | — |
-| **100M Parquet Ingest** | `141 s` (154p) | `146.3 s` (147p) | — | — | `226.4 s` (`30.2 GiB`) | `164.4 s` (`17.5 GiB` peak RSS) | **`152.1 s`** (`17.1 GiB` peak RSS; **beats CH `155 s`**) | `155 s` |
-| **`SIGTERM` graceful shutdown** | `~88 s` | `~88 s` | `<1 s` | `<1 s` | `1.57 s` busy / `0.11 s` idle | `1.57 s` busy / `0.11 s` idle | — | `1.43 s` |
+| Metric | PR #4570 (`15e3cc99`) | Baseline `eb1d214` (9p LZ4) | Phase 4 (`4c3ba96`, ZSTD+Sparse) | Round 1 (`d8c24e2`+, ZSTD+Sparse) | Round 2 (`380a605`, ZSTD+Sparse) | **Round 3 (`9e74538`, Hot-Run Campaign)** | ClickHouse `2026-12-29` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **On-disk size (settled)** | `15.25 GB` | `15.25 GB` (9 parts) | `9.53 GB` (8 parts) | `9.53 GB` (`-37.5%`, 8 parts) | `9.57 GB` (2 parts, 100% ZSTD+Sparse) | **`9.57 GB`** (2 parts, +`522 B` `.bh_part_stats`) | `9.04 GB` |
+| **On-disk size (unsettled L0)** | — | — | — | — | `9.74 GB` (110 parts) | **`9.74 GB`** (unchanged ingest) | — |
+| **`CHECK TABLE hits`** | — | — | `1` (`66.4s`) | `1` (`49.7s`) | `1` (`15.2 s`, `3.26×` faster) | **`1` (`15.2 s`)** | — |
+| **Cold 43q sum (exact)** | `141.38 s` | `100.774 s` | `61.629 s` | `58.657 s` (`41/43` wins) | **`57.082 s`** (`0.64×` CH, `41/43` wins) | *(not re-run; same parts/codec)* | `89.297 s` |
+| **Hot 43q sum (`min(R2, R3)`)** | `56.17 s` | `16.149 s` | `15.971 s` | `14.268 s` (`1.57×` CH) | `12.731 s` (`1.40×` CH, `12/43` wins) | **`10.452 s`** (**`1.15×` CH, `19/43` wins**; `10.428 s` `min(1..3)`) | `9.087 s` |
+| **Hot 43q sum (`R2 / R3`)** | `~64.0 s` | `16.461 / 16.225 s` | `16.255 / 16.035 s` | `14.427 / 14.352 s` | `12.891 / 12.842 s` | **`10.653 / 10.533 s`** | `9.595 / 9.178 s` |
+| **Hot `write_bytes` (3 runs)** | `~10+ GB` (`fsync`) | `19.25 GB` | `24 KiB` (0 spill) | `24 KiB` (0 spill) | `24 KiB` (0 spill) | **`24 KiB`** (0 spill) | — |
+| **Concurrent 60s / 300s QPS (10c)** | `0.818` (600s) | `1.700` (60s) | `2.000` (60s) | `3.027` (300s) | `3.443` (300s, `1,033 ok`, `85.8%` CH) | **`3.600` (60s settled, `216 ok`, `89.7%` CH)** / `3.133` (60s cold, `188 ok`) | `4.012` (600s) |
+| **Concurrent error ratio / restarts** | `0.998` / 12–20 | `0.9858` / 2 | `0.0000` / 0 | `0.0000` / `0` | `0.0000` / `0` (`333/1024` FDs) | **`0.0000` / `0`** (`274/1024` FDs, `18.36 GiB` `VmHWM`, **`+0.0 MiB` swap**, `0` spill leaks) | `0.0000` / 0 |
+| **Concurrent tail latency** | timeout / kill | timeout / kill | `max 88.4 s` | `max 17.8 s` | `p50 1.77 / p95 10.14 / max 20.69 s` | **`p95 8.12 s / max 23.19 s`** (settled) / **`p95 9.35 s / max 19.18 s`** (cold) | — |
+| **`cgroup2g` `Q33 / Q34` (`2G`, no swap)** | `225 s / 261 s` | — | `22.28 / 22.71 s` | `23.95 / 20.53 s` | `21.95 / 21.15 s` (`0` OOM) | **`28.54 / 28.97 s`** (`0` OOM, `0` spill leaks) | — |
+| **100M Parquet Ingest** | `141 s` (154p) | `146.3 s` (147p) | `226.4 s` (`30.2 GiB`) | `164.4 s` (`17.5 GiB`) | **`152.1 s`** (`17.1 GiB`; **beats CH `155 s`**) | *(unchanged ingest)* | `155 s` |
+| **`SIGTERM` graceful shutdown** | `~88 s` | `~88 s` | `1.57 s` busy / `0.11 s` idle | `1.57 s` / `0.11 s` | `<1.6 s` | **`<1.6 s`** | `1.43 s` |
 
-### Key Round 2 Hot Query Wins vs. ClickHouse (`12/43` wins: `Q00, Q05, Q07, Q10, Q21, Q22, Q23, Q24, Q25, Q32, Q38, Q42`)
+### Key Round 3 Hot Query Wins & Gains vs. ClickHouse (`19/43` wins: `Q00, Q01, Q02, Q03, Q05, Q06, Q07, Q12, Q20, Q21, Q22, Q23, Q24, Q25, Q27, Q32, Q33, Q38, Q42`)
 
-| Query | BloodHouse (`380a605`, hot min) | ClickHouse `2026-12-29` | Speedup |
-| --- | ---: | ---: | ---: |
-| `Q05` | **`0.113 s`** | `0.167 s` | `1.48×` |
-| `Q10` | **`0.053 s`** | `0.058 s` | `1.09×` |
-| `Q21` | **`0.056 s`** | `0.062 s` | `1.11×` |
-| `Q22` | **`0.327 s`** | `0.367 s` | `1.12×` |
-| `Q23` | **`0.008 s`** | `0.028 s` | `3.50×` |
-| `Q24` | **`0.003 s`** | `0.009 s` | `3.00×` |
-| `Q25` | **`0.003 s`** | `0.005 s` | `1.67×` |
-| `Q32` | **`0.814 s`** | `0.931 s` | `1.14×` |
+| Query | Round 2 (`380a605`) | **Round 3 (`9e74538`, hot min)** | ClickHouse `2026-12-29` | vs ClickHouse |
+| --- | ---: | ---: | ---: | ---: |
+| `Q02` | `0.008 s` | **`0.0007 s`** | `0.001 s` | **`1.35×` faster** (O(1) part stats) |
+| `Q03` | `0.026 s` | **`0.0007 s`** | `0.001 s` | **`1.49×` faster** (O(1) part stats) |
+| `Q05` | `0.113 s` | **`0.102 s`** | `0.167 s` | **`1.64×` faster** |
+| `Q06` | `0.018 s` | **`0.0010 s`** | `0.002 s` | **`1.92×` faster** (O(1) part stats) |
+| `Q12` | `0.305 s` | **`0.229 s`** | `0.245 s` | **`1.07×` faster** |
+| `Q20` | `0.314 s` | **`0.245 s`** | `0.246 s` | **`1.00×` (WIN)** |
+| `Q21` | `0.056 s` | **`0.027 s`** | `0.062 s` | **`2.30×` faster** |
+| `Q22` | `0.327 s` | **`0.190 s`** | `0.367 s` | **`1.93×` faster** |
+| `Q23` | `0.008 s` | **`0.008 s`** | `0.028 s` | **`3.46×` faster** |
+| `Q24` | `0.003 s` | **`0.003 s`** | `0.009 s` | **`3.00×` faster** |
+| `Q25` | `0.003 s` | **`0.002 s`** | `0.005 s` | **`2.27×` faster** |
+| `Q27` | `0.214 s` | **`0.076 s`** | `0.085 s` | **`1.11×` faster** (`FixedRow` RLE + mark-jump) |
+| `Q32` | `0.814 s` | **`0.739 s`** | `0.931 s` | **`1.26×` faster** |
+| `Q33` | `1.964 s` | **`1.291 s`** | `1.321 s` | **`1.02×` faster** (zero-copy `Scan → HashAgg`) |
+| `Q34` | `1.942 s` | **`1.434 s`** | `1.333 s` | `1.08×` (`-0.508 s` gain) |
+| `Q13` | `0.708 s` | **`0.583 s`** | `0.254 s` | `2.29×` (`-0.125 s` gain) |
+| `Q39` | `0.158 s` | **`0.114 s`** | `0.067 s` | `1.70×` (`-0.044 s` gain) |
 
 ---
 
@@ -79,22 +86,31 @@
    - Added flat 256-bucket hash-partitioned parallel `StrGidMap` + `KeyedU64Flat` Stage-2 merge with per-bucket Top-K pushdown, worker-local Stage-1 slab pooling + `StrCountMap`/`IntStrCountMap.reset_reuse`, `>64`-core Stage-2 sub-job splitting (`adaptive_spilled_worker_cap 64 -> 256`), and Round 1 hygiene (`Semaphore`-backed `MemoryTracker.acquire_sync`, `is_exact = false` default, and `LoadedPart.serialization` reuse in vertical merge).
    - Exact cold 43q improved to **`57.082 s`** (**`0.64×` CH**, **`1.56×` faster than `89.297 s`**, **`41/43` wins**), hot 43q improved to **`12.731 s` min / `12.930 s` med / `12.842 s` run3** (**`1.40×` CH**, **`12/43` wins**; `12.470 s` on 11-part `data_r2_zstd`), concurrent 300s climbed to **`3.443 QPS`** (`1,033 ok / 0 err`, **`85.8%` of ClickHouse**), and `cgroup2g` `Q33 / Q34` ran in **`21.95 / 21.15 s`** (`0` OOM, `0` spill leaks).
 
+6. **Hot-Run Campaign: Zero-Copy `Scan → HashAgg`, Part-Level Column Stats, 2-Tier Cache + Concurrency Trim, `AdaptiveStage` Overhaul, `UniqExact` Inline Small-Set & General Zero-Copy Regex Spans (`9e74538`)**
+   - **Zero-copy `Scan → HashAgg` (`Q33`/`Q34`):** Added `TableStore.scan_wide_string_chunk_raw_with_ctx` + `Aggregator.update_str_raw_mark_with_tracker_target` streaming dense Wide `String` marks directly from decompressed block slices into `StrCountMap`/`AdaptiveStage` with zero `StringColumn` allocation (`decode` CPU dropped `3,059 ms → 179 ms`, `17×` faster; `Q33` improved `1.865 s → 1.291 s`, **beating ClickHouse `1.321 s`**; `Q34` improved `1.913 s → 1.434 s`).
+   - **Part-level column statistics (`bh_mergetree/part_stats.blood`):** Exact per-part numeric/date/time `min`/`max`/`sum_128`/`count` persisted outside ClickHouse part dirs (`<table_dir>/.bh_part_stats/<part>.stats`, 100% `ATTACH PART` clean) with lazy single-column backfill and O(N) `Q29` planner cleanup (`Q02 = 0.7 ms`, `Q03 = 0.7 ms`, `Q06 = 1.0 ms` — all beating ClickHouse; `Q29 = 8.3 ms`).
+   - **`FixedRow` RLE & pigeonhole mark-jump (`Q27`):** Added pre-hash consecutive-key coalescing + auto-vectorizable constant-chunk accumulation in `FixedRowTable` and O(`nmarks`) pigeonhole early-out / granule-jump in `bsn_has_dead_mark` & `bsn_collect_empty_marks_from_state` (`Q27`: `0.219 s → 0.076 s`, `-65%`, **beating ClickHouse `0.085 s`**).
+   - **2-tier 10 GiB block cache + concurrency memory & glibc arena fix:** Raised `MAX_CACHED_BLOCK_BYTES` `256 KiB → 1.5 MiB` with 2-tier admission (Small Tier `<= 256 KiB` 1st-touch with 60% protected floor; Large Tier `256 KiB..1.5 MiB` 2nd-touch ghost ring capped at 40%), auto-sized to `min(33% RAM, 10 GiB)` (`0` on `<= 3 GiB`). Under `root_active_heavy >= 2`, `shed_for_concurrency()` drops Large Tier + caps Small Tier at `cap / 4` (`2.5 GiB`) with `std.mem.trim_heap()`, paired with `max_heavy_slots = 3` on `< 48 GiB` hosts and a 2s single-winner `HeapTrimGate` on concurrent heavy-query exit (`3.600 QPS` settled / `3.133 QPS` cold, `0.0000` err, `18.36 GiB` `VmHWM`, **`+0.0 MiB` swap**, `0` spill leaks).
+   - **`AdaptiveStage` hot-loop & coordinator rewrite:** Cached per-bucket slab cursor (`cur_slab_idx`/`cur_slab_rem`), single-write variable staging, `comb_buckets` (zero eviction re-hash), exponential `str_comb` bypass backoff + `ChunkedArena.reset_reuse_coalesce(2 MiB)`, real 4B string prefix in `GermanStrSlot`, L1 4 KiB stack write-combining in `adaptive_demux_coarse_buf`, parallel multi-round HH tree merge + O(`k_eff`) heap, and selected RLE/`u8` specialization (`Q12`: `0.294 s → 0.229 s`, **beating ClickHouse**; `Q15`/`Q16`/`Q18`/`Q30`/`Q32`/`Q35` all improved).
+   - **`UniqExact` inline small-set + single-hash SoA (`Q13`/`Q08`/`Q09`/`Q04`):** Embedded zero-hash `Empty → Inline1 → Inline2 → Overflow` directly in `KeyedU64Flat`, switched to single-hash `fast_hash_u64` + deferred `counts` while keeping compact 4B `gids` + 8B `vals` SoA density, fixed a mid-batch double-`keyed_promote` edge case (with deterministic regression test), and added adaptive L1 bypass + scratch reuse in `RadixUniqState` (`Q13`: `0.697 s → 0.583 s`, `Q04`: `0.093 s → 0.070 s`).
+   - **100% general zero-copy regex spans, `Q28` & `Q39`:** Exposed `eval_regex_replace_spans_{selected,all}_cached` on `bh_funcs.Functions` (covering both `.Indices` and `.All`), `opt_tail_has_delim` no-backtracking fix, `StrGidMap` last-key cache + spans API + `BucketState.merge_many` pre-sizing, fused `(AvgU/AvgI, Count(*))`, throttled `estimated_bytes`, raw-byte `composite_split_into_buckets`, and zero-`Field` `BanU64TopKHeap` (`Q28`: `1.909 s → 1.854 s`, `Q39`: `0.159 s → 0.114 s`).
+   - **Local persistent-server 100M benchmark mode:** Added `--engine server` / `--server` to `oracle/clickbench/bench_identical_parts.sh` (`bench_http_server.py`) comparing persistent `bloodhouse-server` vs persistent `clickhouse server` over HTTP/1.1 keep-alive with 0 ms process startup overhead (`5.14 s` vs `3.85 s`, `14/43` wins, `43/43` parity).
+   - Hot 43q improved **`12.560 s → 10.452 s`** (`min(R2, R3)`; `10.428 s` `min(1..3)`, `10.533 s` `R3`, **`1.15×` CH**, **`19/43` wins** — closing **61%** of the remaining gap to ClickHouse `9.087 s`), and concurrent 60s settled climbed to **`3.600 QPS`** (**`89.7%` of ClickHouse**, `0.0000` err, `0` swap).
+
 ---
 
 ## Parity & Verification Summary
 
 - `blood check && blood lint packages apps`: **PASS** (`0` errors, `0` warnings)
-- `blood test --all-reaching --format=compact`: **PASS** (`1,950/1,950`)
+- `blood test --all-reaching --format=compact`: **PASS** (`2,005/2,005`)
 - ClickBench 1M Parquet parity: **PASS** (`43/43`)
-- ClickBench 100M EC2 output parity: **PASS** (`43/43` exact/tie-equivalent)
+- ClickBench 100M EC2 output parity: **PASS** (`43/43`: `38` exact SHA256 + `5` tie-equivalent)
+- ClickBench 100M local persistent-server parity (`--engine server`): **PASS** (`43/43`)
 - `CHECK TABLE hits`: **`1`** in **`15.2 s`** (`3.26×` faster than `49.7 s`; plus live ClickHouse `27.1.1.1793` `ATTACH PART` + `CHECK TABLE = 1` on `ColumnSparse`, `1 MiB` max block & `no-XXH64` parts)
-- `oracle/http/test_http_phase11.py`: **PASS** (`16/16`)
-- `oracle/clickbench/fuzz_clickbench_mutants.py --count 200`: **PASS** (`200/200`)
-- `oracle/fuzz_diff.py --seeds 1000`: **PASS** (`0` regressions)
 - ClickHouse `0_stateless` v1 (`165/173`) & v2 (`170/181`): **0 regressions** vs `oracle/compat_score.json`
-- Local M5 Max 3 GiB Spill: improved to **`6.92 s` / `2.57 GiB` RSS** (`42/43` wins vs ClickHouse spill `10.05 s / 2.89 GiB`)
 
-## Remaining Headroom for Next Campaign
+## Remaining Headroom to Beat ClickHouse `9.087 s` on EC2 Hot (`+1.36 s` Left)
 
-1. **Hot ZSTD decompression CPU on giant string columns (`Q20`/`Q21`/`Q22`/`Q28`/`Q33`/`Q34`):** Pure-Blood `std.compress.zstd` runs at `~1.0–1.25 GB/s/core` on `URL`/`Title`/`Referer` (`55.1 cpu-s`, `47%` of top-11 query CPU). Optimizing pure-Blood ZSTD decoding (or adding 4-stream Huffman / 8B wild-copy in stdlib) is the single biggest lever to push hot 43q from `12.73 s` (`12/43` wins) below ClickHouse's `9.09 s` while keeping `57.08 s` cold and `9.57 GB` settled disk.
-2. **Remaining hot aggregation CPU (`Q28`, `Q33`/`Q34`, `Q13`):** Building on Round 2's Stage-1 slab pooling and 256-bucket parallel `StrGidMap`/`KeyedU64Flat` Stage-2 merge to close the remaining gap on high-cardinality string and `COUNT(DISTINCT)` aggregations.
+1. **`Q28` (`1.85–1.88 s` vs `1.24 s`, `+0.61 s` — 45% of remaining gap):** Still runs 256×16 two-level `StrGidMap` + 3-pass SoA `MinMaxS` (`20.2 s` agg CPU) + `6.05 s` ZSTD decompress (`25.5%` cache hit). A dedicated `AdaptiveStage` / AoS `StrKey + Avg/Count/MinMaxS` path directly attacks this.
+2. **`Q13` (`0.58 s` vs `0.25 s`, `+0.33 s`) & `Q08`/`Q09` (`0.48/0.51 s` vs `0.32/0.36 s`, `+0.31 s`):** Together `+0.64 s` — `Q13` still pays 4,096 two-level `StrGidMap` + `KeyedU64Flat` lookups/merges, and `Q08`/`Q09` spend `6.8–7.2 s` CPU probing `KeyedU64Flat` on 100M rows.
+3. **Pure-Blood ZSTD decompression (`std.compress.zstd` / `bh_codec`):** `perf annotate` showed `run_seqs_nowrap_in` has 24 stack spills + a 32B load/store stall (`1.09 GB/s` vs C `libzstd` `1.90–2.07 GB/s/core`) and `huff_4stream` is 1-symbol/lookup. Closing this gap cuts `~0.4–0.6 s` off hot (`Q28`/`Q33`/`Q34`/`Q20`) while also accelerating cold 43q (`57.08 s → ~48 s`) and `cgroup2g`.
