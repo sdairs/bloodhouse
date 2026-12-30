@@ -225,6 +225,7 @@ priv struct RxAnchoredDelimPlan {
     priv prefixes: [RxPrefixStep; 6]
     priv prefix_len: u8
     priv has_non_poss_opt: bool
+    priv opt_tail_has_delim: bool
     priv not_byte: u8
     priv not_byte_poss: bool
     priv has_delim: bool
@@ -232,7 +233,7 @@ priv struct RxAnchoredDelimPlan {
     priv delim: u8
 }
 
-priv struct RxProg {
+pub struct RxProg {
     priv ops: Vec<RxOp>
     priv lit_buf: Vec<u8>
     priv anchored_start: bool
@@ -1403,6 +1404,27 @@ priv fn rx_op_byte_utf8_safe(op: RxOp, lit: Vec<u8>) -> bool {
     }
 }
 
+priv fn rx_prefix_step_has_byte(step: RxPrefixStep, b: u8) -> bool {
+    let k = step.kind
+    let b0 = (step.w & 0xffu32).to_u8()
+    if k == 1u8 || k == 5u8 {
+        return b0 == b
+    }
+    let b1 = ((step.w >> 8u32) & 0xffu32).to_u8()
+    if k == 2u8 || k == 6u8 {
+        return b0 == b || b1 == b
+    }
+    if k == 3u8 || k == 7u8 {
+        return b0 == b || b1 == b || step.b2 == b
+    }
+    if k == 4u8 || k == 8u8 {
+        let b2 = ((step.w >> 16u32) & 0xffu32).to_u8()
+        let b3 = ((step.w >> 24u32) & 0xffu32).to_u8()
+        return b0 == b || b1 == b || b2 == b || b3 == b
+    }
+    true
+}
+
 priv fn rx_compile_anchored_delim_plan(ops: [RxOp], all_ops_safe: bool, num_groups: u64) -> Option<RxAnchoredDelimPlan> {
     if !all_ops_safe || num_groups != 1u64 { return .None }
     let nops = ops.len
@@ -1500,10 +1522,25 @@ priv fn rx_compile_anchored_delim_plan(ops: [RxOp], all_ops_safe: bool, num_grou
         _ => return .None
     }
     if !rx_op_anchor_end(ops[pc + 1u64]) { return .None }
+    let opt_tail_has_delim = false
+    if has_delim && has_non_poss_opt {
+        let seen_opt = false
+        let k = 0u64
+        while k < plen {
+            let st = prefixes[k]
+            if !st.poss { seen_opt = true }
+            if seen_opt && rx_prefix_step_has_byte(st, delim) {
+                opt_tail_has_delim = true
+                break
+            }
+            k += 1u64
+        }
+    }
     .Some(RxAnchoredDelimPlan {
         prefixes: prefixes
         prefix_len: plen.to_u8()
         has_non_poss_opt: has_non_poss_opt
+        opt_tail_has_delim: opt_tail_has_delim
         not_byte: not_byte
         not_byte_poss: not_byte_poss
         has_delim: has_delim
@@ -1727,6 +1764,7 @@ priv fn rx_exec_anchored_delim_cap(plan: RxAnchoredDelimPlan, hay: [u8], prog: R
         }
         pi += 1u64
     }
+    let no_delim_possible = false
     if !failed {
         let stop = rx_find_byte_simd(hay, pos, plan.not_byte)
         if stop > pos {
@@ -1740,12 +1778,17 @@ priv fn rx_exec_anchored_delim_cap(plan: RxAnchoredDelimPlan, hay: [u8], prog: R
                 if stop < hlen {
                     return (true, pos, stop)
                 }
+                if !plan.opt_tail_has_delim {
+                    no_delim_possible = true
+                }
             } else if stop < hlen && hay[stop] == plan.delim {
                 return (true, pos, stop)
             }
+        } else if stop >= hlen && plan.delim_eq_not_byte && !plan.opt_tail_has_delim {
+            no_delim_possible = true
         }
     }
-    if saw_opt {
+    if saw_opt && !no_delim_possible {
         return rx_exec_anchored_delim_fallback(prog, hay)
     }
     (false, RX_UNSET, RX_UNSET)
@@ -2695,6 +2738,258 @@ priv fn rx_replace_one_safe_col(
     }
 }
 
+/// Emits zero-copy byte spans `(out_starts[i], out_lens[i])` into `sc.bytes` for every
+/// selected row `idxs[i]` when `prog` is an eligible single-capture (`\1`) byte-UTF8-safe
+/// anchored linear program (using the `anchored_delim_cap` fast path when available and
+/// `rx_exec_linear` otherwise) and no selected row requires lossy UTF-8 replacement
+/// (or exceeds `u32` span length).
+///
+/// Clears and fills `out_starts` and `out_lens` without heap allocation when callers
+/// reuse pre-sized vectors across chunks.
+///
+/// Returns `true` when all `idxs.len()` spans are written.
+/// Returns `false` if `prog` is ineligible or any selected row requires materialization
+/// (leaving `out_starts` and `out_lens` cleared).
+@inline(never)
+pub fn rx_replace_one_safe_single_group_spans_selected(
+    prog: RxProg,
+    sc: bh_types.StringColumn,
+    idxs: [u64],
+    mut out_starts: Vec<u64>,
+    mut out_lens: Vec<u32>,
+) -> bool {
+    out_starts.clear()
+    out_lens.clear()
+    if !prog.byte_utf8_safe || prog.num_groups != 1u64 { return false }
+    let n = idxs.len()
+    if n == 0u64 { return true }
+    let all_bytes: [u8] = sc.bytes.view_of()
+    let offs: [u64] = sc.offsets.view_of()
+    let offs_len = offs.len()
+    let max_r = if offs_len > 0u64 { offs_len - 1u64 } else { 0u64 }
+    let blen = all_bytes.len
+    let max_u32 = std.u32.MAX.to_u64()
+    match prog.anchored_delim_cap {
+        .Some(plan) => {
+            // Run the anchored ASCII-prefix matcher directly on raw bytes, then validate UTF-8
+            // only on the matched capture span (or full row on miss). Skipping the suffix after
+            // the delimiter avoids scanning non-ASCII query strings that are discarded.
+            let j = 0u64
+            while j < n {
+                let r = idxs[j]
+                let lo = 0u64
+                let hi = 0u64
+                let hay: [u8] = []
+                if r < max_r {
+                    let rlo = offs[r]
+                    let rhi = offs[r + 1u64]
+                    if rlo <= rhi && rhi <= blen {
+                        lo = rlo
+                        hi = rhi
+                        hay = all_bytes[rlo..rhi]
+                    }
+                }
+                let (hit, clo, chi) = rx_exec_anchored_delim_cap(plan, hay, prog)
+                if hit {
+                    if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
+                        let slen = chi - clo
+                        if slen > max_u32 || !rx_validate_utf8(hay[clo..chi]) {
+                            out_starts.clear()
+                            out_lens.clear()
+                            return false
+                        }
+                        out_starts.push(lo + clo)
+                        out_lens.push(slen.to_u32())
+                    } else {
+                        out_starts.push(lo)
+                        out_lens.push(0u32)
+                    }
+                } else {
+                    let mlen = hi - lo
+                    if mlen > max_u32 || !rx_validate_utf8(hay) {
+                        out_starts.clear()
+                        out_lens.clear()
+                        return false
+                    }
+                    out_starts.push(lo)
+                    out_lens.push(mlen.to_u32())
+                }
+                j += 1u64
+            }
+            true
+        },
+        .None => {
+            let caps: [u64; 20] = [RX_UNSET; 20]
+            let j = 0u64
+            while j < n {
+                let r = idxs[j]
+                let lo = 0u64
+                let hi = 0u64
+                let hay: [u8] = []
+                if r < max_r {
+                    let rlo = offs[r]
+                    let rhi = offs[r + 1u64]
+                    if rlo <= rhi && rhi <= blen {
+                        lo = rlo
+                        hi = rhi
+                        hay = all_bytes[rlo..rhi]
+                    }
+                }
+                caps[2u64] = RX_UNSET
+                caps[3u64] = RX_UNSET
+                let hit = rx_exec_linear(prog, hay, 0u64, mut caps)
+                if hit {
+                    let clo = caps[2u64]
+                    let chi = caps[3u64]
+                    if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
+                        let slen = chi - clo
+                        if slen > max_u32 || !rx_validate_utf8(hay[clo..chi]) {
+                            out_starts.clear()
+                            out_lens.clear()
+                            return false
+                        }
+                        out_starts.push(lo + clo)
+                        out_lens.push(slen.to_u32())
+                    } else {
+                        out_starts.push(lo)
+                        out_lens.push(0u32)
+                    }
+                } else {
+                    let mlen = hi - lo
+                    if mlen > max_u32 || !rx_validate_utf8(hay) {
+                        out_starts.clear()
+                        out_lens.clear()
+                        return false
+                    }
+                    out_starts.push(lo)
+                    out_lens.push(mlen.to_u32())
+                }
+                j += 1u64
+            }
+            true
+        },
+    }
+}
+
+/// Emits zero-copy byte spans `(out_starts[r], out_lens[r])` into `sc.bytes` for every
+/// row `r` in `0..sc.len()` without needing an index vector.
+///
+/// Clears and fills `out_starts` and `out_lens` without heap allocation when callers
+/// reuse pre-sized vectors across chunks.
+///
+/// Returns `true` when all `sc.len()` spans are written.
+/// Returns `false` if `prog` is ineligible or any row requires materialization
+/// (leaving `out_starts` and `out_lens` cleared).
+@inline(never)
+pub fn rx_replace_one_safe_single_group_spans_all(
+    prog: RxProg,
+    sc: bh_types.StringColumn,
+    mut out_starts: Vec<u64>,
+    mut out_lens: Vec<u32>,
+) -> bool {
+    out_starts.clear()
+    out_lens.clear()
+    if !prog.byte_utf8_safe || prog.num_groups != 1u64 { return false }
+    let all_bytes: [u8] = sc.bytes.view_of()
+    let offs: [u64] = sc.offsets.view_of()
+    let offs_len = offs.len()
+    let n = if offs_len > 0u64 { offs_len - 1u64 } else { 0u64 }
+    if n == 0u64 { return true }
+    let blen = all_bytes.len
+    let max_u32 = std.u32.MAX.to_u64()
+    match prog.anchored_delim_cap {
+        .Some(plan) => {
+            let r = 0u64
+            while r < n {
+                let lo = 0u64
+                let hi = 0u64
+                let hay: [u8] = []
+                let rlo = offs[r]
+                let rhi = offs[r + 1u64]
+                if rlo <= rhi && rhi <= blen {
+                    lo = rlo
+                    hi = rhi
+                    hay = all_bytes[rlo..rhi]
+                }
+                let (hit, clo, chi) = rx_exec_anchored_delim_cap(plan, hay, prog)
+                if hit {
+                    if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
+                        let slen = chi - clo
+                        if slen > max_u32 || !rx_validate_utf8(hay[clo..chi]) {
+                            out_starts.clear()
+                            out_lens.clear()
+                            return false
+                        }
+                        out_starts.push(lo + clo)
+                        out_lens.push(slen.to_u32())
+                    } else {
+                        out_starts.push(lo)
+                        out_lens.push(0u32)
+                    }
+                } else {
+                    let mlen = hi - lo
+                    if mlen > max_u32 || !rx_validate_utf8(hay) {
+                        out_starts.clear()
+                        out_lens.clear()
+                        return false
+                    }
+                    out_starts.push(lo)
+                    out_lens.push(mlen.to_u32())
+                }
+                r += 1u64
+            }
+            true
+        },
+        .None => {
+            let caps: [u64; 20] = [RX_UNSET; 20]
+            let r = 0u64
+            while r < n {
+                let lo = 0u64
+                let hi = 0u64
+                let hay: [u8] = []
+                let rlo = offs[r]
+                let rhi = offs[r + 1u64]
+                if rlo <= rhi && rhi <= blen {
+                    lo = rlo
+                    hi = rhi
+                    hay = all_bytes[rlo..rhi]
+                }
+                caps[2u64] = RX_UNSET
+                caps[3u64] = RX_UNSET
+                let hit = rx_exec_linear(prog, hay, 0u64, mut caps)
+                if hit {
+                    let clo = caps[2u64]
+                    let chi = caps[3u64]
+                    if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
+                        let slen = chi - clo
+                        if slen > max_u32 || !rx_validate_utf8(hay[clo..chi]) {
+                            out_starts.clear()
+                            out_lens.clear()
+                            return false
+                        }
+                        out_starts.push(lo + clo)
+                        out_lens.push(slen.to_u32())
+                    } else {
+                        out_starts.push(lo)
+                        out_lens.push(0u32)
+                    }
+                } else {
+                    let mlen = hi - lo
+                    if mlen > max_u32 || !rx_validate_utf8(hay) {
+                        out_starts.clear()
+                        out_lens.clear()
+                        return false
+                    }
+                    out_starts.push(lo)
+                    out_lens.push(mlen.to_u32())
+                }
+                r += 1u64
+            }
+            true
+        },
+    }
+}
+
 @inline(never)
 priv fn rx_replace_one_safe_single_group_selected(
     prog: RxProg,
@@ -2710,73 +3005,52 @@ priv fn rx_replace_one_safe_single_group_selected(
     if g >= 10u64 { return }
     let _ = repl
     let n = idxs.len()
+    if n == 0u64 { return }
     let all_bytes: [u8] = sc.bytes.view_of()
     let offs: [u64] = sc.offsets.view_of()
     let offs_len = offs.len()
     let max_r = if offs_len > 0u64 { offs_len - 1u64 } else { 0u64 }
-    let all_ascii = std.bytes.is_ascii(all_bytes)
     let blen = all_bytes.len
     if g == 1u64 {
         match prog.anchored_delim_cap {
             .Some(plan) => {
-                if all_ascii {
-                    let j = 0u64
-                    while j < n {
-                        let r = idxs[j]
-                        let hay: [u8] = if r < max_r {
-                            let lo = offs[r]
-                            let hi = offs[r + 1u64]
-                            if lo <= hi && hi <= blen { all_bytes[lo..hi] } else { [] }
-                        } else {
-                            []
-                        }
-                        let (hit, clo, chi) = rx_exec_anchored_delim_cap(plan, hay, prog)
-                        if hit {
-                            if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
-                                out.bytes.push_bytes(hay[clo..chi])
-                            }
-                        } else {
-                            out.bytes.push_bytes(hay)
-                        }
-                        out.offsets.push(out.bytes.len())
-                        j += 1u64
+                // Match directly on raw bytes (ASCII prefix/delimiter cannot match inside
+                // multi-byte UTF-8) and validate only the emitted capture span on hit, or
+                // the row on miss — avoiding whole-chunk UTF-8 scans over discarded suffixes.
+                let j = 0u64
+                while j < n {
+                    let r = idxs[j]
+                    let hay: [u8] = if r < max_r {
+                        let lo = offs[r]
+                        let hi = offs[r + 1u64]
+                        if lo <= hi && hi <= blen { all_bytes[lo..hi] } else { [] }
+                    } else {
+                        []
                     }
-                } else {
-                    let j = 0u64
-                    while j < n {
-                        let r = idxs[j]
-                        let hay: [u8] = if r < max_r {
-                            let lo = offs[r]
-                            let hi = offs[r + 1u64]
-                            if lo <= hi && hi <= blen { all_bytes[lo..hi] } else { [] }
-                        } else {
-                            []
-                        }
-                        let (hit, clo, chi) = rx_exec_anchored_delim_cap(plan, hay, prog)
-                        if hit {
-                            if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
-                                let sl = hay[clo..chi]
-                                if std.bytes.is_ascii(sl) || rx_validate_utf8(sl) {
-                                    out.bytes.push_bytes(sl)
-                                    out.offsets.push(out.bytes.len())
-                                } else {
-                                    let hs = std.text.from_utf8_lossy(hay)
-                                    let hb: [u8] = hs
-                                    pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
-                                }
-                            } else {
+                    let (hit, clo, chi) = rx_exec_anchored_delim_cap(plan, hay, prog)
+                    if hit {
+                        if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
+                            let sl = hay[clo..chi]
+                            if rx_validate_utf8(sl) {
+                                out.bytes.push_bytes(sl)
                                 out.offsets.push(out.bytes.len())
+                            } else {
+                                let hs = std.text.from_utf8_lossy(hay)
+                                let hb: [u8] = hs
+                                pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
                             }
-                        } else if std.bytes.is_ascii(hay) || rx_validate_utf8(hay) {
-                            out.bytes.push_bytes(hay)
-                            out.offsets.push(out.bytes.len())
                         } else {
-                            let hs = std.text.from_utf8_lossy(hay)
-                            let hb: [u8] = hs
-                            pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
+                            out.offsets.push(out.bytes.len())
                         }
-                        j += 1u64
+                    } else if rx_validate_utf8(hay) {
+                        out.bytes.push_bytes(hay)
+                        out.offsets.push(out.bytes.len())
+                    } else {
+                        let hs = std.text.from_utf8_lossy(hay)
+                        let hb: [u8] = hs
+                        pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
                     }
+                    j += 1u64
                 }
                 return
             },
@@ -2786,76 +3060,46 @@ priv fn rx_replace_one_safe_single_group_selected(
     let skip_pre = rx_prog_has_inline_anchored_lead(prog)
     let caps: [u64; 20] = [RX_UNSET; 20]
     let gi = g * 2u64
-    if all_ascii {
-        let j = 0u64
-        while j < n {
-            let r = idxs[j]
-            let hay: [u8] = if r < max_r {
-                let lo = offs[r]
-                let hi = offs[r + 1u64]
-                if lo <= hi && hi <= blen { all_bytes[lo..hi] } else { [] }
-            } else {
-                []
-            }
-            let hit = if skip_pre || regex_pre_ok(pre, hay) {
-                rx_exec_linear(prog, hay, 0u64, mut caps)
-            } else {
-                false
-            }
-            if hit {
-                let clo = caps[gi]
-                let chi = caps[gi + 1u64]
-                if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
-                    out.bytes.push_bytes(hay[clo..chi])
-                }
-            } else {
-                out.bytes.push_bytes(hay)
-            }
-            out.offsets.push(out.bytes.len())
-            j += 1u64
+    let j = 0u64
+    while j < n {
+        let r = idxs[j]
+        let hay: [u8] = if r < max_r {
+            let lo = offs[r]
+            let hi = offs[r + 1u64]
+            if lo <= hi && hi <= blen { all_bytes[lo..hi] } else { [] }
+        } else {
+            []
         }
-    } else {
-        let j = 0u64
-        while j < n {
-            let r = idxs[j]
-            let hay: [u8] = if r < max_r {
-                let lo = offs[r]
-                let hi = offs[r + 1u64]
-                if lo <= hi && hi <= blen { all_bytes[lo..hi] } else { [] }
-            } else {
-                []
-            }
-            let hit = if skip_pre || regex_pre_ok(pre, hay) {
-                rx_exec_linear(prog, hay, 0u64, mut caps)
-            } else {
-                false
-            }
-            if hit {
-                let clo = caps[gi]
-                let chi = caps[gi + 1u64]
-                if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
-                    let sl = hay[clo..chi]
-                    if std.bytes.is_ascii(sl) || rx_validate_utf8(sl) {
-                        out.bytes.push_bytes(sl)
-                        out.offsets.push(out.bytes.len())
-                    } else {
-                        let hs = std.text.from_utf8_lossy(hay)
-                        let hb: [u8] = hs
-                        pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
-                    }
-                } else {
+        let hit = if skip_pre || regex_pre_ok(pre, hay) {
+            rx_exec_linear(prog, hay, 0u64, mut caps)
+        } else {
+            false
+        }
+        if hit {
+            let clo = caps[gi]
+            let chi = caps[gi + 1u64]
+            if clo != RX_UNSET && chi != RX_UNSET && chi <= hay.len && chi > clo {
+                let sl = hay[clo..chi]
+                if rx_validate_utf8(sl) {
+                    out.bytes.push_bytes(sl)
                     out.offsets.push(out.bytes.len())
+                } else {
+                    let hs = std.text.from_utf8_lossy(hay)
+                    let hb: [u8] = hs
+                    pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
                 }
-            } else if std.bytes.is_ascii(hay) || rx_validate_utf8(hay) {
-                out.bytes.push_bytes(hay)
-                out.offsets.push(out.bytes.len())
             } else {
-                let hs = std.text.from_utf8_lossy(hay)
-                let hb: [u8] = hs
-                pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
+                out.offsets.push(out.bytes.len())
             }
-            j += 1u64
+        } else if rx_validate_utf8(hay) {
+            out.bytes.push_bytes(hay)
+            out.offsets.push(out.bytes.len())
+        } else {
+            let hs = std.text.from_utf8_lossy(hay)
+            let hb: [u8] = hs
+            pike_replace_one_group_lazy_into(p, mut pw_opt, pre, hb, g, mut out)
         }
+        j += 1u64
     }
 }
 
@@ -3919,5 +4163,100 @@ priv fn eval_regex_replace_selected_with_cache(
                 .None => rx_exec_replace_selected_fallback(canon, cr, repl, sc, idxs, pat, cap_hint)?,
             }
         }
+    }
+}
+
+priv fn rx_try_eval_spans_entry(
+    cr: CompiledRegex,
+    crepl: CompiledRepl,
+    sc: bh_types.StringColumn,
+    idxs: [u64],
+    use_all: bool,
+    replace_all: bool,
+    mut out_starts: Vec<u64>,
+    mut out_lens: Vec<u32>,
+) -> bool {
+    if crepl.max_group > cr.gcount {
+        return false
+    }
+    if replace_all && !cr.pre_info.anchored {
+        return false
+    }
+    match crepl.single_group {
+        .Some(g) => {
+            if g != 1u64 {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    match cr.prog {
+        .Some(prog) => {
+            if replace_all && !(prog.anchored_start && prog.anchored_end) {
+                return false
+            }
+            if use_all {
+                rx_replace_one_safe_single_group_spans_all(
+                    prog, sc, mut out_starts, mut out_lens
+                )
+            } else {
+                rx_replace_one_safe_single_group_spans_selected(
+                    prog, sc, idxs, mut out_starts, mut out_lens
+                )
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn eval_regex_replace_spans_with_cache(
+    sc: bh_types.StringColumn,
+    idxs: [u64],
+    use_all: bool,
+    pattern: str,
+    replacement: str,
+    replace_all: bool,
+    rx_cache: Option<RegexCache>,
+    mut out_starts: Vec<u64>,
+    mut out_lens: Vec<u32>,
+) -> bool {
+    out_starts.clear()
+    out_lens.clear()
+    if pattern.len == 0u64 {
+        return false
+    }
+    match rx_cache {
+        .Some(cache) => {
+            let rx_sh = regex_cache_get_rx(cache, pattern) catch {
+                Error { .. } => return false,
+            }
+            defer std.sync.Shared.release<CompiledRegex>(move rx_sh)
+            let repl_sh = regex_cache_get_repl(cache, replacement)
+            defer std.sync.Shared.release<CompiledRepl>(move repl_sh)
+            std.sync.Shared.with<CompiledRegex, bool>(
+                rx_sh,
+                |cr: CompiledRegex| -> bool {
+                    std.sync.Shared.with<CompiledRepl, bool>(
+                        repl_sh,
+                        |crepl: CompiledRepl| -> bool {
+                            rx_try_eval_spans_entry(
+                                cr, crepl, sc, idxs, use_all, replace_all,
+                                mut out_starts, mut out_lens
+                            )
+                        },
+                    )
+                },
+            )
+        },
+        .None => {
+            let cr = compile_regex_entry(pattern) catch {
+                Error { .. } => return false,
+            }
+            let crepl = compile_repl_entry(replacement)
+            rx_try_eval_spans_entry(
+                cr, crepl, sc, idxs, use_all, replace_all,
+                mut out_starts, mut out_lens
+            )
+        },
     }
 }

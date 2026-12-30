@@ -321,8 +321,9 @@ priv fn wc_make_padding(len: u64, tag: u8) -> str {
     b.to_str() ?? ""
 }
 
-test "cache cap is 256 KiB and wide writer splits >1 MiB granules into 1 MiB blocks" {
-    assert MAX_CACHED_BLOCK_BYTES == 262_144u64
+test "cache cap is 1.5 MiB with 256 KiB small tier and wide writer splits >1 MiB granules into 1 MiB blocks" {
+    assert MAX_CACHED_BLOCK_BYTES == 1_572_864u64
+    assert SMALL_BLOCK_TIER_MAX_BYTES == 262_144u64
     assert MAX_COMPRESS_BLOCK_SIZE == 1_048_576u64
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
         let td = std.r#test.TempDir.with_prefix("bh_mt_wc_1mb")?
@@ -673,4 +674,179 @@ test "wide ZSTD 1 MiB multi-block granule attaches in ClickHouse 27.1 with CHECK
         let expected = "${n}\t${bh_sum_len}\t${bh_min_s}\t${bh_max_s}\t${bh_sum_id}\t${bh_sum_sp}\t1\n"
         assert sel.stdout == expected
     }
+}
+
+priv fn wc_test_shared_bytes(len: u64, fill: u8) -> std.sync.Shared<Vec<u8>> {
+    std.sync.Shared.new<Vec<u8>>(Vec.filled<u8>(len, fill))
+}
+
+priv fn wc_assert_bc_miss(bc: ShardedUncompressedBlockCache, key: str, off: u64) fails { bh_storage.Error } {
+    match move bc.get(key, off) {
+        .Some((s, _, _)) => {
+            std.sync.Shared.release(move s)
+            fail format_err("expected cache miss for $key@$off")
+        },
+        .None => (),
+    }
+}
+
+priv fn wc_same_shard_offsets(bc: ShardedUncompressedBlockCache, key: str, start_off: u64, need: u64) -> Vec<u64> {
+    let target = bc.shard_idx(key, start_off)
+    let offs: Vec<u64> = [start_off]
+    let cand = start_off + 1u64
+    while offs.len() < need {
+        if bc.shard_idx(key, cand) == target {
+            offs.push(cand)
+        }
+        cand += 1u64
+    }
+    offs
+}
+
+test "two-tier block cache: small admits on 1st touch, large requires 2nd touch and respects 40% cap" {
+    // 64 shards * 2 MiB/shard = 128 MiB total.
+    // large_cap = 40% of 2 MiB = 838,860 bytes; small_floor = 1,258,292 bytes (~60%).
+    let shard_cap: u64 = 2_097_152u64
+    let bc = ShardedUncompressedBlockCache.new(N_BLOCK_SHARDS * shard_cap, .None)
+    defer ShardedUncompressedBlockCache.release(move bc)
+    assert bc.shard_cap == shard_cap
+    assert bc.large_cap == 838_860u64
+
+    let small_len: u64 = 262_144u64 // exactly 256 KiB (Small Tier)
+    let large_len: u64 = 393_216u64 // 384 KiB (Large Tier, > 256 KiB and <= large_cap / 2)
+    let k = "/data/default/t/p1/URL.bin"
+    let offs = wc_same_shard_offsets(bc, k, 0u64, 16u64)
+
+    // 1. Small block admits on 1st touch via both should_admit and insert.
+    assert bc.should_admit(k, offs[0u64], small_len)
+    assert bc.insert(k, offs[0u64], 100u64, wc_test_shared_bytes(small_len, 1u8), small_len)
+    assert bc.total_cached_bytes() == small_len
+    assert bc.total_large_bytes() == 0u64
+
+    // Fill Small Tier with 4 x 256 KiB = 1 MiB (<= small_floor = 1.2 MiB).
+    let si: u64 = 1u64
+    while si < 4u64 {
+        assert bc.should_admit(k, offs[si], small_len)
+        assert bc.insert(k, offs[si], 100u64, wc_test_shared_bytes(small_len, (si + 1u64).to_u8()), small_len)
+        si += 1u64
+    }
+    assert bc.total_cached_bytes() == 4u64 * small_len
+    assert bc.total_large_bytes() == 0u64
+
+    // 2. Large block 1st touch is rejected by should_admit (records ghost) and NOT cached.
+    assert !bc.should_admit(k, offs[4u64], large_len)
+    assert bc.total_large_bytes() == 0u64
+    wc_assert_bc_miss(bc, k, offs[4u64])?
+
+    // Large block 2nd touch passes should_admit (does NOT consume ghost yet) and inserts cleanly.
+    assert bc.should_admit(k, offs[4u64], large_len)
+    assert bc.insert(k, offs[4u64], 200u64, wc_test_shared_bytes(large_len, 44u8), large_len)
+    assert bc.total_large_bytes() == large_len
+    assert bc.total_cached_bytes() == 4u64 * small_len + large_len
+    let .Some((hl, fl_l, len_l)) = bc.get(k, offs[4u64]) else {
+        fail format_err("expected 2nd-touch large block hit")
+    }
+    assert fl_l == 200u64
+    assert len_l == large_len
+    std.sync.Shared.release(move hl)
+
+    // 3. Direct insert() without should_admit also enforces 2nd-touch ghost admission.
+    assert !bc.insert(k, offs[5u64], 201u64, wc_test_shared_bytes(large_len, 55u8), large_len)
+    assert bc.total_large_bytes() == large_len
+    assert bc.insert(k, offs[5u64], 201u64, wc_test_shared_bytes(large_len, 55u8), large_len)
+    assert bc.total_large_bytes() == 2u64 * large_len
+
+    // 4. Third large block exceeds large_cap (3 * 384 KiB = 1.125 MiB > 838,860 B):
+    //    must evict a Large Tier victim and NEVER touch any Small Tier block!
+    assert !bc.should_admit(k, offs[6u64], large_len)
+    assert bc.should_admit(k, offs[6u64], large_len)
+    assert bc.insert(k, offs[6u64], 202u64, wc_test_shared_bytes(large_len, 66u8), large_len)
+    assert bc.total_large_bytes() == 2u64 * large_len
+    assert bc.total_large_bytes() <= bc.large_cap
+    assert bc.total_cached_bytes() == 4u64 * small_len + 2u64 * large_len
+    let check_s: u64 = 0u64
+    while check_s < 4u64 {
+        let .Some((hs, _, _)) = bc.get(k, offs[check_s]) else {
+            fail format_err("small block ${check_s} must not be evicted by large blocks")
+        }
+        std.sync.Shared.release(move hs)
+        check_s += 1u64
+    }
+
+    // 5. Blocks strictly larger than MAX_CACHED_BLOCK_BYTES (1.5 MiB) are always rejected.
+    let too_big: u64 = MAX_CACHED_BLOCK_BYTES + 1u64
+    assert !bc.should_admit(k, offs[7u64], too_big)
+    assert !bc.insert(k, offs[7u64], 300u64, wc_test_shared_bytes(8u64, 9u8), too_big)
+
+    // 6. One-off scan of 20 distinct large blocks leaves hot Large/Small blocks untouched.
+    let scan_i: u64 = 0u64
+    while scan_i < 20u64 {
+        let scan_k = "/data/default/scan/p1/col_${scan_i}.bin"
+        assert !bc.should_admit(scan_k, scan_i * 4096u64, large_len)
+        scan_i += 1u64
+    }
+    assert bc.total_large_bytes() == 2u64 * large_len
+    assert bc.total_cached_bytes() == 4u64 * small_len + 2u64 * large_len
+
+    // 7. Surgical part eviction resets both total_cached_bytes and total_large_bytes accurately.
+    bc.evict_part_dir("/data/default/t/p1")
+    assert bc.total_large_bytes() == 0u64
+    assert bc.total_cached_bytes() == 0u64
+    assert bc.len() == 0u64
+}
+
+test "two-tier block cache: large blocks cannot evict small blocks past 60% floor and pressure evicts large first" {
+    let shard_cap: u64 = 2_097_152u64 // 2 MiB/shard; large_cap = 838,860 B; small_floor = 1,258,292 B
+    let tracker = bh_storage.MemoryTracker.new_shared(10_000_000u64)
+    defer bh_storage.MemoryTracker.release_shared(move tracker)
+    let bc = ShardedUncompressedBlockCache.new(N_BLOCK_SHARDS * shard_cap, .Some(std.sync.Shared.share(tracker)))
+    defer ShardedUncompressedBlockCache.release(move bc)
+
+    let small_len: u64 = 262_144u64 // 256 KiB
+    let large_len: u64 = 524_288u64 // 512 KiB
+    let k = "/data/default/t/p2/col.bin"
+    let offs = wc_same_shard_offsets(bc, k, 100u64, 16u64)
+
+    // Fill 100% of shard with 8 x 256 KiB Small Tier blocks (2 MiB).
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert bc.insert(k, offs[i], 50u64, wc_test_shared_bytes(small_len, i.to_u8()), small_len)
+        i += 1u64
+    }
+    assert bc.total_cached_bytes() == shard_cap
+    assert bc.total_large_bytes() == 0u64
+
+    // Admit a 512 KiB Large block (2nd touch): may reclaim 2 Small blocks above the 60% floor (8 -> 6 = 1.5 MiB).
+    assert !bc.insert(k, offs[8u64], 51u64, wc_test_shared_bytes(large_len, 8u8), large_len)
+    assert bc.insert(k, offs[8u64], 51u64, wc_test_shared_bytes(large_len, 8u8), large_len)
+    assert bc.total_large_bytes() == large_len
+    assert bc.total_cached_bytes() == 6u64 * small_len + large_len
+    let small_floor = shard_cap - bc.large_cap
+    assert (bc.total_cached_bytes() - bc.total_large_bytes()) >= small_floor
+
+    // Bump Large block freq to 3 (hot!).
+    let h_i: u64 = 0u64
+    while h_i < 3u64 {
+        let .Some((hl, _, _)) = bc.get(k, offs[8u64]) else { fail format_err("expected large hit") }
+        std.sync.Shared.release(move hl)
+        h_i += 1u64
+    }
+
+    // Trigger high pressure (53% >= 52%, < 68%; combined ~74% < 84%): MUST evict Large Tier FIRST
+    // (even freq == 3!) while keeping Small Tier protected until root_used >= 68% or combined >= 84%!
+    std.sync.Shared.with<bh_storage.MemoryTracker, ()>(tracker, |mt: bh_storage.MemoryTracker| {
+        mt.reserve(5_300_000u64)
+    })
+    assert !bc.should_admit(k, offs[9u64], small_len)
+    assert !bc.insert(k, offs[9u64], 52u64, wc_test_shared_bytes(small_len, 9u8), small_len)
+    assert bc.total_large_bytes() == 0u64
+    assert bc.total_cached_bytes() >= small_floor
+    wc_assert_bc_miss(bc, k, offs[8u64])?
+
+    // At 69% (>= 68%, < 78%; combined ~84.7% >= 84%, < 88%) with Large Tier already empty, Small Tier shrinks to half.
+    std.sync.Shared.with<bh_storage.MemoryTracker, ()>(tracker, |mt: bh_storage.MemoryTracker| {
+        mt.reserve(1_600_000u64)
+    })
+    assert !bc.insert(k, offs[9u64], 52u64, wc_test_shared_bytes(small_len, 9u8), small_len)
+    assert bc.total_cached_bytes() <= shard_cap / 2u64
 }

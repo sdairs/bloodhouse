@@ -1417,6 +1417,58 @@ priv fn lane_topk_primary_direct_col(plan: BoundAggPlan) -> Option<str> {
     }
 }
 
+/// Returns the bare `String` column name when a scan-agg lane is eligible for
+/// zero-copy `Scan -> HashAgg` raw-mark fusion (unfiltered single-`String`-key
+/// `GROUP BY col, COUNT(*)`, including constant-folded extra keys like Q34).
+priv fn lane_can_use_raw_str_scan(
+    prepared: PreparedScanPlan,
+    ops: Vec<StatelessOp>,
+    agg_plan: BoundAggPlan,
+    empty_output: bool
+) -> Option<str> {
+    if ops.len() != 0u64 || empty_output {
+        return .None
+    }
+    if prepared.prewhere_stages.len() != 0u64
+        || prepared.combined_filter.is_some()
+        || prepared.has_rf_stage
+        || prepared.projected.len() != 1u64
+    {
+        return .None
+    }
+    if agg_plan.topk_order.is_some()
+        || agg_plan.having_prefilter.is_some()
+        || agg_plan.dyn_key_exprs.len() != 1u64
+        || agg_plan.dyn_key_types.len() != 1u64
+        || !(agg_plan.dyn_key_types[0u64] is .String)
+        || agg_plan.key_eval_idxs.len() != 1u64
+        || agg_plan.key_eval_idxs[0u64] != 0u64
+        || agg_plan.eval_exprs.len() != 1u64
+        || agg_plan.defs.len() != 1u64
+        || agg_plan.linear_defs.len() != 0u64
+    {
+        return .None
+    }
+    let def0 = agg_plan.defs[0u64]
+    if !(def0.spec.kind is .Count)
+        || def0.spec.is_if
+        || def0.spec.distinct
+        || def0.arg_eval_idxs.len() != 0u64
+    {
+        return .None
+    }
+    match agg_plan.eval_exprs[0u64] {
+        .Column { cref, dtype } => {
+            if (dtype is .String) && ident_matches_col(prepared.projected[0u64], cref.name) {
+                .Some(prepared.projected[0u64].clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
 priv fn lane_find_col_idx(block: bh_types.Block, name: str) -> Option<u64> {
     let i = 0u64
     while i < block.columns.len() {
@@ -1579,6 +1631,9 @@ priv fn lane_agg_feed_selected_block(
     low_water_pct: u64,
     min_worker_spill_bytes: u64,
     mut pressure: LanePressureState,
+    mut span_starts: Vec<u64>,
+    mut span_lens: Vec<u32>,
+    spill_dir: Option<str>,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics
 ) -> ()
@@ -1603,10 +1658,12 @@ priv fn lane_agg_feed_selected_block(
     )
     let sp_before: u64 = if trace_on { agg.spill_ns() } else { 0u64 }
     let agg_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
-    bound_agg_feed_selected_owned(
+    bound_agg_feed_selected_owned_with_spans(
         mut agg, agg_plan, move work, sel, tracker,
         effective_pct, effective_min_worker,
-        gate, mut local_snap, mut stats, mut trace, target_bytes
+        gate, mut local_snap,
+        mut span_starts, mut span_lens, spill_dir,
+        mut stats, mut trace, target_bytes
     )?
     if trace_on {
         let total_dt = bh_trace.elapsed_since(agg_t0)
@@ -1707,6 +1764,11 @@ priv fn lane_scan_agg_worker(
     } else {
         .None
     }
+    let raw_str_scan_col: Option<str> = lane_can_use_raw_str_scan(
+        prepared, ops, agg_plan, empty_output
+    )
+    let span_starts: Vec<u64> = []
+    let span_lens: Vec<u32> = []
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
     let read_cols: Vec<str> = []
@@ -1878,6 +1940,113 @@ priv fn lane_scan_agg_worker(
                     let wt = bh_trace.TraceMetrics.zero()
                     let scan_snap = op_perf_begin(leaf_node_id)
                     if ops.len() == 0u64 {
+                        let used_raw_str_scan = false
+                        if !empty_output {
+                            match raw_str_scan_col {
+                                .Some(raw_col) => {
+                                    let n_w = if workers > 0u64 { workers } else { 1u64 }
+                                    let est_bytes = agg.estimated_bytes()
+                                    let (coop_limit, global_pressure, _coop_pressure, emergency) = lane_agg_poll_pressure(
+                                        tracker_child, high_water_pct, mut pressure
+                                    )
+                                    let target_bytes = agg_worker_spill_target(
+                                        coop_limit, low_water_pct, n_w, emergency || global_pressure,
+                                        est_bytes, min_worker_spill_bytes
+                                    )
+                                    let ck_raw = bh_storage.ScanChunkRef {
+                                        part_name: chunks[idx].part_name.clone()
+                                        mark_start: chunks[idx].mark_start
+                                        mark_end: chunks[idx].mark_end
+                                        trace_enabled: trace_on
+                                    }
+                                    let tr_chunk: Option<std.sync.Shared<bh_storage.MemoryTracker>> = .Some(
+                                        std.sync.Shared.share<bh_storage.MemoryTracker>(tracker_child)
+                                    )
+                                    defer {
+                                        match move tr_chunk {
+                                            .Some(t) => bh_storage.MemoryTracker.release_shared(move t),
+                                            .None => (),
+                                        }
+                                    }
+                                    let sp_before: u64 = if trace_on { agg.spill_ns() } else { 0u64 }
+                                    let agg_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                                    let raw_rows_opt: Option<u64> = try {
+                                        bh_storage.TableStore.scan_wide_string_chunk_raw_with_ctx(
+                                            prepared.db, prepared.table, ck_raw, raw_col, mut ctx,
+                                            |mb: [u8], ends: [u64], base_end: u64| -> std.Result<(), bh_storage.Error> {
+                                                match agg.update_str_raw_mark_with_tracker_target(
+                                                    mb, ends, base_end, tr_chunk, target_bytes,
+                                                ) {
+                                                    .Ok(()) => .Ok(()),
+                                                    .Err(e) => .Err(bh_storage.Error { code: 43u32, msg: e.msg }),
+                                                }
+                                            },
+                                        )?
+                                    } catch {
+                                        bh_storage.Error { code: c, msg: m } => fail storage_err(c, m),
+                                    }
+                                    match raw_rows_opt {
+                                        .Some(nrows) => {
+                                            used_raw_str_scan = true
+                                            let src = ctx.last_filter_stats
+                                            let c_inc = if src.chunks_read > 0u64 { src.chunks_read } else { 1u64 }
+                                            let ws_raw = bh_storage.ScanStats {
+                                                parts_read: src.parts_read
+                                                marks_total: src.marks_total
+                                                marks_read: src.marks_read
+                                                rows_read: src.rows_read
+                                                compressed_bytes: src.compressed_bytes
+                                                uncompressed_bytes: src.uncompressed_bytes
+                                                chunks_read: c_inc
+                                            }
+                                            wt.io_read_ns += ctx.last_filter_io_read_ns
+                                            wt.decompress_ns += ctx.last_filter_decompress_ns
+                                            wt.decode_ns += ctx.last_filter_decode_ns
+                                            wt.apply_profile_counters(ctx.last_filter_events)
+                                            wt.rows_filtered += nrows
+                                            if trace_on {
+                                                let total_dt = bh_trace.elapsed_since(agg_t0)
+                                                let sp_after = agg.spill_ns()
+                                                let sp_delta = if sp_after >= sp_before { sp_after - sp_before } else { 0u64 }
+                                                let io_dec = wt.io_read_ns + wt.decompress_ns + wt.decode_ns
+                                                let agg_only = if total_dt >= sp_delta + io_dec {
+                                                    total_dt - sp_delta - io_dec
+                                                } else {
+                                                    0u64
+                                                }
+                                                wt.aggregate_ns += agg_only
+                                            }
+                                            add_unique_part(mut parts_seen, chunks[idx].part_name.clone())
+                                            add_unique_cols(mut read_cols, [raw_col.clone()])
+                                            stats_add(mut stats, ws_raw)
+                                            trace.accumulate(wt)
+                                            if leaf_node_id > 0u64 {
+                                                let _ = op_perf_add_into(scan_snap, mut leaf_delta, true)
+                                                if trace_on && leaf_delta.worker_sample_ns >= wt.aggregate_ns {
+                                                    leaf_delta.worker_sample_ns -= wt.aggregate_ns
+                                                }
+                                                leaf_delta.rows_in += ws_raw.rows_read
+                                                leaf_delta.rows_out += nrows
+                                                leaf_delta.blocks_out += 1u64
+                                                leaf_delta.output_bytes += ws_raw.uncompressed_bytes
+                                                op_delta_add_scan_chunk(mut leaf_delta, ws_raw, wt)
+                                            }
+                                            if agg_node_id > 0u64 {
+                                                agg_delta.rows_in += nrows
+                                                agg_delta.blocks_in += 1u64
+                                                agg_delta.input_bytes += ws_raw.uncompressed_bytes
+                                                agg_delta.worker_sample_ns += wt.aggregate_ns
+                                            }
+                                        }
+                                        .None => (),
+                                    }
+                                }
+                                .None => (),
+                            }
+                        }
+                        if used_raw_str_scan {
+                            continue
+                        }
                         let sc = scan_chunk_filtered_bound_selected_with_ctx(
                             prepared, chunks[idx], output_cols_opt, .None,
                             mut ws, mut wt, mut ctx
@@ -1920,7 +2089,8 @@ priv fn lane_scan_agg_worker(
                                     mut agg, agg_plan, move blk, sel, tracker_child, workers,
                                     gate_child, mut local_snap,
                                     high_water_pct, low_water_pct, min_worker_spill_bytes,
-                                    mut pressure, mut stats, mut trace
+                                    mut pressure, mut span_starts, mut span_lens, spill_dir,
+                                    mut stats, mut trace
                                 )?
                                 if agg_node_id > 0u64 {
                                     let _ = op_perf_add_into(agg_snap, mut agg_delta, true)
@@ -4892,4 +5062,103 @@ pub fn exec_parallel_parquet_to_sort(
         ops, leaf_node_id, sort_node_id, limit_by_node_id,
         0u64, 0u64, 0u64
     )?
+}
+
+test "lanes: lane_can_use_raw_str_scan matches Q33/Q34 shapes and rejects ineligible plans" {
+    let url_expr = bh_plan.BoundExpr.Column {
+        cref: bh_plan.ColumnRef { source_id: 0u64, col_idx: 0u64, name: "URL", qualifier: .Some("hits") }
+        dtype: .String
+    }
+    let const_one = bh_plan.BoundExpr.Constant {
+        value: .Int64(1i64)
+        dtype: .Int64
+    }
+    let count_def = BoundAggDef {
+        orig_call: bh_plan.BoundExpr.AggCall { name: "count", args: [], distinct: false, dtype: .UInt64 }
+        spec: bh_agg.AggSpec { kind: .Count, arg_types: [], return_type: .UInt64, is_if: false, distinct: false }
+        arg_exprs: []
+        arg_eval_idxs: []
+    }
+    let prepared = PreparedScanPlan {
+        db: "default"
+        table: "hits"
+        table_spec: bh_storage.TableSpec {
+            database: "default"
+            name: "hits"
+            columns: [bh_storage.ColumnDef { name: "URL", dtype: .String, codec: "" }]
+            order_by: []
+            engine: .MergeTree
+            index_granularity: 8192u64
+            default_codec: "LZ4"
+            create_sql: ""
+            min_bytes_for_wide_part: 0u64
+        }
+        projected: ["URL"]
+        where_cols: []
+        extra_cols: []
+        var_width_cols: ["URL"]
+        prewhere_stages: []
+        combined_filter: .None
+        scan_plan: bh_storage.ScanPlan {
+            chunks: []
+            parts_total: 0u64
+            marks_total: 0u64
+            marks_selected: 0u64
+            snapshot_id: 0u64
+            parts_selected: 0u64
+            key_prune_ns: 0u64
+        }
+        has_rf_stage: false
+        key_prune_ns: 0u64
+        cond_plan: ScanCondPlan {}
+    }
+    let q33_plan = BoundAggPlan {
+        key_exprs: [url_expr.clone()]
+        key_types: [.String]
+        key_slots: [.Dynamic(0u64)]
+        dyn_key_exprs: [url_expr.clone()]
+        dyn_key_types: [.String]
+        key_eval_idxs: [0u64]
+        defs: [count_def]
+        eval_exprs: [url_expr.clone()]
+        linear_defs: []
+        had_group_by: true
+        has_computed_exprs: false
+        in_order_prefix_len: 0u64
+        scalar_fast_count: false
+        topk_order: .None
+    }
+    assert lane_can_use_raw_str_scan(prepared, [], q33_plan, false) == .Some("URL")
+
+    // Q34: constant `1` stripped into `key_slots`, same single dynamic String key.
+    let q34_plan = q33_plan.clone()
+    q34_plan.key_exprs = [const_one, url_expr]
+    q34_plan.key_types = [.Int64, .String]
+    q34_plan.key_slots = [.Const { name: "1", dtype: .Int64, value: .Int64(1i64) }, .Dynamic(0u64)]
+    assert lane_can_use_raw_str_scan(prepared, [], q34_plan, false) == .Some("URL")
+
+    // Rejected: empty_output, combined_filter, has_rf_stage, extra projected col, distinct count, non-String key.
+    assert lane_can_use_raw_str_scan(prepared, [], q33_plan, true).is_none()
+    let p_filt = prepared.clone()
+    p_filt.combined_filter = .Some(bh_plan.BoundExpr.Constant { value: .Bool(true), dtype: .Bool })
+    assert lane_can_use_raw_str_scan(p_filt, [], q33_plan, false).is_none()
+    let p_rf = prepared.clone()
+    p_rf.has_rf_stage = true
+    assert lane_can_use_raw_str_scan(p_rf, [], q33_plan, false).is_none()
+    let p_two = prepared.clone()
+    p_two.projected = ["URL", "Title"]
+    assert lane_can_use_raw_str_scan(p_two, [], q33_plan, false).is_none()
+    let q_dist = q33_plan.clone()
+    q_dist.defs[0u64].spec.distinct = true
+    assert lane_can_use_raw_str_scan(prepared, [], q_dist, false).is_none()
+    let q_int = q33_plan.clone()
+    q_int.dyn_key_types = [.Int64]
+    assert lane_can_use_raw_str_scan(prepared, [], q_int, false).is_none()
+    let q_topk = q33_plan.clone()
+    q_topk.topk_order = .Some(bh_agg.TopKKeyOrder {
+        limit: 10u64
+        key_order_idxs: [0u64]
+        key_dirs: [bh_agg.TopKKeyDir { desc: false, nulls_first: false }]
+    })
+    assert lane_can_use_raw_str_scan(prepared, [], q_topk, false).is_none()
 }

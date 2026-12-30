@@ -785,13 +785,13 @@ priv fn insert_commit_part_locked(
     table_locks: TableLocks,
     cond_state: TableConditionState,
     target: CommitPartTarget,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     let dir = table_dir(cfg.data_dir, target.db, target.table)
     let key = "${target.db}/${target.table}"
-    let commit_res: std.Result<(), bh_storage.Error> = try {
+    let commit_res: std.Result<str, bh_storage.Error> = try {
         let lk = TableLocks.lock_for(table_locks, target.db, target.table)
         defer std.sync.Shared.release_mutex(move lk)
-        std.sync.Shared.with_mutex<u8, ()>(lk, |mut _guard: u8| -> () {
+        let committed_name = std.sync.Shared.with_mutex<u8, str>(lk, |mut _guard: u8| -> str {
             if PartRegistry.is_table_dropping(registry, key) {
                 fail table_not_found_err("table is being dropped: ${target.db}.${target.table}")
             }
@@ -813,14 +813,14 @@ priv fn insert_commit_part_locked(
             let _ = sync_active_union(registry, key, disk_after, clock_ms())
             invalidate_parts_surgical(cache, target.db, target.table, cfg.data_dir, [])
             let _ = cond_state.bump_epoch()
-            ()
+            part_name
         })
-        .Ok(())
+        .Ok(committed_name)
     } catch {
         bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
     match commit_res {
-        .Ok(_) => (),
+        .Ok(name) => name,
         .Err(e) => {
             let _ = cleanup_tmp_quiet(target.tmp_path)
             fail e
@@ -1849,6 +1849,82 @@ priv fn filter_wide_string_chunk_count_impl_with_ctx(
     }
 }
 
+priv fn scan_wide_string_chunk_raw_impl_with_ctx(
+    cfg: Config,
+    cache: PartCache,
+    db: str,
+    table: str,
+    chunk: bh_storage.ScanChunkRef,
+    col_name: str,
+    mut ctx: bh_storage.WorkerReadCtx,
+    on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
+) -> Option<u64> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    let tkey = "$db/$table"
+    let cur_gen = load_cache_gen(cache.cache_gen)
+    let engine = match ctx.get_engine_cache(tkey, cur_gen) {
+        .Some(e) => e,
+        .None => {
+            let e = cached_table_engine(cache, cfg.data_dir, db, table)?
+            ctx.put_engine_cache(tkey, cur_gen, e)
+            e
+        },
+    }
+    if !(engine is .MergeTree) {
+        return .None
+    }
+    let trace_on = chunk.trace_enabled
+    let dir = table_dir(cfg.data_dir, db, table)
+    let part_dir = "$dir/${chunk.part_name}"
+    let pre_events = bh_trace.ProfileCounters.zero()
+    let t_part0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+    let meta = cached_part_meta_shared_traced(cache, part_dir, trace_on, mut pre_events)?
+    defer { std.sync.Shared.release(move meta) }
+    let part_io_ns = if trace_on { bh_trace.elapsed_since(t_part0) } else { 0u64 }
+    let is_wide = std.sync.Shared.with<SharedChunkPartMeta, bool>(
+        meta,
+        |m: SharedChunkPartMeta| -> bool { m.is_wide },
+    )
+    if !is_wide {
+        return .None
+    }
+    match scan_wide_string_chunk_raw_shared_with_ctx(
+        meta,
+        chunk.mark_start,
+        chunk.mark_end,
+        col_name,
+        cache.marks_cache,
+        cache.read_map_cache,
+        cache.fd_cache,
+        cache.block_cache,
+        cache.cache_gen,
+        mut ctx,
+        trace_on,
+        on_mark,
+    )? {
+        .Some((total_rows, rstats)) => {
+            let events = rstats.events
+            if trace_on {
+                events.merge(pre_events)
+            }
+            ctx.last_filter_stats = bh_storage.ScanStats {
+                parts_read: 1u64
+                marks_total: rstats.marks_read
+                marks_read: rstats.marks_read
+                rows_read: rstats.rows_read
+                compressed_bytes: rstats.compressed_bytes
+                uncompressed_bytes: rstats.uncompressed_bytes
+                chunks_read: 1u64
+            }
+            ctx.last_filter_io_read_ns = if trace_on { trace_add_sat(part_io_ns, rstats.io_read_ns) } else { 0u64 }
+            ctx.last_filter_decompress_ns = rstats.decompress_ns
+            ctx.last_filter_decode_ns = rstats.decode_ns
+            ctx.last_filter_events = events
+            .Some(total_rows)
+        },
+        .None => .None,
+    }
+}
+
 priv fn filter_wide_string_chunk_selected_impl_with_ctx(
     cfg: Config,
     cache: PartCache,
@@ -2786,7 +2862,7 @@ priv fn insert_cond(
     }
     // Phase 3 (brief per-table lock): verify table exists, allocate commit block_no,
     // rename, sync dir, update registry & cache.
-    insert_commit_part_locked(
+    let part_name = insert_commit_part_locked(
         cfg,
         mem_state,
         cache,
@@ -2800,6 +2876,9 @@ priv fn insert_cond(
             tmp_path: tmp_path
         },
     )?
+    let tmp_stats_cache = PartStatsCache.new()
+    defer PartStatsCache.release(move tmp_stats_cache)
+    write_part_stats_for_block(dir, part_name, write_spec, sorted, tmp_stats_cache)
 }
 /// Inserts one sorted block into a specific MergeTree partition, writing
 /// `partition.dat` and every requested `minmax_<col>.idx` header file.
@@ -2922,7 +3001,7 @@ priv fn insert_partitioned_impl(
     }
     // Phase 3 (brief per-table lock): verify table exists, allocate commit block_no,
     // rename, sync dir, update registry & cache.
-    insert_commit_part_locked(
+    let part_name = insert_commit_part_locked(
         cfg,
         mem_state,
         cache,
@@ -2936,6 +3015,9 @@ priv fn insert_partitioned_impl(
             tmp_path: tmp_path
         },
     )?
+    let tmp_stats_cache = PartStatsCache.new()
+    defer PartStatsCache.release(move tmp_stats_cache)
+    write_part_stats_for_block(dir, part_name, write_spec, sorted, tmp_stats_cache)
 }
 
 /// Reads only `$part_dir/count.txt` and parses the row count.
@@ -2946,6 +3028,258 @@ priv fn read_part_row_count(part_dir: str) -> u64 needs { std.sys.Fs } fails { b
     } catch {
         bh_part_format.Error { msg } => fail format_err(msg),
     }
+}
+
+priv fn find_spec_col_dtype(spec: bh_storage.TableSpec, col_name: str) -> Option<bh_types.DataType> {
+    let i: u64 = 0u64
+    while i < spec.columns.len() {
+        if spec.columns[i].name == col_name {
+            return .Some(spec.columns[i].dtype.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn empty_exact_col_stats(spec: bh_storage.TableSpec, cols: Vec<str>) -> Option<Vec<bh_storage.PartExactColStats>> {
+    let out: Vec<bh_storage.PartExactColStats> = Vec.with_capacity(cols.len())
+    for cname in cols {
+        let dt = match find_spec_col_dtype(spec, cname) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        let tag = stat_dtype_tag(dt.clone())
+        if tag == 0u8 {
+            return .None
+        }
+        let sk = stat_tag_sum_kind(tag)
+        let sum_valid = sk == bh_storage.PART_STAT_SUM_I128
+            || sk == bh_storage.PART_STAT_SUM_U128
+            || sk == bh_storage.PART_STAT_SUM_F64
+        out.push(bh_storage.PartExactColStats {
+            name: cname.clone()
+            dtype: dt
+            row_count: 0u64
+            non_null_count: 0u64
+            has_minmax: false
+            has_nan: false
+            min_bits: 0u64
+            max_bits: 0u64
+            sum_kind: sk
+            sum_valid: sum_valid
+            sum_lo: 0u64
+            sum_hi: 0u64
+        })
+    }
+    .Some(out)
+}
+
+/// Returns snapshot-consistent exact per-column statistics for `cols` from in-memory
+/// cache, `.bh_part_stats/<part>.stats` files, or lazy single-column backfill.
+priv fn part_exact_stats_impl(
+    cfg: Config,
+    mem_state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    stats_cache: PartStatsCache,
+    db: str,
+    table: str,
+    cols: Vec<str>,
+) -> Option<bh_storage.TableExactStats> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
+    let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
+    // Validate every requested column has a supported numeric/date/time dtype up front.
+    let col_dtypes: Vec<bh_types.DataType> = Vec.with_capacity(cols.len())
+    for cname in cols {
+        let dt = match find_spec_col_dtype(spec, cname) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        if stat_dtype_tag(dt.clone()) == 0u8 {
+            return .None
+        }
+        col_dtypes.push(dt)
+    }
+    if spec.engine is .Null {
+        match empty_exact_col_stats(spec, cols) {
+            .Some(cs) => return .Some(bh_storage.TableExactStats {
+                row_count: 0u64
+                part_count: 0u64
+                columns: cs
+            }),
+            .None => return .None,
+        }
+    }
+    if spec.engine is .Memory {
+        let key = "$db/$table"
+        return std.sync.Shared.with_mutex<MemState, Option<bh_storage.TableExactStats>>(
+            mem_state,
+            |mut st: MemState| -> Option<bh_storage.TableExactStats> {
+                let blocks = match st.tables.get_cloned(key.clone()) {
+                    .Some(bs) => bs,
+                    .None => {
+                        return match empty_exact_col_stats(spec, cols) {
+                            .Some(cs) => .Some(bh_storage.TableExactStats {
+                                row_count: 0u64
+                                part_count: 0u64
+                                columns: cs
+                            }),
+                            .None => .None,
+                        }
+                    },
+                }
+                let accs: Vec<PartColStatsAcc> = Vec.with_capacity(cols.len())
+                let ci: u64 = 0u64
+                while ci < cols.len() {
+                    match PartColStatsAcc.new(cols[ci], col_dtypes[ci]) {
+                        .Some(a) => accs.push(a),
+                        .None => return .None,
+                    }
+                    ci += 1u64
+                }
+                let total_rows: u64 = 0u64
+                for blk in blocks {
+                    total_rows += blk.rows
+                    let ai: u64 = 0u64
+                    while ai < accs.len() {
+                        let found = false
+                        let bi: u64 = 0u64
+                        while bi < blk.columns.len() {
+                            if blk.columns[bi].name == accs[ai].name {
+                                if !accs[ai].update_data(blk.columns[bi].data) {
+                                    return .None
+                                }
+                                found = true
+                                break
+                            }
+                            bi += 1u64
+                        }
+                        if !found {
+                            return .None
+                        }
+                        ai += 1u64
+                    }
+                }
+                let out_cols: Vec<bh_storage.PartExactColStats> = Vec.with_capacity(accs.len())
+                for a in accs {
+                    match stat_entry_to_storage(a.finish(), total_rows) {
+                        .Some(s) => out_cols.push(s),
+                        .None => return .None,
+                    }
+                }
+                .Some(bh_storage.TableExactStats {
+                    row_count: total_rows
+                    part_count: blocks.len()
+                    columns: out_cols
+                })
+            },
+        )
+    }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let key = "$db/$table"
+    let (names, snapshot_id) = acquire_scan_snapshot_locked(
+        cfg,
+        cache,
+        registry,
+        table_locks,
+        db,
+        table,
+    )?
+    defer PartRegistry.release_snapshot(registry, key, snapshot_id)
+    if names.len() == 0u64 {
+        return match empty_exact_col_stats(spec, cols) {
+            .Some(cs) => .Some(bh_storage.TableExactStats {
+                row_count: 0u64
+                part_count: 0u64
+                columns: cs
+            }),
+            .None => .None,
+        }
+    }
+    let dir = table_dir(cfg.data_dir, db, table)
+    let total_rows: u64 = 0u64
+    let acc_entries: Vec<Option<PartColStatEntry>> = Vec.filled<Option<PartColStatEntry>>(cols.len(), .None)
+    let pi: u64 = 0u64
+    while pi < names.len() {
+        let pname = names[pi].clone()
+        let pdir = "$dir/$pname"
+        let ps_opt: Option<PartStatsFile> = match stats_cache.get(dir, pname) {
+            .Some(ps) => .Some(ps),
+            .None => match read_part_stats_disk(dir, pname) {
+                .Some(ps) => .Some(stats_cache.merge_put(dir, pname, ps)),
+                .None => .None,
+            },
+        }
+        let need_cols: Vec<str> = []
+        match ps_opt {
+            .Some(existing) => {
+                for cname in cols {
+                    if find_stat_entry(existing, cname) is .None {
+                        need_cols.push(cname.clone())
+                    }
+                }
+            },
+            .None => {
+                for cname in cols {
+                    need_cols.push(cname.clone())
+                }
+            },
+        }
+        let ps = if ps_opt is .None || need_cols.len() > 0u64 {
+            let expected_rows = match ps_opt {
+                .Some(ex) => ex.row_count,
+                .None => read_part_row_count(pdir)?,
+            }
+            let lazy = match compute_part_columns_stats_lazy(pdir, spec, need_cols, expected_rows) {
+                .Some(l) => l,
+                .None => return .None,
+            }
+            let merged = stats_cache.merge_put(dir, pname, lazy)
+            let seq = stats_cache.next_tmp_seq()
+            let _ = write_part_stats_disk(dir, pname, merged.clone(), seq)
+            merged
+        } else {
+            match ps_opt {
+                .Some(existing) => existing,
+                .None => return .None,
+            }
+        }
+        total_rows += ps.row_count
+        let ci: u64 = 0u64
+        while ci < cols.len() {
+            let entry = match find_stat_entry(ps, cols[ci]) {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            let next_acc = match acc_entries[ci].clone() {
+                .Some(prev) => match combine_part_col_stats(prev, entry) {
+                    .Some(m) => m,
+                    .None => return .None,
+                },
+                .None => entry,
+            }
+            acc_entries[ci] = .Some(next_acc)
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+    let out_cols: Vec<bh_storage.PartExactColStats> = Vec.with_capacity(cols.len())
+    let ci2: u64 = 0u64
+    while ci2 < cols.len() {
+        match acc_entries[ci2].clone() {
+            .Some(entry) => match stat_entry_to_storage(entry, total_rows) {
+                .Some(s) => out_cols.push(s),
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+        ci2 += 1u64
+    }
+    .Some(bh_storage.TableExactStats {
+        row_count: total_rows
+        part_count: names.len()
+        columns: out_cols
+    })
 }
 
 priv fn count_rows_impl(
@@ -3379,6 +3713,7 @@ priv fn gc_outdated_parts_locked(
             }
             if removed_names.len() > 0u64 {
                 invalidate_parts_surgical(cache, db, table, cfg.data_dir, removed_names)
+                remove_parts_stats_disk(dir, removed_names)
             }
             removed
         },
@@ -3648,6 +3983,9 @@ priv fn merge_part_subset_locked(
         },
         .Ok(_) => (),
     }
+    let merge_stats_cache = PartStatsCache.new()
+    defer PartStatsCache.release(move merge_stats_cache)
+    let _ = finalize_merged_part_stats(dir, source_names, new_name, dedup, merge_stats_cache)
     let _ = gc_outdated_parts_locked(cfg, cache, registry, table_locks, db, table)?
     return .Some(new_name)
 }
@@ -3952,6 +4290,7 @@ priv fn truncate_table_cond(
             PartRegistry.retire_parts(registry, key, active, now)
             invalidate_parts_surgical(cache, db, table, cfg.data_dir, active)
             cond_state.invalidate_table(dir)
+            remove_parts_stats_disk(dir, active)
             ()
         })
     }
@@ -4196,6 +4535,7 @@ priv fn attach_part_impl(
         PartRegistry.sync_active_parts(registry, key, wanted, clock_ms())
         invalidate_table(cache, db, table, cfg.data_dir)
         cond_state.invalidate_parts(dir, [part_name.clone()])
+        remove_part_stats_disk(dir, part_name)
         ()
     })
 }
@@ -4270,6 +4610,7 @@ priv fn detach_part_cond(
                 PartRegistry.remove_part(registry, key, part_name)
                 invalidate_parts_surgical(cache, db, table, cfg.data_dir, [part_name.clone()])
                 cond_state.invalidate_parts(dir, [part_name.clone()])
+                remove_part_stats_disk(dir, part_name)
                 return 0u64
             }
             let now = clock_ms()
@@ -4323,6 +4664,7 @@ priv fn detach_part_cond(
                     PartRegistry.retire_parts(registry, key, [part_name.clone()], clock_ms())
                     invalidate_parts_surgical(cache, db, table, cfg.data_dir, [part_name.clone()])
                     cond_state.invalidate_parts(dir, [part_name.clone()])
+                    remove_part_stats_disk(dir, part_name)
                     ()
                 })
             }
@@ -4399,6 +4741,7 @@ priv fn drop_partition_impl(
             PartRegistry.retire_parts(registry, key, matching, now)
             invalidate_parts_surgical(cache, db, table, cfg.data_dir, matching)
             cond_state.invalidate_parts(dir, matching)
+            remove_parts_stats_disk(dir, matching)
             ()
         })
     }
@@ -4501,6 +4844,7 @@ priv fn detach_partition_impl(
                     PartRegistry.retire_parts(registry, key, matching, clock_ms())
                     invalidate_parts_surgical(cache, db, table, cfg.data_dir, matching)
                     cond_state.invalidate_parts(dir, matching)
+            remove_parts_stats_disk(dir, matching)
                     ()
                 })
             }
@@ -4633,6 +4977,7 @@ priv fn attach_partition_impl(
             PartRegistry.sync_active_parts(registry, key, wanted, now)
             invalidate_parts_surgical(cache, db, table, cfg.data_dir, [])
             cond_state.invalidate_parts(dir, moved)
+            remove_parts_stats_disk(dir, moved)
         }
         ()
     })
@@ -4821,6 +5166,8 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     defer TableLocks.release(move table_locks)
     let cond_state: TableConditionState = condition_state_for_config(cfg)
     defer TableConditionState.release(move cond_state)
+    let stats_cache: PartStatsCache = PartStatsCache.new()
+    defer PartStatsCache.release(move stats_cache)
     let _recovered: bool = recover_all_databases_on_startup(cfg, registry, table_locks)
 
     fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
@@ -4829,10 +5176,12 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
 
     fn replace_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
         replace_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, spec)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, spec.database, spec.name))
     }
 
     fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         drop_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn create_database(db: str, if_not_exists: bool) -> () fails { bh_storage.Error } {
@@ -4869,6 +5218,10 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
 
     fn column_stats(db: str, table: str) -> Vec<bh_storage.ColumnPartStats> fails { bh_storage.Error } {
         column_stats_impl(cfg, cache, registry, table_locks, db, table)?
+    }
+
+    fn part_exact_stats(db: str, table: str, cols: Vec<str>) -> Option<bh_storage.TableExactStats> fails { bh_storage.Error } {
+        part_exact_stats_impl(cfg, mem_state, cache, registry, table_locks, stats_cache, db, table, cols)?
     }
 
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
@@ -4942,6 +5295,19 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
         )?
     }
 
+    fn scan_wide_string_chunk_raw_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        col_name: str,
+        mut ctx: bh_storage.WorkerReadCtx,
+        on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
+    ) -> Option<u64> fails { bh_storage.Error } {
+        scan_wide_string_chunk_raw_impl_with_ctx(
+            cfg, cache, db, table, chunk, col_name, mut ctx, on_mark,
+        )?
+    }
+
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
         scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
@@ -4952,6 +5318,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         truncate_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -4964,10 +5331,12 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
 
     fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         attach_part_impl(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         detach_part_cond(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn insert_partitioned(
@@ -4998,14 +5367,17 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
 
     fn drop_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         drop_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn detach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         detach_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn attach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         attach_partition_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -5071,6 +5443,8 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     defer TableLocks.release(move table_locks)
     let cond_state: TableConditionState = condition_state_for_config(cfg)
     defer TableConditionState.release(move cond_state)
+    let stats_cache: PartStatsCache = PartStatsCache.new()
+    defer PartStatsCache.release(move stats_cache)
     let _recovered: bool = recover_all_databases_on_startup(cfg, registry, table_locks)
 
     fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
@@ -5079,10 +5453,12 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
 
     fn replace_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
         replace_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, spec)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, spec.database, spec.name))
     }
 
     fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         drop_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn create_database(db: str, if_not_exists: bool) -> () fails { bh_storage.Error } {
@@ -5119,6 +5495,10 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
 
     fn column_stats(db: str, table: str) -> Vec<bh_storage.ColumnPartStats> fails { bh_storage.Error } {
         column_stats_impl(cfg, cache, registry, table_locks, db, table)?
+    }
+
+    fn part_exact_stats(db: str, table: str, cols: Vec<str>) -> Option<bh_storage.TableExactStats> fails { bh_storage.Error } {
+        part_exact_stats_impl(cfg, mem_state, cache, registry, table_locks, stats_cache, db, table, cols)?
     }
 
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
@@ -5192,6 +5572,19 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
         )?
     }
 
+    fn scan_wide_string_chunk_raw_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        col_name: str,
+        mut ctx: bh_storage.WorkerReadCtx,
+        on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
+    ) -> Option<u64> fails { bh_storage.Error } {
+        scan_wide_string_chunk_raw_impl_with_ctx(
+            cfg, cache, db, table, chunk, col_name, mut ctx, on_mark,
+        )?
+    }
+
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
         scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
@@ -5202,6 +5595,7 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         truncate_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -5214,10 +5608,12 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
 
     fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         attach_part_impl(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         detach_part_cond(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn insert_partitioned(
@@ -5248,14 +5644,17 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
 
     fn drop_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         drop_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn detach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         detach_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn attach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         attach_partition_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -5327,6 +5726,8 @@ pub layer MergeTreeLayerPooledWithServer(
     defer TableLocks.release(move table_locks)
     let cond_state: TableConditionState = condition_state_for_config(cfg)
     defer TableConditionState.release(move cond_state)
+    let stats_cache: PartStatsCache = PartStatsCache.new()
+    defer PartStatsCache.release(move stats_cache)
     let _recovered: bool = recover_all_databases_on_startup(cfg, registry, table_locks)
 
     fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
@@ -5335,10 +5736,12 @@ pub layer MergeTreeLayerPooledWithServer(
 
     fn replace_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
         replace_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, spec)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, spec.database, spec.name))
     }
 
     fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         drop_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn create_database(db: str, if_not_exists: bool) -> () fails { bh_storage.Error } {
@@ -5375,6 +5778,10 @@ pub layer MergeTreeLayerPooledWithServer(
 
     fn column_stats(db: str, table: str) -> Vec<bh_storage.ColumnPartStats> fails { bh_storage.Error } {
         column_stats_impl(cfg, cache, registry, table_locks, db, table)?
+    }
+
+    fn part_exact_stats(db: str, table: str, cols: Vec<str>) -> Option<bh_storage.TableExactStats> fails { bh_storage.Error } {
+        part_exact_stats_impl(cfg, mem_state, cache, registry, table_locks, stats_cache, db, table, cols)?
     }
 
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
@@ -5448,6 +5855,19 @@ pub layer MergeTreeLayerPooledWithServer(
         )?
     }
 
+    fn scan_wide_string_chunk_raw_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        col_name: str,
+        mut ctx: bh_storage.WorkerReadCtx,
+        on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
+    ) -> Option<u64> fails { bh_storage.Error } {
+        scan_wide_string_chunk_raw_impl_with_ctx(
+            cfg, cache, db, table, chunk, col_name, mut ctx, on_mark,
+        )?
+    }
+
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
         scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
@@ -5458,6 +5878,7 @@ pub layer MergeTreeLayerPooledWithServer(
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         truncate_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -5470,10 +5891,12 @@ pub layer MergeTreeLayerPooledWithServer(
 
     fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         attach_part_impl(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         detach_part_cond(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn insert_partitioned(
@@ -5504,14 +5927,17 @@ pub layer MergeTreeLayerPooledWithServer(
 
     fn drop_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         drop_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn detach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         detach_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn attach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         attach_partition_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -5583,6 +6009,8 @@ pub layer MergeTreeLayerPooledWithShutdown(
     defer TableLocks.release(move table_locks)
     let cond_state: TableConditionState = condition_state_for_config(cfg)
     defer TableConditionState.release(move cond_state)
+    let stats_cache: PartStatsCache = PartStatsCache.new()
+    defer PartStatsCache.release(move stats_cache)
     let _recovered: bool = recover_all_databases_on_startup(cfg, registry, table_locks)
 
     fn create_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
@@ -5591,10 +6019,12 @@ pub layer MergeTreeLayerPooledWithShutdown(
 
     fn replace_table(spec: bh_storage.TableSpec) -> () fails { bh_storage.Error } {
         replace_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, spec)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, spec.database, spec.name))
     }
 
     fn drop_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         drop_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn create_database(db: str, if_not_exists: bool) -> () fails { bh_storage.Error } {
@@ -5631,6 +6061,10 @@ pub layer MergeTreeLayerPooledWithShutdown(
 
     fn column_stats(db: str, table: str) -> Vec<bh_storage.ColumnPartStats> fails { bh_storage.Error } {
         column_stats_impl(cfg, cache, registry, table_locks, db, table)?
+    }
+
+    fn part_exact_stats(db: str, table: str, cols: Vec<str>) -> Option<bh_storage.TableExactStats> fails { bh_storage.Error } {
+        part_exact_stats_impl(cfg, mem_state, cache, registry, table_locks, stats_cache, db, table, cols)?
     }
 
     fn insert(db: str, table: str, block: bh_types.Block) -> () fails { bh_storage.Error } {
@@ -5704,6 +6138,19 @@ pub layer MergeTreeLayerPooledWithShutdown(
         )?
     }
 
+    fn scan_wide_string_chunk_raw_with_ctx(
+        db: str,
+        table: str,
+        chunk: bh_storage.ScanChunkRef,
+        col_name: str,
+        mut ctx: bh_storage.WorkerReadCtx,
+        on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
+    ) -> Option<u64> fails { bh_storage.Error } {
+        scan_wide_string_chunk_raw_impl_with_ctx(
+            cfg, cache, db, table, chunk, col_name, mut ctx, on_mark,
+        )?
+    }
+
     fn scan(db: str, table: str, req: bh_storage.ScanRequest) -> bh_storage.ScanResult fails { bh_storage.Error } {
         scan_impl(cfg, mem_state, cache, registry, table_locks, db, table, req)?
     }
@@ -5714,6 +6161,7 @@ pub layer MergeTreeLayerPooledWithShutdown(
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
         truncate_table_cond(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, if_exists)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
@@ -5726,10 +6174,12 @@ pub layer MergeTreeLayerPooledWithShutdown(
 
     fn attach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         attach_part_impl(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn detach_part(db: str, table: str, part_name: str) -> () fails { bh_storage.Error } {
         detach_part_cond(cfg, cache, registry, table_locks, cond_state, db, table, part_name)?
+        stats_cache.invalidate_part(table_dir(cfg.data_dir, db, table), part_name)
     }
 
     fn insert_partitioned(
@@ -5760,14 +6210,17 @@ pub layer MergeTreeLayerPooledWithShutdown(
 
     fn drop_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         drop_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn detach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         detach_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn attach_partition(db: str, table: str, partition_id: str) -> () fails { bh_storage.Error } {
         attach_partition_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, partition_id)?
+        stats_cache.invalidate_table(table_dir(cfg.data_dir, db, table))
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {

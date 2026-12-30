@@ -1,0 +1,1488 @@
+/// Exact per-part column statistics stored outside ClickHouse part directories
+/// at `<table_dir>/.bh_part_stats/<part_name>.stats`.
+///
+/// Storing statistics in a sibling table directory guarantees zero changes to
+/// any ClickHouse part directory bytes, `checksums.txt`, or `ATTACH PART` /
+/// `CHECK TABLE = 1` validation.
+namespace bh_mergetree
+
+pub const PART_STATS_DIR: str = ".bh_part_stats"
+pub const PART_STATS_MAGIC: str = "BHSTAT01"
+pub const PART_STATS_VERSION: u32 = 1u32
+
+// Bit flags inside `PartColStatEntry.flags`.
+pub const STAT_FLAG_HAS_MINMAX: u8 = 1u8
+pub const STAT_FLAG_HAS_NAN: u8 = 2u8
+pub const STAT_FLAG_SUM_VALID: u8 = 4u8
+pub const STAT_FLAG_COMPLETE: u8 = 8u8
+
+// Base dtype tags (low 7 bits; bit 0x80 marks `Nullable(T)`).
+const STAT_TAG_NONE: u8 = 0u8
+const STAT_TAG_INT8: u8 = 1u8
+const STAT_TAG_INT16: u8 = 2u8
+const STAT_TAG_INT32: u8 = 3u8
+const STAT_TAG_INT64: u8 = 4u8
+const STAT_TAG_UINT8: u8 = 5u8
+const STAT_TAG_UINT16: u8 = 6u8
+const STAT_TAG_UINT32: u8 = 7u8
+const STAT_TAG_UINT64: u8 = 8u8
+const STAT_TAG_DATE: u8 = 9u8
+const STAT_TAG_DATE32: u8 = 10u8
+const STAT_TAG_DATETIME: u8 = 11u8
+const STAT_TAG_FLOAT32: u8 = 12u8
+const STAT_TAG_FLOAT64: u8 = 13u8
+const STAT_TAG_NULLABLE_BIT: u8 = 0x80u8
+
+/// Serialized per-column statistics for a single MergeTree data part.
+@derive(Eq, Show)
+pub struct PartColStatEntry {
+    pub name: str
+    pub dtype_tag: u8
+    pub flags: u8
+    pub sum_kind: u8
+    pub non_null_count: u64
+    pub min_bits: u64
+    pub max_bits: u64
+    pub sum_lo: u64
+    pub sum_hi: u64
+}
+
+/// Complete or partial per-part statistics record persisted in `.bh_part_stats/`.
+@derive(Eq, Show)
+pub struct PartStatsFile {
+    pub row_count: u64
+    pub entries: Vec<PartColStatEntry>
+}
+
+pub struct PartStatsCacheState {
+    pub parts: Map<str, PartStatsFile>
+    pub tmp_seq: u64
+}
+
+/// Thread-safe in-memory cache of per-part exact column statistics.
+pub struct PartStatsCache {
+    pub state: std.sync.Shared<std.sync.Mutex<PartStatsCacheState>>
+}
+
+pub fn PartStatsCache.new() -> PartStatsCache {
+    PartStatsCache {
+        state: std.sync.Shared.new_mutex<PartStatsCacheState>(PartStatsCacheState {
+            parts: Map.new<str, PartStatsFile>()
+            tmp_seq: 0u64
+        })
+    }
+}
+
+pub fn PartStatsCache.release(move c: PartStatsCache) {
+    std.sync.Shared.release_mutex<PartStatsCacheState>(move c.state)
+}
+
+pub fn PartStatsCache.next_tmp_seq(c: PartStatsCache) -> u64 {
+    std.sync.Shared.with_mutex<PartStatsCacheState, u64>(
+        c.state,
+        |mut st: PartStatsCacheState| -> u64 {
+            let seq = st.tmp_seq
+            st.tmp_seq = seq.wrapping_add(1u64)
+            seq
+        },
+    )
+}
+
+priv fn part_stats_cache_key(dir: str, part_name: str) -> str {
+    "$dir/$part_name"
+}
+
+pub fn PartStatsCache.get(c: PartStatsCache, dir: str, part_name: str) -> Option<PartStatsFile> {
+    let key = part_stats_cache_key(dir, part_name)
+    std.sync.Shared.with_mutex<PartStatsCacheState, Option<PartStatsFile>>(
+        c.state,
+        |mut st: PartStatsCacheState| -> Option<PartStatsFile> {
+            st.parts.get_cloned(key.clone())
+        },
+    )
+}
+
+pub fn PartStatsCache.merge_put(
+    c: PartStatsCache,
+    dir: str,
+    part_name: str,
+    incoming: PartStatsFile,
+) -> PartStatsFile {
+    let key = part_stats_cache_key(dir, part_name)
+    std.sync.Shared.with_mutex<PartStatsCacheState, PartStatsFile>(
+        c.state,
+        |mut st: PartStatsCacheState| -> PartStatsFile {
+            let merged = match st.parts.get_cloned(key.clone()) {
+                .Some(existing) => {
+                    if existing.row_count == incoming.row_count {
+                        merge_part_stats_files(existing, incoming)
+                    } else {
+                        incoming
+                    }
+                },
+                .None => incoming,
+            }
+            st.parts.insert(key.clone(), merged.clone())
+            merged
+        },
+    )
+}
+
+pub fn PartStatsCache.invalidate_part(c: PartStatsCache, dir: str, part_name: str) {
+    let key = part_stats_cache_key(dir, part_name)
+    std.sync.Shared.with_mutex<PartStatsCacheState, ()>(
+        c.state,
+        |mut st: PartStatsCacheState| -> () {
+            let _ = st.parts.remove(key.clone())
+            ()
+        },
+    )
+}
+
+pub fn PartStatsCache.invalidate_parts(c: PartStatsCache, dir: str, part_names: Vec<str>) {
+    if part_names.len() == 0u64 {
+        return ()
+    }
+    let keys: Vec<str> = Vec.with_capacity(part_names.len())
+    for name in part_names {
+        keys.push(part_stats_cache_key(dir, name))
+    }
+    std.sync.Shared.with_mutex<PartStatsCacheState, ()>(
+        c.state,
+        |mut st: PartStatsCacheState| -> () {
+            for k in keys {
+                let _ = st.parts.remove(k)
+            }
+            ()
+        },
+    )
+}
+
+pub fn PartStatsCache.invalidate_table(c: PartStatsCache, dir: str) {
+    let prefix = "$dir/"
+    std.sync.Shared.with_mutex<PartStatsCacheState, ()>(
+        c.state,
+        |mut st: PartStatsCacheState| -> () {
+            st.parts.retain(|k: str, _v: PartStatsFile| -> bool {
+                !std.text.starts_with(k, prefix.clone())
+            })
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// DataType <-> stat tag mapping
+// ---------------------------------------------------------------------------
+
+pub fn stat_dtype_tag(dt: bh_types.DataType) -> u8 {
+    match dt {
+        .Nullable(inner) => {
+            let base = stat_base_dtype_tag(inner.get().clone())
+            if base == STAT_TAG_NONE {
+                STAT_TAG_NONE
+            } else {
+                base | STAT_TAG_NULLABLE_BIT
+            }
+        },
+        _ => stat_base_dtype_tag(dt),
+    }
+}
+
+priv fn stat_base_dtype_tag(dt: bh_types.DataType) -> u8 {
+    match dt {
+        .Int8 => STAT_TAG_INT8,
+        .Int16 => STAT_TAG_INT16,
+        .Int32 => STAT_TAG_INT32,
+        .Int64 => STAT_TAG_INT64,
+        .UInt8 => STAT_TAG_UINT8,
+        .UInt16 => STAT_TAG_UINT16,
+        .UInt32 => STAT_TAG_UINT32,
+        .UInt64 => STAT_TAG_UINT64,
+        .Date => STAT_TAG_DATE,
+        .Date32 => STAT_TAG_DATE32,
+        .DateTime => STAT_TAG_DATETIME,
+        .Float32 => STAT_TAG_FLOAT32,
+        .Float64 => STAT_TAG_FLOAT64,
+        _ => STAT_TAG_NONE,
+    }
+}
+
+pub fn stat_tag_is_nullable(tag: u8) -> bool {
+    (tag & STAT_TAG_NULLABLE_BIT) != 0u8
+}
+
+pub fn stat_tag_base(tag: u8) -> u8 {
+    tag & 0x7fu8
+}
+
+pub fn stat_tag_is_signed(tag: u8) -> bool {
+    let b = stat_tag_base(tag)
+    b == STAT_TAG_INT8 || b == STAT_TAG_INT16 || b == STAT_TAG_INT32
+        || b == STAT_TAG_INT64 || b == STAT_TAG_DATE32
+}
+
+pub fn stat_tag_is_unsigned(tag: u8) -> bool {
+    let b = stat_tag_base(tag)
+    b == STAT_TAG_UINT8 || b == STAT_TAG_UINT16 || b == STAT_TAG_UINT32
+        || b == STAT_TAG_UINT64 || b == STAT_TAG_DATE || b == STAT_TAG_DATETIME
+}
+
+pub fn stat_tag_is_float(tag: u8) -> bool {
+    let b = stat_tag_base(tag)
+    b == STAT_TAG_FLOAT32 || b == STAT_TAG_FLOAT64
+}
+
+pub fn stat_tag_sum_kind(tag: u8) -> u8 {
+    if stat_tag_is_signed(tag) {
+        bh_storage.PART_STAT_SUM_I128
+    } else if stat_tag_is_unsigned(tag) {
+        bh_storage.PART_STAT_SUM_U128
+    } else if stat_tag_is_float(tag) {
+        bh_storage.PART_STAT_SUM_F64
+    } else {
+        bh_storage.PART_STAT_SUM_NONE
+    }
+}
+
+pub fn stat_tag_to_dtype(tag: u8) -> Option<bh_types.DataType> {
+    let base: bh_types.DataType = match stat_tag_base(tag) {
+        STAT_TAG_INT8 => .Int8,
+        STAT_TAG_INT16 => .Int16,
+        STAT_TAG_INT32 => .Int32,
+        STAT_TAG_INT64 => .Int64,
+        STAT_TAG_UINT8 => .UInt8,
+        STAT_TAG_UINT16 => .UInt16,
+        STAT_TAG_UINT32 => .UInt32,
+        STAT_TAG_UINT64 => .UInt64,
+        STAT_TAG_DATE => .Date,
+        STAT_TAG_DATE32 => .Date32,
+        STAT_TAG_DATETIME => .DateTime,
+        STAT_TAG_FLOAT32 => .Float32,
+        STAT_TAG_FLOAT64 => .Float64,
+        _ => return .None,
+    }
+    if stat_tag_is_nullable(tag) {
+        .Some(.Nullable(std.Box.new(base)))
+    } else {
+        .Some(base)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact 128-bit two's-complement addition helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn stat_u128_add_u64(lo: u64, hi: u64, v: u64) -> (u64, u64) {
+    let nlo = lo + v
+    let carry: u64 = if nlo < lo { 1u64 } else { 0u64 }
+    (nlo, hi + carry)
+}
+
+@overflow(wrap)
+pub fn stat_i128_add_i64(lo: u64, hi: u64, v: i64) -> (u64, u64) {
+    let vlo = v.to_u64()
+    let vhi: u64 = if v < 0i64 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    let nlo = lo + vlo
+    let carry: u64 = if nlo < lo { 1u64 } else { 0u64 }
+    (nlo, hi + vhi + carry)
+}
+
+@overflow(wrap)
+pub fn stat_u128_add_u128(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let nlo = a_lo + b_lo
+    let carry: u64 = if nlo < a_lo { 1u64 } else { 0u64 }
+    (nlo, a_hi + b_hi + carry)
+}
+
+@overflow(wrap)
+pub fn stat_i128_add_i128(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    stat_u128_add_u128(a_lo, a_hi, b_lo, b_hi)
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass column statistics accumulator
+// ---------------------------------------------------------------------------
+
+pub struct PartColStatsAcc {
+    pub name: str
+    pub dtype_tag: u8
+    pub sum_kind: u8
+    pub non_null_count: u64
+    pub has_minmax: bool
+    pub has_nan: bool
+    pub min_bits: u64
+    pub max_bits: u64
+    pub sum_lo: u64
+    pub sum_hi: u64
+    pub sum_f64: f64
+}
+
+pub fn PartColStatsAcc.new(name: str, dt: bh_types.DataType) -> Option<PartColStatsAcc> {
+    let tag = stat_dtype_tag(dt)
+    if tag == STAT_TAG_NONE {
+        return .None
+    }
+    .Some(PartColStatsAcc {
+        name: name.clone()
+        dtype_tag: tag
+        sum_kind: stat_tag_sum_kind(tag)
+        non_null_count: 0u64
+        has_minmax: false
+        has_nan: false
+        min_bits: 0u64
+        max_bits: 0u64
+        sum_lo: 0u64
+        sum_hi: 0u64
+        sum_f64: 0.0f64
+    })
+}
+
+priv fn acc_push_i64(mut acc: PartColStatsAcc, v: i64) {
+    if !acc.has_minmax {
+        acc.min_bits = v.to_u64()
+        acc.max_bits = v.to_u64()
+        acc.has_minmax = true
+    } else {
+        if v < acc.min_bits.to_i64() {
+            acc.min_bits = v.to_u64()
+        }
+        if v > acc.max_bits.to_i64() {
+            acc.max_bits = v.to_u64()
+        }
+    }
+    let (nlo, nhi) = stat_i128_add_i64(acc.sum_lo, acc.sum_hi, v)
+    acc.sum_lo = nlo
+    acc.sum_hi = nhi
+    acc.non_null_count += 1u64
+}
+
+priv fn acc_push_u64(mut acc: PartColStatsAcc, v: u64) {
+    if !acc.has_minmax {
+        acc.min_bits = v
+        acc.max_bits = v
+        acc.has_minmax = true
+    } else {
+        if v < acc.min_bits {
+            acc.min_bits = v
+        }
+        if v > acc.max_bits {
+            acc.max_bits = v
+        }
+    }
+    let (nlo, nhi) = stat_u128_add_u64(acc.sum_lo, acc.sum_hi, v)
+    acc.sum_lo = nlo
+    acc.sum_hi = nhi
+    acc.non_null_count += 1u64
+}
+
+priv fn acc_push_f64(mut acc: PartColStatsAcc, v: f64) {
+    acc.non_null_count += 1u64
+    acc.sum_f64 = acc.sum_f64 + v
+    if v != v {
+        acc.has_nan = true
+        return ()
+    }
+    if !acc.has_minmax {
+        acc.min_bits = bh_types.f64_to_bits(v)
+        acc.max_bits = bh_types.f64_to_bits(v)
+        acc.has_minmax = true
+    } else {
+        if v < bh_types.f64_from_bits(acc.min_bits) {
+            acc.min_bits = bh_types.f64_to_bits(v)
+        }
+        if v > bh_types.f64_from_bits(acc.max_bits) {
+            acc.max_bits = bh_types.f64_to_bits(v)
+        }
+    }
+}
+
+priv fn acc_push_defaults(mut acc: PartColStatsAcc, count: u64) {
+    if count == 0u64 {
+        return ()
+    }
+    if stat_tag_is_nullable(acc.dtype_tag) {
+        // Default for Nullable is NULL: does not change non_null_count, min, max, or sum.
+        return ()
+    }
+    if acc.sum_kind == bh_storage.PART_STAT_SUM_I128 {
+        if !acc.has_minmax {
+            acc.min_bits = 0u64
+            acc.max_bits = 0u64
+            acc.has_minmax = true
+        } else {
+            if 0i64 < acc.min_bits.to_i64() {
+                acc.min_bits = 0u64
+            }
+            if 0i64 > acc.max_bits.to_i64() {
+                acc.max_bits = 0u64
+            }
+        }
+        acc.non_null_count += count
+    } else if acc.sum_kind == bh_storage.PART_STAT_SUM_U128 {
+        if !acc.has_minmax {
+            acc.min_bits = 0u64
+            acc.max_bits = 0u64
+            acc.has_minmax = true
+        } else {
+            if 0u64 > acc.max_bits {
+                acc.max_bits = 0u64
+            }
+        }
+        acc.non_null_count += count
+    } else if acc.sum_kind == bh_storage.PART_STAT_SUM_F64 {
+        if !acc.has_minmax {
+            acc.min_bits = bh_types.f64_to_bits(0.0f64)
+            acc.max_bits = bh_types.f64_to_bits(0.0f64)
+            acc.has_minmax = true
+        } else {
+            if 0.0f64 < bh_types.f64_from_bits(acc.min_bits) {
+                acc.min_bits = bh_types.f64_to_bits(0.0f64)
+            }
+            if 0.0f64 > bh_types.f64_from_bits(acc.max_bits) {
+                acc.max_bits = bh_types.f64_to_bits(0.0f64)
+            }
+        }
+        acc.non_null_count += count
+    }
+}
+
+pub fn PartColStatsAcc.update_data(mut acc: PartColStatsAcc, data: bh_types.ColumnData) -> bool {
+    match data {
+        .Sparse(sc) => {
+            let ok = acc.update_data(sc.values.get().clone())
+            if !ok {
+                return false
+            }
+            let nz = sc.indices.len()
+            if sc.total_rows > nz {
+                acc_push_defaults(mut acc, sc.total_rows - nz)
+            }
+            true
+        },
+        .Nullable { inner, nulls } => {
+            acc.update_nullable_inner(inner.get().clone(), nulls.view_of())
+        },
+        .Int8(xs) => {
+            for x in xs {
+                acc_push_i64(mut acc, x.to_i64())
+            }
+            true
+        },
+        .Int16(xs) => {
+            for x in xs {
+                acc_push_i64(mut acc, x.to_i64())
+            }
+            true
+        },
+        .Int32(xs) => {
+            for x in xs {
+                acc_push_i64(mut acc, x.to_i64())
+            }
+            true
+        },
+        .Int64(xs) => {
+            for x in xs {
+                acc_push_i64(mut acc, x)
+            }
+            true
+        },
+        .Date32(xs) => {
+            for x in xs {
+                acc_push_i64(mut acc, x.to_i64())
+            }
+            true
+        },
+        .UInt8(xs) => {
+            for x in xs {
+                acc_push_u64(mut acc, x.to_u64())
+            }
+            true
+        },
+        .UInt16(xs) => {
+            for x in xs {
+                acc_push_u64(mut acc, x.to_u64())
+            }
+            true
+        },
+        .UInt32(xs) => {
+            for x in xs {
+                acc_push_u64(mut acc, x.to_u64())
+            }
+            true
+        },
+        .UInt64(xs) => {
+            for x in xs {
+                acc_push_u64(mut acc, x)
+            }
+            true
+        },
+        .Date(xs) => {
+            for x in xs {
+                acc_push_u64(mut acc, x.to_u64())
+            }
+            true
+        },
+        .DateTime(xs) => {
+            for x in xs {
+                acc_push_u64(mut acc, x.to_u64())
+            }
+            true
+        },
+        .Float32(xs) => {
+            for x in xs {
+                acc_push_f64(mut acc, x.to_f64())
+            }
+            true
+        },
+        .Float64(xs) => {
+            for x in xs {
+                acc_push_f64(mut acc, x)
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn PartColStatsAcc.update_nullable_inner(
+    mut acc: PartColStatsAcc,
+    inner: bh_types.ColumnData,
+    nulls: [u8],
+) -> bool {
+    let n = nulls.len()
+    match inner {
+        .Int8(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_i64(mut acc, xs[i].to_i64()) }
+                i += 1u64
+            }
+            true
+        },
+        .Int16(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_i64(mut acc, xs[i].to_i64()) }
+                i += 1u64
+            }
+            true
+        },
+        .Int32(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_i64(mut acc, xs[i].to_i64()) }
+                i += 1u64
+            }
+            true
+        },
+        .Int64(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_i64(mut acc, xs[i]) }
+                i += 1u64
+            }
+            true
+        },
+        .Date32(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_i64(mut acc, xs[i].to_i64()) }
+                i += 1u64
+            }
+            true
+        },
+        .UInt8(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_u64(mut acc, xs[i].to_u64()) }
+                i += 1u64
+            }
+            true
+        },
+        .UInt16(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_u64(mut acc, xs[i].to_u64()) }
+                i += 1u64
+            }
+            true
+        },
+        .UInt32(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_u64(mut acc, xs[i].to_u64()) }
+                i += 1u64
+            }
+            true
+        },
+        .UInt64(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_u64(mut acc, xs[i]) }
+                i += 1u64
+            }
+            true
+        },
+        .Date(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_u64(mut acc, xs[i].to_u64()) }
+                i += 1u64
+            }
+            true
+        },
+        .DateTime(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_u64(mut acc, xs[i].to_u64()) }
+                i += 1u64
+            }
+            true
+        },
+        .Float32(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_f64(mut acc, xs[i].to_f64()) }
+                i += 1u64
+            }
+            true
+        },
+        .Float64(xs) => {
+            let i: u64 = 0u64
+            while i < n && i < xs.len() {
+                if nulls[i] == 0u8 { acc_push_f64(mut acc, xs[i]) }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn PartColStatsAcc.finish(acc: PartColStatsAcc) -> PartColStatEntry {
+    let flags: u8 = STAT_FLAG_COMPLETE
+    if acc.has_minmax {
+        flags = flags | STAT_FLAG_HAS_MINMAX
+    }
+    if acc.has_nan {
+        flags = flags | STAT_FLAG_HAS_NAN
+    }
+    let sum_lo = acc.sum_lo
+    let sum_hi = acc.sum_hi
+    if acc.sum_kind == bh_storage.PART_STAT_SUM_I128
+        || acc.sum_kind == bh_storage.PART_STAT_SUM_U128
+    {
+        flags = flags | STAT_FLAG_SUM_VALID
+    } else if acc.sum_kind == bh_storage.PART_STAT_SUM_F64 {
+        sum_lo = bh_types.f64_to_bits(acc.sum_f64)
+        sum_hi = 0u64
+        flags = flags | STAT_FLAG_SUM_VALID
+    }
+    PartColStatEntry {
+        name: acc.name.clone()
+        dtype_tag: acc.dtype_tag
+        flags: flags
+        sum_kind: acc.sum_kind
+        non_null_count: acc.non_null_count
+        min_bits: acc.min_bits
+        max_bits: acc.max_bits
+        sum_lo: sum_lo
+        sum_hi: sum_hi
+    }
+}
+
+/// Computes exact per-column statistics for every supported column in `block`.
+pub fn compute_block_part_stats(
+    spec: bh_storage.TableSpec,
+    block: bh_types.Block,
+) -> PartStatsFile {
+    let entries: Vec<PartColStatEntry> = []
+    let ci: u64 = 0u64
+    while ci < spec.columns.len() && ci < block.columns.len() {
+        let col_spec = spec.columns[ci]
+        match PartColStatsAcc.new(col_spec.name, col_spec.dtype) {
+            .Some(acc) => {
+                if acc.update_data(block.columns[ci].data) {
+                    entries.push(acc.finish())
+                }
+            },
+            .None => (),
+        }
+        ci += 1u64
+    }
+    PartStatsFile {
+        row_count: block.rows
+        entries: entries
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Combining / merging exact column statistics
+// ---------------------------------------------------------------------------
+
+pub fn combine_part_col_stats(
+    a: PartColStatEntry,
+    b: PartColStatEntry,
+) -> Option<PartColStatEntry> {
+    if a.name != b.name || a.dtype_tag != b.dtype_tag || a.sum_kind != b.sum_kind {
+        return .None
+    }
+    let has_mm_a = (a.flags & STAT_FLAG_HAS_MINMAX) != 0u8
+    let has_mm_b = (b.flags & STAT_FLAG_HAS_MINMAX) != 0u8
+    let has_nan = ((a.flags | b.flags) & STAT_FLAG_HAS_NAN) != 0u8
+    let has_mm = has_mm_a || has_mm_b
+    let min_bits: u64 = 0u64
+    let max_bits: u64 = 0u64
+    if has_mm_a && !has_mm_b {
+        min_bits = a.min_bits
+        max_bits = a.max_bits
+    } else if !has_mm_a && has_mm_b {
+        min_bits = b.min_bits
+        max_bits = b.max_bits
+    } else if has_mm_a && has_mm_b {
+        if stat_tag_is_signed(a.dtype_tag) {
+            let amin = a.min_bits.to_i64()
+            let bmin = b.min_bits.to_i64()
+            let amax = a.max_bits.to_i64()
+            let bmax = b.max_bits.to_i64()
+            min_bits = if amin < bmin { a.min_bits } else { b.min_bits }
+            max_bits = if amax > bmax { a.max_bits } else { b.max_bits }
+        } else if stat_tag_is_unsigned(a.dtype_tag) {
+            min_bits = if a.min_bits < b.min_bits { a.min_bits } else { b.min_bits }
+            max_bits = if a.max_bits > b.max_bits { a.max_bits } else { b.max_bits }
+        } else if stat_tag_is_float(a.dtype_tag) {
+            let amin = bh_types.f64_from_bits(a.min_bits)
+            let bmin = bh_types.f64_from_bits(b.min_bits)
+            let amax = bh_types.f64_from_bits(a.max_bits)
+            let bmax = bh_types.f64_from_bits(b.max_bits)
+            min_bits = if amin < bmin { a.min_bits } else { b.min_bits }
+            max_bits = if amax > bmax { a.max_bits } else { b.max_bits }
+        }
+    }
+    let sum_valid_a = (a.flags & STAT_FLAG_SUM_VALID) != 0u8
+    let sum_valid_b = (b.flags & STAT_FLAG_SUM_VALID) != 0u8
+    let sum_valid = sum_valid_a && sum_valid_b
+    let sum_lo: u64 = 0u64
+    let sum_hi: u64 = 0u64
+    if sum_valid {
+        if a.sum_kind == bh_storage.PART_STAT_SUM_I128 {
+            let (lo, hi) = stat_i128_add_i128(a.sum_lo, a.sum_hi, b.sum_lo, b.sum_hi)
+            sum_lo = lo
+            sum_hi = hi
+        } else if a.sum_kind == bh_storage.PART_STAT_SUM_U128 {
+            let (lo, hi) = stat_u128_add_u128(a.sum_lo, a.sum_hi, b.sum_lo, b.sum_hi)
+            sum_lo = lo
+            sum_hi = hi
+        } else if a.sum_kind == bh_storage.PART_STAT_SUM_F64 {
+            let sf = bh_types.f64_from_bits(a.sum_lo) + bh_types.f64_from_bits(b.sum_lo)
+            sum_lo = bh_types.f64_to_bits(sf)
+            sum_hi = 0u64
+        } else {
+            sum_valid = false
+        }
+    }
+    let flags: u8 = STAT_FLAG_COMPLETE
+    if has_mm { flags = flags | STAT_FLAG_HAS_MINMAX }
+    if has_nan { flags = flags | STAT_FLAG_HAS_NAN }
+    if sum_valid { flags = flags | STAT_FLAG_SUM_VALID }
+    .Some(PartColStatEntry {
+        name: a.name.clone()
+        dtype_tag: a.dtype_tag
+        flags: flags
+        sum_kind: a.sum_kind
+        non_null_count: a.non_null_count + b.non_null_count
+        min_bits: min_bits
+        max_bits: max_bits
+        sum_lo: sum_lo
+        sum_hi: sum_hi
+    })
+}
+
+pub fn find_stat_entry(ps: PartStatsFile, col_name: str) -> Option<PartColStatEntry> {
+    let i: u64 = 0u64
+    while i < ps.entries.len() {
+        if ps.entries[i].name == col_name {
+            return .Some(ps.entries[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Merges two `PartStatsFile` objects describing the SAME part (different columns computed lazily).
+pub fn merge_part_stats_files(base: PartStatsFile, extra: PartStatsFile) -> PartStatsFile {
+    let entries = base.entries.clone()
+    for e in extra.entries {
+        let found = false
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].name == e.name {
+                entries[i] = e.clone()
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            entries.push(e.clone())
+        }
+    }
+    PartStatsFile {
+        row_count: base.row_count
+        entries: entries
+    }
+}
+
+/// Combines per-part statistics across multiple non-deduped parts into one merged part stats file.
+pub fn combine_part_stats_files(files: Vec<PartStatsFile>) -> Option<PartStatsFile> {
+    if files.len() == 0u64 {
+        return .Some(PartStatsFile { row_count: 0u64, entries: [] })
+    }
+    let total_rows: u64 = files[0u64].row_count
+    let acc_entries: Vec<PartColStatEntry> = files[0u64].entries.clone()
+    let fi: u64 = 1u64
+    while fi < files.len() {
+        let cur = files[fi]
+        total_rows += cur.row_count
+        let kept: Vec<PartColStatEntry> = []
+        for ae in acc_entries {
+            match find_stat_entry(cur, ae.name) {
+                .Some(be) => match combine_part_col_stats(ae, be) {
+                    .Some(merged) => kept.push(merged),
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        acc_entries = kept
+        fi += 1u64
+    }
+    .Some(PartStatsFile {
+        row_count: total_rows
+        entries: acc_entries
+    })
+}
+
+pub fn stat_entry_to_storage(
+    entry: PartColStatEntry,
+    row_count: u64,
+) -> Option<bh_storage.PartExactColStats> {
+    let dt = match stat_tag_to_dtype(entry.dtype_tag) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    .Some(bh_storage.PartExactColStats {
+        name: entry.name.clone()
+        dtype: dt
+        row_count: row_count
+        non_null_count: entry.non_null_count
+        has_minmax: (entry.flags & STAT_FLAG_HAS_MINMAX) != 0u8
+        has_nan: (entry.flags & STAT_FLAG_HAS_NAN) != 0u8
+        min_bits: entry.min_bits
+        max_bits: entry.max_bits
+        sum_kind: entry.sum_kind
+        sum_valid: (entry.flags & STAT_FLAG_SUM_VALID) != 0u8
+        sum_lo: entry.sum_lo
+        sum_hi: entry.sum_hi
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Binary format (magic + version + row_count + entries + FNV-1a u32 checksum)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn stats_fnv1a_32(data: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = (h ^ data[i].to_u32()) * 16777619u32
+        i += 1u64
+    }
+    h
+}
+
+pub fn encode_part_stats(ps: PartStatsFile) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(PART_STATS_MAGIC)
+    buf.push_u32_le(PART_STATS_VERSION)
+    buf.push_u64_le(ps.row_count)
+    buf.push_u32_le(ps.entries.len().to_u32())
+    for e in ps.entries {
+        let name_bytes = std.bytes.of_str(e.name)
+        buf.push_u32_le(name_bytes.len().to_u32())
+        buf.push_bytes(name_bytes)
+        buf.push_byte(e.dtype_tag)
+        buf.push_byte(e.flags)
+        buf.push_byte(e.sum_kind)
+        buf.push_byte(0u8)
+        buf.push_u64_le(e.non_null_count)
+        buf.push_u64_le(e.min_bits)
+        buf.push_u64_le(e.max_bits)
+        buf.push_u64_le(e.sum_lo)
+        buf.push_u64_le(e.sum_hi)
+    }
+    let csum = stats_fnv1a_32(buf.view_of())
+    buf.push_u32_le(csum)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn decode_part_stats(raw: [u8]) -> Option<PartStatsFile> {
+    // Minimum size: 8 (magic) + 4 (version) + 8 (row_count) + 4 (col_count) + 4 (csum) = 28.
+    if raw.len() < 28u64 {
+        return .None
+    }
+    let magic = std.bytes.of_str(PART_STATS_MAGIC)
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if raw[mi] != magic[mi] {
+            return .None
+        }
+        mi += 1u64
+    }
+    let payload_end = raw.len() - 4u64
+    let expected_csum = std.bytes.load_u32_le(raw, payload_end)
+    let actual_csum = stats_fnv1a_32(raw[0u64..payload_end])
+    if actual_csum != expected_csum {
+        return .None
+    }
+    let version = std.bytes.load_u32_le(raw, 8u64)
+    if version != PART_STATS_VERSION {
+        return .None
+    }
+    let row_count = std.bytes.load_u64_le(raw, 12u64)
+    let col_count = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    let pos: u64 = 24u64
+    let entries: Vec<PartColStatEntry> = Vec.with_capacity(col_count)
+    let ci: u64 = 0u64
+    while ci < col_count {
+        if pos + 4u64 > payload_end {
+            return .None
+        }
+        let name_len = std.bytes.load_u32_le(raw, pos).to_u64()
+        pos += 4u64
+        if pos + name_len + 44u64 > payload_end {
+            return .None
+        }
+        let name = try {
+            std.text.from_utf8_slice(raw[pos..(pos + name_len)])?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        pos += name_len
+        let dtype_tag = raw[pos]
+        let flags = raw[pos + 1u64]
+        let sum_kind = raw[pos + 2u64]
+        pos += 4u64
+        let non_null_count = std.bytes.load_u64_le(raw, pos)
+        let min_bits = std.bytes.load_u64_le(raw, pos + 8u64)
+        let max_bits = std.bytes.load_u64_le(raw, pos + 16u64)
+        let sum_lo = std.bytes.load_u64_le(raw, pos + 24u64)
+        let sum_hi = std.bytes.load_u64_le(raw, pos + 32u64)
+        pos += 40u64
+        entries.push(PartColStatEntry {
+            name: name
+            dtype_tag: dtype_tag
+            flags: flags
+            sum_kind: sum_kind
+            non_null_count: non_null_count
+            min_bits: min_bits
+            max_bits: max_bits
+            sum_lo: sum_lo
+            sum_hi: sum_hi
+        })
+        ci += 1u64
+    }
+    if pos != payload_end {
+        return .None
+    }
+    .Some(PartStatsFile {
+        row_count: row_count
+        entries: entries
+    })
+}
+
+// ---------------------------------------------------------------------------
+// On-disk persistence under `<table_dir>/.bh_part_stats/<part_name>.stats`
+// ---------------------------------------------------------------------------
+
+pub fn part_stats_dir(tdir: str) -> str {
+    "$tdir/$PART_STATS_DIR"
+}
+
+pub fn part_stats_path(tdir: str, part_name: str) -> str {
+    "$tdir/$PART_STATS_DIR/$part_name.stats"
+}
+
+pub fn read_part_stats_disk(
+    tdir: str,
+    part_name: str,
+) -> Option<PartStatsFile> needs { std.sys.Fs } {
+    let path = part_stats_path(tdir, part_name)
+    let raw = try {
+        if !fs_exists(path)? {
+            return .None
+        }
+        fs_read(path)?
+    } catch {
+        bh_storage.Error { .. } => return .None,
+    }
+    decode_part_stats(raw.view_of())
+}
+
+pub fn write_part_stats_disk(
+    tdir: str,
+    part_name: str,
+    ps: PartStatsFile,
+    tmp_seq: u64,
+) -> bool needs { std.sys.Fs } {
+    let sdir = part_stats_dir(tdir)
+    let tmp_path = "$sdir/.tmp_${part_name}_${tmp_seq}.stats"
+    let dest = part_stats_path(tdir, part_name)
+    let bytes = encode_part_stats(ps)
+    let ok = try {
+        if !fs_exists(sdir)? {
+            fs_make_dir_all(sdir)?
+        }
+        fs_write(tmp_path, bytes.view_of())?
+        fs_sync_file(tmp_path)?
+        fs_rename(tmp_path, dest)?
+        fs_sync_dir(sdir)?
+        true
+    } catch {
+        bh_storage.Error { .. } => false,
+    }
+    if !ok {
+        let _cleaned = try {
+            if fs_exists(tmp_path)? {
+                fs_remove_tree(tmp_path)?
+            }
+            true
+        } catch {
+            bh_storage.Error { .. } => false,
+        }
+    }
+    ok
+}
+
+pub fn remove_part_stats_disk(tdir: str, part_name: str) needs { std.sys.Fs } {
+    let path = part_stats_path(tdir, part_name)
+    let _removed = try {
+        if fs_exists(path)? {
+            fs_remove_tree(path)?
+        }
+        true
+    } catch {
+        bh_storage.Error { .. } => false,
+    }
+}
+
+pub fn remove_parts_stats_disk(tdir: str, part_names: Vec<str>) needs { std.sys.Fs } {
+    for name in part_names {
+        remove_part_stats_disk(tdir, name)
+    }
+}
+
+pub fn persist_part_stats(
+    stats_cache: PartStatsCache,
+    tdir: str,
+    part_name: str,
+    ps: PartStatsFile,
+) needs { std.sys.Fs } {
+    let merged = stats_cache.merge_put(tdir, part_name, ps)
+    let seq = stats_cache.next_tmp_seq()
+    let _ = write_part_stats_disk(tdir, part_name, merged, seq)
+}
+
+/// Combines source parts' `.stats` files (from cache or disk) when all sources have
+/// complete stats for non-deduplicating merges, then persists stats for `new_part_name`.
+pub fn try_combine_and_persist_merged_stats(
+    stats_cache: PartStatsCache,
+    tdir: str,
+    source_names: Vec<str>,
+    new_part_name: str,
+) -> bool needs { std.sys.Fs } {
+    let files: Vec<PartStatsFile> = Vec.with_capacity(source_names.len())
+    for sname in source_names {
+        let got: Option<PartStatsFile> = match stats_cache.get(tdir, sname) {
+            .Some(ps) => .Some(ps),
+            .None => match read_part_stats_disk(tdir, sname) {
+                .Some(ps) => {
+                    let _ = stats_cache.merge_put(tdir, sname, ps.clone())
+                    .Some(ps)
+                },
+                .None => .None,
+            },
+        }
+        match got {
+            .Some(ps) => files.push(ps),
+            .None => return false,
+        }
+    }
+    match combine_part_stats_files(files) {
+        .Some(combined) => {
+            if combined.entries.len() == 0u64 && files.len() > 0u64 && files[0u64].entries.len() > 0u64 {
+                return false
+            }
+            persist_part_stats(stats_cache, tdir, new_part_name, combined)
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy backfill for pre-existing parts without `.stats`
+// ---------------------------------------------------------------------------
+
+priv fn spec_column_dtype(spec: bh_storage.TableSpec, col_name: str) -> Option<bh_types.DataType> {
+    let i: u64 = 0u64
+    while i < spec.columns.len() {
+        if spec.columns[i].name == col_name {
+            return .Some(spec.columns[i].dtype.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Scans ONLY the requested `col_names` of an existing on-disk part using `MergePartCursor`
+/// to compute exact `PartColStatEntry` records for lazy backfill.
+pub fn compute_part_columns_stats_lazy(
+    part_dir: str,
+    spec: bh_storage.TableSpec,
+    col_names: Vec<str>,
+    expected_rows: u64,
+) -> Option<PartStatsFile> needs { std.sys.Fs, bh_codec.Codecs } {
+    if col_names.len() == 0u64 {
+        return .Some(PartStatsFile { row_count: expected_rows, entries: [] })
+    }
+    let accs: Vec<PartColStatsAcc> = Vec.with_capacity(col_names.len())
+    for cname in col_names {
+        let dt = match spec_column_dtype(spec, cname) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        match PartColStatsAcc.new(cname, dt) {
+            .Some(a) => accs.push(a),
+            .None => return .None,
+        }
+    }
+    let cur = try {
+        MergePartCursor.open(part_dir)?
+    } catch {
+        bh_storage.Error { .. } => return .None,
+    }
+    defer MergePartCursor.close(move cur)
+    let marks = cur.mark_count()
+    let ai: u64 = 0u64
+    while ai < accs.len() {
+        let cname = accs[ai].name.clone()
+        let mi: u64 = 0u64
+        while mi < marks {
+            let (col_data, _rows) = try {
+                cur.read_column_granule(mi, cname)?
+            } catch {
+                bh_storage.Error { .. } => return .None,
+            }
+            if !accs[ai].update_data(col_data) {
+                return .None
+            }
+            mi += 1u64
+        }
+        ai += 1u64
+    }
+    let entries: Vec<PartColStatEntry> = Vec.with_capacity(accs.len())
+    for a in accs {
+        entries.push(a.finish())
+    }
+    .Some(PartStatsFile {
+        row_count: expected_rows
+        entries: entries
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+priv fn ps_test_schema() -> bh_storage.TableSpec {
+    bh_storage.TableSpec {
+        database: "default"
+        name: "hits_ps"
+        engine: .MergeTree
+        columns: [
+            bh_storage.ColumnDef { name: "id", dtype: .UInt64, codec: "" },
+            bh_storage.ColumnDef { name: "user_id", dtype: .Int64, codec: "" },
+            bh_storage.ColumnDef { name: "adv", dtype: .UInt8, codec: "" },
+            bh_storage.ColumnDef { name: "width", dtype: .UInt16, codec: "" },
+            bh_storage.ColumnDef { name: "neg16", dtype: .Int16, codec: "" },
+            bh_storage.ColumnDef { name: "ev_date", dtype: .Date, codec: "" },
+            bh_storage.ColumnDef { name: "d32", dtype: .Date32, codec: "" },
+            bh_storage.ColumnDef { name: "fval", dtype: .Float64, codec: "" },
+            bh_storage.ColumnDef { name: "opt_i64", dtype: .Nullable(std.Box.new(.Int64)), codec: "" },
+        ]
+        order_by: ["id"]
+        index_granularity: 2u64
+        default_codec: "LZ4"
+        create_sql: ""
+    }
+}
+
+priv fn ps_test_block(
+    ids: Vec<u64>,
+    user_ids: Vec<i64>,
+    advs: Vec<u8>,
+    widths: Vec<u16>,
+    neg16s: Vec<i16>,
+    dates: Vec<u16>,
+    d32s: Vec<i32>,
+    fvals: Vec<f64>,
+    opt_vals: Vec<Option<i64>>,
+) -> bh_types.Block {
+    let n = ids.len()
+    let opt_inner: Vec<i64> = Vec.with_capacity(n)
+    let opt_nulls: Vec<u8> = Vec.with_capacity(n)
+    for ov in opt_vals {
+        match ov {
+            .Some(v) => {
+                opt_inner.push(v)
+                opt_nulls.push(0u8)
+            },
+            .None => {
+                opt_inner.push(0i64)
+                opt_nulls.push(1u8)
+            },
+        }
+    }
+    bh_types.Block {
+        columns: [
+            bh_types.Column { name: "id", dtype: .UInt64, data: .UInt64(ids.clone()) },
+            bh_types.Column { name: "user_id", dtype: .Int64, data: .Int64(user_ids.clone()) },
+            bh_types.Column { name: "adv", dtype: .UInt8, data: .UInt8(advs.clone()) },
+            bh_types.Column { name: "width", dtype: .UInt16, data: .UInt16(widths.clone()) },
+            bh_types.Column { name: "neg16", dtype: .Int16, data: .Int16(neg16s.clone()) },
+            bh_types.Column { name: "ev_date", dtype: .Date, data: .Date(dates.clone()) },
+            bh_types.Column { name: "d32", dtype: .Date32, data: .Date32(d32s.clone()) },
+            bh_types.Column { name: "fval", dtype: .Float64, data: .Float64(fvals.clone()) },
+            bh_types.Column {
+                name: "opt_i64"
+                dtype: .Nullable(std.Box.new(.Int64))
+                data: .Nullable {
+                    inner: std.Box.new(.Int64(opt_inner))
+                    nulls: opt_nulls
+                }
+            },
+        ]
+        rows: n
+    }
+}
+
+test "part_stats: encode decode roundtrip and corruption rejection" {
+    let ps = PartStatsFile {
+        row_count: 1234u64
+        entries: [
+            PartColStatEntry {
+                name: "user_id"
+                dtype_tag: STAT_TAG_INT64
+                flags: STAT_FLAG_HAS_MINMAX | STAT_FLAG_SUM_VALID | STAT_FLAG_COMPLETE
+                sum_kind: bh_storage.PART_STAT_SUM_I128
+                non_null_count: 1234u64
+                min_bits: (-999i64).to_u64()
+                max_bits: 777i64.to_u64()
+                sum_lo: 0x1234_5678_9abc_def0u64
+                sum_hi: 0xffff_ffff_ffff_ffffu64
+            },
+        ]
+    }
+    let enc = encode_part_stats(ps.clone())
+    assert decode_part_stats(enc.view_of()) == .Some(ps)
+    // Flip a byte -> checksum mismatch must reject.
+    let corrupt = enc.clone()
+    corrupt[15u64] = corrupt[15u64] ^ 0x55u8
+    assert decode_part_stats(corrupt.view_of()) is .None
+    // Truncate -> must reject.
+    assert decode_part_stats(enc.view_of()[0u64..(enc.len() - 3u64)]) is .None
+}
+
+test "part_stats: wrapping i128 and u128 sums match 64-bit wrapping scan semantics" {
+    let a = PartColStatsAcc.new("s", .Int64) ?? fail table_err("acc")
+    // Two large positive values that wrap signed i64 but are exact in i128!
+    let _ = a.update_data(.Int64([7_000_000_000_000_000_000i64, 7_000_000_000_000_000_000i64, -5i64]))
+    let e = a.finish()
+    assert e.non_null_count == 3u64
+    assert e.min_bits.to_i64() == -5i64
+    assert e.max_bits.to_i64() == 7_000_000_000_000_000_000i64
+    // Low 64 bits MUST match 64-bit wrapping sum bit-for-bit.
+    let expected_wrap = (7_000_000_000_000_000_000i64.to_u64()
+        .wrapping_add(7_000_000_000_000_000_000i64.to_u64())
+        .wrapping_add((-5i64).to_u64()))
+    assert e.sum_lo == expected_wrap
+    // High 64 bits carry the exact overflow (13999999999999999995 < 2^64 so hi == 0).
+    assert e.sum_hi == 0u64
+
+    let au = PartColStatsAcc.new("u", .UInt64) ?? fail table_err("accu")
+    let _ = au.update_data(.UInt64([std.u64.MAX, 10u64]))
+    let eu = au.finish()
+    assert eu.sum_lo == 9u64
+    assert eu.sum_hi == 1u64
+    assert eu.min_bits == 10u64
+    assert eu.max_bits == std.u64.MAX
+}
+
+test "part_stats: MergeTree empty, multi-part, merge, lazy backfill, and ClickHouse part safety" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, bh_codec.DefaultCodecs } {
+    let tmp = std.r#test.TempDir.with_prefix("bh_part_stats_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let data_dir = std.r#test.TempDir.path(tmp)
+    let cfg = Config {
+        data_dir: data_dir.clone()
+        default_index_granularity: 2u64
+        default_codec: .Lz4
+        compaction_codec: .Lz4
+    }
+    provide {
+        MergeTreeLayer(cfg)
+    } {
+        let spec = ps_test_schema()
+        bh_storage.TableStore.create_table(spec)?
+        let cols: Vec<str> = ["id", "user_id", "adv", "width", "neg16", "ev_date", "d32", "fval", "opt_i64"]
+
+        // 1. Empty table stats.
+        let empty = bh_storage.TableStore.part_exact_stats("default", "hits_ps", cols)?
+            ?? fail table_err("expected empty table stats")
+        assert empty.row_count == 0u64
+        assert empty.part_count == 0u64
+        assert !empty.columns[1u64].has_minmax
+        assert empty.columns[8u64].non_null_count == 0u64
+
+        // 2. Insert two parts (with negative Int64, wrapping UserID-like values, NULLs, Date).
+        let b1 = ps_test_block(
+            [1u64, 2u64, 3u64],
+            [7_000_000_000_000_000_000i64, -42i64, 100i64],
+            [0u8, 5u8, 2u8],
+            [1920u16, 1280u16, 800u16],
+            [-10i16, 30i16, -5i16],
+            [15900u16, 15910u16, 15905u16],
+            [-100i32, 200i32, 0i32],
+            [1.5f64, -2.5f64, 3.0f64],
+            [.Some(10i64), .None, .Some(-20i64)],
+        )
+        let b2 = ps_test_block(
+            [4u64, 5u64],
+            [7_000_000_000_000_000_000i64, -1000i64],
+            [1u8, 10u8],
+            [1440u16, 2560u16],
+            [50i16, -100i16],
+            [15895u16, 15920u16],
+            [-500i32, 50i32],
+            [0.25f64, 9.75f64],
+            [.None, .Some(50i64)],
+        )
+        bh_storage.TableStore.insert("default", "hits_ps", b1)?
+        bh_storage.TableStore.insert("default", "hits_ps", b2)?
+
+        // Verify no `.stats` file exists inside any ClickHouse part directory.
+        let tdir = table_dir(data_dir, "default", "hits_ps")
+        let parts_before = bh_storage.TableStore.list_parts("default", "hits_ps")?
+        assert parts_before.len() == 2u64
+        for p in parts_before {
+            let p_entries = fs_list("$tdir/${p.name}")?
+            for pe in p_entries {
+                assert !pe.name.ends_with(".stats")
+            }
+            assert fs_exists(part_stats_path(tdir, p.name))?
+        }
+
+        let st = bh_storage.TableStore.part_exact_stats("default", "hits_ps", cols)?
+            ?? fail table_err("expected multi-part stats")
+        assert st.row_count == 5u64
+        assert st.part_count == 2u64
+        // user_id: min=-1000, max=7e18, wrapping sum_lo matches scan.
+        let exp_uid_sum = 7_000_000_000_000_000_000i64.to_u64()
+            .wrapping_add((-42i64).to_u64())
+            .wrapping_add(100u64)
+            .wrapping_add(7_000_000_000_000_000_000i64.to_u64())
+            .wrapping_add((-1000i64).to_u64())
+        assert st.columns[1u64].min_bits.to_i64() == -1000i64
+        assert st.columns[1u64].max_bits.to_i64() == 7_000_000_000_000_000_000i64
+        assert st.columns[1u64].sum_lo == exp_uid_sum
+        // Q02 shape: SUM(adv)=18, COUNT(*)=5, AVG(width)=(1920+1280+800+1440+2560)/5=1600.
+        assert st.columns[2u64].sum_lo == 18u64
+        assert st.columns[3u64].sum_lo == 8000u64
+        // Q06 shape: MIN(ev_date)=15895, MAX(ev_date)=15920.
+        assert st.columns[5u64].min_bits == 15895u64
+        assert st.columns[5u64].max_bits == 15920u64
+        // Q29 shape: SUM(width + 10) = 8000 + 10 * 5 = 8050.
+        assert st.columns[3u64].sum_lo.wrapping_add(10u64.wrapping_mul(st.row_count)) == 8050u64
+        // Nullable opt_i64: non_null=3, min=-20, max=50, sum=40.
+        assert st.columns[8u64].non_null_count == 3u64
+        assert st.columns[8u64].min_bits.to_i64() == -20i64
+        assert st.columns[8u64].max_bits.to_i64() == 50i64
+        assert st.columns[8u64].sum_lo.to_i64() == 40i64
+
+        // 3. Merge parts -> O(1) combined stats match identically.
+        bh_storage.TableStore.optimize("default", "hits_ps", true)?
+        let parts_after = bh_storage.TableStore.list_parts("default", "hits_ps")?
+        assert parts_after.len() == 1u64
+        let st_merged = bh_storage.TableStore.part_exact_stats("default", "hits_ps", cols)?
+            ?? fail table_err("expected post-merge stats")
+        assert st_merged.row_count == 5u64
+        assert st_merged.part_count == 1u64
+        assert st_merged.columns[1u64].sum_lo == exp_uid_sum
+        assert st_merged.columns[2u64].sum_lo == 18u64
+        assert st_merged.columns[3u64].sum_lo == 8000u64
+        assert st_merged.columns[5u64].min_bits == 15895u64
+        assert st_merged.columns[5u64].max_bits == 15920u64
+        assert st_merged.columns[8u64].non_null_count == 3u64
+        assert st_merged.columns[8u64].sum_lo.to_i64() == 40i64
+
+        // 4. Truncate invalidates stats cleanly back to empty table.
+        bh_storage.TableStore.truncate_table("default", "hits_ps", false)?
+        let st_trunc = bh_storage.TableStore.part_exact_stats("default", "hits_ps", cols)?
+            ?? fail table_err("expected post-truncate stats")
+        assert st_trunc.row_count == 0u64
+        assert st_trunc.part_count == 0u64
+    }
+
+    // 5. Simulate pre-existing ClickBench part (delete `.bh_part_stats/` completely!)
+    //    and reopen in a fresh layer to verify lazy backfill + atomic persistence.
+    provide {
+        MergeTreeLayer(cfg)
+    } {
+        let b = ps_test_block(
+            [1u64, 2u64],
+            [-5i64, 15i64],
+            [3u8, 7u8],
+            [1024u16, 2048u16],
+            [-1i16, 2i16],
+            [16000u16, 16010u16],
+            [-10i32, 20i32],
+            [1.0f64, 2.0f64],
+            [.Some(4i64), .None],
+        )
+        bh_storage.TableStore.insert("default", "hits_ps", b)?
+        let tdir = table_dir(data_dir, "default", "hits_ps")
+        fs_remove_tree(part_stats_dir(tdir))?
+        assert !fs_exists(part_stats_dir(tdir))?
+    }
+    provide {
+        MergeTreeLayer(cfg)
+    } {
+        let st_lazy = bh_storage.TableStore.part_exact_stats(
+            "default", "hits_ps", ["ev_date", "width", "opt_i64"]
+        )? ?? fail table_err("expected lazy backfill stats")
+        assert st_lazy.row_count == 2u64
+        assert st_lazy.columns[0u64].min_bits == 16000u64
+        assert st_lazy.columns[0u64].max_bits == 16010u64
+        assert st_lazy.columns[1u64].sum_lo == 3072u64
+        assert st_lazy.columns[2u64].non_null_count == 1u64
+        assert st_lazy.columns[2u64].sum_lo.to_i64() == 4i64
+        // Disk `.stats` file was atomically recreated!
+        let tdir = table_dir(data_dir, "default", "hits_ps")
+        let parts = bh_storage.TableStore.list_parts("default", "hits_ps")?
+        assert fs_exists(part_stats_path(tdir, parts[0u64].name))?
+    }
+    }
+}

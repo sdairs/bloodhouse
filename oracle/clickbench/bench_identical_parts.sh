@@ -15,11 +15,17 @@ REMOTE="rust-worker"
 LOCAL_MODE=0
 REMOTE_DIR_OVERRIDE=""
 CODEC="zstd_t64"
+ENGINE="local"
 MODE="gate"
 QUERIES="all"
 SPILL_SUBSET_QUERIES="8,9,12,13,14,15,16,17,18,28,32,33,34"
 TIMEOUT="600"
 RUNS="3"
+BH_PORT="18124"
+CH_PORT="18125"
+CH_TCP_PORT="19125"
+CH_INTERSERVER_PORT="19126"
+WARMUP_QUERIES=""
 SKIP_BUILD=0
 SKIP_CH=0
 REFRESH_CH=0
@@ -42,11 +48,18 @@ Options:
   --local             Run directly on this host without SSH/rsync
   --remote-dir PATH   Work/build dir (default: \$HOME/builds/bloodhouse/p5_w5a)
   --codec CODEC       zstd_t64 (from ch_100m_db) or lz4 (default: zstd_t64)
+  --engine ENGINE     local (fresh CLI process) or server (persistent HTTP, 0ms startup) (default: ${ENGINE})
+  --server            Shorthand for --engine server
   --mode MODE         gate, inmem, spill, spill-subset, or both (default: gate)
   --queries SPEC      Query indices for run_clickbench.py (default: all)
+  --warmup-queries S  Optional comma-separated warmup query indices (server engine)
   --timeout SECS      Per-query timeout in seconds (default: ${TIMEOUT})
   --runs N            Number of hot runs per engine/mode (default: ${RUNS})
-  --skip-build        Reuse the existing remote bloodhouse-local binary
+  --bh-port PORT      Preferred BloodHouse HTTP port (default: ${BH_PORT}; auto-fallback if busy)
+  --ch-port PORT      Preferred ClickHouse HTTP port (default: ${CH_PORT}; auto-fallback if busy)
+  --ch-tcp-port PORT  Preferred ClickHouse TCP port (default: ${CH_TCP_PORT}; auto-fallback if busy)
+  --ch-interserver-port PORT  Preferred ClickHouse interserver port (default: ${CH_INTERSERVER_PORT})
+  --skip-build        Reuse existing bloodhouse binary (local mode checks dist/bloodhouse-server)
   --refresh-ch        Run ClickHouse 27.1 live and refresh cached baseline
   --skip-ch           Never run ClickHouse live (still show cached baseline)
   --no-ch-baseline    Do not show a cached ClickHouse baseline
@@ -55,9 +68,14 @@ Options:
   --rebuild-lz4-parts Force rebuilding shared prepared LZ4 source parts
   --lto MODE          Blood LTO mode: off, thin, or full (default: ${LTO_MODE})
   --opt LEVEL         Blood optimizer level (default: ${OPT_LEVEL})
-  --sut-args ARGS     Extra bloodhouse-local args appended to mode args
+  --sut-args ARGS     Extra bloodhouse-local / bloodhouse-server args appended to mode args
   --out-dir DIR       Local directory for fetched JSON reports
   -h, --help          Show this help
+
+Engines:
+  local:        Fresh-process bloodhouse-local vs clickhouse local (legacy default)
+  server:       Persistent bloodhouse-server vs clickhouse server over HTTP keep-alive
+                (ClickBench-faithful 0 ms startup, 3 consecutive tries per query, VmHWM RSS)
 
 Modes:
   gate:         43/43 inmem + 13-query 3 GiB spill-subset (default phase gate)
@@ -87,6 +105,13 @@ while [[ $# -gt 0 ]]; do
             CODEC="$2"; shift 2 ;;
         --codec=*)
             CODEC="${1#*=}"; shift ;;
+        --engine)
+            [[ $# -ge 2 ]] || { echo "error: --engine requires a value" >&2; exit 2; }
+            ENGINE="$2"; shift 2 ;;
+        --engine=*)
+            ENGINE="${1#*=}"; shift ;;
+        --server)
+            ENGINE="server"; shift ;;
         --mode)
             [[ $# -ge 2 ]] || { echo "error: --mode requires a value" >&2; exit 2; }
             MODE="$2"; shift 2 ;;
@@ -97,6 +122,31 @@ while [[ $# -gt 0 ]]; do
             QUERIES="$2"; shift 2 ;;
         --queries=*)
             QUERIES="${1#*=}"; shift ;;
+        --warmup-queries)
+            [[ $# -ge 2 ]] || { echo "error: --warmup-queries requires a value" >&2; exit 2; }
+            WARMUP_QUERIES="$2"; shift 2 ;;
+        --warmup-queries=*)
+            WARMUP_QUERIES="${1#*=}"; shift ;;
+        --bh-port)
+            [[ $# -ge 2 ]] || { echo "error: --bh-port requires a value" >&2; exit 2; }
+            BH_PORT="$2"; shift 2 ;;
+        --bh-port=*)
+            BH_PORT="${1#*=}"; shift ;;
+        --ch-port)
+            [[ $# -ge 2 ]] || { echo "error: --ch-port requires a value" >&2; exit 2; }
+            CH_PORT="$2"; shift 2 ;;
+        --ch-port=*)
+            CH_PORT="${1#*=}"; shift ;;
+        --ch-tcp-port)
+            [[ $# -ge 2 ]] || { echo "error: --ch-tcp-port requires a value" >&2; exit 2; }
+            CH_TCP_PORT="$2"; shift 2 ;;
+        --ch-tcp-port=*)
+            CH_TCP_PORT="${1#*=}"; shift ;;
+        --ch-interserver-port)
+            [[ $# -ge 2 ]] || { echo "error: --ch-interserver-port requires a value" >&2; exit 2; }
+            CH_INTERSERVER_PORT="$2"; shift 2 ;;
+        --ch-interserver-port=*)
+            CH_INTERSERVER_PORT="${1#*=}"; shift ;;
         --timeout)
             [[ $# -ge 2 ]] || { echo "error: --timeout requires a value" >&2; exit 2; }
             TIMEOUT="$2"; shift 2 ;;
@@ -154,6 +204,10 @@ case "$CODEC" in
     zstd_t64|lz4) ;;
     *) echo "error: --codec must be zstd_t64 or lz4 (got: ${CODEC})" >&2; exit 2 ;;
 esac
+case "$ENGINE" in
+    local|server) ;;
+    *) echo "error: --engine must be local or server (got: ${ENGINE})" >&2; exit 2 ;;
+esac
 case "$MODE" in
     gate|inmem|spill|spill-subset|both) ;;
     *) echo "error: --mode must be gate, inmem, spill, spill-subset, or both (got: ${MODE})" >&2; exit 2 ;;
@@ -169,6 +223,13 @@ if [[ "$RUNS" -lt 1 ]]; then
     echo "error: --runs must be >= 1 (got: ${RUNS})" >&2
     exit 2
 fi
+for _port_var in BH_PORT CH_PORT CH_TCP_PORT CH_INTERSERVER_PORT; do
+    _port_val="${!_port_var}"
+    if ! [[ "$_port_val" =~ ^[0-9]+$ ]] || [[ "$_port_val" -gt 65535 ]]; then
+        echo "error: ${_port_var} must be an integer 0..65535 (got: ${_port_val})" >&2
+        exit 2
+    fi
+done
 if ! [[ "$TIMEOUT" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "error: --timeout must be numeric seconds (got: ${TIMEOUT})" >&2
     exit 2
@@ -208,21 +269,48 @@ else
 fi
 
 SUT_BIN="${REMOTE_ROOT}/bloodhouse-local"
+SUT_SERVER_BIN="${REMOTE_ROOT}/bloodhouse-server"
+if [[ "$LOCAL_MODE" -eq 1 && "$ENGINE" == "server" && "$SKIP_BUILD" -eq 1 && ! -x "$SUT_SERVER_BIN" && -x "${REPO_ROOT}/dist/bloodhouse-server" ]]; then
+    SUT_SERVER_BIN="${REPO_ROOT}/dist/bloodhouse-server"
+fi
 ORACLE_BIN="${REMOTE_HOME}/data/clickbench/bin/clickhouse"
 DATA_DIR="${REMOTE_HOME}/data/clickbench/hits_100m_parquet"
 ORACLE_REF="${REMOTE_HOME}/data/clickbench/oracle_100m_ref"
 SRC_CH_DB="${REMOTE_HOME}/data/clickbench/ch_100m_db"
 SHARED_BASELINES_DIR="${REMOTE_HOME}/data/clickbench/baselines"
 SHARED_LZ4_PARTS_DIR="${REMOTE_HOME}/data/clickbench/src_parts_lz4"
-REPORT_DIR="${REMOTE_ROOT}/reports/identical_${CODEC}"
+if [[ "$ENGINE" == "server" ]]; then
+    REPORT_DIR="${REMOTE_ROOT}/reports/identical_${CODEC}_server"
+else
+    REPORT_DIR="${REMOTE_ROOT}/reports/identical_${CODEC}"
+fi
 
 if [[ -z "$OUT_DIR" ]]; then
-    OUT_DIR="${SCRIPT_DIR}/identical_parts_${CODEC}"
+    if [[ "$ENGINE" == "server" ]]; then
+        OUT_DIR="${SCRIPT_DIR}/identical_parts_${CODEC}_server"
+    else
+        OUT_DIR="${SCRIPT_DIR}/identical_parts_${CODEC}"
+    fi
+fi
+
+LOCAL_SCRIPT_DIR=""
+if [[ "$LOCAL_MODE" -eq 1 ]]; then
+    LOCAL_SCRIPT_DIR="$SCRIPT_DIR"
 fi
 
 if [[ "$REMOTE_ROOT" == "$SRC_CH_DB" || "$REMOTE_ROOT" == "$SRC_CH_DB/"* ]]; then
     echo "error: refusing to use source ClickHouse DB as remote work dir" >&2
     exit 2
+fi
+
+if [[ "$ENGINE" == "server" ]]; then
+    BUILD_TARGET="apps/bloodhouse_server"
+    BUILD_OUT="$SUT_SERVER_BIN"
+    BUILD_LABEL="bloodhouse-server"
+else
+    BUILD_TARGET="apps/bloodhouse_local"
+    BUILD_OUT="$SUT_BIN"
+    BUILD_LABEL="bloodhouse-local"
 fi
 
 SYNC_BUILD_S=0
@@ -246,11 +334,11 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
                 --exclude='__pycache__' \
                 . | tar -xf - -C "${REMOTE_ROOT}/oracle"
         fi
-        echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} locally"
+        echo "==> Building ${BUILD_LABEL} --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} locally"
         (
             cd "${REPO_ROOT}"
             "${REMOTE_HOME}/.blood/bin/blood" pkg fetch
-            "${REMOTE_HOME}/.blood/bin/blood" build apps/bloodhouse_local --release --opt "${OPT_LEVEL}" --lto "${LTO_MODE}" -o "${SUT_BIN}"
+            "${REMOTE_HOME}/.blood/bin/blood" build "${BUILD_TARGET}" --release --opt "${OPT_LEVEL}" --lto "${LTO_MODE}" -o "${BUILD_OUT}"
         )
     else
         echo "==> Syncing ${REPO_ROOT} -> ${REMOTE}:${REMOTE_ROOT}/"
@@ -266,6 +354,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
                 --exclude='oracle/clickbench/*.json' \
                 --exclude='__pycache__/' \
                 --exclude='bloodhouse-local' \
+                --exclude='bloodhouse-server' \
                 --exclude='sut_state_*/' \
                 --exclude='traces_*/' \
                 --exclude='reports/' \
@@ -287,6 +376,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
                 --exclude='./oracle/clickbench/*.json' \
                 --exclude='__pycache__' \
                 --exclude='./bloodhouse-local' \
+                --exclude='./bloodhouse-server' \
                 --exclude='./sut_state_*' \
                 --exclude='./traces_*' \
                 --exclude='./reports' \
@@ -299,12 +389,12 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
                 . | ssh "$REMOTE" "tar -xzf - -C '${REMOTE_ROOT}'"
         fi
 
-        echo "==> Building bloodhouse-local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
-        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build apps/bloodhouse_local --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${SUT_BIN}\"'"
+        echo "==> Building ${BUILD_LABEL} --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} on ${REMOTE}"
+        ssh "$REMOTE" "bash -lc 'set -euo pipefail; cd \"${REMOTE_ROOT}\"; \"${REMOTE_HOME}/.blood/bin/blood\" pkg fetch; \"${REMOTE_HOME}/.blood/bin/blood\" build ${BUILD_TARGET} --release --opt ${OPT_LEVEL} --lto ${LTO_MODE} -o \"${BUILD_OUT}\"'"
     fi
     SYNC_BUILD_S=$(( $(date +%s) - SYNC_BUILD_T0 ))
 fi
-echo "==> sync_build_s=${SYNC_BUILD_S}"
+echo "==> sync_build_s=${SYNC_BUILD_S} engine=${ENGINE}"
 
 run_target_bash() {
     if [[ "$LOCAL_MODE" -eq 1 ]]; then
@@ -326,7 +416,9 @@ run_target_bash \
     "$SKIP_CH" "$SUT_ARGS" "$REPORT_DIR" \
     "$REFRESH_CH" "$REUSE_DB" "$SKIP_CHECK_TABLE" "$REBUILD_LZ4_PARTS" \
     "$NO_CH_BASELINE" "$SHARED_BASELINES_DIR" "$SHARED_LZ4_PARTS_DIR" \
-    "$SYNC_BUILD_S" "$SPILL_SUBSET_QUERIES" <<'REMOTE_SCRIPT'
+    "$SYNC_BUILD_S" "$SPILL_SUBSET_QUERIES" \
+    "$ENGINE" "$SUT_SERVER_BIN" "$BH_PORT" "$CH_PORT" "$CH_TCP_PORT" \
+    "$CH_INTERSERVER_PORT" "$WARMUP_QUERIES" "$LOCAL_SCRIPT_DIR" <<'REMOTE_SCRIPT'
 set -euo pipefail
 export TZ=UTC
 
@@ -353,7 +445,33 @@ SHARED_BASELINES_DIR="${20}"
 SHARED_LZ4_PARTS_DIR="${21}"
 SYNC_BUILD_S="${22}"
 SPILL_SUBSET_QUERIES="${23}"
+ENGINE="${24:-local}"
+SUT_SERVER_BIN="${25:-}"
+BH_PORT="${26:-18124}"
+CH_PORT="${27:-18125}"
+CH_TCP_PORT="${28:-19125}"
+CH_INTERSERVER_PORT="${29:-19126}"
+WARMUP_QUERIES="${30:-}"
+LOCAL_SCRIPT_DIR="${31:-}"
 REMOTE_START_S="$(date +%s)"
+
+BH_SERVER_PID=""
+CH_SERVER_PID=""
+cleanup_servers() {
+    local pid
+    for pid in "$BH_SERVER_PID" "$CH_SERVER_PID"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    # Belt-and-suspenders: clean up any lingering background child jobs.
+    local child
+    for child in $(jobs -p 2>/dev/null || true); do
+        kill -TERM "$child" 2>/dev/null || true
+    done
+}
+trap cleanup_servers EXIT INT TERM
 
 REPO_DIR="$REMOTE_ROOT"
 case "$REMOTE_ROOT" in
@@ -370,9 +488,30 @@ cd "$REPO_DIR"
 rm -rf "$REPORT_DIR"
 mkdir -p "$REPORT_DIR"
 
-if [[ ! -x "$SUT_BIN" ]]; then
-    echo "error: bloodhouse-local not found/executable: $SUT_BIN" >&2
-    exit 1
+if [[ -n "$LOCAL_SCRIPT_DIR" && -d "$LOCAL_SCRIPT_DIR" ]]; then
+    CB_SCRIPT_DIR="$LOCAL_SCRIPT_DIR"
+else
+    CB_SCRIPT_DIR="$REPO_DIR/oracle/clickbench"
+fi
+RUN_CB_PY="$CB_SCRIPT_DIR/run_clickbench.py"
+HTTP_SERVER_PY="$CB_SCRIPT_DIR/bench_http_server.py"
+CREATE_SQL_PATH="$CB_SCRIPT_DIR/create.sql"
+QUERIES_SQL_PATH="$CB_SCRIPT_DIR/queries.sql"
+
+if [[ "$ENGINE" == "server" ]]; then
+    if [[ ! -x "$SUT_SERVER_BIN" ]]; then
+        echo "error: bloodhouse-server not found/executable: $SUT_SERVER_BIN" >&2
+        exit 1
+    fi
+    if [[ ! -f "$HTTP_SERVER_PY" ]]; then
+        echo "error: bench_http_server.py not found: $HTTP_SERVER_PY" >&2
+        exit 1
+    fi
+else
+    if [[ ! -x "$SUT_BIN" ]]; then
+        echo "error: bloodhouse-local not found/executable: $SUT_BIN" >&2
+        exit 1
+    fi
 fi
 if [[ ! -x "$ORACLE_BIN" ]]; then
     echo "error: clickhouse binary not found/executable: $ORACLE_BIN" >&2
@@ -637,11 +776,17 @@ bh_db_reusable() {
     [[ "$REUSE_DB" -eq 1 ]] || return 1
     [[ -d "$bh_db/data/default/hits" ]] || return 1
     dir_active_parts_match "$bh_db/data/default/hits" "$META_PATH" || return 1
-    local count
-    if ! count="$("$SUT_BIN" --path "$bh_db" -q "SELECT COUNT(*) FROM hits" 2>/dev/null | tr -d '[:space:]')"; then
-        return 1
+    if [[ -x "$SUT_BIN" ]]; then
+        local count
+        if ! count="$("$SUT_BIN" --path "$bh_db" -q "SELECT COUNT(*) FROM hits" 2>/dev/null | tr -d '[:space:]')"; then
+            return 1
+        fi
+        [[ "$count" == "99997497" ]]
+    else
+        # In server-only mode without bloodhouse-local, verify table parts exist;
+        # bench_http_server.py checks SELECT COUNT(*) FROM hits == 99997497 on startup.
+        [[ -f "$bh_db/metadata/default/hits.sql" || -d "$bh_db/metadata/default" ]]
     fi
-    [[ "$count" == "99997497" ]]
 }
 
 ch_db_reusable() {
@@ -950,27 +1095,59 @@ else
     echo "==> Initializing BloodHouse scratch DB $BH_DB"
     rm -rf "$BH_DB"
     mkdir -p "$BH_DB"
-    "$SUT_BIN" --path "$BH_DB" -q "$(cat "$REPO_DIR/oracle/clickbench/create.sql")"
+    if [[ -x "$SUT_BIN" ]]; then
+        "$SUT_BIN" --path "$BH_DB" -q "$(cat "$CREATE_SQL_PATH")"
+    else
+        python3 "$HTTP_SERVER_PY" \
+            --role bloodhouse \
+            --binary "$SUT_SERVER_BIN" \
+            --db-dir "$BH_DB" \
+            --port "$BH_PORT" \
+            --create-sql "$CREATE_SQL_PATH" \
+            --queries-sql "$QUERIES_SQL_PATH" \
+            --init-sql-file "$CREATE_SQL_PATH" \
+            --log-dir "$REPORT_DIR/logs_bh_init"
+    fi
     BH_HITS="$BH_DB/data/default/hits"
     mkdir -p "$BH_HITS"
     for d in "$PARTS_DIR"/*; do
         cp -a --reflink=auto "$d" "$BH_HITS/"
     done
-    BH_COUNT="$("$SUT_BIN" --path "$BH_DB" -q "SELECT COUNT(*) FROM hits" | tr -d '[:space:]')"
-    echo "==> BloodHouse SELECT COUNT(*) FROM hits = ${BH_COUNT}"
-    if [[ "$BH_COUNT" != "99997497" ]]; then
-        echo "error: BloodHouse row count mismatch: got $BH_COUNT expected 99997497" >&2
-        exit 1
-    fi
-    if [[ "$SKIP_CHECK_TABLE" -eq 1 ]]; then
-        echo "==> BloodHouse CHECK TABLE hits skipped (--skip-check-table)"
-    else
-        BH_CHECK="$("$SUT_BIN" --path "$BH_DB" -q "CHECK TABLE hits" | tr -d '[:space:]')"
-        echo "==> BloodHouse CHECK TABLE hits = ${BH_CHECK}"
-        if [[ "$BH_CHECK" != "1" ]]; then
-            echo "error: BloodHouse CHECK TABLE hits failed: got $BH_CHECK expected 1" >&2
+    if [[ -x "$SUT_BIN" ]]; then
+        BH_COUNT="$("$SUT_BIN" --path "$BH_DB" -q "SELECT COUNT(*) FROM hits" | tr -d '[:space:]')"
+        echo "==> BloodHouse SELECT COUNT(*) FROM hits = ${BH_COUNT}"
+        if [[ "$BH_COUNT" != "99997497" ]]; then
+            echo "error: BloodHouse row count mismatch: got $BH_COUNT expected 99997497" >&2
             exit 1
         fi
+        if [[ "$SKIP_CHECK_TABLE" -eq 1 ]]; then
+            echo "==> BloodHouse CHECK TABLE hits skipped (--skip-check-table)"
+        else
+            BH_CHECK="$("$SUT_BIN" --path "$BH_DB" -q "CHECK TABLE hits" | tr -d '[:space:]')"
+            echo "==> BloodHouse CHECK TABLE hits = ${BH_CHECK}"
+            if [[ "$BH_CHECK" != "1" ]]; then
+                echo "error: BloodHouse CHECK TABLE hits failed: got $BH_CHECK expected 1" >&2
+                exit 1
+            fi
+        fi
+    else
+        verify_flags=(--verify-row-count 99997497)
+        if [[ "$SKIP_CHECK_TABLE" -eq 0 ]]; then
+            verify_flags+=(--check-table)
+        else
+            echo "==> BloodHouse CHECK TABLE hits skipped (--skip-check-table)"
+        fi
+        python3 "$HTTP_SERVER_PY" \
+            --role bloodhouse \
+            --binary "$SUT_SERVER_BIN" \
+            --db-dir "$BH_DB" \
+            --port "$BH_PORT" \
+            --create-sql "$CREATE_SQL_PATH" \
+            --queries-sql "$QUERIES_SQL_PATH" \
+            --queries "0" \
+            --runs 1 \
+            "${verify_flags[@]}" \
+            --log-dir "$REPORT_DIR/logs_bh_verify"
     fi
 fi
 
@@ -1030,46 +1207,89 @@ for mode in "${MODES[@]}"; do
     if [[ -n "$SUT_ARGS" ]]; then
         EFFECTIVE_SUT_ARGS="$EFFECTIVE_SUT_ARGS $SUT_ARGS"
     fi
-    BH_RUN_FILES=()
-    for ((r = 1; r <= RUNS; r++)); do
-        bh_out="$REPORT_DIR/bh_${mode}_run${r}.json"
-        echo "==> BloodHouse ${CODEC} mode=${mode} queries=${MODE_QUERIES} run ${r}/${RUNS}"
+    if [[ "$ENGINE" == "server" ]]; then
+        echo "==> BloodHouse server ${CODEC} mode=${mode} queries=${MODE_QUERIES} runs=${RUNS} (HTTP keep-alive)"
         cmd=(
-            python3 oracle/clickbench/run_clickbench.py
-            --sut "$SUT_BIN"
-            --oracle "$ORACLE_BIN"
-            --data-dir "$DATA_DIR"
-            --scale 100m
-            --format parquet
+            python3 "$HTTP_SERVER_PY"
+            --role bloodhouse
+            --binary "$SUT_SERVER_BIN"
+            --db-dir "$BH_DB"
+            --port "$BH_PORT"
             --queries "$MODE_QUERIES"
+            --runs "$RUNS"
             --timeout "$TIMEOUT"
-            --reuse-sut-dir "$BH_DB"
+            --codec "$CODEC"
+            --mode "$mode"
+            --label "bh_${mode}_${CODEC}_server"
+            --scale 100m
             --oracle-cache-dir "$ORACLE_REF"
+            --oracle-bin "$ORACLE_BIN"
             --oracle-state-dir "$CH_DB"
-            --create-sql oracle/clickbench/create.sql
-            --queries-sql oracle/clickbench/queries.sql
-            --out "$bh_out"
+            --create-sql "$CREATE_SQL_PATH"
+            --queries-sql "$QUERIES_SQL_PATH"
+            --verify-row-count 99997497
+            --log-dir "$REPORT_DIR/logs_bh_${mode}"
+            --out "$REPORT_DIR/bh_${mode}_combined.json"
         )
         if [[ -n "$EFFECTIVE_SUT_ARGS" ]]; then
-            cmd+=(--sut-args "$EFFECTIVE_SUT_ARGS")
+            cmd+=(--server-args "$EFFECTIVE_SUT_ARGS")
+        fi
+        if [[ -n "$WARMUP_QUERIES" ]]; then
+            cmd+=(--warmup-queries "$WARMUP_QUERIES")
         fi
         if ! "${cmd[@]}"; then
             FAIL=1
         fi
-        BH_RUN_FILES+=("$bh_out")
-    done
-    BH_ALL_PRESENT=1
-    for f in "${BH_RUN_FILES[@]}"; do
-        if [[ ! -f "$f" ]]; then
-            echo "error: missing BloodHouse report $f" >&2
-            BH_ALL_PRESENT=0
+        if [[ -f "$REPORT_DIR/bh_${mode}_combined.json" ]]; then
+            if ! check_combined_summary "$REPORT_DIR/bh_${mode}_combined.json" "bh_${mode}_${CODEC}_server"; then
+                FAIL=1
+            fi
+        else
+            echo "error: missing BloodHouse report $REPORT_DIR/bh_${mode}_combined.json" >&2
             FAIL=1
         fi
-    done
-    if [[ "$BH_ALL_PRESENT" -eq 1 ]]; then
-        combine_reports "$REPORT_DIR/bh_${mode}_combined.json" sut_ms "bh_${mode}_${CODEC}" "$CODEC" "$mode" "${BH_RUN_FILES[@]}"
-        if ! check_combined_summary "$REPORT_DIR/bh_${mode}_combined.json" "bh_${mode}_${CODEC}"; then
-            FAIL=1
+    else
+        BH_RUN_FILES=()
+        for ((r = 1; r <= RUNS; r++)); do
+            bh_out="$REPORT_DIR/bh_${mode}_run${r}.json"
+            echo "==> BloodHouse ${CODEC} mode=${mode} queries=${MODE_QUERIES} run ${r}/${RUNS}"
+            cmd=(
+                python3 "$RUN_CB_PY"
+                --sut "$SUT_BIN"
+                --oracle "$ORACLE_BIN"
+                --data-dir "$DATA_DIR"
+                --scale 100m
+                --format parquet
+                --queries "$MODE_QUERIES"
+                --timeout "$TIMEOUT"
+                --reuse-sut-dir "$BH_DB"
+                --oracle-cache-dir "$ORACLE_REF"
+                --oracle-state-dir "$CH_DB"
+                --create-sql "$CREATE_SQL_PATH"
+                --queries-sql "$QUERIES_SQL_PATH"
+                --out "$bh_out"
+            )
+            if [[ -n "$EFFECTIVE_SUT_ARGS" ]]; then
+                cmd+=(--sut-args "$EFFECTIVE_SUT_ARGS")
+            fi
+            if ! "${cmd[@]}"; then
+                FAIL=1
+            fi
+            BH_RUN_FILES+=("$bh_out")
+        done
+        BH_ALL_PRESENT=1
+        for f in "${BH_RUN_FILES[@]}"; do
+            if [[ ! -f "$f" ]]; then
+                echo "error: missing BloodHouse report $f" >&2
+                BH_ALL_PRESENT=0
+                FAIL=1
+            fi
+        done
+        if [[ "$BH_ALL_PRESENT" -eq 1 ]]; then
+            combine_reports "$REPORT_DIR/bh_${mode}_combined.json" sut_ms "bh_${mode}_${CODEC}" "$CODEC" "$mode" "${BH_RUN_FILES[@]}"
+            if ! check_combined_summary "$REPORT_DIR/bh_${mode}_combined.json" "bh_${mode}_${CODEC}"; then
+                FAIL=1
+            fi
         fi
     fi
     MODE_ELAPSED_S=$(( $(date +%s) - MODE_T0 ))
@@ -1081,7 +1301,11 @@ for mode in "${MODES[@]}"; do
 done
 
 # --- ClickHouse 27.1: cached baseline by default, live only when needed ---
-CH_BASELINE="${SHARED_BASELINES_DIR}/ch_identical_${CODEC}.json"
+if [[ "$ENGINE" == "server" ]]; then
+    CH_BASELINE="${SHARED_BASELINES_DIR}/ch_server_identical_${CODEC}.json"
+else
+    CH_BASELINE="${SHARED_BASELINES_DIR}/ch_identical_${CODEC}.json"
+fi
 CH_SOURCE="none"
 CH_LIVE_S=0
 RUN_CH_LIVE=0
@@ -1095,49 +1319,95 @@ fi
 
 if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
     CH_LIVE_T0="$(date +%s)"
-    CH_RUN_FILES=()
-    for ((r = 1; r <= RUNS; r++)); do
-        ch_out="$REPORT_DIR/ch_run${r}.json"
-        echo "==> ClickHouse 27.1 ${CODEC} live identical-parts run ${r}/${RUNS}"
+    if [[ "$ENGINE" == "server" ]]; then
+        echo "==> ClickHouse 27.1 server ${CODEC} live identical-parts queries=${QUERIES} runs=${RUNS} (HTTP keep-alive)"
         cmd=(
-            python3 oracle/clickbench/run_clickbench.py
-            --sut "$SUT_BIN"
-            --oracle "$ORACLE_BIN"
-            --data-dir "$DATA_DIR"
-            --scale 100m
-            --format parquet
+            python3 "$HTTP_SERVER_PY"
+            --role clickhouse
+            --binary "$ORACLE_BIN"
+            --db-dir "$CH_DB"
+            --port "$CH_PORT"
+            --tcp-port "$CH_TCP_PORT"
+            --interserver-port "$CH_INTERSERVER_PORT"
             --queries "$QUERIES"
+            --runs "$RUNS"
             --timeout "$TIMEOUT"
-            --oracle-state-dir "$CH_DB"
-            --oracle-only
-            --create-sql oracle/clickbench/create.sql
-            --queries-sql oracle/clickbench/queries.sql
-            --out "$ch_out"
+            --codec "$CODEC"
+            --mode "live"
+            --label "ch_${CODEC}_server"
+            --scale 100m
+            --create-sql "$CREATE_SQL_PATH"
+            --queries-sql "$QUERIES_SQL_PATH"
+            --verify-row-count 99997497
+            --log-dir "$REPORT_DIR/logs_ch_server"
+            --out "$REPORT_DIR/ch_combined.json"
         )
+        if [[ -n "$WARMUP_QUERIES" ]]; then
+            cmd+=(--warmup-queries "$WARMUP_QUERIES")
+        fi
         if ! "${cmd[@]}"; then
             FAIL=1
         fi
-        CH_RUN_FILES+=("$ch_out")
-    done
-    CH_ALL_PRESENT=1
-    for f in "${CH_RUN_FILES[@]}"; do
-        if [[ ! -f "$f" ]]; then
-            echo "error: missing ClickHouse report $f" >&2
-            CH_ALL_PRESENT=0
+        if [[ -f "$REPORT_DIR/ch_combined.json" ]]; then
+            CH_SUMMARY_OK=1
+            if ! check_combined_summary "$REPORT_DIR/ch_combined.json" "ch_${CODEC}_server"; then
+                FAIL=1
+                CH_SUMMARY_OK=0
+            fi
+            if [[ "$CH_SUMMARY_OK" -eq 1 && "$QUERIES" == "all" ]]; then
+                mkdir -p "$SHARED_BASELINES_DIR"
+                cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
+                echo "==> Saved ClickHouse 27.1 server baseline to ${CH_BASELINE}"
+            fi
+        else
+            echo "error: missing ClickHouse report $REPORT_DIR/ch_combined.json" >&2
             FAIL=1
         fi
-    done
-    if [[ "$CH_ALL_PRESENT" -eq 1 ]]; then
-        combine_reports "$REPORT_DIR/ch_combined.json" oracle_ms "ch_${CODEC}" "$CODEC" "live" "${CH_RUN_FILES[@]}"
-        CH_SUMMARY_OK=1
-        if ! check_combined_summary "$REPORT_DIR/ch_combined.json" "ch_${CODEC}"; then
-            FAIL=1
-            CH_SUMMARY_OK=0
-        fi
-        if [[ "$CH_SUMMARY_OK" -eq 1 && "$QUERIES" == "all" ]]; then
-            mkdir -p "$SHARED_BASELINES_DIR"
-            cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
-            echo "==> Saved ClickHouse 27.1 baseline to ${CH_BASELINE}"
+    else
+        CH_RUN_FILES=()
+        for ((r = 1; r <= RUNS; r++)); do
+            ch_out="$REPORT_DIR/ch_run${r}.json"
+            echo "==> ClickHouse 27.1 ${CODEC} live identical-parts run ${r}/${RUNS}"
+            cmd=(
+                python3 "$RUN_CB_PY"
+                --sut "$SUT_BIN"
+                --oracle "$ORACLE_BIN"
+                --data-dir "$DATA_DIR"
+                --scale 100m
+                --format parquet
+                --queries "$QUERIES"
+                --timeout "$TIMEOUT"
+                --oracle-state-dir "$CH_DB"
+                --oracle-only
+                --create-sql "$CREATE_SQL_PATH"
+                --queries-sql "$QUERIES_SQL_PATH"
+                --out "$ch_out"
+            )
+            if ! "${cmd[@]}"; then
+                FAIL=1
+            fi
+            CH_RUN_FILES+=("$ch_out")
+        done
+        CH_ALL_PRESENT=1
+        for f in "${CH_RUN_FILES[@]}"; do
+            if [[ ! -f "$f" ]]; then
+                echo "error: missing ClickHouse report $f" >&2
+                CH_ALL_PRESENT=0
+                FAIL=1
+            fi
+        done
+        if [[ "$CH_ALL_PRESENT" -eq 1 ]]; then
+            combine_reports "$REPORT_DIR/ch_combined.json" oracle_ms "ch_${CODEC}" "$CODEC" "live" "${CH_RUN_FILES[@]}"
+            CH_SUMMARY_OK=1
+            if ! check_combined_summary "$REPORT_DIR/ch_combined.json" "ch_${CODEC}"; then
+                FAIL=1
+                CH_SUMMARY_OK=0
+            fi
+            if [[ "$CH_SUMMARY_OK" -eq 1 && "$QUERIES" == "all" ]]; then
+                mkdir -p "$SHARED_BASELINES_DIR"
+                cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
+                echo "==> Saved ClickHouse 27.1 baseline to ${CH_BASELINE}"
+            fi
         fi
     fi
     CH_SOURCE="live"
@@ -1156,7 +1426,7 @@ REMOTE_ELAPSED_S=$(( $(date +%s) - REMOTE_START_S ))
 TOTAL_S=$(( SYNC_BUILD_S + REMOTE_ELAPSED_S ))
 
 # --- Side-by-side summary + summary.json ---
-python3 - "$REPORT_DIR" "$META_PATH" "$CODEC" "$CH_SOURCE" \
+python3 - "$REPORT_DIR" "$META_PATH" "$CODEC" "$CH_SOURCE" "$ENGINE" \
     "$SYNC_BUILD_S" "$SETUP_AND_CHECK_TABLE_S" "$BH_INMEM_S" "$BH_SPILL_S" \
     "$CH_LIVE_S" "$TOTAL_S" "${MODES[@]}" <<'PY'
 import datetime
@@ -1164,16 +1434,16 @@ import json
 import os
 import sys
 
-report_dir, meta_path, codec_label, ch_source = sys.argv[1:5]
+report_dir, meta_path, codec_label, ch_source, engine_mode = sys.argv[1:6]
 stage_timings = {
-    "sync_build_s": int(sys.argv[5]),
-    "setup_and_check_table_s": int(sys.argv[6]),
-    "bh_inmem_s": int(sys.argv[7]),
-    "bh_spill_s": int(sys.argv[8]),
-    "ch_live_s": int(sys.argv[9]),
-    "total_s": int(sys.argv[10]),
+    "sync_build_s": int(sys.argv[6]),
+    "setup_and_check_table_s": int(sys.argv[7]),
+    "bh_inmem_s": int(sys.argv[8]),
+    "bh_spill_s": int(sys.argv[9]),
+    "ch_live_s": int(sys.argv[10]),
+    "total_s": int(sys.argv[11]),
 }
-modes = sys.argv[11:]
+modes = sys.argv[12:]
 with open(meta_path, "r", encoding="utf-8") as fh:
     meta = json.load(fh)
 
@@ -1188,9 +1458,18 @@ for mode in modes:
     bh_reports[mode] = load_report(os.path.join(report_dir, f"bh_{mode}_combined.json"))
 ch_report = None if ch_source == "none" else load_report(os.path.join(report_dir, "ch_combined.json"))
 
+def idx_map(report):
+    if report is None:
+        return {}
+    return {
+        r["query_index"]: r
+        for r in report.get("results", [])
+        if isinstance(r.get("query_index"), int)
+    }
+
 print("")
 print(
-    f"=== Identical-parts ClickBench summary: codec={codec_label} "
+    f"=== Identical-parts ClickBench summary: engine={engine_mode} codec={codec_label} "
     f"active_parts={meta['active_count']} active_gib={meta['active_gib']:.3f} "
     f"rows={meta['total_rows']} ==="
 )
@@ -1201,20 +1480,37 @@ for mode in modes:
         continue
     s = report["summary"]
     t = report.get("timings", {}).get("sut", {})
-    print(
-        f"BloodHouse {mode}: passed={s['passed']}/{s['total']} "
-        f"total_median_ms={t.get('total_ms')} median_ms={t.get('median_ms')} "
-        f"max_ms={t.get('max_ms')} runs={report.get('runs')}"
-    )
+    if engine_mode == "server":
+        print(
+            f"BloodHouse server {mode}: passed={s['passed']}/{s['total']} "
+            f"total_min_ms={t.get('total_min_ms')} total_med_ms={t.get('total_ms')} "
+            f"total_run3_ms={t.get('total_run3_ms')} "
+            f"VmHWM={report.get('peak_rss_mib')}MiB runs={report.get('runs')}"
+        )
+    else:
+        print(
+            f"BloodHouse {mode}: passed={s['passed']}/{s['total']} "
+            f"total_median_ms={t.get('total_ms')} median_ms={t.get('median_ms')} "
+            f"max_ms={t.get('max_ms')} runs={report.get('runs')}"
+        )
 if ch_report is not None:
     s = ch_report["summary"]
     t = ch_report.get("timings", {}).get("oracle", {})
-    ch_label = "ClickHouse 27.1 (cached baseline)" if ch_source == "cached" else "ClickHouse live"
-    print(
-        f"{ch_label}: passed={s['passed']}/{s['total']} "
-        f"total_median_ms={t.get('total_ms')} median_ms={t.get('median_ms')} "
-        f"max_ms={t.get('max_ms')} runs={ch_report.get('runs')}"
-    )
+    if engine_mode == "server":
+        ch_label = "ClickHouse 27.1 server (cached baseline)" if ch_source == "cached" else "ClickHouse 27.1 server (live)"
+        print(
+            f"{ch_label}: passed={s['passed']}/{s['total']} "
+            f"total_min_ms={t.get('total_min_ms')} total_med_ms={t.get('total_ms')} "
+            f"total_run3_ms={t.get('total_run3_ms')} "
+            f"VmHWM={ch_report.get('peak_rss_mib')}MiB runs={ch_report.get('runs')}"
+        )
+    else:
+        ch_label = "ClickHouse 27.1 (cached baseline)" if ch_source == "cached" else "ClickHouse live"
+        print(
+            f"{ch_label}: passed={s['passed']}/{s['total']} "
+            f"total_median_ms={t.get('total_ms')} median_ms={t.get('median_ms')} "
+            f"max_ms={t.get('max_ms')} runs={ch_report.get('runs')}"
+        )
 
 query_indices = set()
 bh_present = [r for r in bh_reports.values() if r is not None]
@@ -1224,47 +1520,165 @@ for report in index_sources:
         if isinstance(r.get("query_index"), int):
             query_indices.add(r["query_index"])
 
-header_cols = ["Query"]
-for mode in modes:
-    header_cols.append(f"bh_{mode}_ms")
-if ch_report is not None:
-    header_cols.append("ch_ms")
-for mode in modes:
-    header_cols.append(f"bh_{mode}_rss_MiB")
-if ch_report is not None:
-    header_cols.append("ch_rss_MiB")
-print("")
-print(" | ".join(header_cols))
-print(" | ".join(["---"] * len(header_cols)))
-for idx in sorted(query_indices):
-    row = [f"Q{idx}"]
+server_comparisons = {}
+if engine_mode == "server":
+    ch_by_idx = idx_map(ch_report)
+    primary_mode = "inmem" if "inmem" in bh_reports and bh_reports["inmem"] is not None else (modes[0] if modes else None)
     for mode in modes:
-        report = bh_reports.get(mode)
-        if report is None:
-            row.append("-")
+        rep = bh_reports.get(mode)
+        if rep is None or ch_report is None:
             continue
-        match = next((r for r in report.get("results", []) if r.get("query_index") == idx), None)
-        val = match.get("sut_ms") if match else None
-        row.append("-" if match is None else "FAIL" if match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
-    if ch_report is not None:
-        match = next((r for r in ch_report.get("results", []) if r.get("query_index") == idx), None)
-        val = match.get("oracle_ms") if match else None
-        row.append("-" if match is None else "FAIL" if match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
+        bh_by_idx = idx_map(rep)
+        common = sorted(set(bh_by_idx) & set(ch_by_idx))
+        if not common:
+            continue
+        bh_min_sum = ch_min_sum = 0.0
+        bh_med_sum = ch_med_sum = 0.0
+        bh_r3_sum = ch_r3_sum = 0.0
+        wins_med = wins_min = 0
+        losses = []
+        for idx in common:
+            b = bh_by_idx[idx]
+            c = ch_by_idx[idx]
+            bm, cm = b.get("sut_ms"), c.get("oracle_ms")
+            bn, cn = b.get("sut_ms_min"), c.get("oracle_ms_min")
+            b3, c3 = b.get("sut_ms_run3"), c.get("oracle_ms_run3")
+            if isinstance(bm, (int, float)) and isinstance(cm, (int, float)):
+                bh_med_sum += bm
+                ch_med_sum += cm
+                if bm < cm:
+                    wins_med += 1
+                if bm > cm:
+                    losses.append({
+                        "id": f"Q{idx}",
+                        "query_index": idx,
+                        "bh_med_ms": round(bm, 3),
+                        "ch_med_ms": round(cm, 3),
+                        "delta_ms": round(bm - cm, 3),
+                        "ratio": round(bm / cm, 2) if cm > 0 else None,
+                    })
+            if isinstance(bn, (int, float)) and isinstance(cn, (int, float)):
+                bh_min_sum += bn
+                ch_min_sum += cn
+                if bn < cn:
+                    wins_min += 1
+            if isinstance(b3, (int, float)) and isinstance(c3, (int, float)):
+                bh_r3_sum += b3
+                ch_r3_sum += c3
+        losses.sort(key=lambda x: x["delta_ms"], reverse=True)
+        server_comparisons[mode] = {
+            "matched_queries": len(common),
+            "wins_median": wins_med,
+            "wins_min": wins_min,
+            "bh_total_min_ms": round(bh_min_sum, 3),
+            "ch_total_min_ms": round(ch_min_sum, 3),
+            "bh_total_median_ms": round(bh_med_sum, 3),
+            "ch_total_median_ms": round(ch_med_sum, 3),
+            "bh_total_run3_ms": round(bh_r3_sum, 3),
+            "ch_total_run3_ms": round(ch_r3_sum, 3),
+            "ratio_median": round(bh_med_sum / ch_med_sum, 3) if ch_med_sum > 0 else None,
+            "ratio_min": round(bh_min_sum / ch_min_sum, 3) if ch_min_sum > 0 else None,
+            "ratio_run3": round(bh_r3_sum / ch_r3_sum, 3) if ch_r3_sum > 0 else None,
+            "top_losing_queries": losses[:10],
+        }
+        print(
+            f"Scoreboard [{mode}] vs CH server ({len(common)} queries): "
+            f"BH_wins(med)={wins_med}/{len(common)} BH_wins(min)={wins_min}/{len(common)} | "
+            f"min: {bh_min_sum:.1f} vs {ch_min_sum:.1f}ms ({bh_min_sum / ch_min_sum:.2f}x) | "
+            f"med: {bh_med_sum:.1f} vs {ch_med_sum:.1f}ms ({bh_med_sum / ch_med_sum:.2f}x) | "
+            f"r3: {bh_r3_sum:.1f} vs {ch_r3_sum:.1f}ms ({bh_r3_sum / ch_r3_sum:.2f}x)"
+        )
+
+    header_cols = ["Query"]
     for mode in modes:
-        report = bh_reports.get(mode)
-        if report is None:
-            row.append("-")
-            continue
-        match = next((r for r in report.get("results", []) if r.get("query_index") == idx), None)
-        val = match.get("sut_peak_rss_mib") if match else None
-        row.append(f"{val:.0f}" if isinstance(val, (int, float)) else "-")
+        header_cols.extend([f"bh_{mode}_min", f"bh_{mode}_med", f"bh_{mode}_r3"])
     if ch_report is not None:
-        match = next((r for r in ch_report.get("results", []) if r.get("query_index") == idx), None)
-        val = match.get("oracle_peak_rss_mib") if match else None
-        row.append(f"{val:.0f}" if isinstance(val, (int, float)) else "-")
-    print(" | ".join(row))
+        header_cols.extend(["ch_min", "ch_med", "ch_r3", f"{primary_mode}_ratio"])
+    print("")
+    print(" | ".join(header_cols))
+    print(" | ".join(["---"] * len(header_cols)))
+    for idx in sorted(query_indices):
+        row = [f"Q{idx}"]
+        for mode in modes:
+            match = idx_map(bh_reports.get(mode)).get(idx)
+            if match is None:
+                row.extend(["-", "-", "-"])
+            elif match.get("status") != "pass":
+                row.extend(["FAIL", "FAIL", "FAIL"])
+            else:
+                for key in ("sut_ms_min", "sut_ms", "sut_ms_run3"):
+                    v = match.get(key)
+                    row.append(f"{v:.1f}" if isinstance(v, (int, float)) else "-")
+        if ch_report is not None:
+            cm = ch_by_idx.get(idx)
+            if cm is None:
+                row.extend(["-", "-", "-", "-"])
+            elif cm.get("status") != "pass":
+                row.extend(["FAIL", "FAIL", "FAIL", "-"])
+            else:
+                for key in ("oracle_ms_min", "oracle_ms", "oracle_ms_run3"):
+                    v = cm.get(key)
+                    row.append(f"{v:.1f}" if isinstance(v, (int, float)) else "-")
+                pm = idx_map(bh_reports.get(primary_mode)).get(idx) if primary_mode else None
+                bv = pm.get("sut_ms") if pm and pm.get("status") == "pass" else None
+                cv = cm.get("oracle_ms")
+                row.append(f"{bv / cv:.2f}x" if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and cv > 0 else "-")
+        print(" | ".join(row))
+
+    for mode in modes:
+        comp = server_comparisons.get(mode)
+        if comp and comp["top_losing_queries"]:
+            print("")
+            print(f"Top losing queries [{mode}] (BH server slower than CH server by median ms):")
+            for item in comp["top_losing_queries"]:
+                r_str = f"{item['ratio']:.2f}x" if item["ratio"] is not None else "-"
+                print(
+                    f"  {item['id']}: BH={item['bh_med_ms']:.1f}ms vs CH={item['ch_med_ms']:.1f}ms "
+                    f"(+{item['delta_ms']:.1f}ms, {r_str})"
+                )
+else:
+    header_cols = ["Query"]
+    for mode in modes:
+        header_cols.append(f"bh_{mode}_ms")
+    if ch_report is not None:
+        header_cols.append("ch_ms")
+    for mode in modes:
+        header_cols.append(f"bh_{mode}_rss_MiB")
+    if ch_report is not None:
+        header_cols.append("ch_rss_MiB")
+    print("")
+    print(" | ".join(header_cols))
+    print(" | ".join(["---"] * len(header_cols)))
+    for idx in sorted(query_indices):
+        row = [f"Q{idx}"]
+        for mode in modes:
+            report = bh_reports.get(mode)
+            if report is None:
+                row.append("-")
+                continue
+            match = next((r for r in report.get("results", []) if r.get("query_index") == idx), None)
+            val = match.get("sut_ms") if match else None
+            row.append("-" if match is None else "FAIL" if match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
+        if ch_report is not None:
+            match = next((r for r in ch_report.get("results", []) if r.get("query_index") == idx), None)
+            val = match.get("oracle_ms") if match else None
+            row.append("-" if match is None else "FAIL" if match.get("status") != "pass" else f"{val:.1f}" if isinstance(val, (int, float)) else "-")
+        for mode in modes:
+            report = bh_reports.get(mode)
+            if report is None:
+                row.append("-")
+                continue
+            match = next((r for r in report.get("results", []) if r.get("query_index") == idx), None)
+            val = match.get("sut_peak_rss_mib") if match else None
+            row.append(f"{val:.0f}" if isinstance(val, (int, float)) else "-")
+        if ch_report is not None:
+            match = next((r for r in ch_report.get("results", []) if r.get("query_index") == idx), None)
+            val = match.get("oracle_peak_rss_mib") if match else None
+            row.append(f"{val:.0f}" if isinstance(val, (int, float)) else "-")
+        print(" | ".join(row))
 
 summary = {
+    "engine": engine_mode,
     "codec": codec_label,
     "active_parts": meta["active_count"],
     "active_gib": meta["active_gib"],
@@ -1275,6 +1689,8 @@ summary = {
             "report": f"bh_{mode}_combined.json",
             "summary": report.get("summary"),
             "timings": report.get("timings"),
+            "peak_rss_mib": report.get("peak_rss_mib"),
+            "startup_ms": report.get("startup_ms"),
         }
         for mode, report in bh_reports.items()
         if report is not None
@@ -1284,7 +1700,10 @@ summary = {
         "source": ch_source,
         "summary": ch_report.get("summary"),
         "timings": ch_report.get("timings"),
+        "peak_rss_mib": ch_report.get("peak_rss_mib"),
+        "startup_ms": ch_report.get("startup_ms"),
     },
+    "server_comparisons": server_comparisons if engine_mode == "server" else None,
     "stage_timings": stage_timings,
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
