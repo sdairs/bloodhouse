@@ -67,30 +67,34 @@ pub const BLOCK_SHARD_MASK: u64 = 255u64
 pub const MAX_CACHED_BLOCK_BYTES: u64 = 1_572_864u64
 
 /// Maximum single decompressed block size for the Small Tier (256 KiB).
-/// Small blocks admit on 1st touch and keep a protected floor of >= 60% of each shard
-/// (or >= 35% when `cap_bytes > LARGE_CACHE_THRESHOLD_BYTES`).
-/// Large blocks (`SMALL_BLOCK_TIER_MAX_BYTES < byte_len <= MAX_CACHED_BLOCK_BYTES`) require
-/// 2nd-touch ghost admission once a shard would evict (or when `cap_bytes < 32 GiB`).
+/// Small blocks admit on 1st touch and adaptively share each shard with the Large Tier
+/// via byte-bounded ARC-style ghost FIFOs and epoch utility gating.
 pub const SMALL_BLOCK_TIER_MAX_BYTES: u64 = 262_144u64
 
-/// Cache capacity threshold above which the Large Tier budget expands (16 GiB).
-pub const LARGE_CACHE_THRESHOLD_BYTES: u64 = 17_179_869_184u64
+/// Hard upper bound (% of each shard) for the Large Tier when Small Tier usage is low (`<= 25%`).
+pub const LARGE_TIER_HARD_MAX_PCT: u64 = 85u64
 
-/// Maximum share of each shard usable by Large Tier (`> SMALL_BLOCK_TIER_MAX_BYTES`) blocks
-/// for caches `<= LARGE_CACHE_THRESHOLD_BYTES` (16 GiB).
-pub const LARGE_BLOCK_TIER_MAX_PCT: u64 = 40u64
+/// Balanced upper bound (% of each shard) for the Large Tier when Small Tier is active (`> 25%`).
+pub const LARGE_TIER_BALANCED_MAX_PCT: u64 = 65u64
 
-/// Maximum share of each shard usable by Large Tier blocks for caches
-/// `> LARGE_CACHE_THRESHOLD_BYTES` (65% -> 41.6 GiB Large Tier on a 64 GiB cache).
-pub const LARGE_BLOCK_TIER_MAX_PCT_LARGE_CACHE: u64 = 65u64
-
-/// Minimum total cache capacity (6 GiB) required to enable the Large Tier (`> 256 KiB` blocks).
-/// Smaller caches stay Small-Tier-only (`large_cap == 0`, no 256-entry ghost rings).
-pub const LARGE_TIER_MIN_CACHE_BYTES: u64 = 6_442_450_944u64
-
-/// Cache capacity threshold at or above which Large Tier blocks admit on 1st touch
-/// while the target shard has free capacity without evicting (32 GiB).
+/// Cache capacity threshold at or above which Large Tier blocks initialize at the balanced cap
+/// (65%) and admit on 1st touch while free space exists and thrash suppression is inactive (32 GiB).
 pub const LARGE_FIRST_TOUCH_MIN_CAP_BYTES: u64 = 34_359_738_368u64
+
+/// Large Tier epoch size (admits + capacity evictions) before utility evaluation runs.
+priv const LARGE_ADAPT_EPOCH_EVENTS: u64 = 32u64
+
+/// Cooldown length (Large admission attempts) applied after a thrash epoch shrinks the Large Tier.
+priv const LARGE_THRASH_COOLDOWN_OPS: u64 = 64u64
+
+/// Maximum number of recent Large-block ghost entries tracked per shard (power of 2).
+priv const LARGE_GHOST_MAX_SLOTS: u64 = 256u64
+
+/// Maximum number of recent Small-block eviction ghost entries tracked per shard (power of 2).
+priv const SMALL_GHOST_MAX_SLOTS: u64 = 128u64
+
+/// Maximum hysteresis batch quantum (1 MiB) for flushing shard byte deltas to global atomics.
+priv const CACHE_REPORT_QUANTUM_MAX_BYTES: u64 = 1_048_576u64
 
 /// Root memory limit threshold below which concurrent heavy queries always trigger
 /// concurrency shedding (80% of 48 GiB). Preserves small-host behavior on `c6a.4xlarge`
@@ -100,10 +104,6 @@ pub const CONCURRENCY_SHED_SMALL_HOST_LIMIT_BYTES: u64 = 41_231_686_041u64
 /// Combined `(root_used + cache_bytes)` percentage of `root_limit` required to trigger
 /// concurrency shedding and post-shed heap trimming on large hosts (`>= 48 GiB` class).
 pub const CONCURRENCY_SHED_PRESSURE_PCT: u64 = 60u64
-
-/// Number of recent large-block key hashes tracked per shard for 2nd-touch ghost admission.
-priv const LARGE_GHOST_RING_LEN: u64 = 256u64
-priv const LARGE_GHOST_RING_MASK: u64 = 255u64
 
 /// Minimum bytes freed by bulk cache shedding before considering a gated heap trim.
 priv const CACHE_HEAP_TRIM_MIN_FREED_BYTES: u64 = 33_554_432u64
@@ -694,10 +694,12 @@ pub fn detect_rlimit_nofile_soft() -> u64 needs { std.sys.Fs } {
 
 /// Resolves the global `ShardedFdCache` FD cap from the process soft `RLIMIT_NOFILE`.
 pub fn resolve_max_cached_fds(nofile_soft: u64) -> u64 {
-    if nofile_soft <= 256u64 {
-        48u64
-    } else if nofile_soft <= 1024u64 {
-        256u64
+    if nofile_soft > 0u64 && nofile_soft <= 2048u64 {
+        let usable = if nofile_soft > 32u64 { nofile_soft - 32u64 } else { 0u64 }
+        let pct25 = (usable * 25u64) / 100u64
+        std.num.clamp<u64>(pct25, 16u64, 4096u64)
+    } else if nofile_soft == 0u64 {
+        16u64
     } else if nofile_soft <= 8192u64 {
         let half = nofile_soft / 2u64
         if half > MAX_CACHED_FDS {
@@ -3026,8 +3028,9 @@ pub struct BlockCacheMeta {
 
 /// One shard of `ShardedUncompressedBlockCache`.
 /// Uses a compact linear-probing hash table (`ht_hash`/`ht_idx`) for zero-allocation lookups,
-/// 2-bit CLOCK (`freq` in `0..=3`) for scan-resistant eviction, and a fixed-size ghost ring
-/// for 2nd-touch admission of Large Tier (`> SMALL_BLOCK_TIER_MAX_BYTES`) blocks.
+/// 2-bit CLOCK (`freq` in `0..=3`) for scan-resistant eviction, byte-bounded Large/Small
+/// ghost FIFOs for ARC-style adaptive tier sizing, epoch utility gating, and hysteresis-batched
+/// global byte reporting (zero new global atomics on hot paths).
 pub struct UncompressedBlockShard {
     pub metas: Vec<BlockCacheMeta>
     pub slots: Vec<std.sync.Shared<Vec<u8>>>
@@ -3036,15 +3039,58 @@ pub struct UncompressedBlockShard {
     pub ht_tombstones: u64
     pub used_bytes: u64
     pub large_bytes: u64
-    pub ghost_ring: Vec<u64>
-    pub ghost_head: u64
+    // Byte-bounded Large Tier ghost FIFO (`large_ghost_bytes <= shard_cap`).
+    pub large_ghost_hash: Vec<u64>
+    pub large_ghost_len: Vec<u64>
+    pub large_ghost_head: u64
+    pub large_ghost_tail: u64
+    pub large_ghost_count: u64
+    pub large_ghost_bytes: u64
+    // Byte-bounded Small Tier eviction ghost FIFO (`small_ghost_bytes <= shard_cap / 2`).
+    pub small_ghost_hash: Vec<u64>
+    pub small_ghost_len: Vec<u64>
+    pub small_ghost_head: u64
+    pub small_ghost_tail: u64
+    pub small_ghost_count: u64
+    pub small_ghost_bytes: u64
+    // Shard-local adaptive Large Tier controller & epoch telemetry.
+    pub large_cap_bytes: u64
+    pub large_hits: u64
+    pub large_admits: u64
+    pub large_evicts_total: u64
+    pub large_evicts_unused: u64
+    pub large_ghost_hits: u64
+    pub small_ghost_hits: u64
+    pub large_cooldown: u64
+    pub first_touch_suppressed: bool
+    // Hysteresis-batched values last flushed to `bc.total_bytes` / `bc.large_bytes`.
+    pub reported_used_bytes: u64
+    pub reported_large_bytes: u64
     pub clock_hand: u64
     pub miss_count: u64
 }
 
-pub fn UncompressedBlockShard.new_with_ghost(enable_ghost: bool) -> UncompressedBlockShard {
-    let ghost_ring: Vec<u64> = if enable_ghost {
-        Vec.filled<u64>(LARGE_GHOST_RING_LEN, BLOCK_HT_EMPTY)
+pub fn UncompressedBlockShard.new_with_ghost_and_cap(
+    enable_ghost: bool,
+    init_large_cap_bytes: u64,
+) -> UncompressedBlockShard {
+    let large_ghost_hash: Vec<u64> = if enable_ghost {
+        Vec.filled<u64>(LARGE_GHOST_MAX_SLOTS, BLOCK_HT_EMPTY)
+    } else {
+        []
+    }
+    let large_ghost_len: Vec<u64> = if enable_ghost {
+        Vec.filled<u64>(LARGE_GHOST_MAX_SLOTS, 0u64)
+    } else {
+        []
+    }
+    let small_ghost_hash: Vec<u64> = if enable_ghost {
+        Vec.filled<u64>(SMALL_GHOST_MAX_SLOTS, BLOCK_HT_EMPTY)
+    } else {
+        []
+    }
+    let small_ghost_len: Vec<u64> = if enable_ghost {
+        Vec.filled<u64>(SMALL_GHOST_MAX_SLOTS, 0u64)
     } else {
         []
     }
@@ -3056,15 +3102,40 @@ pub fn UncompressedBlockShard.new_with_ghost(enable_ghost: bool) -> Uncompressed
         ht_tombstones: 0u64
         used_bytes: 0u64
         large_bytes: 0u64
-        ghost_ring
-        ghost_head: 0u64
+        large_ghost_hash
+        large_ghost_len
+        large_ghost_head: 0u64
+        large_ghost_tail: 0u64
+        large_ghost_count: 0u64
+        large_ghost_bytes: 0u64
+        small_ghost_hash
+        small_ghost_len
+        small_ghost_head: 0u64
+        small_ghost_tail: 0u64
+        small_ghost_count: 0u64
+        small_ghost_bytes: 0u64
+        large_cap_bytes: init_large_cap_bytes
+        large_hits: 0u64
+        large_admits: 0u64
+        large_evicts_total: 0u64
+        large_evicts_unused: 0u64
+        large_ghost_hits: 0u64
+        small_ghost_hits: 0u64
+        large_cooldown: 0u64
+        first_touch_suppressed: false
+        reported_used_bytes: 0u64
+        reported_large_bytes: 0u64
         clock_hand: 0u64
         miss_count: 0u64
     }
 }
 
+pub fn UncompressedBlockShard.new_with_ghost(enable_ghost: bool) -> UncompressedBlockShard {
+    UncompressedBlockShard.new_with_ghost_and_cap(enable_ghost, 0u64)
+}
+
 pub fn UncompressedBlockShard.new() -> UncompressedBlockShard {
-    UncompressedBlockShard.new_with_ghost(true)
+    UncompressedBlockShard.new_with_ghost_and_cap(true, 0u64)
 }
 
 priv fn release_shared_bytes_vec(move v: Vec<std.sync.Shared<Vec<u8>>>) {
@@ -3082,8 +3153,29 @@ pub fn UncompressedBlockShard.release(move sh: UncompressedBlockShard) {
         ht_tombstones,
         used_bytes,
         large_bytes,
-        ghost_ring,
-        ghost_head,
+        large_ghost_hash,
+        large_ghost_len,
+        large_ghost_head,
+        large_ghost_tail,
+        large_ghost_count,
+        large_ghost_bytes,
+        small_ghost_hash,
+        small_ghost_len,
+        small_ghost_head,
+        small_ghost_tail,
+        small_ghost_count,
+        small_ghost_bytes,
+        large_cap_bytes,
+        large_hits,
+        large_admits,
+        large_evicts_total,
+        large_evicts_unused,
+        large_ghost_hits,
+        small_ghost_hits,
+        large_cooldown,
+        first_touch_suppressed,
+        reported_used_bytes,
+        reported_large_bytes,
         clock_hand,
         miss_count,
     } = sh
@@ -3093,18 +3185,81 @@ pub fn UncompressedBlockShard.release(move sh: UncompressedBlockShard) {
     let _ = ht_tombstones
     let _ = used_bytes
     let _ = large_bytes
-    let _ = ghost_ring
-    let _ = ghost_head
+    let _ = large_ghost_hash
+    let _ = large_ghost_len
+    let _ = large_ghost_head
+    let _ = large_ghost_tail
+    let _ = large_ghost_count
+    let _ = large_ghost_bytes
+    let _ = small_ghost_hash
+    let _ = small_ghost_len
+    let _ = small_ghost_head
+    let _ = small_ghost_tail
+    let _ = small_ghost_count
+    let _ = small_ghost_bytes
+    let _ = large_cap_bytes
+    let _ = large_hits
+    let _ = large_admits
+    let _ = large_evicts_total
+    let _ = large_evicts_unused
+    let _ = large_ghost_hits
+    let _ = small_ghost_hits
+    let _ = large_cooldown
+    let _ = first_touch_suppressed
+    let _ = reported_used_bytes
+    let _ = reported_large_bytes
     let _ = clock_hand
     let _ = miss_count
     release_shared_bytes_vec(move slots)
 }
 
-priv fn UncompressedBlockShard.ghost_contains(sh: UncompressedBlockShard, hash: u64) -> bool {
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn cache_report_quantum(shard_cap: u64) -> u64 {
+    let q = shard_cap / 8u64
+    if q > CACHE_REPORT_QUANTUM_MAX_BYTES {
+        CACHE_REPORT_QUANTUM_MAX_BYTES
+    } else {
+        q
+    }
+}
+
+priv fn UncompressedBlockShard.take_report_deltas(
+    mut sh: UncompressedBlockShard,
+    shard_cap: u64,
+    force: bool,
+) -> (u64, u64, u64, u64) {
+    let q = cache_report_quantum(shard_cap)
+    let prev_u = sh.reported_used_bytes
+    let next_u = prev_u
+    let flush_u = force
+        || (sh.used_bytes == 0u64 && prev_u > 0u64)
+        || (prev_u == 0u64 && sh.used_bytes > 0u64)
+        || abs_diff_u64(sh.used_bytes, prev_u) >= q
+    if flush_u && sh.used_bytes != prev_u {
+        next_u = sh.used_bytes
+        sh.reported_used_bytes = next_u
+    }
+    let prev_l = sh.reported_large_bytes
+    let next_l = prev_l
+    let flush_l = force
+        || (sh.large_bytes == 0u64 && prev_l > 0u64)
+        || (prev_l == 0u64 && sh.large_bytes > 0u64)
+        || abs_diff_u64(sh.large_bytes, prev_l) >= q
+    if flush_l && sh.large_bytes != prev_l {
+        next_l = sh.large_bytes
+        sh.reported_large_bytes = next_l
+    }
+    (prev_u, next_u, prev_l, next_l)
+}
+
+priv fn ghost_fifo_contains(hashes: Vec<u64>, hash: u64) -> bool {
     let i: u64 = 0u64
-    let n = sh.ghost_ring.len()
+    let n = hashes.len()
     while i < n {
-        if sh.ghost_ring[i] == hash {
+        if hashes[i] == hash {
             return true
         }
         i += 1u64
@@ -3112,26 +3267,177 @@ priv fn UncompressedBlockShard.ghost_contains(sh: UncompressedBlockShard, hash: 
     false
 }
 
-priv fn UncompressedBlockShard.ghost_consume(mut sh: UncompressedBlockShard, hash: u64) -> bool {
+priv fn ghost_fifo_consume(
+    mut hashes: Vec<u64>,
+    mut lens: Vec<u64>,
+    bytes_cur: u64,
+    hash: u64,
+) -> (bool, u64) {
+    let found = false
+    let bytes = bytes_cur
     let i: u64 = 0u64
-    let n = sh.ghost_ring.len()
+    let n = hashes.len()
     while i < n {
-        if sh.ghost_ring[i] == hash {
-            sh.ghost_ring[i] = BLOCK_HT_EMPTY
-            return true
+        if hashes[i] == hash {
+            let l = lens[i]
+            bytes = if bytes >= l { bytes - l } else { 0u64 }
+            hashes[i] = BLOCK_HT_EMPTY
+            lens[i] = 0u64
+            found = true
         }
         i += 1u64
     }
-    false
+    (found, bytes)
 }
 
-priv fn UncompressedBlockShard.ghost_record(mut sh: UncompressedBlockShard, hash: u64) {
-    if sh.ghost_ring.len() == 0u64 {
-        return ()
+priv fn ghost_fifo_record(
+    mut hashes: Vec<u64>,
+    mut lens: Vec<u64>,
+    head_cur: u64,
+    tail_cur: u64,
+    count_cur: u64,
+    bytes_cur: u64,
+    hash: u64,
+    byte_len: u64,
+    max_bytes: u64,
+) -> (u64, u64, u64, u64) {
+    let n = hashes.len()
+    if n == 0u64 || max_bytes == 0u64 || byte_len > max_bytes {
+        return (head_cur, tail_cur, count_cur, bytes_cur)
     }
-    let idx = sh.ghost_head & LARGE_GHOST_RING_MASK
-    sh.ghost_ring[idx] = hash
-    sh.ghost_head = (sh.ghost_head + 1u64) & LARGE_GHOST_RING_MASK
+    let mask = n - 1u64
+    let head = head_cur
+    let tail = tail_cur
+    let count = count_cur
+    let bytes = bytes_cur
+    while count >= n || (count > 0u64 && bytes > max_bytes - byte_len) {
+        let old_h = hashes[head]
+        let old_l = lens[head]
+        if old_h != BLOCK_HT_EMPTY {
+            bytes = if bytes >= old_l { bytes - old_l } else { 0u64 }
+            hashes[head] = BLOCK_HT_EMPTY
+            lens[head] = 0u64
+        }
+        head = (head + 1u64) & mask
+        count -= 1u64
+    }
+    hashes[tail] = hash
+    lens[tail] = byte_len
+    bytes += byte_len
+    tail = (tail + 1u64) & mask
+    count += 1u64
+    (head, tail, count, bytes)
+}
+
+priv fn UncompressedBlockShard.large_ghost_contains(sh: UncompressedBlockShard, hash: u64) -> bool {
+    ghost_fifo_contains(sh.large_ghost_hash, hash)
+}
+
+priv fn UncompressedBlockShard.large_ghost_consume(mut sh: UncompressedBlockShard, hash: u64) -> bool {
+    let (found, bytes) = ghost_fifo_consume(
+        mut sh.large_ghost_hash,
+        mut sh.large_ghost_len,
+        sh.large_ghost_bytes,
+        hash,
+    )
+    sh.large_ghost_bytes = bytes
+    found
+}
+
+priv fn UncompressedBlockShard.large_ghost_record(
+    mut sh: UncompressedBlockShard,
+    hash: u64,
+    byte_len: u64,
+    max_bytes: u64,
+) {
+    let (head, tail, count, bytes) = ghost_fifo_record(
+        mut sh.large_ghost_hash,
+        mut sh.large_ghost_len,
+        sh.large_ghost_head,
+        sh.large_ghost_tail,
+        sh.large_ghost_count,
+        sh.large_ghost_bytes,
+        hash,
+        byte_len,
+        max_bytes,
+    )
+    sh.large_ghost_head = head
+    sh.large_ghost_tail = tail
+    sh.large_ghost_count = count
+    sh.large_ghost_bytes = bytes
+}
+
+priv fn UncompressedBlockShard.small_ghost_consume(mut sh: UncompressedBlockShard, hash: u64) -> bool {
+    let (found, bytes) = ghost_fifo_consume(
+        mut sh.small_ghost_hash,
+        mut sh.small_ghost_len,
+        sh.small_ghost_bytes,
+        hash,
+    )
+    sh.small_ghost_bytes = bytes
+    found
+}
+
+priv fn UncompressedBlockShard.small_ghost_record(
+    mut sh: UncompressedBlockShard,
+    hash: u64,
+    byte_len: u64,
+    max_bytes: u64,
+) {
+    let (head, tail, count, bytes) = ghost_fifo_record(
+        mut sh.small_ghost_hash,
+        mut sh.small_ghost_len,
+        sh.small_ghost_head,
+        sh.small_ghost_tail,
+        sh.small_ghost_count,
+        sh.small_ghost_bytes,
+        hash,
+        byte_len,
+        max_bytes,
+    )
+    sh.small_ghost_head = head
+    sh.small_ghost_tail = tail
+    sh.small_ghost_count = count
+    sh.small_ghost_bytes = bytes
+}
+
+/// Evaluates Large Tier epoch utility once `large_admits + large_evicts_total >= 32`.
+/// Returns `true` if thrash mitigation fired and shed excess Large Tier entries.
+priv fn UncompressedBlockShard.maybe_evaluate_large_utility(
+    mut sh: UncompressedBlockShard,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+    shard_cap: u64,
+) -> bool {
+    if sh.large_admits + sh.large_evicts_total < LARGE_ADAPT_EPOCH_EVENTS {
+        return false
+    }
+    let low_hit_rate = sh.large_admits >= 8u64 && sh.large_hits * 4u64 < sh.large_admits
+    let high_unused_evict = sh.large_evicts_total >= 8u64
+        && sh.large_evicts_unused * 100u64 >= sh.large_evicts_total * 75u64
+    let shed = false
+    if low_hit_rate || high_unused_evict {
+        let next_cap = sh.large_cap_bytes / 2u64
+        sh.large_cap_bytes = if next_cap < SMALL_BLOCK_TIER_MAX_BYTES * 2u64 {
+            0u64
+        } else {
+            next_cap
+        }
+        sh.large_cooldown = LARGE_THRASH_COOLDOWN_OPS
+        sh.first_touch_suppressed = true
+        if sh.large_bytes > sh.large_cap_bytes {
+            let _ = sh.clock_evict_large_to_tracked(sh.large_cap_bytes, mut dropped, shard_cap, false)
+            shed = true
+        }
+    } else if sh.large_hits >= sh.large_admits && sh.large_admits > 0u64 {
+        sh.first_touch_suppressed = false
+    }
+    sh.large_hits = sh.large_hits >> 1u64
+    sh.large_admits = sh.large_admits >> 1u64
+    sh.large_evicts_total = sh.large_evicts_total >> 1u64
+    sh.large_evicts_unused = sh.large_evicts_unused >> 1u64
+    sh.large_ghost_hits = sh.large_ghost_hits >> 1u64
+    sh.small_ghost_hits = sh.small_ghost_hits >> 1u64
+    shed
 }
 
 priv fn next_pow2_min16(n: u64) -> u64 {
@@ -3276,10 +3582,14 @@ priv fn UncompressedBlockShard.ht_update_idx(
 }
 
 /// Evicts entry `victim` in O(1) via swap-remove, appending its `Shared<Vec<u8>>` to `dropped`.
-priv fn UncompressedBlockShard.evict_at(
+/// When `track_capacity == true`, updates Large Tier eviction counters and records into the
+/// appropriate byte-bounded ghost FIFO (Small capacity evictions -> `small_ghost`, Large -> `large_ghost`).
+priv fn UncompressedBlockShard.evict_at_tracked(
     mut sh: UncompressedBlockShard,
     victim: u64,
     mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+    shard_cap: u64,
+    track_capacity: bool,
 ) -> u64 {
     let n = sh.metas.len()
     if victim >= n {
@@ -3289,6 +3599,7 @@ priv fn UncompressedBlockShard.evict_at(
     let vm_key = sh.metas[victim].key.clone()
     let vm_off = sh.metas[victim].offset
     let vm_bytes = sh.metas[victim].byte_len
+    let vm_freq = sh.metas[victim].freq
     match sh.ht_find_pos(vm_hash, vm_key, vm_off) {
         .Some(pos) => {
             sh.ht_hash[pos] = BLOCK_HT_TOMB
@@ -3325,8 +3636,27 @@ priv fn UncompressedBlockShard.evict_at(
     sh.used_bytes = if sh.used_bytes >= vm_bytes { sh.used_bytes - vm_bytes } else { 0u64 }
     if vm_bytes > SMALL_BLOCK_TIER_MAX_BYTES {
         sh.large_bytes = if sh.large_bytes >= vm_bytes { sh.large_bytes - vm_bytes } else { 0u64 }
+        if track_capacity {
+            sh.large_evicts_total += 1u64
+            if vm_freq == 0u8 {
+                sh.large_evicts_unused += 1u64
+            }
+            if shard_cap > 0u64 {
+                sh.large_ghost_record(vm_hash, vm_bytes, shard_cap)
+            }
+        }
+    } else if track_capacity && shard_cap > 0u64 {
+        sh.small_ghost_record(vm_hash, vm_bytes, shard_cap / 2u64)
     }
     vm_bytes
+}
+
+priv fn UncompressedBlockShard.evict_at(
+    mut sh: UncompressedBlockShard,
+    victim: u64,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    sh.evict_at_tracked(victim, mut dropped, 0u64, false)
 }
 
 /// Evicts up to `max_evict` entries with `freq == 0` starting at `clock_hand`,
@@ -3381,10 +3711,12 @@ priv fn UncompressedBlockShard.evict_cold_up_to(
 
 /// CLOCK-evicts only Large Tier entries (`byte_len > SMALL_BLOCK_TIER_MAX_BYTES`)
 /// until `sh.large_bytes <= target_large_bytes`.
-priv fn UncompressedBlockShard.clock_evict_large_to(
+priv fn UncompressedBlockShard.clock_evict_large_to_tracked(
     mut sh: UncompressedBlockShard,
     target_large_bytes: u64,
     mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+    shard_cap: u64,
+    track_capacity: bool,
 ) -> u64 {
     let freed: u64 = 0u64
     let scanned_no_large: u64 = 0u64
@@ -3399,7 +3731,7 @@ priv fn UncompressedBlockShard.clock_evict_large_to(
         if sh.metas[idx].byte_len > SMALL_BLOCK_TIER_MAX_BYTES {
             scanned_no_large = 0u64
             if sh.metas[idx].freq == 0u8 {
-                freed += sh.evict_at(idx, mut dropped)
+                freed += sh.evict_at_tracked(idx, mut dropped, shard_cap, track_capacity)
                 if sh.metas.len() > 0u64 {
                     sh.clock_hand = if idx >= sh.metas.len() { 0u64 } else { idx }
                 } else {
@@ -3417,13 +3749,23 @@ priv fn UncompressedBlockShard.clock_evict_large_to(
     freed
 }
 
+priv fn UncompressedBlockShard.clock_evict_large_to(
+    mut sh: UncompressedBlockShard,
+    target_large_bytes: u64,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    sh.clock_evict_large_to_tracked(target_large_bytes, mut dropped, 0u64, false)
+}
+
 /// CLOCK-evicts only Small Tier entries strictly above `small_floor`
 /// until `sh.used_bytes <= target_used_bytes` or no eligible entry remains.
-priv fn UncompressedBlockShard.clock_evict_small_above_floor(
+priv fn UncompressedBlockShard.clock_evict_small_above_floor_tracked(
     mut sh: UncompressedBlockShard,
     target_used_bytes: u64,
     small_floor: u64,
     mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+    shard_cap: u64,
+    track_capacity: bool,
 ) -> u64 {
     let freed: u64 = 0u64
     let no_eligible: u64 = 0u64
@@ -3440,7 +3782,7 @@ priv fn UncompressedBlockShard.clock_evict_small_above_floor(
         if b <= SMALL_BLOCK_TIER_MAX_BYTES && small_bytes >= b && small_bytes - b >= small_floor {
             no_eligible = 0u64
             if sh.metas[idx].freq == 0u8 {
-                freed += sh.evict_at(idx, mut dropped)
+                freed += sh.evict_at_tracked(idx, mut dropped, shard_cap, track_capacity)
                 if sh.metas.len() > 0u64 {
                     sh.clock_hand = if idx >= sh.metas.len() { 0u64 } else { idx }
                 } else {
@@ -3478,10 +3820,12 @@ priv fn UncompressedBlockShard.clock_evict_to_large_first(
 }
 
 /// CLOCK-evicts entries until `sh.used_bytes <= target_used_bytes`.
-priv fn UncompressedBlockShard.clock_evict_to(
+priv fn UncompressedBlockShard.clock_evict_to_tracked(
     mut sh: UncompressedBlockShard,
     target_used_bytes: u64,
     mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+    shard_cap: u64,
+    track_capacity: bool,
 ) -> u64 {
     let freed: u64 = 0u64
     while sh.used_bytes > target_used_bytes && sh.metas.len() > 0u64 {
@@ -3490,7 +3834,7 @@ priv fn UncompressedBlockShard.clock_evict_to(
         }
         let idx = sh.clock_hand
         if sh.metas[idx].freq == 0u8 {
-            freed += sh.evict_at(idx, mut dropped)
+            freed += sh.evict_at_tracked(idx, mut dropped, shard_cap, track_capacity)
             if sh.metas.len() > 0u64 {
                 sh.clock_hand = if idx >= sh.metas.len() { 0u64 } else { idx }
             } else {
@@ -3502,6 +3846,14 @@ priv fn UncompressedBlockShard.clock_evict_to(
         }
     }
     freed
+}
+
+priv fn UncompressedBlockShard.clock_evict_to(
+    mut sh: UncompressedBlockShard,
+    target_used_bytes: u64,
+    mut dropped: Vec<std.sync.Shared<Vec<u8>>>,
+) -> u64 {
+    sh.clock_evict_to_tracked(target_used_bytes, mut dropped, 0u64, false)
 }
 
 priv fn UncompressedBlockShard.clear_all(
@@ -3526,11 +3878,25 @@ priv fn UncompressedBlockShard.clear_all(
     sh.ht_tombstones = 0u64
     sh.used_bytes = 0u64
     sh.large_bytes = 0u64
-    if sh.ghost_ring.len() > 0u64 {
-        sh.ghost_ring = Vec.filled<u64>(LARGE_GHOST_RING_LEN, BLOCK_HT_EMPTY)
+    if sh.large_ghost_hash.len() > 0u64 {
+        sh.large_ghost_hash = Vec.filled<u64>(LARGE_GHOST_MAX_SLOTS, BLOCK_HT_EMPTY)
+        sh.large_ghost_len = Vec.filled<u64>(LARGE_GHOST_MAX_SLOTS, 0u64)
     }
-    sh.ghost_head = 0u64
+    sh.large_ghost_head = 0u64
+    sh.large_ghost_tail = 0u64
+    sh.large_ghost_count = 0u64
+    sh.large_ghost_bytes = 0u64
+    if sh.small_ghost_hash.len() > 0u64 {
+        sh.small_ghost_hash = Vec.filled<u64>(SMALL_GHOST_MAX_SLOTS, BLOCK_HT_EMPTY)
+        sh.small_ghost_len = Vec.filled<u64>(SMALL_GHOST_MAX_SLOTS, 0u64)
+    }
+    sh.small_ghost_head = 0u64
+    sh.small_ghost_tail = 0u64
+    sh.small_ghost_count = 0u64
+    sh.small_ghost_bytes = 0u64
     sh.clock_hand = 0u64
+    // Note: keep `reported_used_bytes`/`reported_large_bytes` intact so the caller's
+    // `take_report_deltas(..., true)` subtracts the exact previously-flushed totals.
     freed
 }
 
@@ -3546,8 +3912,29 @@ priv fn UncompressedBlockShard.retain_prefix(
         ht_tombstones,
         used_bytes,
         large_bytes,
-        ghost_ring,
-        ghost_head,
+        large_ghost_hash,
+        large_ghost_len,
+        large_ghost_head,
+        large_ghost_tail,
+        large_ghost_count,
+        large_ghost_bytes,
+        small_ghost_hash,
+        small_ghost_len,
+        small_ghost_head,
+        small_ghost_tail,
+        small_ghost_count,
+        small_ghost_bytes,
+        large_cap_bytes,
+        large_hits,
+        large_admits,
+        large_evicts_total,
+        large_evicts_unused,
+        large_ghost_hits,
+        small_ghost_hits,
+        large_cooldown,
+        first_touch_suppressed,
+        reported_used_bytes,
+        reported_large_bytes,
         clock_hand,
         miss_count,
     } = sh
@@ -3592,8 +3979,29 @@ priv fn UncompressedBlockShard.retain_prefix(
         ht_tombstones: 0u64
         used_bytes: kept_bytes
         large_bytes: kept_large_bytes
-        ghost_ring
-        ghost_head
+        large_ghost_hash
+        large_ghost_len
+        large_ghost_head
+        large_ghost_tail
+        large_ghost_count
+        large_ghost_bytes
+        small_ghost_hash
+        small_ghost_len
+        small_ghost_head
+        small_ghost_tail
+        small_ghost_count
+        small_ghost_bytes
+        large_cap_bytes
+        large_hits
+        large_admits
+        large_evicts_total
+        large_evicts_unused
+        large_ghost_hits
+        small_ghost_hits
+        large_cooldown
+        first_touch_suppressed
+        reported_used_bytes
+        reported_large_bytes
         clock_hand: 0u64
         miss_count
     }
@@ -3613,8 +4021,29 @@ priv fn UncompressedBlockShard.evict_part_dirs(
         ht_tombstones,
         used_bytes,
         large_bytes,
-        ghost_ring,
-        ghost_head,
+        large_ghost_hash,
+        large_ghost_len,
+        large_ghost_head,
+        large_ghost_tail,
+        large_ghost_count,
+        large_ghost_bytes,
+        small_ghost_hash,
+        small_ghost_len,
+        small_ghost_head,
+        small_ghost_tail,
+        small_ghost_count,
+        small_ghost_bytes,
+        large_cap_bytes,
+        large_hits,
+        large_admits,
+        large_evicts_total,
+        large_evicts_unused,
+        large_ghost_hits,
+        small_ghost_hits,
+        large_cooldown,
+        first_touch_suppressed,
+        reported_used_bytes,
+        reported_large_bytes,
         clock_hand,
         miss_count,
     } = sh
@@ -3674,8 +4103,29 @@ priv fn UncompressedBlockShard.evict_part_dirs(
         ht_tombstones: 0u64
         used_bytes: kept_bytes
         large_bytes: kept_large_bytes
-        ghost_ring
-        ghost_head
+        large_ghost_hash
+        large_ghost_len
+        large_ghost_head
+        large_ghost_tail
+        large_ghost_count
+        large_ghost_bytes
+        small_ghost_hash
+        small_ghost_len
+        small_ghost_head
+        small_ghost_tail
+        small_ghost_count
+        small_ghost_bytes
+        large_cap_bytes
+        large_hits
+        large_admits
+        large_evicts_total
+        large_evicts_unused
+        large_ghost_hits
+        small_ghost_hits
+        large_cooldown
+        first_touch_suppressed
+        reported_used_bytes
+        reported_large_bytes
         clock_hand: 0u64
         miss_count
     }
@@ -3684,11 +4134,9 @@ priv fn UncompressedBlockShard.evict_part_dirs(
 }
 
 /// 256-shard zero-copy decompressed-block buffer pool keyed by `(stream_key, block_offset)`.
-/// Uses 2-tier admission (Small `<= 256 KiB` 1st-touch with >= 60% protected floor, or
-/// >= 35% when `cap_bytes > LARGE_CACHE_THRESHOLD_BYTES`; Large `256 KiB .. 1.5 MiB`
-/// 1st-touch while a shard has free capacity on `>= 32 GiB` caches and 2nd-touch ghost
-/// admission once evicting or on smaller caches), 2-bit CLOCK eviction, and non-blocking
-/// RSS pressure shedding (Large Tier first).
+/// Uses a shard-local byte-bounded ARC-style adaptive Large Tier (`256 KiB .. 1.5 MiB`)
+/// with utility-gated thrash suppression, 2-bit CLOCK eviction, hysteresis-batched global
+/// byte reporting, and non-blocking RSS pressure shedding (Large Tier first).
 pub struct ShardedUncompressedBlockCache {
     pub shards: Vec<std.sync.Shared<std.sync.Mutex<UncompressedBlockShard>>>
     pub cap_bytes: u64
@@ -3700,19 +4148,21 @@ pub struct ShardedUncompressedBlockCache {
     pub server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>
 }
 
-pub fn ShardedUncompressedBlockCache.new_with_large_pct(
+priv fn ShardedUncompressedBlockCache.build_with_caps(
     cap_bytes: u64,
-    large_pct: u64,
+    large_cap: u64,
+    init_large_cap_bytes: u64,
+    enable_ghost: bool,
     move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
 ) -> ShardedUncompressedBlockCache {
     let shard_cap = cap_bytes / N_BLOCK_SHARDS
-    let large_cap = pct_of_u64(shard_cap, large_pct)
     let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<UncompressedBlockShard>>>()
     if cap_bytes > 0u64 {
-        let enable_ghost = large_cap > 0u64
         let i: u64 = 0u64
         while i < N_BLOCK_SHARDS {
-            shards.push_linear(std.sync.Shared.new_mutex<UncompressedBlockShard>(UncompressedBlockShard.new_with_ghost(enable_ghost)))
+            shards.push_linear(std.sync.Shared.new_mutex<UncompressedBlockShard>(
+                UncompressedBlockShard.new_with_ghost_and_cap(enable_ghost, init_large_cap_bytes),
+            ))
             i += 1u64
         }
     }
@@ -3728,18 +4178,46 @@ pub fn ShardedUncompressedBlockCache.new_with_large_pct(
     }
 }
 
+pub fn ShardedUncompressedBlockCache.new_with_large_pct(
+    cap_bytes: u64,
+    large_pct: u64,
+    move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
+) -> ShardedUncompressedBlockCache {
+    let shard_cap = cap_bytes / N_BLOCK_SHARDS
+    let large_cap = pct_of_u64(shard_cap, large_pct)
+    let enable_ghost = large_cap > 0u64
+    ShardedUncompressedBlockCache.build_with_caps(
+        cap_bytes,
+        large_cap,
+        large_cap,
+        enable_ghost,
+        move server_tracker,
+    )
+}
+
 pub fn ShardedUncompressedBlockCache.new(
     cap_bytes: u64,
     move server_tracker: Option<std.sync.Shared<bh_storage.MemoryTracker>>,
 ) -> ShardedUncompressedBlockCache {
-    let large_pct = if cap_bytes < LARGE_TIER_MIN_CACHE_BYTES {
-        0u64
-    } else if cap_bytes > LARGE_CACHE_THRESHOLD_BYTES {
-        LARGE_BLOCK_TIER_MAX_PCT_LARGE_CACHE
+    let shard_cap = cap_bytes / N_BLOCK_SHARDS
+    let enable_ghost = shard_cap >= MAX_CACHED_BLOCK_BYTES
+    let large_cap = if enable_ghost {
+        pct_of_u64(shard_cap, LARGE_TIER_HARD_MAX_PCT)
     } else {
-        LARGE_BLOCK_TIER_MAX_PCT
+        0u64
     }
-    ShardedUncompressedBlockCache.new_with_large_pct(cap_bytes, large_pct, move server_tracker)
+    let init_large_cap_bytes = if enable_ghost && cap_bytes >= LARGE_FIRST_TOUCH_MIN_CAP_BYTES {
+        pct_of_u64(shard_cap, LARGE_TIER_BALANCED_MAX_PCT)
+    } else {
+        0u64
+    }
+    ShardedUncompressedBlockCache.build_with_caps(
+        cap_bytes,
+        large_cap,
+        init_large_cap_bytes,
+        enable_ghost,
+        move server_tracker,
+    )
 }
 
 pub fn ShardedUncompressedBlockCache.disabled() -> ShardedUncompressedBlockCache {
@@ -3863,6 +4341,36 @@ priv fn ShardedUncompressedBlockCache.sync_large_delta(
     }
 }
 
+priv fn ShardedUncompressedBlockCache.flush_shard_report(
+    bc: ShardedUncompressedBlockCache,
+    mut sh: UncompressedBlockShard,
+    force: bool,
+) {
+    let (prev_u, next_u, prev_l, next_l) = sh.take_report_deltas(bc.shard_cap, force)
+    if prev_u != next_u || prev_l != next_l {
+        bc.apply_report_deltas(prev_u, next_u, prev_l, next_l)
+    }
+}
+
+priv fn ShardedUncompressedBlockCache.apply_report_deltas(
+    bc: ShardedUncompressedBlockCache,
+    prev_u: u64,
+    next_u: u64,
+    prev_l: u64,
+    next_l: u64,
+) {
+    if next_u > prev_u {
+        let inc = next_u - prev_u
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            bc.total_bytes,
+            |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(inc, .Relaxed) },
+        )
+    } else if prev_u > next_u {
+        atomic_sub_sat(bc.total_bytes, prev_u - next_u)
+    }
+    bc.sync_large_delta(prev_l, next_l)
+}
+
 priv fn ShardedUncompressedBlockCache.concurrent_heavy_active(bc: ShardedUncompressedBlockCache) -> bool {
     match bc.server_tracker {
         .Some(mt) => {
@@ -3942,7 +4450,7 @@ pub fn ShardedUncompressedBlockCache.pressure_action(bc: ShardedUncompressedBloc
             if root_used >= pct_of_u64(root_limit, 78u64) || combined >= pct_of_u64(root_limit, 88u64) {
                 return 3u8
             }
-            if bc.large_cap == 0u64 {
+            if bc.large_bytes_fast() == 0u64 {
                 if root_used >= pct_of_u64(root_limit, 68u64) || combined >= pct_of_u64(root_limit, 84u64) {
                     return 2u8
                 }
@@ -3978,7 +4486,7 @@ priv fn ShardedUncompressedBlockCache.pressure_allows_small_evict(bc: ShardedUnc
     }
 }
 
-/// Evicts all Large Tier entries (`byte_len > SMALL_BLOCK_TIER_MAX_BYTES`) across all 64 shards,
+/// Evicts all Large Tier entries (`byte_len > SMALL_BLOCK_TIER_MAX_BYTES`) across all shards,
 /// releasing evicted buffers outside shard locks. Returns total freed bytes.
 pub fn ShardedUncompressedBlockCache.shed_large_tier(bc: ShardedUncompressedBlockCache) -> u64 {
     if !bc.is_enabled() {
@@ -3988,26 +4496,21 @@ pub fn ShardedUncompressedBlockCache.shed_large_tier(bc: ShardedUncompressedBloc
     let view = bc.shards.view_linear()
     let i: u64 = 0u64
     while i < view.len() {
-        let (dropped, freed, freed_large) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64)>(
+        let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
             view[i],
-            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64) {
+            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
                 let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-                let prev_large = sh.large_bytes
-                let f = if prev_large > 0u64 {
-                    sh.clock_evict_large_to(0u64, mut out)
+                let f = if sh.large_bytes > 0u64 {
+                    sh.clock_evict_large_to_tracked(0u64, mut out, bc.shard_cap, false)
                 } else {
                     0u64
                 }
-                let fl = if prev_large >= sh.large_bytes { prev_large - sh.large_bytes } else { 0u64 }
-                (move out, f, fl)
+                bc.flush_shard_report(mut sh, true)
+                (move out, f)
             },
         )
         if freed > 0u64 {
             total_freed += freed
-            atomic_sub_sat(bc.total_bytes, freed)
-        }
-        if freed_large > 0u64 {
-            atomic_sub_sat(bc.large_bytes, freed_large)
         }
         release_shared_bytes_vec(move dropped)
         i += 1u64
@@ -4028,31 +4531,26 @@ pub fn ShardedUncompressedBlockCache.shed_for_concurrency(bc: ShardedUncompresse
     let view = bc.shards.view_linear()
     let i: u64 = 0u64
     while i < view.len() {
-        let (dropped, freed, freed_large) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64)>(
+        let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
             view[i],
-            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64) {
+            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
                 let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-                let prev_large = sh.large_bytes
-                let f_large = if prev_large > 0u64 {
-                    sh.clock_evict_large_to(0u64, mut out)
+                let f_large = if sh.large_bytes > 0u64 {
+                    sh.clock_evict_large_to_tracked(0u64, mut out, bc.shard_cap, false)
                 } else {
                     0u64
                 }
                 let f_small = if sh.used_bytes > small_cap {
-                    sh.clock_evict_to(small_cap, mut out)
+                    sh.clock_evict_to_tracked(small_cap, mut out, bc.shard_cap, false)
                 } else {
                     0u64
                 }
-                let fl = if prev_large >= sh.large_bytes { prev_large - sh.large_bytes } else { 0u64 }
-                (move out, f_large + f_small, fl)
+                bc.flush_shard_report(mut sh, true)
+                (move out, f_large + f_small)
             },
         )
         if freed > 0u64 {
             total_freed += freed
-            atomic_sub_sat(bc.total_bytes, freed)
-        }
-        if freed_large > 0u64 {
-            atomic_sub_sat(bc.large_bytes, freed_large)
         }
         release_shared_bytes_vec(move dropped)
         i += 1u64
@@ -4074,22 +4572,17 @@ priv fn ShardedUncompressedBlockCache.shed_high_pressure(
     }
     let freed_small: u64 = 0u64
     if freed_large == 0u64 && bc.pressure_allows_small_evict() {
-        let (dropped, freed, lost_large) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64)>(
+        let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
             sh_handle,
-            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64) {
+            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
                 let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-                let prev_large = sh.large_bytes
                 let f = sh.clock_evict_to_large_first(sh.used_bytes / 2u64, mut out)
-                let fl = if prev_large >= sh.large_bytes { prev_large - sh.large_bytes } else { 0u64 }
-                (move out, f, fl)
+                bc.flush_shard_report(mut sh, true)
+                (move out, f)
             },
         )
         if freed > 0u64 {
-            atomic_sub_sat(bc.total_bytes, freed)
             freed_small = freed
-        }
-        if lost_large > 0u64 {
-            atomic_sub_sat(bc.large_bytes, lost_large)
         }
         release_shared_bytes_vec(move dropped)
     }
@@ -4099,9 +4592,10 @@ priv fn ShardedUncompressedBlockCache.shed_high_pressure(
 /// Fast admission pre-check called before moving/wrapping a `DecompressBuf` into `Shared<Vec<u8>>`.
 /// - Small Tier (`<= SMALL_BLOCK_TIER_MAX_BYTES`): lock-free 1st-touch admission.
 /// - Large Tier (`> SMALL_BLOCK_TIER_MAX_BYTES`): on `>= 32 GiB` caches without concurrency
-///   shedding, admits on 1st touch while the shard has free capacity without evicting; otherwise
-///   records 1st miss in the shard ghost ring and returns `false`, returning `true` on 2nd miss
-///   without consuming the ghost entry so the subsequent `insert()` call admits atomically.
+///   shedding or thrash suppression, admits on 1st touch while the shard has free capacity;
+///   otherwise records 1st miss in the byte-bounded shard ghost FIFO and returns `false`,
+///   returning `true` on 2nd miss without consuming the ghost entry so the subsequent `insert()`
+///   call expands `large_cap_bytes` and admits atomically.
 pub fn ShardedUncompressedBlockCache.should_admit(
     bc: ShardedUncompressedBlockCache,
     stream_key: str,
@@ -4138,16 +4632,32 @@ pub fn ShardedUncompressedBlockCache.should_admit(
     std.sync.Shared.with_mutex<UncompressedBlockShard, bool>(
         sh_handle,
         |mut sh: UncompressedBlockShard| -> bool {
+            let small_bytes = if sh.used_bytes >= sh.large_bytes { sh.used_bytes - sh.large_bytes } else { 0u64 }
+            let cap_pct = if small_bytes <= bc.shard_cap / 4u64 {
+                LARGE_TIER_HARD_MAX_PCT
+            } else {
+                LARGE_TIER_BALANCED_MAX_PCT
+            }
+            let max_large_cap = std.num.min<u64>(bc.large_cap, pct_of_u64(bc.shard_cap, cap_pct))
+            if byte_len > max_large_cap {
+                return false
+            }
+            if sh.large_cooldown > 0u64 {
+                sh.large_cooldown -= 1u64
+                return false
+            }
             if allow_first_touch_large
+                && !sh.first_touch_suppressed
+                && sh.large_cap_bytes >= byte_len
                 && sh.used_bytes <= bc.shard_cap - byte_len
-                && sh.large_bytes <= bc.large_cap - byte_len
+                && sh.large_bytes <= sh.large_cap_bytes - byte_len
             {
                 return true
             }
-            if sh.ghost_contains(h) {
+            if sh.large_ghost_contains(h) {
                 true
             } else {
-                sh.ghost_record(h)
+                sh.large_ghost_record(h, byte_len, bc.shard_cap)
                 false
             }
         },
@@ -4202,6 +4712,9 @@ pub fn ShardedUncompressedBlockCache.get(
                     let idx = sh.ht_idx[pos]
                     let f = sh.metas[idx].freq
                     sh.metas[idx].freq = if f < 3u8 { f + 1u8 } else { 3u8 }
+                    if sh.metas[idx].byte_len > SMALL_BLOCK_TIER_MAX_BYTES {
+                        sh.large_hits += 1u64
+                    }
                     let cloned = std.sync.Shared.share(sh.slots.view_linear()[idx])
                     .Some((move cloned, sh.metas[idx].frame_len, sh.metas[idx].byte_len))
                 },
@@ -4226,19 +4739,15 @@ pub fn ShardedUncompressedBlockCache.get(
     if pressure_needed {
         let action = bc.pressure_action()
         if action == 3u8 {
-            let (dropped, freed, lost_large) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64)>(
+            let (dropped, freed) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64)>(
                 sh_handle,
-                |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64) {
+                |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64) {
                     let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-                    let prev_large = sh.large_bytes
                     let f = sh.clear_all(mut out)
-                    (move out, f, prev_large)
+                    bc.flush_shard_report(mut sh, true)
+                    (move out, f)
                 },
             )
-            atomic_sub_sat(bc.total_bytes, freed)
-            if lost_large > 0u64 {
-                atomic_sub_sat(bc.large_bytes, lost_large)
-            }
             release_shared_bytes_vec(move dropped)
             bc.maybe_trim_after_shed(freed)
         } else if action == 2u8 {
@@ -4250,10 +4759,10 @@ pub fn ShardedUncompressedBlockCache.get(
 
 /// Inserts a decompressed block into the cache if enabled, admissible, and not under pressure.
 /// Returns `true` if inserted (or already present); releases any evicted handles outside lock.
-/// Small Tier (`<= SMALL_BLOCK_TIER_MAX_BYTES`) admits on 1st touch; Large Tier
-/// (`SMALL_BLOCK_TIER_MAX_BYTES < byte_len <= MAX_CACHED_BLOCK_BYTES`) admits on 1st touch
-/// while a shard has free capacity on `>= 32 GiB` caches and requires 2nd-touch ghost
-/// admission once evicting (or on smaller caches), capped at `bc.large_cap`.
+/// Small Tier (`<= SMALL_BLOCK_TIER_MAX_BYTES`) admits on 1st touch (and contracts `large_cap_bytes`
+/// on `small_ghost` hits); Large Tier (`SMALL_BLOCK_TIER_MAX_BYTES < byte_len <= MAX_CACHED_BLOCK_BYTES`)
+/// admits on 1st touch while a shard has free capacity on `>= 32 GiB` caches without thrash suppression
+/// and otherwise requires a `large_ghost` hit (which adaptively expands `large_cap_bytes`).
 pub fn ShardedUncompressedBlockCache.insert(
     bc: ShardedUncompressedBlockCache,
     stream_key: str,
@@ -4293,20 +4802,21 @@ pub fn ShardedUncompressedBlockCache.insert(
         std.sync.Shared.release(move data)
         return false
     }
-    let (dropped, freed, added, prev_large, next_large, inserted) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64, u64, u64, bool)>(
+    let (dropped, freed, inserted) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, bool)>(
         sh_handle,
-        |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64, u64, u64, bool) {
+        |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, bool) {
             let out = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-            let pl = sh.large_bytes
             if action == 3u8 {
                 let f = sh.clear_all(mut out)
                 out.push_linear(move data)
-                return (move out, f, 0u64, pl, sh.large_bytes, false)
+                bc.flush_shard_report(mut sh, true)
+                return (move out, f, false)
             }
             if action == 1u8 {
                 let f = sh.evict_cold_up_to(2u64, mut out)
                 out.push_linear(move data)
-                return (move out, f, 0u64, pl, sh.large_bytes, false)
+                bc.flush_shard_report(mut sh, false)
+                return (move out, f, false)
             }
             match sh.ht_find_pos(h, stream_key, block_offset) {
                 .Some(pos) => {
@@ -4314,50 +4824,110 @@ pub fn ShardedUncompressedBlockCache.insert(
                     let f = sh.metas[idx].freq
                     sh.metas[idx].freq = if f < 3u8 { f + 1u8 } else { 3u8 }
                     out.push_linear(move data)
-                    return (move out, 0u64, 0u64, pl, pl, true)
+                    return (move out, 0u64, true)
                 },
                 .None => (),
             }
             let target_used = eff_shard_cap - byte_len
-            let small_floor = if concurrent { eff_shard_cap } else { bc.shard_cap - bc.large_cap }
-            let f: u64 = if is_large {
-                let free_cap_first_touch = allow_first_touch_large
-                    && sh.used_bytes <= target_used
-                    && sh.large_bytes <= bc.large_cap - byte_len
-                if !free_cap_first_touch && !sh.ghost_consume(h) {
-                    sh.ghost_record(h)
-                    out.push_linear(move data)
-                    return (move out, 0u64, 0u64, pl, pl, false)
+            let force_flush = false
+            if is_large {
+                let small_bytes = if sh.used_bytes >= sh.large_bytes { sh.used_bytes - sh.large_bytes } else { 0u64 }
+                let cap_pct = if small_bytes <= bc.shard_cap / 4u64 {
+                    LARGE_TIER_HARD_MAX_PCT
+                } else {
+                    LARGE_TIER_BALANCED_MAX_PCT
                 }
-                let f1 = sh.clock_evict_large_to(bc.large_cap - byte_len, mut out)
-                let f2 = if sh.used_bytes > target_used && sh.large_bytes > 0u64 {
+                let max_large_cap = std.num.min<u64>(bc.large_cap, pct_of_u64(bc.shard_cap, cap_pct))
+                if byte_len > max_large_cap {
+                    out.push_linear(move data)
+                    bc.flush_shard_report(mut sh, false)
+                    return (move out, 0u64, false)
+                }
+                let free_cap_first_touch = allow_first_touch_large
+                    && !sh.first_touch_suppressed
+                    && sh.large_cooldown == 0u64
+                    && sh.large_cap_bytes >= byte_len
+                    && sh.used_bytes <= target_used
+                    && sh.large_bytes <= sh.large_cap_bytes - byte_len
+                if !free_cap_first_touch {
+                    if sh.large_cooldown > 0u64 {
+                        sh.large_cooldown -= 1u64
+                        sh.large_ghost_record(h, byte_len, bc.shard_cap)
+                        out.push_linear(move data)
+                        bc.flush_shard_report(mut sh, false)
+                        return (move out, 0u64, false)
+                    }
+                    if !sh.large_ghost_consume(h) {
+                        sh.large_ghost_record(h, byte_len, bc.shard_cap)
+                        out.push_linear(move data)
+                        bc.flush_shard_report(mut sh, false)
+                        return (move out, 0u64, false)
+                    }
+                    let delta_up_raw = if sh.first_touch_suppressed {
+                        byte_len
+                    } else {
+                        std.num.min<u64>(
+                            byte_len * 2u64,
+                            std.num.max<u64>(byte_len, bc.shard_cap / 16u64)
+                        )
+                    }
+                    let delta_up = if sh.small_ghost_hits > sh.large_ghost_hits {
+                        delta_up_raw / 2u64
+                    } else {
+                        delta_up_raw
+                    }
+                    sh.large_ghost_hits += 1u64
+                    let cur_clamped = std.num.min<u64>(sh.large_cap_bytes, max_large_cap)
+                    sh.large_cap_bytes = if delta_up > max_large_cap - cur_clamped {
+                        max_large_cap
+                    } else {
+                        cur_clamped + delta_up
+                    }
+                    if byte_len > sh.large_cap_bytes {
+                        out.push_linear(move data)
+                        bc.flush_shard_report(mut sh, false)
+                        return (move out, 0u64, false)
+                    }
+                }
+                let eff_small_floor = if concurrent { eff_shard_cap } else { bc.shard_cap - sh.large_cap_bytes }
+                let _ = sh.clock_evict_large_to_tracked(sh.large_cap_bytes - byte_len, mut out, bc.shard_cap, true)
+                if sh.used_bytes > target_used && sh.large_bytes > 0u64 {
                     let need = sh.used_bytes - target_used
                     let l_target = if sh.large_bytes > need { sh.large_bytes - need } else { 0u64 }
-                    sh.clock_evict_large_to(l_target, mut out)
-                } else {
-                    0u64
+                    let _ = sh.clock_evict_large_to_tracked(l_target, mut out, bc.shard_cap, true)
                 }
-                let f3 = if sh.used_bytes > target_used {
-                    sh.clock_evict_small_above_floor(target_used, small_floor, mut out)
-                } else {
-                    0u64
-                }
-                let total_f = f1 + f2 + f3
                 if sh.used_bytes > target_used {
-                    out.push_linear(move data)
-                    return (move out, total_f, 0u64, pl, sh.large_bytes, false)
+                    let _ = sh.clock_evict_small_above_floor_tracked(target_used, eff_small_floor, mut out, bc.shard_cap, true)
                 }
-                total_f
+                if sh.used_bytes > target_used {
+                    force_flush = sh.maybe_evaluate_large_utility(mut out, bc.shard_cap)
+                    out.push_linear(move data)
+                    bc.flush_shard_report(mut sh, force_flush)
+                    return (move out, 0u64, false)
+                }
             } else {
+                if sh.small_ghost_consume(h) {
+                    sh.small_ghost_hits += 1u64
+                    let delta_down = std.num.max<u64>(byte_len * 2u64, sh.large_cap_bytes / 8u64)
+                    sh.large_cap_bytes = if sh.large_cap_bytes > delta_down {
+                        sh.large_cap_bytes - delta_down
+                    } else {
+                        0u64
+                    }
+                    if sh.large_bytes > sh.large_cap_bytes {
+                        let _ = sh.clock_evict_large_to_tracked(sh.large_cap_bytes, mut out, bc.shard_cap, false)
+                        force_flush = true
+                    }
+                }
+                let small_floor = if concurrent { eff_shard_cap } else { bc.shard_cap - sh.large_cap_bytes }
                 let small_bytes = if sh.used_bytes >= sh.large_bytes { sh.used_bytes - sh.large_bytes } else { 0u64 }
                 if sh.used_bytes > target_used && small_bytes < small_floor && sh.large_bytes > 0u64 {
                     let need = sh.used_bytes - target_used
                     let l_target = if sh.large_bytes > need { sh.large_bytes - need } else { 0u64 }
-                    let fa = sh.clock_evict_large_to(l_target, mut out)
-                    let fb = sh.clock_evict_to(target_used, mut out)
-                    fa + fb
-                } else {
-                    sh.clock_evict_to(target_used, mut out)
+                    let _ = sh.clock_evict_large_to_tracked(l_target, mut out, bc.shard_cap, true)
+                    let _ = sh.clock_evict_to_tracked(target_used, mut out, bc.shard_cap, true)
+                } else if sh.used_bytes > target_used {
+                    let _ = sh.clock_evict_to_tracked(target_used, mut out, bc.shard_cap, true)
                 }
             }
             let new_idx = sh.metas.len()
@@ -4374,27 +4944,17 @@ pub fn ShardedUncompressedBlockCache.insert(
             sh.used_bytes += byte_len
             if is_large {
                 sh.large_bytes += byte_len
+                sh.large_admits += 1u64
             }
-            if byte_len > f {
-                let inc = byte_len - f
-                let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(bc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 {
-                    a.fetch_add(inc, .Relaxed)
-                })
-            } else if f > byte_len {
-                atomic_sub_sat(bc.total_bytes, f - byte_len)
+            if sh.large_admits + sh.large_evicts_total >= LARGE_ADAPT_EPOCH_EVENTS {
+                if sh.maybe_evaluate_large_utility(mut out, bc.shard_cap) {
+                    force_flush = true
+                }
             }
-            (move out, 0u64, 0u64, pl, sh.large_bytes, true)
+            bc.flush_shard_report(mut sh, force_flush)
+            (move out, 0u64, true)
         },
     )
-    if freed > 0u64 {
-        atomic_sub_sat(bc.total_bytes, freed)
-    }
-    if added > 0u64 {
-        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(bc.total_bytes, |a: std.sync.Atomic<u64>| -> u64 {
-            a.fetch_add(added, .Relaxed)
-        })
-    }
-    bc.sync_large_delta(prev_large, next_large)
     release_shared_bytes_vec(move dropped)
     if action == 3u8 {
         bc.maybe_trim_after_shed(freed)
@@ -4410,33 +4970,23 @@ pub fn ShardedUncompressedBlockCache.evict_prefix(
     if !bc.is_enabled() {
         return ()
     }
-    let total_freed: u64 = 0u64
-    let total_freed_large: u64 = 0u64
     let view = bc.shards.view_linear()
     let i: u64 = 0u64
     while i < view.len() {
-        let (dropped, freed, freed_large) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64)>(
+        let dropped = std.sync.Shared.with_mutex<UncompressedBlockShard, Vec<std.sync.Shared<Vec<u8>>>>(
             view[i],
-            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64) {
+            |mut sh: UncompressedBlockShard| -> Vec<std.sync.Shared<Vec<u8>>> {
                 let placeholder = UncompressedBlockShard.new_with_ghost(false)
                 let prev = std.mem.replace<UncompressedBlockShard>(mut sh, move placeholder)
-                let prev_large = prev.large_bytes
-                let (next, d, f) = prev.retain_prefix(prefix)
-                let next_large = next.large_bytes
-                let fl = if prev_large >= next_large { prev_large - next_large } else { 0u64 }
+                let (next, d, _f) = prev.retain_prefix(prefix)
+                bc.flush_shard_report(mut next, true)
                 let old_ph = std.mem.replace<UncompressedBlockShard>(mut sh, move next)
                 UncompressedBlockShard.release(move old_ph)
-                (move d, f, fl)
+                move d
             },
         )
-        total_freed += freed
-        total_freed_large += freed_large
         release_shared_bytes_vec(move dropped)
         i += 1u64
-    }
-    atomic_sub_sat(bc.total_bytes, total_freed)
-    if total_freed_large > 0u64 {
-        atomic_sub_sat(bc.large_bytes, total_freed_large)
     }
 }
 
@@ -4448,33 +4998,23 @@ pub fn ShardedUncompressedBlockCache.evict_part_dirs(
     if !bc.is_enabled() || part_dirs.len() == 0u64 {
         return ()
     }
-    let total_freed: u64 = 0u64
-    let total_freed_large: u64 = 0u64
     let view = bc.shards.view_linear()
     let i: u64 = 0u64
     while i < view.len() {
-        let (dropped, freed, freed_large) = std.sync.Shared.with_mutex<UncompressedBlockShard, (Vec<std.sync.Shared<Vec<u8>>>, u64, u64)>(
+        let dropped = std.sync.Shared.with_mutex<UncompressedBlockShard, Vec<std.sync.Shared<Vec<u8>>>>(
             view[i],
-            |mut sh: UncompressedBlockShard| -> (Vec<std.sync.Shared<Vec<u8>>>, u64, u64) {
+            |mut sh: UncompressedBlockShard| -> Vec<std.sync.Shared<Vec<u8>>> {
                 let placeholder = UncompressedBlockShard.new_with_ghost(false)
                 let prev = std.mem.replace<UncompressedBlockShard>(mut sh, move placeholder)
-                let prev_large = prev.large_bytes
-                let (next, d, f) = prev.evict_part_dirs(part_dirs.clone())
-                let next_large = next.large_bytes
-                let fl = if prev_large >= next_large { prev_large - next_large } else { 0u64 }
+                let (next, d, _f) = prev.evict_part_dirs(part_dirs.clone())
+                bc.flush_shard_report(mut next, true)
                 let old_ph = std.mem.replace<UncompressedBlockShard>(mut sh, move next)
                 UncompressedBlockShard.release(move old_ph)
-                (move d, f, fl)
+                move d
             },
         )
-        total_freed += freed
-        total_freed_large += freed_large
         release_shared_bytes_vec(move dropped)
         i += 1u64
-    }
-    atomic_sub_sat(bc.total_bytes, total_freed)
-    if total_freed_large > 0u64 {
-        atomic_sub_sat(bc.large_bytes, total_freed_large)
     }
 }
 
@@ -4496,6 +5036,7 @@ pub struct PartCache {
     pub fd_cache: ShardedFdCache
     pub block_cache: ShardedUncompressedBlockCache
     pub cache_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    pub large_merge_gate: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub fn PartCache.new_with_limits(
@@ -4524,6 +5065,7 @@ pub fn PartCache.new_with_limits(
         fd_cache: ShardedFdCache.new_with_gen(std.sync.Shared.share(cache_gen), max_cached_fds)
         block_cache: ShardedUncompressedBlockCache.new(uncompressed_cache_bytes, move server_tracker)
         cache_gen
+        large_merge_gate: std.sync.Shared.new_atomic<bool>(false)
     }
 }
 
@@ -4552,6 +5094,7 @@ pub fn PartCache.new_with_block_cache(
         fd_cache: ShardedFdCache.new_with_gen_auto(std.sync.Shared.share(cache_gen))
         block_cache: ShardedUncompressedBlockCache.new(uncompressed_cache_bytes, move server_tracker)
         cache_gen
+        large_merge_gate: std.sync.Shared.new_atomic<bool>(false)
     }
 }
 
@@ -4571,7 +5114,7 @@ pub fn PartCache.new_with_server_tracker(
 }
 
 pub fn PartCache.release(move cache: PartCache) needs { std.sys.Fs } {
-    let PartCache { data, plan_marks, marks_cache, part_meta_cache, read_map_cache, fd_cache, block_cache, cache_gen } = cache
+    let PartCache { data, plan_marks, marks_cache, part_meta_cache, read_map_cache, fd_cache, block_cache, cache_gen, large_merge_gate } = cache
     std.sync.Shared.release_mutex(move data)
     PlanMarksCache.release(move plan_marks)
     ShardedMarksCache.release(move marks_cache)
@@ -4580,6 +5123,7 @@ pub fn PartCache.release(move cache: PartCache) needs { std.sys.Fs } {
     ShardedFdCache.release(move fd_cache)
     ShardedUncompressedBlockCache.release(move block_cache)
     std.sync.Shared.release_atomic<u64>(move cache_gen)
+    std.sync.Shared.release_atomic<bool>(move large_merge_gate)
 }
 
 /// Returns the cached `TableSpec` for `db.table`, loading and caching it on a miss.
@@ -5631,6 +6175,70 @@ pub fn lookup_cached_part_meta(
                 .Some(entry) => {
                     if (!need_marks || entry.marks_loaded) && (!need_primary || entry.has_primary) {
                         .Some(entry)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+    )
+}
+
+/// Non-mutating lookup returning `(is_wide, rows, marks_count)` from cache without
+/// cloning `LoadedPart` or `Vec<Mark>`.
+pub fn lookup_cached_part_summary(
+    cache: PartCache,
+    part_dir: str,
+) -> Option<(bool, u64, u64)> {
+    let rows_opt = std.sync.Shared.with_mutex<PartCacheData, Option<u64>>(
+        cache.data,
+        |mut d: PartCacheData| -> Option<u64> {
+            match d.part_rows.get_view_str(part_dir) {
+                .Some(r) => .Some(r),
+                .None => match d.part_entries.get_view_str(part_dir) {
+                    .Some(e) => if e.rows_loaded { .Some(e.rows) } else { .None },
+                    .None => .None,
+                },
+            }
+        },
+    )
+    if rows_opt is .Some(rows) {
+        let pm_idx = cache.plan_marks.shard_idx(part_dir)
+        let pm_sh = cache.plan_marks.shards.view_linear()[pm_idx]
+        let pm_opt = std.sync.Shared.with_mutex<PlanMarksShard, Option<(bool, u64)>>(
+            pm_sh,
+            |mut ps: PlanMarksShard| -> Option<(bool, u64)> {
+                match ps.key_to_idx.get_view_str(part_dir) {
+                    .Some(idx) => {
+                        let view = ps.slots.view_linear()
+                        if idx < view.len() {
+                            let pair = std.sync.Shared.with<CachedPlanMarks, (bool, u64)>(
+                                view[idx],
+                                |inner: CachedPlanMarks| -> (bool, u64) {
+                                    (inner.is_wide, inner.marks.len())
+                                },
+                            )
+                            .Some(pair)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            },
+        )
+        if pm_opt is .Some((is_wide, marks_len)) {
+            return .Some((is_wide, rows, marks_len))
+        }
+    }
+    std.sync.Shared.with_mutex<PartCacheData, Option<(bool, u64, u64)>>(
+        cache.data,
+        |mut d: PartCacheData| -> Option<(bool, u64, u64)> {
+            match d.parts.get_view_str(part_dir) {
+                .Some(entry) => {
+                    if entry.marks_loaded {
+                        .Some((entry.part.is_wide, entry.part.rows, entry.part.marks.len()))
                     } else {
                         .None
                     }

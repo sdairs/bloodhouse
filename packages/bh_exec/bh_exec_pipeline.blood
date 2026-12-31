@@ -2053,7 +2053,8 @@ priv fn exec_sort_frame_2b_into_sink(
     if lane_done {
         return ()
     }
-    let sort_sink = pipe_sink_sort(spec, spill_budget_for_sort(), frame.sort_node_id)
+    let sort_budget = spill_budget_for_sort_upstream_limit_by(frame.limit_by.is_some())
+    let sort_sink = pipe_sink_sort(spec, sort_budget, frame.sort_node_id)
     let run_res: std.Result<(), Error> = try {
         match system_scan_plan.clone() {
             .Some(aug_scan) => {
@@ -2090,6 +2091,236 @@ priv fn exec_sort_frame_2b_into_sink(
     )?
 }
 
+priv fn distinct_agg_dtype_ok(dt: bh_types.DataType) -> bool {
+    match dt {
+        .Nothing => false,
+        .Nullable(inner) => distinct_agg_dtype_ok(inner.get().clone()),
+        .LowCardinality(inner) => distinct_agg_dtype_ok(inner.get().clone()),
+        .Array(inner) => distinct_agg_dtype_ok(inner.get().clone()),
+        .Tuple(fields) => {
+            for f in fields {
+                if !distinct_agg_dtype_ok(f.dtype.clone()) {
+                    return false
+                }
+            }
+            true
+        }
+        .Map { key, value } => {
+            distinct_agg_dtype_ok(key.get().clone())
+                && distinct_agg_dtype_ok(value.get().clone())
+        }
+        _ => true,
+    }
+}
+
+priv fn distinct_agg_expr_ok(expr: bh_plan.BoundExpr) -> bool {
+    match expr {
+        .Constant { .. } | .Column { .. } => true,
+        .Unary { expr: inner, .. } => distinct_agg_expr_ok(inner.get().clone()),
+        .Binary { left, right, .. } => {
+            distinct_agg_expr_ok(left.get().clone())
+                && distinct_agg_expr_ok(right.get().clone())
+        }
+        .IsDistinctFrom { left, right, .. } => {
+            distinct_agg_expr_ok(left.get().clone())
+                && distinct_agg_expr_ok(right.get().clone())
+        }
+        .FuncCall { args, .. } => {
+            for a in args {
+                if !distinct_agg_expr_ok(a.clone()) {
+                    return false
+                }
+            }
+            true
+        }
+        .Cast { expr: inner, .. } => distinct_agg_expr_ok(inner.get().clone()),
+        .Tuple { items, .. } => {
+            for it in items {
+                if !distinct_agg_expr_ok(it.clone()) {
+                    return false
+                }
+            }
+            true
+        }
+        .Between { expr: inner, low, high, .. } => {
+            distinct_agg_expr_ok(inner.get().clone())
+                && distinct_agg_expr_ok(low.get().clone())
+                && distinct_agg_expr_ok(high.get().clone())
+        }
+        .InList { expr: inner, list, .. } => {
+            if !distinct_agg_expr_ok(inner.get().clone()) {
+                return false
+            }
+            for it in list {
+                if !distinct_agg_expr_ok(it.clone()) {
+                    return false
+                }
+            }
+            true
+        }
+        .Alias { expr: inner, .. } => distinct_agg_expr_ok(inner.get().clone()),
+        .AggCall { .. }
+        | .WindowCall { .. }
+        | .InSubquery { .. }
+        | .ScalarSubquery { .. }
+        | .ExistsSubquery { .. } => false,
+    }
+}
+
+priv fn distinct_agg_expr_dtype(e: bh_plan.BoundExpr) -> bh_types.DataType {
+    match e {
+        .IsDistinctFrom { .. } => .UInt8,
+        _ => bh_plan.BoundExpr.dtype(e),
+    }
+}
+
+priv fn try_exec_distinct_plain_as_agg_into_sink(
+    frame: PostFrame,
+    db: str,
+    mut sink: PipeSink,
+    mut stats: bh_storage.ScanStats,
+    mut trace: bh_trace.TraceMetrics,
+    sort_unordered_agg: bool
+) -> bool
+    needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
+    fails { Error } {
+    if frame.agg.is_some()
+        || frame.limit.is_some()
+        || frame.offset.is_some()
+        || frame.limit_by.is_some()
+        || frame.sort.is_some()
+        || frame.windows.is_some()
+        || frame.having_filters.len() > 0u64
+        || frame.qualify_filters.len() > 0u64
+        || sink.limit.is_some()
+        || sink.offset > 0u64
+    {
+        return false
+    }
+    if effective_threads() <= 1u64 {
+        return false
+    }
+    let explicit_distinct_budget = ExecGuard.effective_max_bytes_before_external_distinct(
+        ExecRuntime.max_bytes_before_external_distinct()
+    )
+    if explicit_distinct_budget > 0u64 {
+        return false
+    }
+    let items = match frame.project_items.clone() {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let schema = match frame.project_schema.clone() {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if items.len() == 0u64 || items.len() != schema.len() {
+        return false
+    }
+    let ki = 0u64
+    while ki < items.len() {
+        if !distinct_agg_dtype_ok(schema[ki].dtype.clone()) {
+            return false
+        }
+        if !distinct_agg_expr_ok(items[ki].expr.clone()) {
+            return false
+        }
+        if distinct_agg_expr_dtype(items[ki].expr.clone()) != schema[ki].dtype {
+            return false
+        }
+        ki += 1u64
+    }
+    let (ops, leaf, leaf_nid) = pipeline_peel_stateless(
+        frame.base_input.clone(), frame.base_node_id
+    )
+    let scan_spec = match leaf {
+        .Scan(s) => s,
+        _ => return false,
+    }
+
+    let key_exprs: Vec<bh_plan.BoundExpr> = Vec.with_capacity(items.len())
+    for it in items.clone() {
+        key_exprs.push(it.expr.clone())
+    }
+    let agg_spec = bh_plan.AggSpec {
+        keys: key_exprs
+        derived_key_rewrites: []
+        in_order_prefix_len: 0u64
+        aggs: []
+        scalar_fast_count: false
+        topk_keys: .None
+        had_group_by: true
+        having_prefilter: .None
+        bucket_topk: .None
+    }
+    let agg_plan = build_bound_agg_plan(agg_spec, mut stats, mut trace)?
+    let needed_cols: Vec<str> = []
+    pipeline_add_unique_cols(
+        mut needed_cols, pipeline_collect_ops_cols(ops)
+    )
+    for e in agg_plan.eval_exprs.clone() {
+        collect_bound_col_names(e, mut needed_cols)
+    }
+    let folded_filter_nids = pipeline_leading_filter_nids(ops)
+    let (extra_filters, rem_ops) = pipeline_split_leading_filters(ops)
+    let size_pairs = scan_spec.size_subcols.clone()
+    let rem_rewritten = pipeline_rewrite_ops_size(rem_ops, size_pairs)
+    let plan_for_lane = agg_plan.clone()
+    if !pipeline_ops_has_project(rem_rewritten) {
+        let rw_eval: Vec<bh_plan.BoundExpr> = []
+        for e in plan_for_lane.eval_exprs.clone() {
+            rw_eval.push(pipeline_rewrite_expr_pairs(e, size_pairs))
+        }
+        plan_for_lane.eval_exprs = rw_eval
+    }
+    let prepared = prepare_bound_scan_plan(
+        scan_spec, extra_filters, needed_cols, db, mut trace
+    )?
+    let kp_delta = prepared.key_prune_ns
+    defer ts_release_scan_quiet(
+        prepared.db, prepared.table, prepared.scan_plan.snapshot_id
+    )
+    let empty_output = rem_rewritten.len() == 0u64
+        && plan_for_lane.eval_exprs.len() == 0u64
+    let rows_r_before = stats.rows_read
+    let rows_f_before = trace.rows_filtered
+    let flt_ns_before = trace.filter_ns
+    let agg_res = exec_parallel_scan_to_agg(
+        prepared, rem_rewritten, plan_for_lane,
+        .None, mut stats, mut trace, empty_output,
+        leaf_nid, frame.distinct_node_id, kp_delta
+    )?
+    if folded_filter_nids.len() > 0u64 {
+        pipeline_record_folded_filters(
+            folded_filter_nids,
+            if stats.rows_read >= rows_r_before { stats.rows_read - rows_r_before } else { 0u64 },
+            if trace.rows_filtered >= rows_f_before { trace.rows_filtered - rows_f_before } else { 0u64 },
+            if trace.filter_ns >= flt_ns_before { trace.filter_ns - flt_ns_before } else { 0u64 }
+        )
+    }
+    let out_block = agg_res.block
+    if out_block.columns.len() != schema.len() {
+        fail Error { code: 49u32, msg: "distinct agg column count mismatch" }
+    }
+    if should_sort_unordered_agg(
+        sort_unordered_agg,
+        sink.kind,
+        Vec.is_empty_linear(sink.join_probes),
+        sink.stages.len(),
+        false,
+        false
+    ) {
+        out_block = sort_group_block_by_key(out_block, schema.len())
+    }
+    let ci = 0u64
+    while ci < schema.len() {
+        out_block.columns[ci].name = schema[ci].name.clone()
+        ci += 1u64
+    }
+    let _ = pipe_sink_push(mut sink, move out_block)?
+    true
+}
+
 priv fn exec_distinct_plain_2c_into_sink(
     frame: PostFrame,
     src_opt: Option<bh_plan.BoundSource>,
@@ -2097,10 +2328,16 @@ priv fn exec_distinct_plain_2c_into_sink(
     qs: QuerySettings,
     mut sink: PipeSink,
     mut stats: bh_storage.ScanStats,
-    mut trace: bh_trace.TraceMetrics
+    mut trace: bh_trace.TraceMetrics,
+    sort_unordered_agg: bool = true
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
+    if try_exec_distinct_plain_as_agg_into_sink(
+        frame.clone(), db.clone(), mut sink, mut stats, mut trace, sort_unordered_agg
+    )? {
+        return ()
+    }
     let child_ops: Vec<StatelessOp> = []
     match frame.project_items.clone() {
         .Some(items) => {
@@ -2263,7 +2500,7 @@ priv fn exec_distinct_sorted_2c_into_sink(
     }
     let lb_clause = match frame.limit_by.clone() {
         .Some(c) => c,
-        .None => fail Error { code: 43u32, msg: "missing limit by clause" },
+        .None => fail Error { code: 49u32, msg: "missing limit by clause" },
     }
     let post_spec = pipeline_post_distinct_spec(frame.clone(), spec.clone())
     pipe_sink_push_stage(mut sink, .LimitBy {
@@ -2446,12 +2683,13 @@ priv fn exec_physical_into_sink(
     mut sink: PipeSink,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
-    root_node_id: u64 = 0u64
+    root_node_id: u64 = 0u64,
+    sort_unordered_agg: bool = true
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     exec_physical_inner(
-        phys, src_opt, db, qs, [], mut sink, mut stats, mut trace, root_node_id
+        phys, src_opt, db, qs, [], mut sink, mut stats, mut trace, root_node_id, sort_unordered_agg
     )?
 }
 
@@ -2466,7 +2704,8 @@ priv fn exec_physical_inner(
     mut sink: PipeSink,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
-    root_node_id: u64 = 0u64
+    root_node_id: u64 = 0u64,
+    sort_unordered_agg: bool = true
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
@@ -2646,7 +2885,7 @@ priv fn exec_physical_inner(
     if frame.agg.is_some() {
         let agg_spec = match frame.agg.clone() {
             .Some(s) => s,
-            .None => fail Error { code: 43u32, msg: "missing aggregate spec" },
+            .None => fail Error { code: 49u32, msg: "missing aggregate spec" },
         }
 
         // ScalarFastCount fast path (unfiltered `count(*)` over a scan).
@@ -3151,7 +3390,7 @@ priv fn exec_physical_inner(
                                         let run_res: std.Result<(), Error> = try {
                                             exec_physical_into_sink(
                                                 wm.win_input.clone(), src_opt, db, qs,
-                                                mut local, mut stats, mut trace, wm.win_input_node_id
+                                                mut local, mut stats, mut trace, wm.win_input_node_id, false
                                             )?
                                             .Ok(())
                                         } catch {
@@ -3226,7 +3465,7 @@ priv fn exec_physical_inner(
                         let run_res: std.Result<(), Error> = try {
                             exec_physical_into_sink(
                                 frame.base_input.clone(), src_opt, db, qs,
-                                mut agg_sink, mut stats, mut trace, frame.base_node_id
+                                mut agg_sink, mut stats, mut trace, frame.base_node_id, false
                             )?
                             .Ok(())
                         } catch {
@@ -3318,7 +3557,7 @@ priv fn exec_physical_inner(
 
         exec_agg_tail(
             agg_plan, frame, agg_res.block, agg_res.having_applied,
-            mut sink, mut stats, mut trace
+            mut sink, mut stats, mut trace, sort_unordered_agg
         )?
         return ()
     }
@@ -3333,7 +3572,7 @@ priv fn exec_physical_inner(
     {
         let sort_spec = match frame.sort.clone() {
             .Some(s) => s,
-            .None => fail Error { code: 43u32, msg: "missing sort spec" },
+            .None => fail Error { code: 49u32, msg: "missing sort spec" },
         }
         let (ops, leaf, leaf_nid) = pipeline_peel_stateless(frame.base_input, frame.base_node_id)
         match leaf.clone() {
@@ -3473,7 +3712,7 @@ priv fn exec_physical_inner(
     {
         let sort_spec = match frame.sort.clone() {
             .Some(s) => s,
-            .None => fail Error { code: 43u32, msg: "missing sort spec" },
+            .None => fail Error { code: 49u32, msg: "missing sort spec" },
         }
         pipeline_with_frame_sink(
             mut sink, frame.limit, frame.offset, frame.limit_node_id,
@@ -3502,7 +3741,7 @@ priv fn exec_physical_inner(
                 { work_sink => try {
                     exec_distinct_plain_2c_into_sink(
                         frame.clone(), src_opt, db, qs,
-                        mut work_sink, mut stats, mut trace
+                        mut work_sink, mut stats, mut trace, sort_unordered_agg
                     )?
                     .Ok(())
                 } catch {
@@ -5004,7 +5243,7 @@ priv fn exec_parallel_join_agg_chain(
         let b_res: std.Result<(), Error> = try {
             exec_physical_into_sink(
                 st.build_plan, st.build_src, db, qs,
-                mut build_sink, mut stats, mut trace, st.build_nid
+                mut build_sink, mut stats, mut trace, st.build_nid, false
             )?
             .Ok(())
         } catch {
@@ -5130,7 +5369,7 @@ priv fn exec_parallel_join_agg_chain(
         release_grace_join_ops(move built_ops)
         let sp_op = match move single_opt {
             .Some(v) => v,
-            .None => fail Error { code: 43u32, msg: "spilled join operator missing" },
+            .None => fail Error { code: 49u32, msg: "spilled join operator missing" },
         }
         let st0 = chain.stages[0u64].clone()
         let res = exec_parallel_scan_spilled_join_to_agg(
@@ -5192,14 +5431,14 @@ priv fn exec_parallel_join_agg_chain(
                     }
                     .None => {
                         if ht_err.is_none() {
-                            ht_err = .Some(Error { code: 43u32, msg: "in-memory join hash table missing" })
+                            ht_err = .Some(Error { code: 49u32, msg: "in-memory join hash table missing" })
                         }
                     }
                 }
             }
             .None => {
                 if ht_err.is_none() {
-                    ht_err = .Some(Error { code: 43u32, msg: "built join operator missing" })
+                    ht_err = .Some(Error { code: 49u32, msg: "built join operator missing" })
                 }
             }
         }
@@ -5370,7 +5609,7 @@ priv fn exec_join_to_sink(
     let build_res: std.Result<(), Error> = try {
         exec_physical_into_sink(
             build_plan, build_src, db, qs,
-            mut build_sink, mut stats, mut trace, build_nid
+            mut build_sink, mut stats, mut trace, build_nid, false
         )?
         .Ok(())
     } catch {
@@ -5420,7 +5659,7 @@ priv fn exec_join_to_sink(
     let probe_res: std.Result<(), Error> = try {
         exec_physical_into_sink(
             probe_plan, probe_src, db, qs,
-            mut sink, mut stats, mut trace, probe_nid
+            mut sink, mut stats, mut trace, probe_nid, false
         )?
         .Ok(())
     } catch {
@@ -5830,6 +6069,24 @@ priv fn pipeline_rewrite_limit_by_for_agg(
     bh_plan.BoundLimitBy { limit: clause.limit, offset: clause.offset, by: by }
 }
 
+priv fn should_sort_unordered_agg(
+    sort_unordered_agg: bool,
+    kind: PipeSinkKind,
+    join_probes_empty: bool,
+    stages_len: u64,
+    has_sort: bool,
+    has_windows: bool
+) -> bool {
+    sort_unordered_agg
+        && !has_sort
+        && !has_windows
+        && join_probes_empty
+        && stages_len == 0u64
+        && !(kind is .JoinBuild)
+        && !(kind is .Agg)
+        && !(kind is .Sort)
+}
+
 priv fn exec_agg_tail(
     agg_plan: BoundAggPlan,
     frame: PostFrame,
@@ -5837,7 +6094,8 @@ priv fn exec_agg_tail(
     having_applied: bool,
     mut sink: PipeSink,
     mut stats: bh_storage.ScanStats,
-    mut trace: bh_trace.TraceMetrics
+    mut trace: bh_trace.TraceMetrics,
+    sort_unordered_agg: bool = true
 ) -> ()
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
@@ -5881,7 +6139,14 @@ priv fn exec_agg_tail(
             hi += 1u64
         }
     }
-    if frame.sort.is_none() && frame.windows.is_none() {
+    if should_sort_unordered_agg(
+        sort_unordered_agg,
+        sink.kind,
+        Vec.is_empty_linear(sink.join_probes),
+        sink.stages.len(),
+        frame.sort.is_some(),
+        frame.windows.is_some()
+    ) {
         work = sort_group_block_by_key(work, agg_plan.key_types.len())
     }
     let rw_windows: Option<Vec<bh_plan.BoundExpr>> = match frame.windows.clone() {
@@ -6521,13 +6786,14 @@ pub fn exec_physical_to_sink(
     move sink: PipeSink,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
-    root_node_id: u64 = 0u64
+    root_node_id: u64 = 0u64,
+    sort_unordered_agg: bool = true
 ) -> PipeSinkResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     let run_res: std.Result<(), Error> = try {
         exec_physical_into_sink(
-            phys, src_opt, db, qs, mut sink, mut stats, mut trace, root_node_id
+            phys, src_opt, db, qs, mut sink, mut stats, mut trace, root_node_id, sort_unordered_agg
         )?
         .Ok(())
     } catch {
@@ -6555,13 +6821,14 @@ pub fn exec_physical_to_block(
     qs: QuerySettings,
     mut stats: bh_storage.ScanStats,
     mut trace: bh_trace.TraceMetrics,
-    root_node_id: u64 = 0u64
+    root_node_id: u64 = 0u64,
+    sort_unordered_agg: bool = false
 ) -> bh_types.Block
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
     let sink = pipe_sink_collect(.None, .None)
     let out = exec_physical_to_sink(
-        phys, src_opt, db, qs, move sink, mut stats, mut trace, root_node_id
+        phys, src_opt, db, qs, move sink, mut stats, mut trace, root_node_id, sort_unordered_agg
     )?
     out.block
 }
@@ -6953,9 +7220,22 @@ pub fn exec_planned_select_pipeline(
     if sink.kind is .Collect && sink.schema_sample.is_none() {
         sink.schema_sample = .Some(pipeline_empty_block(bound.output_schema.clone()))
     }
+    let cur_ov = ExecGuard.current_overrides()
+    let base_qs = default_query_settings()
+    match cur_ov.join_use_nulls_override {
+        .Some(v) => base_qs.join_use_nulls = v,
+        .None => (),
+    }
+    if cur_ov.union_default_mode_override == 1u8 {
+        base_qs.union_default_mode = ""
+    } else if cur_ov.union_default_mode_override == 2u8 {
+        base_qs.union_default_mode = "ALL"
+    } else if cur_ov.union_default_mode_override == 3u8 {
+        base_qs.union_default_mode = "DISTINCT"
+    }
     let qs = if bound.settings.len() > 0u64 {
         let parsed: std.Result<QuerySettings, Error> = try {
-            .Ok(parse_query_settings(bound.settings)?)
+            .Ok(parse_query_settings_base(bound.settings, base_qs)?)
         } catch {
             Error { code, msg } => .Err(Error { code: code, msg: msg }),
         }
@@ -6967,7 +7247,7 @@ pub fn exec_planned_select_pipeline(
             }
         }
     } else {
-        default_query_settings()
+        base_qs
     }
 
     // Install query SETTINGS overrides BEFORE constant-folding uncorrelated scalar

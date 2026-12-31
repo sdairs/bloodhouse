@@ -88,6 +88,206 @@ pub struct MemState {
     pub next_block_seq: Map<str, u64>
 }
 
+/// Host memory limit (8 GiB) at or below which merges serialize large batches and cap fan-in.
+pub const SMALL_RAM_MERGE_LIMIT_BYTES: u64 = 8_589_934_592u64
+/// Server tracker pressure percentage threshold (55%) that enables large-merge serialization.
+pub const SMALL_RAM_MERGE_PRESSURE_PCT: u64 = 55u64
+/// Source row threshold at which a merge is considered large and serialized under memory pressure.
+pub const LARGE_MERGE_ROW_THRESHOLD: u64 = 262_144u64
+/// Maximum source parts merged at once when `root_limit <= 8 GiB` (down from 32).
+pub const SMALL_RAM_MAX_PARTS_TO_MERGE_AT_ONCE: u64 = 8u64
+/// Minimum heap trim interval (2 s) on merge exit so glibc returns merge buffers promptly.
+pub const MERGE_HEAP_TRIM_INTERVAL_NS: u64 = 2_000_000_000u64
+/// Bounded polling interval and max iterations for explicit OPTIMIZE waiting on `large_merge_gate`.
+priv const LARGE_MERGE_WAIT_STEP_MS: i64 = 10i64
+priv const LARGE_MERGE_WAIT_MAX_ITERS: u64 = 300u64
+/// Estimated RAM budget per scan-planning worker (384 MiB).
+pub const PLAN_SCAN_MEM_PER_WORKER_BYTES: u64 = 402_653_184u64
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn sat_add_u64_mt(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Returns the effective `max_parts_to_merge_at_once`, capping at `8` on `<= 8 GiB` hosts.
+pub fn effective_max_parts_to_merge_at_once(configured: u64, root_limit: u64) -> u64 {
+    if root_limit > 0u64 && root_limit <= SMALL_RAM_MERGE_LIMIT_BYTES {
+        if configured == 0u64 || configured > SMALL_RAM_MAX_PARTS_TO_MERGE_AT_ONCE {
+            SMALL_RAM_MAX_PARTS_TO_MERGE_AT_ONCE
+        } else {
+            configured
+        }
+    } else {
+        configured
+    }
+}
+
+/// Returns `true` when large merges should serialize to at most 1 active merge.
+pub fn should_serialize_large_merges_for_ram(root_limit: u64, root_used: u64) -> bool {
+    root_limit > 0u64
+        && (root_limit <= SMALL_RAM_MERGE_LIMIT_BYTES
+            || bh_storage.memory_ratio_reached(root_used, root_limit, SMALL_RAM_MERGE_PRESSURE_PCT))
+}
+
+/// Estimates merge working-set bytes to reserve on `server_tracker`, capped at `root_limit / 4`.
+pub fn estimate_merge_working_set_bytes(
+    root_limit: u64,
+    num_parts: u64,
+    num_columns: u64,
+    total_source_rows: u64,
+    granularity: u64,
+) -> u64 {
+    if root_limit == 0u64 {
+        return 0u64
+    }
+    let num_substreams = sat_add_u64_mt(num_columns, 2u64)
+    let eff_gran = if granularity == 0u64 { 8192u64 } else { granularity }
+    let est_marks = if total_source_rows == 0u64 {
+        0u64
+    } else {
+        ((total_source_rows - 1u64) / eff_gran) + 1u64
+    }
+    let part_bytes = sat_mul_u64(sat_mul_u64(num_parts, num_substreams), 1_048_576u64)
+    let mark_bytes = sat_mul_u64(sat_mul_u64(est_marks, num_substreams), 64u64)
+    let est = sat_add_u64_mt(part_bytes, mark_bytes)
+    let cap = root_limit / 4u64
+    if est > cap { cap } else { est }
+}
+
+/// Caps `plan_scan_pooled_impl` worker width by `max(2, root_limit / 384 MiB)` when `root_limit > 0`.
+pub fn cap_plan_scan_workers_by_ram(raw_pool_w: u64, root_limit: u64) -> u64 {
+    if root_limit == 0u64 {
+        return raw_pool_w
+    }
+    let ram_cap = root_limit / PLAN_SCAN_MEM_PER_WORKER_BYTES
+    let eff_cap = if ram_cap < 2u64 { 2u64 } else { ram_cap }
+    if raw_pool_w > eff_cap { eff_cap } else { raw_pool_w }
+}
+
+priv fn cache_root_mem_limit(cache: PartCache) -> u64 {
+    match cache.block_cache.server_tracker {
+        .Some(st) => std.sync.Shared.with<bh_storage.MemoryTracker, u64>(
+            st,
+            |mt: bh_storage.MemoryTracker| -> u64 { mt.root_limit() },
+        ),
+        .None => 0u64,
+    }
+}
+
+priv fn cache_should_serialize_large_merges(cache: PartCache) -> bool {
+    match cache.block_cache.server_tracker {
+        .Some(st) => {
+            let (root_limit, root_used, _root_active) = std.sync.Shared.with<bh_storage.MemoryTracker, (u64, u64, u64)>(
+                st,
+                |mt: bh_storage.MemoryTracker| -> (u64, u64, u64) {
+                    mt.root_pressure_snapshot()
+                },
+            )
+            should_serialize_large_merges_for_ram(root_limit, root_used)
+        },
+        .None => false,
+    }
+}
+
+priv fn large_merge_gate_is_busy(cache: PartCache) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+        cache.large_merge_gate,
+        |a: std.sync.Atomic<bool>| -> bool { a.load(.Acquire) },
+    )
+}
+
+priv fn try_claim_large_merge_gate(cache: PartCache) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+        cache.large_merge_gate,
+        |a: std.sync.Atomic<bool>| -> bool {
+            let (_, won): (bool, bool) = a.compare_exchange(false, true, .AcqRel, .Acquire)
+            won
+        },
+    )
+}
+
+priv fn acquire_large_merge_gate(
+    cache: PartCache,
+    registry: PartRegistry,
+    wait_for_gate: bool,
+) -> bool needs { std.sys.Clock } {
+    if try_claim_large_merge_gate(cache) {
+        return true
+    }
+    if !wait_for_gate {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < LARGE_MERGE_WAIT_MAX_ITERS {
+        if PartRegistry.is_shutdown_cancelled(registry) {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(LARGE_MERGE_WAIT_STEP_MS))
+        if try_claim_large_merge_gate(cache) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn release_large_merge_gate(cache: PartCache, held: bool) {
+    if held {
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(
+            cache.large_merge_gate,
+            |a: std.sync.Atomic<bool>| { a.store(false, .Release) },
+        )
+    }
+}
+
+priv fn reserve_merge_tracker_bytes(cache: PartCache, est_bytes: u64) -> u64 {
+    if est_bytes == 0u64 {
+        return 0u64
+    }
+    match cache.block_cache.server_tracker {
+        .Some(st) => {
+            std.sync.Shared.with<bh_storage.MemoryTracker, ()>(
+                st,
+                |mt: bh_storage.MemoryTracker| { mt.reserve(est_bytes) },
+            )
+            est_bytes
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn release_and_trim_merge_tracker(cache: PartCache, reserved_bytes: u64) {
+    if reserved_bytes == 0u64 {
+        return ()
+    }
+    match cache.block_cache.server_tracker {
+        .Some(st) => {
+            std.sync.Shared.with<bh_storage.MemoryTracker, ()>(
+                st,
+                |mt: bh_storage.MemoryTracker| {
+                    mt.release(reserved_bytes)
+                    let _ = mt.root_try_trim_heap(MERGE_HEAP_TRIM_INTERVAL_NS)
+                },
+            )
+        },
+        .None => (),
+    }
+}
+
 priv fn table_dir(base: str, db: str, table: str) -> str {
     "$base/data/$db/$table"
 }
@@ -517,7 +717,7 @@ priv fn build_part_candidates(
         let name = names[i].clone()
         let pn = parse_part_name_loose(name)
         let part_dir = "$dir/$name"
-        let meta = cached_part_meta(cache, part_dir, [], false, false)?
+        let rows = cached_part_row_count(cache, part_dir)?
         let bytes = cached_part_dir_size_bytes(cache, part_dir)?
         let info = part_tracking_info(registry, key, name)
         let created_ms = match info {
@@ -536,7 +736,7 @@ priv fn build_part_candidates(
             max_block: pn.max_block
             level: pn.level
             bytes_on_disk: bytes
-            rows: meta.part.rows
+            rows
             age_secs
             is_merging: merging
         })
@@ -1660,8 +1860,13 @@ priv fn plan_scan_pooled_impl(
         || key_or_branches.len() > 0u64
     let partition_ids = req.partition_ids.clone()
     let lead_stream = lead_projected_stream_name(req.projected_columns)
-    let raw_pool_w = std.tasks.Tasks.width()
-    let stripe_workers = if raw_pool_w == 0u64 { 16u64 } else { raw_pool_w }
+    let root_mem_limit = cache_root_mem_limit(cache)
+    let raw_pool_w = cap_plan_scan_workers_by_ram(std.tasks.Tasks.width(), root_mem_limit)
+    let stripe_workers = if raw_pool_w == 0u64 {
+        cap_plan_scan_workers_by_ram(16u64, root_mem_limit)
+    } else {
+        raw_pool_w
+    }
     let plan_worker_traces: Vec<bh_trace.WorkerTrace> = []
     let plan_res: std.Result<bh_storage.ScanPlan, bh_storage.Error> = try {
         let results: Vec<PartPlanResult> = if names.len() >= 4u64 {
@@ -2914,17 +3119,22 @@ priv fn list_parts_impl(
     for name in active_names {
         let pn = parse_part_name_loose(name)
         let part_dir = "$dir/$name"
-        let meta = cached_part_meta(cache, part_dir, [], true, false)?
-        let part = meta.part
+        let (is_wide, rows, marks_len) = match lookup_cached_part_summary(cache, part_dir) {
+            .Some(triple) => triple,
+            .None => {
+                let loaded = load_part(part_dir, spec.order_by)?
+                (loaded.is_wide, loaded.rows, loaded.marks.len())
+            },
+        }
         let bytes = cached_part_dir_size_bytes(cache, part_dir)?
-        let ptype = if part.is_wide { "Wide" } else { "Compact" }
+        let ptype = if is_wide { "Wide" } else { "Compact" }
         out.push(bh_storage.PartInfo {
             database: db.clone()
             table: table.clone()
             name: name.clone()
             part_type: ptype
-            rows: part.rows
-            marks: part.marks.len()
+            rows
+            marks: marks_len
             bytes_on_disk: bytes
             active: true
             partition_id: pn.partition_id
@@ -2940,8 +3150,8 @@ priv fn list_parts_impl(
             continue
         }
         let info_res: std.Result<(bool, u64, u64, u64), bh_storage.Error> = try {
-            let (is_wide, rows, marks) = match lookup_cached_part_meta(cache, part_dir, true, false) {
-                .Some(meta) => (meta.part.is_wide, meta.part.rows, meta.part.marks.len()),
+            let (is_wide, rows, marks) = match lookup_cached_part_summary(cache, part_dir) {
+                .Some(summary) => summary,
                 .None => {
                     let lp = load_part(part_dir, [])?
                     (lp.is_wide, lp.rows, lp.marks.len())
@@ -3910,19 +4120,19 @@ priv fn abort_merge_locked(
     })
 }
 
-priv fn gc_outdated_parts_locked(
+priv fn gc_outdated_parts_removed(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
     table_locks: TableLocks,
     db: str,
     table: str,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+) -> (u64, Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
     let lk = TableLocks.lock_for(table_locks, db, table)
     defer std.sync.Shared.release_mutex(move lk)
-    std.sync.Shared.with_mutex<u8, u64>(
+    std.sync.Shared.with_mutex<u8, (u64, Vec<str>)>(
         lk,
-        |mut _guard: u8| -> u64 {
+        |mut _guard: u8| -> (u64, Vec<str>) {
             let key = "$db/$table"
             let dir = table_dir(cfg.data_dir, db, table)
             let now = clock_ms()
@@ -3944,9 +4154,38 @@ priv fn gc_outdated_parts_locked(
                 invalidate_parts_surgical(cache, db, table, cfg.data_dir, removed_names)
                 remove_parts_stats_disk(dir, removed_names)
             }
-            removed
+            (removed, removed_names)
         },
     )
+}
+
+priv fn gc_outdated_parts_locked(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    db: str,
+    table: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let (removed, _removed_names) = gc_outdated_parts_removed(cfg, cache, registry, table_locks, db, table)?
+    removed
+}
+
+priv fn gc_outdated_parts_locked_with_stats(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    stats_cache: PartStatsCache,
+    db: str,
+    table: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bh_storage.Error } {
+    let (removed, removed_names) = gc_outdated_parts_removed(cfg, cache, registry, table_locks, db, table)?
+    if removed_names.len() > 0u64 {
+        let dir = table_dir(cfg.data_dir, db, table)
+        stats_cache.invalidate_parts(dir, removed_names)
+    }
+    removed
 }
 
 /// Deletes outdated parts that are unpinned and past the configured grace period.
@@ -4004,17 +4243,19 @@ priv fn commit_merge_locked(
     })
 }
 
-priv fn merge_part_subset_locked(
+priv fn merge_part_subset_with_stats(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
     table_locks: TableLocks,
     cond_state: TableConditionState,
+    stats_cache: PartStatsCache,
     db: str,
     table: str,
     partition_id: str,
     source_names: Vec<str>,
     dedup: bool,
+    wait_for_gate: bool,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
     if source_names.len() == 0u64 || PartRegistry.is_shutdown_cancelled(registry) {
         return .None
@@ -4129,14 +4370,48 @@ priv fn merge_part_subset_locked(
         .Some(pair) => pair,
         .None => return .None,
     }
+    let need_gate = total_source_rows >= LARGE_MERGE_ROW_THRESHOLD
+        && cache_should_serialize_large_merges(cache)
+    let acquired_gate = if need_gate {
+        acquire_large_merge_gate(cache, registry, wait_for_gate)
+    } else {
+        false
+    }
+    if need_gate && !acquired_gate && !wait_for_gate {
+        abort_merge_locked(registry, table_locks, db, table, merge_id, source_names)
+        return .None
+    }
+    defer release_large_merge_gate(cache, acquired_gate)
     let tmp_name = "tmp_merge_${new_name}"
     let tmp_path = "$dir/$tmp_name"
-    if fs_exists(tmp_path)? {
-        fs_remove_tree(tmp_path)?
+    let tmp_setup: std.Result<(), bh_storage.Error> = try {
+        if fs_exists(tmp_path)? {
+            fs_remove_tree(tmp_path)?
+        }
+        fs_make_dir_all(tmp_path)?
+        .Ok(())
+    } catch {
+        bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
-    fs_make_dir_all(tmp_path)?
+    match tmp_setup {
+        .Err(e) => {
+            abort_merge_locked(registry, table_locks, db, table, merge_id, source_names)
+            fail e
+        },
+        .Ok(_) => (),
+    }
     let (write_spec, codec) = effective_merge_spec_and_codec(spec, cfg, new_level, total_source_rows)
     let gran = effective_granularity(spec, cfg)
+    let root_mem_limit = cache_root_mem_limit(cache)
+    let est_merge_bytes = estimate_merge_working_set_bytes(
+        root_mem_limit,
+        source_names.len(),
+        write_spec.columns.len(),
+        total_source_rows,
+        gran,
+    )
+    let reserved_merge_bytes = reserve_merge_tracker_bytes(cache, est_merge_bytes)
+    defer release_and_trim_merge_tracker(cache, reserved_merge_bytes)
     let _ = PartRegistry.update_merge_progress(registry, merge_id, 0u64, 0u64)
     let ctrl_opt: Option<MergeLiveControl> = PartRegistry.get_merge_control(registry, merge_id)
     let merge_result: std.Result<(), bh_storage.Error> = try {
@@ -4212,11 +4487,40 @@ priv fn merge_part_subset_locked(
         },
         .Ok(_) => (),
     }
-    let merge_stats_cache = PartStatsCache.new()
-    defer PartStatsCache.release(move merge_stats_cache)
-    let _ = finalize_merged_part_stats(dir, source_names, new_name, dedup, merge_stats_cache)
-    let _ = gc_outdated_parts_locked(cfg, cache, registry, table_locks, db, table)?
+    let _ = finalize_merged_part_stats(dir, source_names, new_name, dedup, stats_cache)
+    stats_cache.invalidate_parts(dir, source_names)
+    let _ = gc_outdated_parts_locked_with_stats(cfg, cache, registry, table_locks, stats_cache, db, table)?
     return .Some(new_name)
+}
+
+priv fn merge_part_subset_locked(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    cond_state: TableConditionState,
+    db: str,
+    table: str,
+    partition_id: str,
+    source_names: Vec<str>,
+    dedup: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
+    let tmp_stats_cache = PartStatsCache.new()
+    defer PartStatsCache.release(move tmp_stats_cache)
+    merge_part_subset_with_stats(
+        cfg,
+        cache,
+        registry,
+        table_locks,
+        cond_state,
+        tmp_stats_cache,
+        db,
+        table,
+        partition_id,
+        source_names,
+        dedup,
+        true,
+    )?
 }
 
 /// Merges a user-selected subset of active parts with reader-safe lifecycle transitions.
@@ -4254,6 +4558,7 @@ priv fn optimize_run_batches(
     registry: PartRegistry,
     table_locks: TableLocks,
     cond_state: TableConditionState,
+    stats_cache: PartStatsCache,
     db: str,
     table: str,
     dedup: bool,
@@ -4261,6 +4566,10 @@ priv fn optimize_run_batches(
     filter_partition: Option<str>,
 ) -> () needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
     let key = "$db/$table"
+    let eff_max = effective_max_parts_to_merge_at_once(
+        cfg.max_parts_to_merge_at_once,
+        cache_root_mem_limit(cache),
+    )
     loop {
         let (names, snapshot_id) = acquire_scan_snapshot_locked(
             cfg,
@@ -4284,10 +4593,10 @@ priv fn optimize_run_batches(
             .Ok(c) => c,
             .Err(e) => fail e,
         }
-        let cap = if cfg.max_parts_to_merge_at_once == 0u64 {
+        let cap = if eff_max == 0u64 {
             names.len()
         } else {
-            cfg.max_parts_to_merge_at_once
+            eff_max
         }
         if cap < 2u64 {
             break
@@ -4301,17 +4610,19 @@ priv fn optimize_run_batches(
                 .Some(s) => s,
                 .None => break,
             }
-            let merged = merge_part_subset_locked(
+            let merged = merge_part_subset_with_stats(
                 cfg,
                 cache,
                 registry,
                 table_locks,
                 cond_state,
+                stats_cache,
                 db,
                 table,
                 s.partition_id,
                 s.part_names,
                 dedup,
+                true,
             )?
             match merged {
                 .Some(_) => (),
@@ -4319,7 +4630,7 @@ priv fn optimize_run_batches(
             }
         } else {
             let settings = MergeSelectorSettings {
-                max_parts_to_merge_at_once: cfg.max_parts_to_merge_at_once
+                max_parts_to_merge_at_once: eff_max
             }
             let chosen: Option<MergeSelection> = match filter_partition {
                 .Some(pid) => {
@@ -4344,17 +4655,19 @@ priv fn optimize_run_batches(
             match chosen {
                 .None => break,
                 .Some(sel) => {
-                    let _ = merge_part_subset_locked(
+                    let _ = merge_part_subset_with_stats(
                         cfg,
                         cache,
                         registry,
                         table_locks,
                         cond_state,
+                        stats_cache,
                         db,
                         table,
                         sel.partition_id,
                         sel.part_names,
                         dedup,
+                        true,
                     )?
                     break
                 },
@@ -4378,6 +4691,26 @@ priv fn optimize_impl(
     optimize_cond(cfg, cache, registry, table_locks, cs, db, table, is_final)?
 }
 
+priv fn optimize_cond_with_stats(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    cond_state: TableConditionState,
+    stats_cache: PartStatsCache,
+    db: str,
+    table: str,
+    is_final: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
+    let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
+    if spec.engine != .MergeTree {
+        return ()
+    }
+    recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    optimize_run_batches(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, false, is_final, .None)?
+    ()
+}
+
 priv fn optimize_cond(
     cfg: Config,
     cache: PartCache,
@@ -4388,13 +4721,9 @@ priv fn optimize_cond(
     table: str,
     is_final: bool,
 ) -> () needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
-    let spec = cached_table_spec(cache, cfg.data_dir, db, table)?
-    if spec.engine != .MergeTree {
-        return ()
-    }
-    recover_table_if_needed(cfg, registry, table_locks, db, table)?
-    optimize_run_batches(cfg, cache, registry, table_locks, cond_state, db, table, false, is_final, .None)?
-    ()
+    let tmp_stats_cache = PartStatsCache.new()
+    defer PartStatsCache.release(move tmp_stats_cache)
+    optimize_cond_with_stats(cfg, cache, registry, table_locks, cond_state, tmp_stats_cache, db, table, is_final)?
 }
 
 /// Merges active parts restricted strictly to `partition_id`.
@@ -4404,6 +4733,7 @@ priv fn optimize_partition_impl(
     registry: PartRegistry,
     table_locks: TableLocks,
     cond_state: TableConditionState,
+    stats_cache: PartStatsCache,
     db: str,
     table: str,
     partition_id: str,
@@ -4420,6 +4750,7 @@ priv fn optimize_partition_impl(
         registry,
         table_locks,
         cond_state,
+        stats_cache,
         db,
         table,
         false,
@@ -4534,6 +4865,7 @@ priv fn optimize_deduplicate_impl(
     registry: PartRegistry,
     table_locks: TableLocks,
     cond_state: TableConditionState,
+    stats_cache: PartStatsCache,
     db: str,
     table: str,
     is_final: bool,
@@ -4592,7 +4924,7 @@ priv fn optimize_deduplicate_impl(
         return ()
     }
     recover_table_if_needed(cfg, registry, table_locks, db, table)?
-    optimize_run_batches(cfg, cache, registry, table_locks, cond_state, db, table, true, is_final, .None)?
+    optimize_run_batches(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, true, is_final, .None)?
     ()
 }
 
@@ -5303,12 +5635,13 @@ priv fn wait_for_merges_impl(
     wait_for_merges_with_timeout(registry, db, table, 60_000u64)?
 }
 
-priv fn merge_step_impl(
+priv fn merge_step_with_stats(
     cfg: Config,
     cache: PartCache,
     registry: PartRegistry,
     table_locks: TableLocks,
     cond_state: TableConditionState,
+    stats_cache: PartStatsCache,
     db: str,
     table: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
@@ -5317,6 +5650,10 @@ priv fn merge_step_impl(
         return false
     }
     recover_table_if_needed(cfg, registry, table_locks, db, table)?
+    let eff_max = effective_max_parts_to_merge_at_once(
+        cfg.max_parts_to_merge_at_once,
+        cache_root_mem_limit(cache),
+    )
     let attempt: u64 = 0u64
     while attempt < 4u64 {
         let (names, snapshot_id) = acquire_scan_snapshot_locked(
@@ -5338,31 +5675,66 @@ priv fn merge_step_impl(
             .Err(e) => fail e,
         }
         let settings = MergeSelectorSettings {
-            max_parts_to_merge_at_once: cfg.max_parts_to_merge_at_once
+            max_parts_to_merge_at_once: eff_max
         }
         match select_parts_to_merge(candidates, settings) {
             .None => return false,
             .Some(sel) => {
-                let merged = merge_part_subset_locked(
+                let sel_rows: u64 = 0u64
+                for pname in sel.part_names {
+                    for c in candidates {
+                        if c.name == pname {
+                            sel_rows += c.rows
+                            break
+                        }
+                    }
+                }
+                let serialize = sel_rows >= LARGE_MERGE_ROW_THRESHOLD
+                    && cache_should_serialize_large_merges(cache)
+                if serialize && large_merge_gate_is_busy(cache) {
+                    return false
+                }
+                let merged = merge_part_subset_with_stats(
                     cfg,
                     cache,
                     registry,
                     table_locks,
                     cond_state,
+                    stats_cache,
                     db,
                     table,
                     sel.partition_id,
                     sel.part_names,
                     false,
+                    false,
                 )?
                 match merged {
                     .Some(_) => return true,
-                    .None => attempt += 1u64,
+                    .None => {
+                        if serialize && large_merge_gate_is_busy(cache) {
+                            return false
+                        }
+                        attempt += 1u64
+                    },
                 }
             },
         }
     }
     false
+}
+
+priv fn merge_step_impl(
+    cfg: Config,
+    cache: PartCache,
+    registry: PartRegistry,
+    table_locks: TableLocks,
+    cond_state: TableConditionState,
+    db: str,
+    table: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, bh_codec.Codecs } fails { bh_storage.Error } {
+    let tmp_stats_cache = PartStatsCache.new()
+    defer PartStatsCache.release(move tmp_stats_cache)
+    merge_step_with_stats(cfg, cache, registry, table_locks, cond_state, tmp_stats_cache, db, table)?
 }
 
 priv fn part_cache_for_config(cfg: Config) -> PartCache {
@@ -5556,7 +5928,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_cond(cfg, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_cond_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
@@ -5565,7 +5937,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
@@ -5624,7 +5996,7 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id, is_final)?
+        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, partition_id, is_final)?
     }
 
     fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
@@ -5636,11 +6008,11 @@ pub layer MergeTreeLayer(cfg: Config): bh_storage.TableStore needs { std.sys.Fs,
     }
 
     fn merge_step(db: str, table: str) -> bool fails { bh_storage.Error } {
-        merge_step_impl(cfg, cache, registry, table_locks, cond_state, db, table)?
+        merge_step_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table)?
     }
 
     fn gc_outdated(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        let removed = gc_outdated_parts_locked(cfg, cache, registry, table_locks, db, table)?
+        let removed = gc_outdated_parts_locked_with_stats(cfg, cache, registry, table_locks, stats_cache, db, table)?
         if removed > 0u64 {
             let _ = cond_state.bump_epoch()
         }
@@ -5847,7 +6219,7 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_cond(cfg, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_cond_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
@@ -5856,7 +6228,7 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
@@ -5915,7 +6287,7 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id, is_final)?
+        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, partition_id, is_final)?
     }
 
     fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
@@ -5927,11 +6299,11 @@ pub layer MergeTreeLayerPooled(cfg: Config): bh_storage.TableStore needs { std.s
     }
 
     fn merge_step(db: str, table: str) -> bool fails { bh_storage.Error } {
-        merge_step_impl(cfg, cache, registry, table_locks, cond_state, db, table)?
+        merge_step_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table)?
     }
 
     fn gc_outdated(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        let removed = gc_outdated_parts_locked(cfg, cache, registry, table_locks, db, table)?
+        let removed = gc_outdated_parts_locked_with_stats(cfg, cache, registry, table_locks, stats_cache, db, table)?
         if removed > 0u64 {
             let _ = cond_state.bump_epoch()
         }
@@ -6144,7 +6516,7 @@ pub layer MergeTreeLayerPooledWithServer(
     }
 
     fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_cond(cfg, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_cond_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
@@ -6153,7 +6525,7 @@ pub layer MergeTreeLayerPooledWithServer(
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
@@ -6212,7 +6584,7 @@ pub layer MergeTreeLayerPooledWithServer(
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id, is_final)?
+        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, partition_id, is_final)?
     }
 
     fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
@@ -6224,11 +6596,11 @@ pub layer MergeTreeLayerPooledWithServer(
     }
 
     fn merge_step(db: str, table: str) -> bool fails { bh_storage.Error } {
-        merge_step_impl(cfg, cache, registry, table_locks, cond_state, db, table)?
+        merge_step_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table)?
     }
 
     fn gc_outdated(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        let removed = gc_outdated_parts_locked(cfg, cache, registry, table_locks, db, table)?
+        let removed = gc_outdated_parts_locked_with_stats(cfg, cache, registry, table_locks, stats_cache, db, table)?
         if removed > 0u64 {
             let _ = cond_state.bump_epoch()
         }
@@ -6441,7 +6813,7 @@ pub layer MergeTreeLayerPooledWithShutdown(
     }
 
     fn optimize(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_cond(cfg, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_cond_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn truncate_table(db: str, table: str, if_exists: bool) -> () fails { bh_storage.Error } {
@@ -6450,7 +6822,7 @@ pub layer MergeTreeLayerPooledWithShutdown(
     }
 
     fn optimize_deduplicate(db: str, table: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, db, table, is_final)?
+        optimize_deduplicate_impl(cfg, mem_state, cache, registry, table_locks, cond_state, stats_cache, db, table, is_final)?
     }
 
     fn check_table(db: str, table: str) -> bool fails { bh_storage.Error } {
@@ -6509,7 +6881,7 @@ pub layer MergeTreeLayerPooledWithShutdown(
     }
 
     fn optimize_partition(db: str, table: str, partition_id: str, is_final: bool) -> () fails { bh_storage.Error } {
-        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, db, table, partition_id, is_final)?
+        optimize_partition_impl(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table, partition_id, is_final)?
     }
 
     fn release_scan(db: str, table: str, snapshot_id: u64) -> () fails { bh_storage.Error } {
@@ -6521,11 +6893,11 @@ pub layer MergeTreeLayerPooledWithShutdown(
     }
 
     fn merge_step(db: str, table: str) -> bool fails { bh_storage.Error } {
-        merge_step_impl(cfg, cache, registry, table_locks, cond_state, db, table)?
+        merge_step_with_stats(cfg, cache, registry, table_locks, cond_state, stats_cache, db, table)?
     }
 
     fn gc_outdated(db: str, table: str) -> u64 fails { bh_storage.Error } {
-        let removed = gc_outdated_parts_locked(cfg, cache, registry, table_locks, db, table)?
+        let removed = gc_outdated_parts_locked_with_stats(cfg, cache, registry, table_locks, stats_cache, db, table)?
         if removed > 0u64 {
             let _ = cond_state.bump_epoch()
         }
