@@ -1,0 +1,459 @@
+/// 64-sharded adaptive slab pool for Tier-A 256 KiB slabs and Tier-B 32-buffer demux sets.
+/// Disabled (`0` shards, `0 B` overhead) on hosts with `<= 48 GiB` available RAM.
+namespace bh_storage
+
+/// Number of Tier-A slab pool shards (power of two for bitmask indexing).
+pub const SLAB_POOL_SHARDS: u64 = 64u64
+/// Bitmask for indexing into Tier-A shards (`SLAB_POOL_SHARDS - 1`).
+pub const SLAB_POOL_SHARD_MASK: u64 = 63u64
+/// Number of Tier-B demux-buffer set shards (power of two for bitmask indexing).
+pub const DEMUX_POOL_SHARDS: u64 = 16u64
+/// Bitmask for indexing into Tier-B shards (`DEMUX_POOL_SHARDS - 1`).
+pub const DEMUX_POOL_SHARD_MASK: u64 = 15u64
+/// Minimum available host RAM (`48 GiB`) required to enable the adaptive slab pool.
+pub const SLAB_POOL_MIN_RAM_BYTES: u64 = 51_539_607_552u64        // 48 GiB
+/// Minimum Tier-A pool cap (`12 GiB`) when enabled.
+pub const SLAB_POOL_MIN_CAP_BYTES: u64 = 12_884_901_888u64        // 12 GiB
+/// Maximum Tier-A pool cap (`24 GiB`) when enabled.
+pub const SLAB_POOL_MAX_CAP_BYTES: u64 = 25_769_803_776u64        // 24 GiB
+/// Fixed Tier-B demux-buffer pool cap (`4 GiB`) when enabled.
+pub const DEMUX_POOL_CAP_BYTES: u64 = 4_294_967_296u64            // 4 GiB
+/// Default Tier-A slab size (`256 KiB`).
+pub const DEFAULT_SLAB_BYTES: u64 = 262_144u64                    // 256 KiB
+/// Root `MemoryTracker` utilization percentage at which the pool stops retaining buffers.
+pub const SLAB_POOL_PRESSURE_PCT: u64 = 70u64
+/// Maximum aggregate capacity (`512 MiB`) permitted for a single 32-buffer demux set.
+priv const DEMUX_SET_MAX_BYTES: u64 = 536_870_912u64              // 512 MiB max per 32-buf set
+/// Required number of buffers in a Tier-B demux set.
+priv const DEMUX_SET_LEN: u64 = 32u64
+/// Maximum number of 32-buffer demux sets retained per Tier-B shard.
+priv const DEMUX_SHARD_CAP_SETS: u64 = 16u64
+/// Maximum Tier-A shards probed during `acquire_batch`.
+priv const SLAB_ACQUIRE_MAX_PROBES: u64 = 8u64
+/// Probe stride across Tier-A shards (coprime with 64).
+priv const SLAB_ACQUIRE_PROBE_STRIDE: u64 = 7u64
+/// Maximum Tier-B shards probed during `acquire_demux_bufs`.
+priv const DEMUX_ACQUIRE_MAX_PROBES: u64 = 4u64
+
+/// Computes `(slab_cap_bytes, demux_cap_bytes)` for `avail_ram`.
+/// Returns `(0, 0)` on hosts with `<= 48 GiB` available RAM.
+pub fn resolve_adaptive_slab_pool_caps(avail_ram: u64) -> (u64, u64) {
+    if avail_ram <= SLAB_POOL_MIN_RAM_BYTES {
+        return (0u64, 0u64)
+    }
+    let raw = (avail_ram / 100u64) * 6u64
+    let slab_cap = std.num.clamp<u64>(raw, SLAB_POOL_MIN_CAP_BYTES, SLAB_POOL_MAX_CAP_BYTES)
+    (slab_cap, DEMUX_POOL_CAP_BYTES)
+}
+
+/// 64-sharded pool retaining reusable Tier-A slabs (`[slab_bytes, 2 * slab_bytes]`)
+/// and 16-sharded pool retaining Tier-B 32-buffer demux sets (`<= 512 MiB`).
+pub struct AdaptiveSlabPool {
+    priv shards: Vec<std.sync.Mutex<Vec<Vec<u8>>>>
+    priv demux_shards: Vec<std.sync.Mutex<Vec<Vec<Vec<u8>>>>>
+    priv next_shard: std.sync.Atomic<u64>
+    priv live_bytes: std.sync.Atomic<u64>
+    priv demux_live_bytes: std.sync.Atomic<u64>
+    priv server_tracker: Option<std.sync.Shared<MemoryTracker>>
+    pub cap_bytes: u64
+    pub demux_cap_bytes: u64
+    pub slab_bytes: u64
+    priv shard_cap_slabs: u64
+}
+
+priv fn slab_pool_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn slab_pool_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a {
+        0u64
+    } else {
+        a - b
+    }
+}
+
+priv fn slab_pool_atomic_sat_sub_u64(a: std.sync.Atomic<u64>, delta: u64) {
+    if delta == 0u64 {
+        return
+    }
+    loop {
+        let cur = a.load(.Acquire)
+        let next = slab_pool_sat_sub_u64(cur, delta)
+        let (_, won): (u64, bool) = a.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if won {
+            return
+        }
+    }
+}
+
+priv fn slab_pool_atomic_try_add_capped(
+    a: std.sync.Atomic<u64>,
+    delta: u64,
+    cap: u64,
+) -> bool {
+    if delta == 0u64 {
+        return true
+    }
+    loop {
+        let cur = a.load(.Acquire)
+        if cur > cap || delta > cap - cur {
+            return false
+        }
+        let next = cur + delta
+        let (_, won): (u64, bool) = a.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if won {
+            return true
+        }
+    }
+}
+
+priv fn demux_set_total_cap(bufs: Vec<Vec<u8>>) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bufs.len() {
+        total = slab_pool_sat_add_u64(total, bufs[i].cap())
+        i += 1u64
+    }
+    total
+}
+
+/// Constructs a heap-shared `AdaptiveSlabPool`.
+/// When `cap_bytes == 0u64`, allocates zero shard mutexes (`0 B` overhead).
+pub fn AdaptiveSlabPool.new_shared(
+    cap_bytes: u64,
+    demux_cap_bytes: u64,
+    move server_tracker: Option<std.sync.Shared<MemoryTracker>>,
+) -> std.sync.Shared<AdaptiveSlabPool> {
+    let shards = Vec.new_linear<std.sync.Mutex<Vec<Vec<u8>>>>()
+    let demux_shards = Vec.new_linear<std.sync.Mutex<Vec<Vec<Vec<u8>>>>>()
+    let shard_cap_slabs: u64 = 0u64
+    if cap_bytes > 0u64 {
+        let i: u64 = 0u64
+        while i < SLAB_POOL_SHARDS {
+            shards.push_linear(std.sync.Mutex.new<Vec<Vec<u8>>>([]))
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < DEMUX_POOL_SHARDS {
+            demux_shards.push_linear(std.sync.Mutex.new<Vec<Vec<Vec<u8>>>>([]))
+            j += 1u64
+        }
+        shard_cap_slabs = std.num.max<u64>(1u64, (cap_bytes / DEFAULT_SLAB_BYTES) / SLAB_POOL_SHARDS)
+    }
+    std.sync.Shared.new<AdaptiveSlabPool>(AdaptiveSlabPool {
+        shards
+        demux_shards
+        next_shard: std.sync.Atomic.new<u64>(0u64)
+        live_bytes: std.sync.Atomic.new<u64>(0u64)
+        demux_live_bytes: std.sync.Atomic.new<u64>(0u64)
+        server_tracker: move server_tracker
+        cap_bytes
+        demux_cap_bytes
+        slab_bytes: DEFAULT_SLAB_BYTES
+        shard_cap_slabs
+    })
+}
+
+/// Convenience constructor returning a disabled (`cap_bytes == 0`) shared pool.
+pub fn AdaptiveSlabPool.disabled_shared() -> std.sync.Shared<AdaptiveSlabPool> {
+    AdaptiveSlabPool.new_shared(0u64, 0u64, .None)
+}
+
+/// Explicitly releases an `AdaptiveSlabPool` node, draining all shard mutexes and tracker ref.
+pub fn AdaptiveSlabPool.release_node(move pool: AdaptiveSlabPool) {
+    let AdaptiveSlabPool {
+        shards,
+        demux_shards,
+        next_shard,
+        live_bytes,
+        demux_live_bytes,
+        server_tracker,
+        cap_bytes,
+        demux_cap_bytes,
+        slab_bytes,
+        shard_cap_slabs,
+    } = pool
+    let _ = cap_bytes
+    let _ = demux_cap_bytes
+    let _ = slab_bytes
+    let _ = shard_cap_slabs
+    let _ = next_shard.into_inner()
+    let _ = live_bytes.into_inner()
+    let _ = demux_live_bytes.into_inner()
+    Vec.drain_with<std.sync.Mutex<Vec<Vec<u8>>>>(
+        move shards,
+        |move m: std.sync.Mutex<Vec<Vec<u8>>>| {
+            let _ = std.sync.Mutex.into_inner<Vec<Vec<u8>>>(move m)
+        },
+    )
+    Vec.drain_with<std.sync.Mutex<Vec<Vec<Vec<u8>>>>>(
+        move demux_shards,
+        |move m: std.sync.Mutex<Vec<Vec<Vec<u8>>>>| {
+            let _ = std.sync.Mutex.into_inner<Vec<Vec<Vec<u8>>>>(move m)
+        },
+    )
+    match move server_tracker {
+        .Some(mt) => MemoryTracker.release_shared(move mt),
+        .None => (),
+    }
+}
+
+/// Releases one reference to a shared `AdaptiveSlabPool`, cleaning up shards on last drop.
+pub fn AdaptiveSlabPool.release_shared(move s: std.sync.Shared<AdaptiveSlabPool>) {
+    std.sync.Shared.release_with<AdaptiveSlabPool>(move s, |move p: AdaptiveSlabPool| {
+        AdaptiveSlabPool.release_node(move p)
+    })
+}
+
+/// Returns `true` when Tier-A slab pooling is active and all 64 shards are initialized.
+pub fn AdaptiveSlabPool.is_enabled(pool: AdaptiveSlabPool) -> bool {
+    pool.cap_bytes > 0u64 && pool.shards.len_linear() == SLAB_POOL_SHARDS
+}
+
+/// Returns an approximate snapshot of bytes currently retained in Tier-A slab shards.
+pub fn AdaptiveSlabPool.live_bytes_approx(pool: AdaptiveSlabPool) -> u64 {
+    pool.live_bytes.load(.Relaxed)
+}
+
+/// Returns an approximate snapshot of bytes currently retained in Tier-B demux shards.
+pub fn AdaptiveSlabPool.demux_live_bytes_approx(pool: AdaptiveSlabPool) -> u64 {
+    pool.demux_live_bytes.load(.Relaxed)
+}
+
+/// Assigns a round-robin shard index in `0..SLAB_POOL_SHARDS`.
+pub fn AdaptiveSlabPool.claim_shard_hint(pool: AdaptiveSlabPool) -> u64 {
+    pool.next_shard.fetch_add(1u64, .Relaxed) & SLAB_POOL_SHARD_MASK
+}
+
+/// Returns `true` if the attached root `MemoryTracker` is at or above `SLAB_POOL_PRESSURE_PCT` (70%).
+pub fn AdaptiveSlabPool.under_pressure(pool: AdaptiveSlabPool) -> bool {
+    match pool.server_tracker {
+        .Some(mt) => {
+            let (root_limit, root_used, _) = std.sync.Shared.with<MemoryTracker, (u64, u64, u64)>(
+                mt,
+                |t: MemoryTracker| -> (u64, u64, u64) { t.root_pressure_snapshot() },
+            )
+            root_limit > 0u64 && memory_ratio_reached(root_used, root_limit, SLAB_POOL_PRESSURE_PCT)
+        }
+        .None => false,
+    }
+}
+
+/// Attempts to acquire up to `want` reusable Tier-A slabs, probing up to 8 shards.
+pub fn AdaptiveSlabPool.acquire_batch(
+    pool: AdaptiveSlabPool,
+    shard_hint: u64,
+    want: u64,
+) -> Vec<Vec<u8>> {
+    if !pool.is_enabled() || want == 0u64 || pool.live_bytes.load(.Relaxed) < pool.slab_bytes {
+        return []
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    let view = pool.shards.view_linear()
+    let step: u64 = 0u64
+    while step < SLAB_ACQUIRE_MAX_PROBES && out.len() < want {
+        let idx = (shard_hint + step * SLAB_ACQUIRE_PROBE_STRIDE) & SLAB_POOL_SHARD_MASK
+        let rem = want - out.len()
+        let popped_bytes = std.sync.Mutex.with<Vec<Vec<u8>>, u64>(
+            view[idx],
+            |mut shard: Vec<Vec<u8>>| -> u64 {
+                let delta: u64 = 0u64
+                let got: u64 = 0u64
+                while got < rem && shard.len() > 0u64 {
+                    let slab = shard.pop() catch { NotFound { .. } => break }
+                    delta = slab_pool_sat_add_u64(delta, slab.cap())
+                    out.push(move slab)
+                    got += 1u64
+                }
+                if delta > 0u64 {
+                    slab_pool_atomic_sat_sub_u64(pool.live_bytes, delta)
+                }
+                delta
+            },
+        )
+        let _ = popped_bytes
+        step += 1u64
+    }
+    out
+}
+
+priv fn push_slabs_to_shard(
+    pool: AdaptiveSlabPool,
+    shard_ref: view std.sync.Mutex<Vec<Vec<u8>>>,
+    mut pending: Vec<Vec<u8>>,
+) {
+    if pending.len() == 0u64 {
+        return
+    }
+    std.sync.Mutex.with<Vec<Vec<u8>>, ()>(
+        shard_ref,
+        |mut shard: Vec<Vec<u8>>| {
+            let cur_len = shard.len()
+            if cur_len >= pool.shard_cap_slabs {
+                return
+            }
+            let room = pool.shard_cap_slabs - cur_len
+            let take = std.num.min<u64>(room, pending.len())
+            if take == 0u64 {
+                return
+            }
+            // Fast path: reserve the exact sum of the top `take` slabs in a single CAS.
+            let batch_bytes: u64 = 0u64
+            let n = pending.len()
+            let k: u64 = 0u64
+            while k < take {
+                batch_bytes = slab_pool_sat_add_u64(batch_bytes, pending[n - 1u64 - k].cap())
+                k += 1u64
+            }
+            if slab_pool_atomic_try_add_capped(pool.live_bytes, batch_bytes, pool.cap_bytes) {
+                let p: u64 = 0u64
+                while p < take {
+                    let slab = pending.pop() catch { NotFound { .. } => break }
+                    shard.push(move slab)
+                    p += 1u64
+                }
+                return
+            }
+            // Boundary path: admit individual slabs while global cap allows.
+            let p: u64 = 0u64
+            while p < take && pending.len() > 0u64 {
+                let top_cap = pending[pending.len() - 1u64].cap()
+                if !slab_pool_atomic_try_add_capped(pool.live_bytes, top_cap, pool.cap_bytes) {
+                    break
+                }
+                let slab = pending.pop() catch { NotFound { .. } => break }
+                shard.push(move slab)
+                p += 1u64
+            }
+        },
+    )
+}
+
+/// Returns valid cleared Tier-A slabs (`[slab_bytes, 2 * slab_bytes]`) back to the pool.
+/// Attempts primary shard `shard_hint & 63`, spills leftovers once to `(shard_hint + 1) & 63`,
+/// and drops any excess outside locks.
+pub fn AdaptiveSlabPool.release_batch(
+    pool: AdaptiveSlabPool,
+    shard_hint: u64,
+    move slabs: Vec<Vec<u8>>,
+) {
+    if !pool.is_enabled()
+        || slabs.len() == 0u64
+        || pool.live_bytes.load(.Relaxed) >= pool.cap_bytes
+        || pool.under_pressure()
+    {
+        return
+    }
+    let max_slab = if pool.slab_bytes > std.u64.MAX / 2u64 {
+        std.u64.MAX
+    } else {
+        pool.slab_bytes * 2u64
+    }
+    let kept: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(slabs.len())
+    while slabs.len() > 0u64 {
+        let slab = slabs.pop() catch { NotFound { .. } => break }
+        let cap = slab.cap()
+        if cap >= pool.slab_bytes && cap <= max_slab {
+            slab.clear()
+            kept.push(move slab)
+        }
+    }
+    if kept.len() == 0u64 {
+        return
+    }
+    let view = pool.shards.view_linear()
+    let primary = shard_hint & SLAB_POOL_SHARD_MASK
+    push_slabs_to_shard(pool, view[primary], mut kept)
+    if kept.len() > 0u64 && pool.live_bytes.load(.Relaxed) < pool.cap_bytes {
+        let spill = (shard_hint + 1u64) & SLAB_POOL_SHARD_MASK
+        push_slabs_to_shard(pool, view[spill], mut kept)
+    }
+}
+
+/// Attempts to acquire one reusable 32-buffer Tier-B demux set, probing up to 4 shards.
+pub fn AdaptiveSlabPool.acquire_demux_bufs(
+    pool: AdaptiveSlabPool,
+    shard_hint: u64,
+) -> Option<Vec<Vec<u8>>> {
+    if !pool.is_enabled()
+        || pool.demux_cap_bytes == 0u64
+        || pool.demux_shards.len_linear() != DEMUX_POOL_SHARDS
+        || pool.demux_live_bytes.load(.Relaxed) == 0u64
+    {
+        return .None
+    }
+    let view = pool.demux_shards.view_linear()
+    let step: u64 = 0u64
+    while step < DEMUX_ACQUIRE_MAX_PROBES {
+        let idx = (shard_hint + step) & DEMUX_POOL_SHARD_MASK
+        let got: Option<Vec<Vec<u8>>> = std.sync.Mutex.with<Vec<Vec<Vec<u8>>>, Option<Vec<Vec<u8>>>>(
+            view[idx],
+            |mut shard: Vec<Vec<Vec<u8>>>| -> Option<Vec<Vec<u8>>> {
+                if shard.len() == 0u64 {
+                    return .None
+                }
+                let set = shard.pop() catch { NotFound { .. } => return .None }
+                let total_cap = demux_set_total_cap(set)
+                if total_cap > 0u64 {
+                    slab_pool_atomic_sat_sub_u64(pool.demux_live_bytes, total_cap)
+                }
+                .Some(move set)
+            },
+        )
+        if got is .Some(_) {
+            return got
+        }
+        step += 1u64
+    }
+    .None
+}
+
+/// Clears and returns a 32-buffer Tier-B demux set back to the pool if within size,
+/// shard, cap, and pressure bounds; otherwise drops `bufs`.
+pub fn AdaptiveSlabPool.release_demux_bufs(
+    pool: AdaptiveSlabPool,
+    shard_hint: u64,
+    move bufs: Vec<Vec<u8>>,
+) {
+    if !pool.is_enabled()
+        || pool.demux_cap_bytes == 0u64
+        || pool.demux_shards.len_linear() != DEMUX_POOL_SHARDS
+        || bufs.len() != DEMUX_SET_LEN
+        || pool.under_pressure()
+    {
+        return
+    }
+    let total_cap: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bufs.len() {
+        bufs[i].clear()
+        total_cap = slab_pool_sat_add_u64(total_cap, bufs[i].cap())
+        i += 1u64
+    }
+    if total_cap == 0u64 || total_cap > DEMUX_SET_MAX_BYTES {
+        return
+    }
+    let cur_live = pool.demux_live_bytes.load(.Relaxed)
+    if cur_live > pool.demux_cap_bytes || total_cap > pool.demux_cap_bytes - cur_live {
+        return
+    }
+    let view = pool.demux_shards.view_linear()
+    let idx = shard_hint & DEMUX_POOL_SHARD_MASK
+    std.sync.Mutex.with<Vec<Vec<Vec<u8>>>, ()>(
+        view[idx],
+        |mut shard: Vec<Vec<Vec<u8>>>| {
+            if shard.len() >= DEMUX_SHARD_CAP_SETS {
+                return
+            }
+            if !slab_pool_atomic_try_add_capped(pool.demux_live_bytes, total_cap, pool.demux_cap_bytes) {
+                return
+            }
+            shard.push(move bufs)
+        },
+    )
+}

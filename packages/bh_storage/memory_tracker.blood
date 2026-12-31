@@ -113,6 +113,9 @@ pub fn HeapTrimGate.try_trim_interval(g: HeapTrimGate, min_interval_ns: u64) -> 
 
 /// Maximum hysteresis batching quantum (`4 MiB`) between a child `MemoryTracker` and its parent.
 pub const DEFAULT_SYNC_QUANTUM_MAX_BYTES: u64 = 4_194_304u64
+/// Larger hysteresis batching quantum (`16 MiB`) for large-host trackers (`> 16 GiB`).
+pub const LARGE_HOST_SYNC_QUANTUM_BYTES: u64 = 16_777_216u64
+priv const LARGE_HOST_QUANTUM_LIMIT_THRESHOLD: u64 = 17_179_869_184u64
 
 /// Lock-free atomic memory tracker supporting an optional parent tracker hierarchy.
 /// `limit == 0u64` represents an unlimited tracker.
@@ -137,7 +140,9 @@ pub struct MemoryTracker {
 }
 
 priv fn compute_child_sync_quantum(eff_limit: u64) -> u64 {
-    if eff_limit > 0u64 && eff_limit <= DEFAULT_SYNC_QUANTUM_MAX_BYTES {
+    if eff_limit > LARGE_HOST_QUANTUM_LIMIT_THRESHOLD {
+        LARGE_HOST_SYNC_QUANTUM_BYTES
+    } else if eff_limit > 0u64 && eff_limit <= DEFAULT_SYNC_QUANTUM_MAX_BYTES {
         0u64
     } else if eff_limit > 0u64 {
         std.num.min<u64>(DEFAULT_SYNC_QUANTUM_MAX_BYTES, eff_limit / 128u64)
@@ -538,19 +543,31 @@ pub fn MemoryTracker.reserve(mt: MemoryTracker, bytes: u64) {
     if bytes == 0u64 {
         return
     }
-    let next = loop {
-        let cur = mt.used.load(.Acquire)
-        let n = sat_add_u64(cur, bytes)
-        let (_, won): (u64, bool) = mt.used.compare_exchange(
-            cur,
-            n,
-            .AcqRel,
-            .Acquire,
-        )
-        if won {
-            update_peak_atomic(mt.peak, n)
-            break n
+    let next: u64 = if bytes <= (std.u64.MAX >> 2u64) && mt.used.load(.Relaxed) <= (std.u64.MAX >> 1u64) {
+        let prev = mt.used.fetch_add(bytes, .AcqRel)
+        if prev > std.u64.MAX - bytes {
+            mt.used.store(std.u64.MAX, .Release)
+            std.u64.MAX
+        } else {
+            prev + bytes
         }
+    } else {
+        loop {
+            let cur = mt.used.load(.Acquire)
+            let n = sat_add_u64(cur, bytes)
+            let (_, won): (u64, bool) = mt.used.compare_exchange(
+                cur,
+                n,
+                .AcqRel,
+                .Acquire,
+            )
+            if won {
+                break n
+            }
+        }
+    }
+    if next > mt.peak.load(.Relaxed) {
+        update_peak_atomic(mt.peak, next)
     }
     match mt.parent {
         .Some(p) => {
@@ -891,5 +908,111 @@ pub fn MemoryTracker.should_spill(mt: MemoryTracker, soft_ratio_pct: u64) -> boo
             pm.should_spill(soft_ratio_pct)
         }),
         .None => false,
+    }
+}
+
+/// Server memory limit (80% of 48 GiB) below which small-host proactive trimming stays unconditional.
+pub const HEAP_TRIM_SMALL_HOST_LIMIT_BYTES: u64 = 41_231_686_041u64
+pub const HEAP_TRIM_PRESSURE_PCT: u64 = 55u64
+
+pub fn MemoryTracker.should_trim_on_pressure(mt: MemoryTracker) -> bool {
+    let (root_limit, root_used, _) = mt.root_pressure_snapshot()
+    if root_limit == 0u64 {
+        return false
+    }
+    root_limit < HEAP_TRIM_SMALL_HOST_LIMIT_BYTES
+        || memory_ratio_reached(root_used, root_limit, HEAP_TRIM_PRESSURE_PCT)
+}
+
+/// Default per-worker local memory batching quantum (`8 MiB`).
+pub const DEFAULT_WORKER_MEM_QUANTUM_BYTES: u64 = 8_388_608u64
+
+/// Stack-local per-worker batcher that absorbs transient `< quantum` reserve/release
+/// churn without entering `Shared.with` on the parent `MemoryTracker`.
+pub struct LocalMemBatcher {
+    priv local_used: u64
+    priv reported: u64
+    priv quantum: u64
+}
+
+/// Constructs a `LocalMemBatcher` calibrated for the tracker's effective memory limit.
+pub fn LocalMemBatcher.new_for_limit(eff_limit: u64) -> LocalMemBatcher {
+    let q = if eff_limit == 0u64 || eff_limit > LARGE_HOST_QUANTUM_LIMIT_THRESHOLD {
+        DEFAULT_WORKER_MEM_QUANTUM_BYTES
+    } else if eff_limit <= DEFAULT_SYNC_QUANTUM_MAX_BYTES {
+        0u64
+    } else {
+        std.num.min<u64>(DEFAULT_SYNC_QUANTUM_MAX_BYTES, eff_limit / 128u64)
+    }
+    LocalMemBatcher {
+        local_used: 0u64
+        reported: 0u64
+        quantum: q
+    }
+}
+
+/// Records `bytes` locally and returns the positive delta that must be reserved on the
+/// parent `MemoryTracker` (or `0u64` if absorbed locally).
+pub fn LocalMemBatcher.try_reserve_local(mut b: LocalMemBatcher, bytes: u64) -> u64 {
+    b.local_used = sat_add_u64(b.local_used, bytes)
+    if b.quantum == 0u64 || (b.local_used > b.reported && b.local_used - b.reported >= b.quantum) {
+        if b.local_used > b.reported {
+            let delta = b.local_used - b.reported
+            b.reported = b.local_used
+            delta
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+/// Releases `bytes` locally and returns the positive delta that must be released on the
+/// parent `MemoryTracker` (or `0u64` if absorbed locally).
+pub fn LocalMemBatcher.try_release_local(mut b: LocalMemBatcher, bytes: u64) -> u64 {
+    b.local_used = sat_sub_u64(b.local_used, bytes)
+    if b.quantum == 0u64 || (b.reported > b.local_used && b.reported - b.local_used >= b.quantum) {
+        if b.reported > b.local_used {
+            let delta = b.reported - b.local_used
+            b.reported = b.local_used
+            delta
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+/// Takes any remaining reported byte count and resets both local and reported totals to `0`.
+pub fn LocalMemBatcher.take_flush_delta(mut b: LocalMemBatcher) -> u64 {
+    let rep = b.reported
+    b.reported = 0u64
+    b.local_used = 0u64
+    rep
+}
+
+/// Reserves `bytes` through the local batcher, forwarding to `mt` only when the batch flushes.
+pub fn LocalMemBatcher.reserve(mut b: LocalMemBatcher, mt: MemoryTracker, bytes: u64) {
+    let delta = b.try_reserve_local(bytes)
+    if delta > 0u64 {
+        mt.reserve(delta)
+    }
+}
+
+/// Releases `bytes` through the local batcher, forwarding to `mt` only when the batch flushes.
+pub fn LocalMemBatcher.release(mut b: LocalMemBatcher, mt: MemoryTracker, bytes: u64) {
+    let delta = b.try_release_local(bytes)
+    if delta > 0u64 {
+        mt.release(delta)
+    }
+}
+
+/// Releases any currently reported bytes back to `mt` and resets local counters to `0`.
+pub fn LocalMemBatcher.flush_all(mut b: LocalMemBatcher, mt: MemoryTracker) {
+    let rep = b.take_flush_delta()
+    if rep > 0u64 {
+        mt.release(rep)
     }
 }

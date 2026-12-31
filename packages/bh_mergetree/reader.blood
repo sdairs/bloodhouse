@@ -549,14 +549,44 @@ priv fn peek_block_header_opt_ctx(
     }
 }
 
+/// Minimum sequential `pread` window (512 KiB) when `next_block_hint > block_offset`
+/// so cold reads amortize high-latency storage IOPS across adjacent compressed blocks.
+priv const PREAD_SEQ_MIN_BYTES: u64 = 524_288u64
+
 /// Ensures the compressed block at `(stream_key, block_offset)` is decoded into a slot
 /// inside `ctx.blocks`, checking worker-local `ctx.blocks` first, then the optional
-/// 64-shard `ShardedUncompressedBlockCache`, and finally decompressing outside lock.
+/// `ShardedUncompressedBlockCache`, and finally decompressing outside lock.
 pub fn ensure_decoded_block_opt_ctx(
     src: BinSource,
     stream_key: str,
     block_offset: u64,
     next_block_hint: u64,
+    opt_bc: Option<view ShardedUncompressedBlockCache>,
+    mut ctx: bh_storage.WorkerReadCtx,
+    mut stats: GranuleReadStats,
+) -> u64 needs { std.sys.Fs } fails { bh_storage.Error } {
+    let prefetch_end_off = if next_block_hint > block_offset { std.u64.MAX } else { 0u64 }
+    ensure_decoded_block_opt_ctx_bounded(
+        src,
+        stream_key,
+        block_offset,
+        next_block_hint,
+        prefetch_end_off,
+        opt_bc,
+        mut ctx,
+        mut stats,
+    )?
+}
+
+/// Ensures the compressed block at `(stream_key, block_offset)` is decoded into a slot
+/// inside `ctx.blocks`, bounding sequential `.FdPread` read-ahead strictly to
+/// `prefetch_end_off` and compacting partial tails in `ctx.io_bufs` without discarding bytes.
+pub fn ensure_decoded_block_opt_ctx_bounded(
+    src: BinSource,
+    stream_key: str,
+    block_offset: u64,
+    next_block_hint: u64,
+    prefetch_end_off: u64,
     opt_bc: Option<view ShardedUncompressedBlockCache>,
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
@@ -654,15 +684,28 @@ pub fn ensure_decoded_block_opt_ctx(
             if avail_file < bh_codec.TOTAL_HEADER_SIZE {
                 fail codec_err("truncated compressed block header")
             }
-            let max_hint: u64 = if next_block_hint > block_offset { 1_048_576u64 } else { 262_144u64 }
-            let default_hint = if avail_file < 262_144u64 { avail_file } else { 262_144u64 }
-            let hint_len: u64 = if next_block_hint > block_offset {
-                let delta = next_block_hint - block_offset
-                if delta >= bh_codec.TOTAL_HEADER_SIZE && delta <= max_hint {
-                    if delta <= avail_file { delta } else { avail_file }
-                } else {
-                    default_hint
-                }
+            let exact_block: u64 = if next_block_hint > block_offset {
+                let d = next_block_hint - block_offset
+                if d > avail_file { avail_file } else { d }
+            } else {
+                0u64
+            }
+            let seq_cap: u64 = if prefetch_end_off > block_offset {
+                let d = prefetch_end_off - block_offset
+                if d > avail_file { avail_file } else { d }
+            } else {
+                0u64
+            }
+            let max_hint: u64 = if exact_block > 0u64 || seq_cap > 0u64 { 1_048_576u64 } else { 262_144u64 }
+            let default_hint = if avail_file < 65_536u64 { avail_file } else { 65_536u64 }
+            let hint_len: u64 = if exact_block > 0u64 {
+                let seq_want = if seq_cap < PREAD_SEQ_MIN_BYTES { seq_cap } else { PREAD_SEQ_MIN_BYTES }
+                let want = if exact_block > seq_want { exact_block } else { seq_want }
+                let lim = if max_hint < avail_file { max_hint } else { avail_file }
+                if want > lim { lim } else { want }
+            } else if seq_cap > 0u64 {
+                let seq_want = if seq_cap < PREAD_SEQ_MIN_BYTES { seq_cap } else { PREAD_SEQ_MIN_BYTES }
+                if seq_want > avail_file { avail_file } else { seq_want }
             } else {
                 default_hint
             }
@@ -689,20 +732,89 @@ pub fn ensure_decoded_block_opt_ctx(
                             out_fl = frame_len
                             reuse_done = true
                         } else {
+                            // Zero-discard partial-tail compaction: keep already-read prefix bytes.
+                            if rel > 0u64 {
+                                ctx.io_shift_buf.clear()
+                                ctx.io_shift_buf.push_bytes(
+                                    ctx.io_bufs[io_slot].buf.view_range(rel, rel + avail_buf),
+                                )
+                                let tmp = std.mem.replace<std.bytes.Bytes>(
+                                    mut ctx.io_shift_buf,
+                                    std.bytes.Bytes.new(),
+                                )
+                                let old_buf = std.mem.replace<std.bytes.Bytes>(
+                                    mut ctx.io_bufs[io_slot].buf,
+                                    move tmp,
+                                )
+                                ctx.io_shift_buf = move old_buf
+                                ctx.io_bufs[io_slot].file_off = block_offset
+                            }
+                            ctx.io_bufs[io_slot].key = ""
                             let need = frame_len - avail_buf
-                            let _ = fs_pread_into_shared(
-                                fd,
-                                ctx.io_bufs[io_slot].file_off + ctx.io_bufs[io_slot].buf.len(),
-                                need,
-                                mut ctx.io_bufs[io_slot].buf,
-                            )?
-                            if ctx.io_bufs[io_slot].buf.len() - rel < frame_len {
+                            let read_off = block_offset + avail_buf
+                            let avail_after = file_size - read_off
+                            let rem_after = if prefetch_end_off > read_off {
+                                let r = prefetch_end_off - read_off
+                                if r > avail_after { avail_after } else { r }
+                            } else {
+                                0u64
+                            }
+                            let seq_extra = if rem_after < PREAD_SEQ_MIN_BYTES { rem_after } else { PREAD_SEQ_MIN_BYTES }
+                            let topup_raw = if need > seq_extra { need } else { seq_extra }
+                            let topup = if topup_raw > avail_after { avail_after } else { topup_raw }
+                            let _ = fs_pread_into_shared(fd, read_off, topup, mut ctx.io_bufs[io_slot].buf)?
+                            if ctx.io_bufs[io_slot].buf.len() < frame_len {
                                 fail codec_err("truncated compressed block payload")
                             }
-                            out_rel = rel
+                            ctx.io_bufs[io_slot].key = stream_key.clone()
+                            out_rel = 0u64
                             out_fl = frame_len
                             reuse_done = true
                         }
+                    } else if avail_buf > 0u64 {
+                        // Zero-discard partial-header compaction: retain header prefix bytes.
+                        if rel > 0u64 {
+                            ctx.io_shift_buf.clear()
+                            ctx.io_shift_buf.push_bytes(
+                                ctx.io_bufs[io_slot].buf.view_range(rel, rel + avail_buf),
+                            )
+                            let tmp = std.mem.replace<std.bytes.Bytes>(
+                                mut ctx.io_shift_buf,
+                                std.bytes.Bytes.new(),
+                            )
+                            let old_buf = std.mem.replace<std.bytes.Bytes>(
+                                mut ctx.io_bufs[io_slot].buf,
+                                move tmp,
+                            )
+                            ctx.io_shift_buf = move old_buf
+                            ctx.io_bufs[io_slot].file_off = block_offset
+                        }
+                        ctx.io_bufs[io_slot].key = ""
+                        let read_off = block_offset + avail_buf
+                        let avail_after = file_size - read_off
+                        let need_hdr = bh_codec.TOTAL_HEADER_SIZE - avail_buf
+                        let want_after = if hint_len > avail_buf { hint_len - avail_buf } else { need_hdr }
+                        let topup = if want_after > avail_after { avail_after } else { want_after }
+                        let _ = fs_pread_into_shared(fd, read_off, topup, mut ctx.io_bufs[io_slot].buf)?
+                        if ctx.io_bufs[io_slot].buf.len() < bh_codec.TOTAL_HEADER_SIZE {
+                            fail codec_err("truncated compressed block header")
+                        }
+                        let frame_len = parse_block_frame_len(
+                            ctx.io_bufs[io_slot].buf.view_range(0u64, bh_codec.TOTAL_HEADER_SIZE),
+                            avail_file,
+                        )?
+                        if ctx.io_bufs[io_slot].buf.len() < frame_len {
+                            let have = ctx.io_bufs[io_slot].buf.len()
+                            let need = frame_len - have
+                            let _ = fs_pread_into_shared(fd, block_offset + have, need, mut ctx.io_bufs[io_slot].buf)?
+                            if ctx.io_bufs[io_slot].buf.len() < frame_len {
+                                fail codec_err("truncated compressed block payload")
+                            }
+                        }
+                        ctx.io_bufs[io_slot].key = stream_key.clone()
+                        out_rel = 0u64
+                        out_fl = frame_len
+                        reuse_done = true
                     }
                 }
                 if !reuse_done {
@@ -1318,6 +1430,7 @@ priv fn fetch_wide_span_opt_ctx(
     start_decompressed: u64,
     need_bytes: u64,
     next_block_hint: u64,
+    prefetch_end_off: u64,
     opt_bc: Option<view ShardedUncompressedBlockCache>,
     mut last_slot: u64,
     mut ctx: bh_storage.WorkerReadCtx,
@@ -1326,11 +1439,12 @@ priv fn fetch_wide_span_opt_ctx(
     if need_bytes == 0u64 {
         return (false, last_slot)
     }
-    let slot0 = ensure_decoded_block_opt_ctx(
+    let slot0 = ensure_decoded_block_opt_ctx_bounded(
         src,
         stream_key,
         start_compressed,
         next_block_hint,
+        prefetch_end_off,
         opt_bc,
         mut ctx,
         mut stats,
@@ -1350,7 +1464,9 @@ priv fn fetch_wide_span_opt_ctx(
             slot0
         } else {
             let hint = if next_block_hint > cur_c { next_block_hint } else { 0u64 }
-            ensure_decoded_block_opt_ctx(src, stream_key, cur_c, hint, opt_bc, mut ctx, mut stats)?
+            ensure_decoded_block_opt_ctx_bounded(
+                src, stream_key, cur_c, hint, prefetch_end_off, opt_bc, mut ctx, mut stats,
+            )?
         }
         first_iter = false
         last_slot = slot
@@ -1399,7 +1515,7 @@ priv fn fetch_wide_span_ctx(
 ) -> (bool, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
     fetch_wide_span_opt_ctx(
         src, stream_key, start_compressed, start_decompressed,
-        need_bytes, next_block_hint, .None, mut last_slot, mut ctx, mut stats,
+        need_bytes, next_block_hint, 0u64, .None, mut last_slot, mut ctx, mut stats,
     )?
 }
 
@@ -1508,6 +1624,7 @@ priv struct WideMarkSpan {
     compressed: u64
     decompressed: u64
     next_block_hint: u64
+    prefetch_end_off: u64
     has_offset: bool
 }
 
@@ -1541,12 +1658,15 @@ priv fn shared_marks_len_and_rows(
     )
 }
 
-/// Extracts all mark descriptors `(rows, compressed, decompressed, next_block_hint)` across
-/// `[mark_start, mark_end)` in a SINGLE `Shared.with` call, eliminating per-mark lock overhead.
+/// Extracts all mark descriptors `(rows, compressed, decompressed, next_block_hint, prefetch_end_off)`
+/// across `[mark_start, mark_end)` in a SINGLE `Shared.with` call, eliminating per-mark lock overhead.
+/// `prefetch_end_off` is bounded strictly to the first compressed block offset after the last mark in
+/// `[mark_start, max(mark_end, min(prefetch_mark_end, n)))`.
 priv fn extract_wide_marks(
     marks: std.sync.Shared<Vec<bh_part_format.Mark>>,
     mark_start: u64,
     mark_end: u64,
+    prefetch_mark_end: u64,
 ) -> (Vec<WideMarkSpan>, u64) fails { bh_storage.Error } {
     let res = std.sync.Shared.with<Vec<bh_part_format.Mark>, (u8, Vec<WideMarkSpan>, u64)>(
         marks,
@@ -1554,6 +1674,44 @@ priv fn extract_wide_marks(
             let n = m.len()
             if mark_start > mark_end || mark_end > n {
                 return (1u8, [], 0u64)
+            }
+            let eff_end = if prefetch_mark_end > mark_end {
+                if prefetch_mark_end < n { prefetch_mark_end } else { n }
+            } else {
+                mark_end
+            }
+            let has_last_co = false
+            let last_gi: u64 = mark_start
+            let last_co: u64 = 0u64
+            let pg = eff_end
+            while pg > mark_start {
+                pg -= 1u64
+                if bh_part_format.Mark.offset_count(m[pg]) == 1u64 {
+                    last_gi = pg
+                    last_co = bh_part_format.Mark.offset_at(m[pg], 0u64).offset_in_compressed_file
+                    has_last_co = true
+                    break
+                }
+            }
+            let win_end_off: u64 = 0u64
+            if has_last_co {
+                let lim_w = if last_gi + 256u64 < n { last_gi + 256u64 } else { n }
+                let found_w = false
+                let kw = last_gi + 1u64
+                while kw < lim_w {
+                    if bh_part_format.Mark.offset_count(m[kw]) == 1u64 {
+                        let off_c = bh_part_format.Mark.offset_at(m[kw], 0u64).offset_in_compressed_file
+                        if off_c > last_co {
+                            win_end_off = off_c
+                            found_w = true
+                            break
+                        }
+                    }
+                    kw += 1u64
+                }
+                if !found_w {
+                    win_end_off = std.u64.MAX
+                }
             }
             let count = mark_end - mark_start
             let spans: Vec<WideMarkSpan> = Vec.with_capacity(count)
@@ -1597,6 +1755,7 @@ priv fn extract_wide_marks(
                         compressed: co
                         decompressed: doff
                         next_block_hint: hint
+                        prefetch_end_off: win_end_off
                         has_offset: true
                     })
                 } else if rows > 0u64 {
@@ -1607,6 +1766,7 @@ priv fn extract_wide_marks(
                         compressed: 0u64
                         decompressed: 0u64
                         next_block_hint: 0u64
+                        prefetch_end_off: 0u64
                         has_offset: false
                     })
                 }
@@ -2574,6 +2734,7 @@ priv fn fetch_wide_mark_span_opt_ctx(
     mark_compressed: u64,
     mark_decompressed: u64,
     next_hint: u64,
+    prefetch_end_off: u64,
     need_bytes: u64,
     opt_bc: Option<view ShardedUncompressedBlockCache>,
     mut last_slot: u64,
@@ -2604,6 +2765,7 @@ priv fn fetch_wide_mark_span_opt_ctx(
         mark_decompressed,
         need_bytes,
         next_hint,
+        prefetch_end_off,
         opt_bc,
         mut last_slot,
         mut ctx,
@@ -2623,7 +2785,7 @@ priv fn fetch_wide_mark_span_ctx(
     mut stats: GranuleReadStats,
 ) -> (bool, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
     fetch_wide_mark_span_opt_ctx(
-        src0, stream_key, mark_compressed, mark_decompressed, next_hint,
+        src0, stream_key, mark_compressed, mark_decompressed, next_hint, 0u64,
         need_bytes, .None, mut last_slot, mut ctx, mut stats,
     )?
 }
@@ -2639,7 +2801,7 @@ priv fn read_wide_fixed_u8_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<u8>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<u8> = Vec.with_capacity(total_rows)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2651,8 +2813,7 @@ priv fn read_wide_fixed_u8_marks(
         let sp = spans[k]
         if sp.rows > 0u64 {
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
-                sp.rows, opt_bc, mut last_slot, mut ctx, mut stats
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off, sp.rows, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                 try {
@@ -2679,7 +2840,7 @@ priv fn read_wide_fixed_i8_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<i8>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<i8> = Vec.filled(total_rows, 0i8)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2693,8 +2854,7 @@ priv fn read_wide_fixed_i8_marks(
         let sp = spans[k]
         if sp.rows > 0u64 {
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
-                sp.rows, opt_bc, mut last_slot, mut ctx, mut stats
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off, sp.rows, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                 try { decode_fixed_i8_into(sv, if used { 0u64 } else { sp.decompressed }, sp.rows, mut dst, dst_off)?; .Ok(()) }
@@ -2720,7 +2880,7 @@ priv fn read_wide_fixed_u16_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<u16>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<u16> = Vec.filled(total_rows, 0u16)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2737,7 +2897,7 @@ priv fn read_wide_fixed_u16_marks(
                 fail format_err("wide UInt16 span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 2u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -2764,7 +2924,7 @@ priv fn read_wide_fixed_i16_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<i16>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<i16> = Vec.filled(total_rows, 0i16)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2781,7 +2941,7 @@ priv fn read_wide_fixed_i16_marks(
                 fail format_err("wide Int16 span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 2u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -2808,7 +2968,7 @@ priv fn read_wide_fixed_u32_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<u32>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<u32> = Vec.filled(total_rows, 0u32)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2825,7 +2985,7 @@ priv fn read_wide_fixed_u32_marks(
                 fail format_err("wide 32-bit span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 4u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -2852,7 +3012,7 @@ priv fn read_wide_fixed_i32_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<i32>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<i32> = Vec.filled(total_rows, 0i32)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2869,7 +3029,7 @@ priv fn read_wide_fixed_i32_marks(
                 fail format_err("wide Int32 span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 4u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -2896,7 +3056,7 @@ priv fn read_wide_fixed_u64_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<u64>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<u64> = Vec.filled(total_rows, 0u64)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2913,7 +3073,7 @@ priv fn read_wide_fixed_u64_marks(
                 fail format_err("wide 64-bit span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 8u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -2940,7 +3100,7 @@ priv fn read_wide_fixed_i64_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<i64>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<i64> = Vec.filled(total_rows, 0i64)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -2957,7 +3117,7 @@ priv fn read_wide_fixed_i64_marks(
                 fail format_err("wide Int64 span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 8u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -2984,7 +3144,7 @@ priv fn read_wide_fixed_f32_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<f32>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<f32> = Vec.filled(total_rows, 0.0f32)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -3001,7 +3161,7 @@ priv fn read_wide_fixed_f32_marks(
                 fail format_err("wide Float32 span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 4u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -3028,7 +3188,7 @@ priv fn read_wide_fixed_f64_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<f64>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out: Vec<f64> = Vec.filled(total_rows, 0.0)
     if total_rows == 0u64 {
         return (out, 0u64, 0u64)
@@ -3045,7 +3205,7 @@ priv fn read_wide_fixed_f64_marks(
                 fail format_err("wide Float64 span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 8u64, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -3120,8 +3280,8 @@ priv fn read_wide_string_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (bh_types.StringColumn, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end)?
-    let (data_spans, _) = extract_wide_marks(marks_data, mark_start, mark_end)?
+    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end, ctx.active_prefetch_mark_end)?
+    let (data_spans, _) = extract_wide_marks(marks_data, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     if size_spans.len() != data_spans.len() {
         fail format_err("wide string marks length mismatch")
     }
@@ -3156,7 +3316,7 @@ priv fn read_wide_string_marks(
                 key_sizes,
                 sp.compressed,
                 sp.decompressed,
-                sp.next_block_hint,
+                sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * 8u64,
                 opt_bc,
                 mut last_slot_sizes,
@@ -3196,6 +3356,7 @@ priv fn read_wide_string_marks(
                     dsp.compressed,
                     dsp.decompressed,
                     dsp.next_block_hint,
+                    dsp.prefetch_end_off,
                     need,
                     opt_bc,
                     mut last_slot_data,
@@ -3290,8 +3451,8 @@ priv fn filter_wide_string_marks_count(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (u64, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end)?
-    let (data_spans, _) = extract_wide_marks(marks_data, mark_start, mark_end)?
+    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end, ctx.active_prefetch_mark_end)?
+    let (data_spans, _) = extract_wide_marks(marks_data, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     if size_spans.len() != data_spans.len() {
         fail format_err("wide string marks length mismatch")
     }
@@ -3329,7 +3490,7 @@ priv fn filter_wide_string_marks_count(
                 }
                 let (used_sizes, slot_sizes) = fetch_wide_mark_span_opt_ctx(
                     src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                    sp.next_block_hint, sp.rows * 8u64, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                    sp.next_block_hint, sp.prefetch_end_off, sp.rows * 8u64, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
                 )?
                 let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
                 let h_res = with_span_bytes<std.Result<u64, bh_storage.Error>>(
@@ -3381,7 +3542,7 @@ priv fn filter_wide_string_marks_count(
             }
             let (used_sizes, slot_sizes) = fetch_wide_mark_span_opt_ctx(
                 src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                sp.next_block_hint, sp.rows * 8u64, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                sp.next_block_hint, sp.prefetch_end_off, sp.rows * 8u64, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
             )?
             let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
             let mb_res = with_span_bytes<std.Result<u64, bh_storage.Error>>(
@@ -3427,7 +3588,7 @@ priv fn filter_wide_string_marks_count(
             let dsp = data_spans[m]
             let (used_data, slot_data) = fetch_wide_mark_span_opt_ctx(
                 src_data, key_data, dsp.compressed, dsp.decompressed,
-                dsp.next_block_hint, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
+                dsp.next_block_hint, dsp.prefetch_end_off, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
             )?
             let t_sc0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
             let dbase: u64 = if used_data { 0u64 } else { dsp.decompressed }
@@ -3561,8 +3722,8 @@ priv fn read_wide_string_marks_raw_into(
     mut stats: GranuleReadStats,
     on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
 ) -> (u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end)?
-    let (data_spans, _) = extract_wide_marks(marks_data, mark_start, mark_end)?
+    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end, ctx.active_prefetch_mark_end)?
+    let (data_spans, _) = extract_wide_marks(marks_data, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     if size_spans.len() != data_spans.len() {
         fail format_err("wide string marks length mismatch")
     }
@@ -3600,7 +3761,7 @@ priv fn read_wide_string_marks_raw_into(
             }
             let (used_sizes, slot_sizes) = fetch_wide_mark_span_opt_ctx(
                 src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                sp.next_block_hint, sp.rows * 8u64, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                sp.next_block_hint, sp.prefetch_end_off, sp.rows * 8u64, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
             )?
             let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
             let mb_res = with_span_bytes<std.Result<u64, bh_storage.Error>>(
@@ -3650,7 +3811,7 @@ priv fn read_wide_string_marks_raw_into(
                 let dsp = data_spans[m]
                 let (used_data, slot_data) = fetch_wide_mark_span_opt_ctx(
                     src_data, key_data, dsp.compressed, dsp.decompressed,
-                    dsp.next_block_hint, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
+                    dsp.next_block_hint, dsp.prefetch_end_off, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
                 )?
                 let dbase: u64 = if used_data { 0u64 } else { dsp.decompressed }
                 let cb_res = invoke_wide_raw_mark_span(
@@ -3678,7 +3839,7 @@ priv fn read_wide_nullable_nulls_marks(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> (Vec<u8>, u64, u64) needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let nulls: Vec<u8> = Vec.with_capacity(total_rows)
     if total_rows == 0u64 {
         return (nulls, 0u64, 0u64)
@@ -3690,8 +3851,7 @@ priv fn read_wide_nullable_nulls_marks(
         let sp = spans[k]
         if sp.rows > 0u64 {
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
-                sp.rows, opt_bc, mut last_slot, mut ctx, mut stats
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off, sp.rows, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             if used {
                 if sp.rows > ctx.span_scratch.len() {
@@ -3736,7 +3896,7 @@ priv fn read_wide_fixed_native_marks(
     if width == 0u64 {
         fail format_err("wide fixed decoder called on non-fixed type")
     }
-    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end)?
+    let (spans, total_rows) = extract_wide_marks(marks0, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     let out_data = bh_types.ColumnData.with_capacity(dt, total_rows)
     if total_rows == 0u64 {
         return (out_data, 0u64, 0u64)
@@ -3751,7 +3911,7 @@ priv fn read_wide_fixed_native_marks(
                 fail format_err("wide fixed span overflow")
             }
             let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+                src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
                 sp.rows * width, opt_bc, mut last_slot, mut ctx, mut stats
             )?
             let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -3978,7 +4138,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, gi)?
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, nvals, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, nvals, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { append_fixed_u8(sv, if used { 0u64 } else { dv }, nvals, mut out)?; .Ok(()) }
@@ -3999,7 +4159,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, gi)?
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, nvals, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, nvals, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_i8_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4025,7 +4185,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 2u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_u16_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4048,7 +4208,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 2u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_i16_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4074,7 +4234,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 4u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_u32_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4101,7 +4261,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 4u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_i32_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4128,7 +4288,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 8u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_u64_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4151,7 +4311,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 8u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_i64_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4178,7 +4338,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 4u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_f32_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4201,7 +4361,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, 8u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { decode_fixed_f64_into(sv, if used { 0u64 } else { dv }, nvals, mut dst, dst_off)?; .Ok(()) }
@@ -4222,7 +4382,7 @@ priv fn read_wide_sparse_fixed_values_ctx(
                 let hint = shared_mark_next_block_hint(marks1, gi, cv)
                 let need = wide_mul_bytes(nvals, width)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<(), bh_storage.Error> {
                     try { let _ = append_native_checked(sv, if used { 0u64 } else { dv }, dt, nvals, mut out_data)?; .Ok(()) }
@@ -4315,7 +4475,7 @@ priv fn read_wide_sparse_marks(
                 let hint = shared_mark_next_block_hint(marks_list[1], mgi, cs)
                 let size_need = wide_mul_bytes(nvals, 8u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    srcs[1], stream_keys[1], cs, ds, hint, size_need, opt_bc, mut last_sz_slot, mut ctx, mut stats
+                    srcs[1], stream_keys[1], cs, ds, hint, 0u64, size_need, opt_bc, mut last_sz_slot, mut ctx, mut stats
                 )?
                 let mb_res = with_span_bytes<std.Result<u64, bh_storage.Error>>(ctx, used, slot, |sv: [u8]| -> std.Result<u64, bh_storage.Error> {
                     try { .Ok(append_sparse_sizes_from_span(sv, if used { 0u64 } else { ds }, nvals, mut val_offsets, mut total_bytes)?) }
@@ -4336,7 +4496,7 @@ priv fn read_wide_sparse_marks(
                         let (cd, dd) = shared_mark_offsets1(marks_list[2], mgi)?
                         let hint = shared_mark_next_block_hint(marks_list[2], mgi, cd)
                         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                            srcs[2], stream_keys[2], cd, dd, hint, mbytes, opt_bc, mut last_data_slot, mut ctx, mut stats
+                            srcs[2], stream_keys[2], cd, dd, hint, 0u64, mbytes, opt_bc, mut last_data_slot, mut ctx, mut stats
                         )?
                         let dbase = if used { 0u64 } else { dd }
                         with_span_bytes<()>(ctx, used, slot, |sv: [u8]| {
@@ -6172,38 +6332,68 @@ priv fn extract_wide_marks_selected(
             let spans: Vec<WideMarkSpan> = Vec.with_capacity(active.len())
             let ai: u64 = 0u64
             while ai < active.len() {
-                let gi = active[ai].gi
-                if gi >= n {
+                let run_end = ai
+                while run_end + 1u64 < active.len() && active[run_end + 1u64].gi == active[run_end].gi + 1u64 {
+                    run_end += 1u64
+                }
+                let last_gi = active[run_end].gi
+                if last_gi >= n {
                     return (1u8, [])
                 }
-                let rows = m[gi].rows_in_granule
-                if bh_part_format.Mark.offset_count(m[gi]) != 1u64 {
+                if bh_part_format.Mark.offset_count(m[last_gi]) != 1u64 {
                     return (2u8, [])
                 }
-                let off = bh_part_format.Mark.offset_at(m[gi], 0u64)
-                let co = off.offset_in_compressed_file
-                let doff = off.offset_in_decompressed_block
-                let lim = if gi + 256u64 < n { gi + 256u64 } else { n }
-                let hint: u64 = 0u64
-                let k = gi + 1u64
-                while k < lim {
-                    if bh_part_format.Mark.offset_count(m[k]) == 1u64 {
-                        let off_c = bh_part_format.Mark.offset_at(m[k], 0u64).offset_in_compressed_file
-                        if off_c > co {
-                            hint = off_c
+                let last_co = bh_part_format.Mark.offset_at(m[last_gi], 0u64).offset_in_compressed_file
+                let lim_r = if last_gi + 256u64 < n { last_gi + 256u64 } else { n }
+                let run_end_off: u64 = std.u64.MAX
+                let kr = last_gi + 1u64
+                while kr < lim_r {
+                    if bh_part_format.Mark.offset_count(m[kr]) == 1u64 {
+                        let off_c = bh_part_format.Mark.offset_at(m[kr], 0u64).offset_in_compressed_file
+                        if off_c > last_co {
+                            run_end_off = off_c
                             break
                         }
                     }
-                    k += 1u64
+                    kr += 1u64
                 }
-                spans.push(WideMarkSpan {
-                    rows
-                    compressed: co
-                    decompressed: doff
-                    next_block_hint: hint
-                    has_offset: true
-                })
-                ai += 1u64
+                let j = ai
+                while j <= run_end {
+                    let gi = active[j].gi
+                    if gi >= n {
+                        return (1u8, [])
+                    }
+                    let rows = m[gi].rows_in_granule
+                    if bh_part_format.Mark.offset_count(m[gi]) != 1u64 {
+                        return (2u8, [])
+                    }
+                    let off = bh_part_format.Mark.offset_at(m[gi], 0u64)
+                    let co = off.offset_in_compressed_file
+                    let doff = off.offset_in_decompressed_block
+                    let lim = if gi + 256u64 < n { gi + 256u64 } else { n }
+                    let hint: u64 = 0u64
+                    let k = gi + 1u64
+                    while k < lim {
+                        if bh_part_format.Mark.offset_count(m[k]) == 1u64 {
+                            let off_c = bh_part_format.Mark.offset_at(m[k], 0u64).offset_in_compressed_file
+                            if off_c > co {
+                                hint = off_c
+                                break
+                            }
+                        }
+                        k += 1u64
+                    }
+                    spans.push(WideMarkSpan {
+                        rows
+                        compressed: co
+                        decompressed: doff
+                        next_block_hint: hint
+                        prefetch_end_off: run_end_off
+                        has_offset: true
+                    })
+                    j += 1u64
+                }
+                ai = run_end + 1u64
             }
             (0u8, spans)
         },
@@ -6506,6 +6696,7 @@ priv fn read_wide_string_marks_selected(
             sp.compressed,
             sp.decompressed,
             sp.next_block_hint,
+            sp.prefetch_end_off,
             need_sz_bytes,
             opt_bc,
             mut last_slot_sizes,
@@ -6556,6 +6747,7 @@ priv fn read_wide_string_marks_selected(
                     dsp.compressed,
                     dsp.decompressed,
                     dsp.next_block_hint,
+                    dsp.prefetch_end_off,
                     need,
                     opt_bc,
                     mut last_slot_data,
@@ -6670,7 +6862,7 @@ priv fn filter_wide_string_marks_empty_full(
     mut ctx: bh_storage.WorkerReadCtx,
     mut stats: GranuleReadStats,
 ) -> Option<(Vec<u32>, Option<bh_types.StringColumn>, u64, u64)> needs { std.sys.Fs } fails { bh_storage.Error } {
-    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end)?
+    let (size_spans, total_rows) = extract_wide_marks(marks_sizes, mark_start, mark_end, ctx.active_prefetch_mark_end)?
     if total_rows > std.u32.MAX.to_u64() {
         return .None
     }
@@ -6686,7 +6878,7 @@ priv fn filter_wide_string_marks_empty_full(
     let nmarks = size_spans.len()
     let data_spans: Vec<WideMarkSpan> = []
     if need_data {
-        let (ds, _) = extract_wide_marks(marks_data, mark_start, mark_end)?
+        let (ds, _) = extract_wide_marks(marks_data, mark_start, mark_end, ctx.active_prefetch_mark_end)?
         if ds.len() != nmarks {
             fail format_err("wide string marks length mismatch")
         }
@@ -6707,7 +6899,7 @@ priv fn filter_wide_string_marks_empty_full(
                 let need_sz_bytes = wide_mul_bytes(sp.rows, 8u64)?
                 let (used_sz, slot_sz) = fetch_wide_mark_span_opt_ctx(
                     src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                    sp.next_block_hint, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                    sp.next_block_hint, sp.prefetch_end_off, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
                 )?
                 let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
                 let sz_base = if used_sz { 0u64 } else { sp.decompressed }
@@ -6771,7 +6963,7 @@ priv fn filter_wide_string_marks_empty_full(
             let need_sz_bytes = wide_mul_bytes(sp.rows, 8u64)?
             let (used_sz, slot_sz) = fetch_wide_mark_span_opt_ctx(
                 src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                sp.next_block_hint, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                sp.next_block_hint, sp.prefetch_end_off, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
             )?
             let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
             let sz_base = if used_sz { 0u64 } else { sp.decompressed }
@@ -6827,7 +7019,7 @@ priv fn filter_wide_string_marks_empty_full(
                 let dsp = data_spans[mi2]
                 let (used_data, slot_data) = fetch_wide_mark_span_opt_ctx(
                     src_data, key_data, dsp.compressed, dsp.decompressed,
-                    dsp.next_block_hint, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
+                    dsp.next_block_hint, dsp.prefetch_end_off, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
                 )?
                 let t_cp0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
                 let dbase = if used_data { 0u64 } else { dsp.decompressed }
@@ -6907,7 +7099,7 @@ priv fn filter_wide_string_marks_selected(
                 let need_sz_bytes = wide_mul_bytes(need_rows, 8u64)?
                 let (used_sz, slot_sz) = fetch_wide_mark_span_opt_ctx(
                     src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                    sp.next_block_hint, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                    sp.next_block_hint, sp.prefetch_end_off, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
                 )?
                 let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
                 let sz_base = if used_sz { 0u64 } else { sp.decompressed }
@@ -6992,7 +7184,7 @@ priv fn filter_wide_string_marks_selected(
             let need_sz_bytes = wide_mul_bytes(need_rows, 8u64)?
             let (used_sz, slot_sz) = fetch_wide_mark_span_opt_ctx(
                 src_sizes, key_sizes, sp.compressed, sp.decompressed,
-                sp.next_block_hint, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+                sp.next_block_hint, sp.prefetch_end_off, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
             )?
             let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
             let sz_base = if used_sz { 0u64 } else { sp.decompressed }
@@ -7076,7 +7268,7 @@ priv fn filter_wide_string_marks_selected(
                     let dsp = data_spans[ai2]
                     let (used_data, slot_data) = fetch_wide_mark_span_opt_ctx(
                         src_data, key_data, dsp.compressed, dsp.decompressed,
-                        dsp.next_block_hint, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
+                        dsp.next_block_hint, dsp.prefetch_end_off, need, opt_bc, mut last_slot_data, mut ctx, mut stats,
                     )?
                     let t_cp0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
                     let dbase = if used_data { 0u64 } else { dsp.decompressed }
@@ -7148,7 +7340,7 @@ priv fn filter_wide_string_marks_selected(
         let need_sz_bytes = wide_mul_bytes(need_rows, 8u64)?
         let (used_sz, slot_sz) = fetch_wide_mark_span_opt_ctx(
             src_sizes, key_sizes, sp.compressed, sp.decompressed,
-            sp.next_block_hint, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
+            sp.next_block_hint, sp.prefetch_end_off, need_sz_bytes, opt_bc, mut last_slot_sizes, mut ctx, mut stats,
         )?
         let t_dec0 = if trace_on { bh_trace.now_ns() } else { 0u64 }
         let sz_base = if used_sz { 0u64 } else { sp.decompressed }
@@ -7276,8 +7468,9 @@ priv fn filter_wide_string_marks_selected(
                     blk_u_start = next_u_end
                     is_first_blk = false
                 }
-                cur_slot = ensure_decoded_block_opt_ctx(
-                    src_data, key_data, cur_c, 0u64, opt_bc, mut ctx, mut stats,
+                let next_hint = if cur_frame_len > 0u64 { cur_c + cur_frame_len } else { 0u64 }
+                cur_slot = ensure_decoded_block_opt_ctx_bounded(
+                    src_data, key_data, cur_c, next_hint, 0u64, opt_bc, mut ctx, mut stats,
                 )?
                 cur_frame_len = ctx.blocks[cur_slot].block_len
                 let decoded_len = ctx.block_data_len(cur_slot)
@@ -7335,8 +7528,8 @@ priv fn filter_wide_string_marks_selected(
                 cur_blk_d_base = 0u64
                 cur_loaded = false
                 while rem > 0u64 {
-                    let next_slot = ensure_decoded_block_opt_ctx(
-                        src_data, key_data, cur_c, 0u64, opt_bc, mut ctx, mut stats,
+                    let next_slot = ensure_decoded_block_opt_ctx_bounded(
+                        src_data, key_data, cur_c, 0u64, 0u64, opt_bc, mut ctx, mut stats,
                     )?
                     let next_len = ctx.block_data_len(next_slot)
                     let next_fl = ctx.blocks[next_slot].block_len
@@ -7419,7 +7612,7 @@ priv fn read_wide_fixed_u8_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = last_local_r + 1u64
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7465,7 +7658,7 @@ priv fn read_wide_fixed_i8_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = last_local_r + 1u64
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7511,7 +7704,7 @@ priv fn read_wide_fixed_u16_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 2u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7557,7 +7750,7 @@ priv fn read_wide_fixed_i16_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 2u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7603,7 +7796,7 @@ priv fn read_wide_fixed_u32_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 4u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7649,7 +7842,7 @@ priv fn read_wide_fixed_i32_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 4u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7695,7 +7888,7 @@ priv fn read_wide_fixed_u64_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 8u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7741,7 +7934,7 @@ priv fn read_wide_fixed_i64_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 8u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7787,7 +7980,7 @@ priv fn read_wide_fixed_f32_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 4u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7833,7 +8026,7 @@ priv fn read_wide_fixed_f64_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, 8u64)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -7883,7 +8076,7 @@ priv fn read_wide_fixed_native_marks_selected(
         let last_local_r = row_sel[am.sel_end - 1u64].to_u64() - am.mark_row_base
         let need_bytes = wide_mul_bytes(last_local_r + 1u64, width)?
         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint,
+            src0, stream_key, sp.compressed, sp.decompressed, sp.next_block_hint, sp.prefetch_end_off,
             need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
         )?
         let base = if used { 0u64 } else { sp.decompressed }
@@ -8091,7 +8284,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8115,7 +8308,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8142,7 +8335,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8166,7 +8359,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8193,7 +8386,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8221,7 +8414,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8249,7 +8442,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8273,7 +8466,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8302,7 +8495,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8326,7 +8519,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 with_span_bytes<()>(ctx, used, slot, |view: [u8]| {
@@ -8350,7 +8543,7 @@ priv fn read_wide_sparse_fixed_values_selected_ctx(
                 let (cv, dv) = shared_mark_offsets1(marks1, hm.gi)?
                 let hint = shared_mark_next_block_hint(marks1, hm.gi, cv)
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    src1, stream_key1, cv, dv, hint, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
+                    src1, stream_key1, cv, dv, hint, 0u64, need_bytes, opt_bc, mut last_slot, mut ctx, mut stats
                 )?
                 let base = if used { 0u64 } else { dv }
                 let res = with_span_bytes<std.Result<(), bh_storage.Error>>(ctx, used, slot, |view: [u8]| -> std.Result<(), bh_storage.Error> {
@@ -8477,7 +8670,7 @@ priv fn read_wide_sparse_marks_selected(
                 let hint = shared_mark_next_block_hint(marks_list[1], hm.gi, cs)
                 let sz_need = wide_mul_bytes(need_vals, 8u64)?
                 let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                    srcs[1], stream_keys[1], cs, ds, hint, sz_need, opt_bc, mut last_sz_slot, mut ctx, mut stats
+                    srcs[1], stream_keys[1], cs, ds, hint, 0u64, sz_need, opt_bc, mut last_sz_slot, mut ctx, mut stats
                 )?
                 let sbase = if used { 0u64 } else { ds }
                 let max_end = with_span_bytes<u64>(ctx, used, slot, |sview: [u8]| -> u64 {
@@ -8520,7 +8713,7 @@ priv fn read_wide_sparse_marks_selected(
                         let (cd, dd) = shared_mark_offsets1(marks_list[2], hm.gi)?
                         let hint = shared_mark_next_block_hint(marks_list[2], hm.gi, cd)
                         let (used, slot) = fetch_wide_mark_span_opt_ctx(
-                            srcs[2], stream_keys[2], cd, dd, hint, need, opt_bc, mut last_data_slot, mut ctx, mut stats
+                            srcs[2], stream_keys[2], cd, dd, hint, 0u64, need, opt_bc, mut last_data_slot, mut ctx, mut stats
                         )?
                         let dbase = if used { 0u64 } else { dd }
                         with_span_bytes<()>(ctx, used, slot, |dview: [u8]| {
@@ -10317,7 +10510,7 @@ priv fn verify_checksums_inner_pooled(
     }
     let failed = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic<bool>(move failed)
-    let raw = std.tasks.for_n_bounded<std.Result<(), bh_storage.Error>>(
+    let raw = bh_storage.par_for_n_bounded<std.Result<(), bh_storage.Error>>(
         n,
         w,
         |i: u64| -> std.Result<(), bh_storage.Error> {
@@ -10416,7 +10609,7 @@ priv fn validate_wide_part_inner_pooled(
     }
     let failed = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic<bool>(move failed)
-    let raw = std.tasks.for_n_bounded<std.Result<u64, bh_storage.Error>>(
+    let raw = bh_storage.par_for_n_bounded<std.Result<u64, bh_storage.Error>>(
         n_chunks,
         w,
         |chunk_i: u64| -> std.Result<u64, bh_storage.Error> {

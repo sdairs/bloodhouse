@@ -19,7 +19,12 @@ pub const STR_MULTI_HH_FREEZE: u64 = 8192u64
 pub const STR_MULTI_HH_MAX_ARENA: u64 = 2_097_152u64
 pub const STR_MULTI_COMB_MAX_GROUPS: u64 = 4096u64
 pub const STR_MULTI_COMB_MAX_ARENA: u64 = 524_288u64
+pub const STR_MULTI_COMB_SMT_MAX_GROUPS: u64 = 2048u64
+pub const STR_MULTI_COMB_SMT_MAX_ARENA: u64 = 262_144u64
 pub const STR_MULTI_MINMAX_EMPTY: u64 = 0xffff_ffff_ffff_ffffu64
+
+priv const SM_PREP_MAX_SHARDS: u64 = 64u64
+priv const SM_SPLIT_FULL_CONC_BYTES: u64 = 67_108_864u64
 
 priv const SM_DIR_U32_LIMIT: u64 = 16_000_000u64
 priv const SM_DIR_U32_MASK: u32 = 0x00ff_ffffu32
@@ -1072,6 +1077,17 @@ pub struct StrMultiStage {
     priv scratch_f1: Vec<u64>
     priv scratch_f2: Vec<u64>
     priv scratch_f3: Vec<u64>
+    priv comb_max_groups: u64
+    priv comb_max_arena: u64
+}
+
+@inline
+priv fn sm_comb_limits_for_workers(workers: u64) -> (u64, u64) {
+    if workers > 64u64 {
+        (STR_MULTI_COMB_SMT_MAX_GROUPS, STR_MULTI_COMB_SMT_MAX_ARENA)
+    } else {
+        (STR_MULTI_COMB_MAX_GROUPS, STR_MULTI_COMB_MAX_ARENA)
+    }
 }
 
 pub fn StrMultiStage.new(spec: StrMultiSpec) -> StrMultiStage {
@@ -1097,7 +1113,28 @@ pub fn StrMultiStage.new(spec: StrMultiSpec) -> StrMultiStage {
         scratch_f1: []
         scratch_f2: []
         scratch_f3: []
+        comb_max_groups: STR_MULTI_COMB_MAX_GROUPS
+        comb_max_arena: STR_MULTI_COMB_MAX_ARENA
     }
+}
+
+/// Constructs a `StrMultiStage` with an SMT-aware L2 rolling combiner budget.
+/// When `workers > 64`, halves the combiner budget to `2,048` groups / `256 KiB`
+/// arena so two SMT siblings share one Zen 3 core's `512 KiB` L2 cache cleanly.
+pub fn StrMultiStage.new_for_workers(spec: StrMultiSpec, workers: u64) -> StrMultiStage {
+    let st = StrMultiStage.new(spec)
+    let (mg, ma) = sm_comb_limits_for_workers(workers)
+    st.comb_max_groups = mg
+    st.comb_max_arena = ma
+    st
+}
+
+/// Updates the rolling combiner budget based on total worker count (`> 64` uses
+/// the SMT-aware `2,048` groups / `256 KiB` arena limits).
+pub fn StrMultiStage.set_worker_count(mut st: StrMultiStage, workers: u64) {
+    let (mg, ma) = sm_comb_limits_for_workers(workers)
+    st.comb_max_groups = mg
+    st.comb_max_arena = ma
 }
 
 /// Flushes any remaining combiner entries into `coarse_slabs` and truncates
@@ -1756,8 +1793,8 @@ priv fn StrMultiStage.update_spans_raw(
             }
 
             if (!same_key || !skip_mm)
-                && (st.hh.keys.len() >= STR_MULTI_COMB_MAX_GROUPS
-                    || st.hh.arena_bytes() >= STR_MULTI_COMB_MAX_ARENA) {
+                && (st.hh.keys.len() >= st.comb_max_groups
+                    || st.hh.arena_bytes() >= st.comb_max_arena) {
                 sm_flush_comb_to_slabs(mut st)
                 prev_klen = std.u64.MAX
                 prev_gid = std.u64.MAX
@@ -1822,8 +1859,8 @@ priv fn StrMultiStage.update_spans_raw(
             )
         }
 
-        if st.hh.keys.len() >= STR_MULTI_COMB_MAX_GROUPS
-            || st.hh.arena_bytes() >= STR_MULTI_COMB_MAX_ARENA {
+        if st.hh.keys.len() >= st.comb_max_groups
+            || st.hh.arena_bytes() >= st.comb_max_arena {
             sm_flush_comb_to_slabs(mut st)
             prev_klen = std.u64.MAX
             prev_gid = std.u64.MAX
@@ -1911,8 +1948,8 @@ priv fn StrMultiStage.update_str_col_raw(
             )
         }
 
-        if st.hh.keys.len() >= STR_MULTI_COMB_MAX_GROUPS
-            || st.hh.arena_bytes() >= STR_MULTI_COMB_MAX_ARENA {
+        if st.hh.keys.len() >= st.comb_max_groups
+            || st.hh.arena_bytes() >= st.comb_max_arena {
             sm_flush_comb_to_slabs(mut st)
             prev_klen = std.u64.MAX
             prev_gid = std.u64.MAX
@@ -2331,27 +2368,245 @@ priv struct SmJobSortKey {
     work_bytes: u64
 }
 
-/// Flushes all worker rolling combiners, sums tight exact per-fine-bucket upper
-/// bounds (`sum_w(bucket_ub[b])`), applies exact `HAVING COUNT(*) >= having_count_min`
-/// fine-bucket pruning (engaged once `total_staged >= 65,536` records), drops dead
-/// coarse slabs immediately, and orders surviving jobs largest-first.
-/// Zero coordinator HH table merge (`< 1ms` wall time).
+/// Returns the Stage-2 sub-bucket fan-out factor for `threads`.
+pub fn str_multi_stage2_split_factor(threads: u64) -> u64 {
+    if threads <= 64u64 {
+        1u64
+    } else if threads <= 128u64 {
+        4u64
+    } else {
+        8u64
+    }
+}
+
+priv const SM_SPLIT_MIN_BYTES: u64 = 4_194_304u64
+
+@inline
 @overflow(wrap)
-pub fn str_multi_prepare_merge(
+priv fn sm_popcount_u32(x: u32) -> u64 {
+    let v = x - ((x >> 1u32) & 0x5555_5555u32)
+    v = (v & 0x3333_3333u32) + ((v >> 2u32) & 0x3333_3333u32)
+    (((v + (v >> 4u32)) & 0x0f0f_0f0fu32) * 0x0101_0101u32 >> 24u32).to_u64()
+}
+
+priv fn sm_empty_coarse_job() -> StrMultiCoarseJob {
+    StrMultiCoarseJob {
+        coarse_idx: 0u64
+        surviving_mask: 0u32
+        work_bytes: 0u64
+        hh_subs: []
+        slabs: []
+    }
+}
+
+/// 2-pass exact-sized parallel split of one coarse job's slabs into up to `split_k`
+/// disjoint `sub_mask` jobs (1x memory, zero reallocs).
+@overflow(wrap)
+priv fn sm_split_coarse_job(
+    spec: StrMultiSpec,
+    move job: StrMultiCoarseJob,
+    split_k: u64
+) -> Vec<StrMultiCoarseJob> {
+    let pc = sm_popcount_u32(job.surviving_mask)
+    let k = if split_k < 2u64 {
+        1u64
+    } else if split_k > pc {
+        pc
+    } else {
+        split_k
+    }
+    if k <= 1u64 || job.slabs.len() == 0u64 {
+        return [job]
+    }
+    if k > 8u64 {
+        k = 8u64
+    }
+
+    // Build balanced disjoint sub-masks and sub->slice LUT.
+    let slice_masks: [u32; 8] = [0u32; 8]
+    let sub_to_slice: [u8; 32] = [0xffu8; 32]
+    let bits_seen = 0u64
+    let slice_idx = 0u64
+    let target_end = (pc + k - 1u64) / k
+    let sub = 0u64
+    while sub < STR_MULTI_SUB {
+        let bit = 1u32 << sub.to_u32()
+        if (job.surviving_mask & bit) != 0u32 {
+            slice_masks[slice_idx] = slice_masks[slice_idx] | bit
+            sub_to_slice[sub] = slice_idx.to_u8()
+            bits_seen += 1u64
+            if bits_seen == target_end && slice_idx + 1u64 < k {
+                slice_idx += 1u64
+                target_end = ((slice_idx + 1u64) * pc + k - 1u64) / k
+            }
+        }
+        sub += 1u64
+    }
+
+    let fixed_bytes = spec.num_fixed_words.to_u64() * 8u64
+    let nmm = spec.num_minmax.to_u64()
+    let nsl = job.slabs.len()
+
+    // Pass 1: exact per-slice byte counts across all slabs in this coarse job.
+    let counts: [u64; 8] = [0u64; 8]
+    let si = 0u64
+    while si < nsl {
+        let data = job.slabs[si].view_of()
+        let len = data.len()
+        let p = 0u64
+        while p + 12u64 <= len {
+            let s = data[p].to_u64()
+            let flags = data[p + 1u64]
+            let cur = p + 12u64
+            let klen = 0u64
+            if (flags & SM_FLAG_LONG_KEY) == 0u8 {
+                klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+            } else {
+                if cur + 4u64 > len {
+                    break
+                }
+                klen = std.bytes.load_u32_le(data, cur).to_u64()
+                cur += 4u64
+            }
+            if klen > len - cur || fixed_bytes > len - cur - klen {
+                break
+            }
+            cur += klen + fixed_bytes
+            if nmm >= 1u64 && (flags & SM_FLAG_MM0_EMPTY) == 0u8 {
+                if cur + 4u64 > len {
+                    break
+                }
+                let m0 = std.bytes.load_u32_le(data, cur).to_u64()
+                cur += 4u64
+                if m0 > len - cur {
+                    break
+                }
+                cur += m0
+            }
+            if nmm >= 2u64 && (flags & SM_FLAG_MM1_EMPTY) == 0u8 {
+                if cur + 4u64 > len {
+                    break
+                }
+                let m1 = std.bytes.load_u32_le(data, cur).to_u64()
+                cur += 4u64
+                if m1 > len - cur {
+                    break
+                }
+                cur += m1
+            }
+            if s < STR_MULTI_SUB {
+                let dst = sub_to_slice[s]
+                if dst != 0xffu8 {
+                    counts[dst.to_u64()] += cur - p
+                }
+            }
+            p = cur
+        }
+        si += 1u64
+    }
+
+    let bufs: Vec<Vec<u8>> = Vec.with_capacity(k)
+    let sl = 0u64
+    while sl < k {
+        let cb = counts[sl]
+        if cb > 0u64 {
+            bufs.push(Vec.with_capacity(cb))
+        } else {
+            bufs.push([])
+        }
+        sl += 1u64
+    }
+
+    // Pass 2: scatter records (retaining leading `sub: u8`) into exact-capacity slice buffers.
+    si = 0u64
+    while si < nsl {
+        let data = job.slabs[si].view_of()
+        let len = data.len()
+        let p = 0u64
+        while p + 12u64 <= len {
+            let s = data[p].to_u64()
+            let flags = data[p + 1u64]
+            let cur = p + 12u64
+            let klen = 0u64
+            if (flags & SM_FLAG_LONG_KEY) == 0u8 {
+                klen = std.bytes.load_u16_le(data, p + 2u64).to_u64()
+            } else {
+                if cur + 4u64 > len {
+                    break
+                }
+                klen = std.bytes.load_u32_le(data, cur).to_u64()
+                cur += 4u64
+            }
+            if klen > len - cur || fixed_bytes > len - cur - klen {
+                break
+            }
+            cur += klen + fixed_bytes
+            if nmm >= 1u64 && (flags & SM_FLAG_MM0_EMPTY) == 0u8 {
+                if cur + 4u64 > len {
+                    break
+                }
+                let m0 = std.bytes.load_u32_le(data, cur).to_u64()
+                cur += 4u64
+                if m0 > len - cur {
+                    break
+                }
+                cur += m0
+            }
+            if nmm >= 2u64 && (flags & SM_FLAG_MM1_EMPTY) == 0u8 {
+                if cur + 4u64 > len {
+                    break
+                }
+                let m1 = std.bytes.load_u32_le(data, cur).to_u64()
+                cur += 4u64
+                if m1 > len - cur {
+                    break
+                }
+                cur += m1
+            }
+            if s < STR_MULTI_SUB {
+                let dst = sub_to_slice[s]
+                if dst != 0xffu8 {
+                    bufs[dst.to_u64()].push_bytes(data[p..cur])
+                }
+            }
+            p = cur
+        }
+        job.slabs[si] = []
+        si += 1u64
+    }
+
+    let out: Vec<StrMultiCoarseJob> = Vec.with_capacity(k)
+    sl = 0u64
+    while sl < k {
+        let buf = std.mem.replace(mut bufs[sl], [])
+        let wb = buf.len()
+        if wb > 0u64 {
+            out.push(StrMultiCoarseJob {
+                coarse_idx: job.coarse_idx
+                surviving_mask: slice_masks[sl]
+                work_bytes: wb
+                hh_subs: []
+                slabs: [buf]
+            })
+        }
+        sl += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sm_assemble_coarse_jobs(
     spec: StrMultiSpec,
     move stages: Vec<StrMultiStage>,
     having_count_min: u64
-) -> StrMultiMergePrep {
+) -> (bool, u64, u64, u64, Vec<StrMultiCoarseJob>) {
     let nw = stages.len()
     let staged_ub: Vec<u64> = Vec.filled(STR_MULTI_FINE, 0u64)
     let staged_recs: Vec<u64> = Vec.filled(STR_MULTI_FINE, 0u64)
     let total_staged = 0u64
 
-    // 1. Flush each worker's rolling combiner into its coarse slabs and sum
-    //    exact per-fine-bucket upper bounds (`16 x 2048` additions = < 0.05ms).
     let w = 0u64
     while w < nw {
-        stages[w].flush_all()
         total_staged = sm_sat_add(total_staged, stages[w].staged_rows)
         let bub = stages[w].bucket_row_counts.view_of()
         let bi = 0u64
@@ -2376,9 +2631,6 @@ pub fn str_multi_prepare_merge(
         w += 1u64
     }
 
-    // 2. Exact fine-bucket liveness check.
-    //    Only enable pre-pruning on large queries (`total_staged >= 65,536`) so small
-    //    queries report 100% exact per-group `having_skipped` via `sm_emit_table`.
     let enable_prune = having_count_min > 0u64
         && spec.has_count_slot
         && total_staged >= SM_PRUNE_MIN_STAGED_RECORDS
@@ -2400,9 +2652,8 @@ pub fn str_multi_prepare_merge(
         b += 1u64
     }
 
-    // 3. Assemble surviving coarse jobs and drop dead coarse slabs immediately.
-    let raw_jobs: Vec<Option<StrMultiCoarseJob>> = []
-    let sort_keys: Vec<SmJobSortKey> = []
+    let jobs: Vec<StrMultiCoarseJob> = []
+    let total_surviving_bytes = 0u64
     let c = 0u64
     while c < STR_MULTI_COARSE {
         let base = c << 5u64
@@ -2415,7 +2666,6 @@ pub fn str_multi_prepare_merge(
             sub += 1u64
         }
         if mask == 0u32 {
-            // Entire coarse bucket is empty or pruned: release slabs immediately.
             let dw = 0u64
             while dw < nw {
                 stages[dw].coarse_slabs[c] = []
@@ -2440,19 +2690,32 @@ pub fn str_multi_prepare_merge(
             }
             sw += 1u64
         }
-        let jidx = raw_jobs.len()
-        raw_jobs.push(.Some(StrMultiCoarseJob {
+        total_surviving_bytes = sm_sat_add(total_surviving_bytes, work_bytes)
+        jobs.push(StrMultiCoarseJob {
             coarse_idx: c
             surviving_mask: mask
             work_bytes: work_bytes
             hh_subs: []
             slabs: job_slabs
-        }))
-        sort_keys.push(SmJobSortKey { job_idx: jidx, work_bytes: work_bytes })
+        })
         c += 1u64
     }
 
-    // Order largest jobs first for balanced parallel scheduling across workers.
+    (enable_prune, pre_pruned, pre_pruned_groups, total_surviving_bytes, jobs)
+}
+
+@overflow(wrap)
+priv fn sm_sort_jobs_desc(mut raw_jobs: Vec<StrMultiCoarseJob>) -> Vec<StrMultiCoarseJob> {
+    let n = raw_jobs.len()
+    let opt_jobs: Vec<Option<StrMultiCoarseJob>> = Vec.with_capacity(n)
+    let sort_keys: Vec<SmJobSortKey> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let j = std.mem.replace(mut raw_jobs[i], sm_empty_coarse_job())
+        sort_keys.push(SmJobSortKey { job_idx: i, work_bytes: j.work_bytes })
+        opt_jobs.push(.Some(move j))
+        i += 1u64
+    }
     sort_keys.sort_by { a, b_key =>
         if a.work_bytes > b_key.work_bytes {
             .Less
@@ -2462,13 +2725,242 @@ pub fn str_multi_prepare_merge(
             .Equal
         }
     }
-    let jobs: Vec<StrMultiCoarseJob> = Vec.with_capacity(sort_keys.len())
+    let jobs: Vec<StrMultiCoarseJob> = Vec.with_capacity(n)
     let oi = 0u64
-    while oi < sort_keys.len() {
-        if std.mem.replace(mut raw_jobs[sort_keys[oi].job_idx], .None) is .Some(job) {
+    while oi < n {
+        if std.mem.replace(mut opt_jobs[sort_keys[oi].job_idx], .None) is .Some(job) {
             jobs.push(move job)
         }
         oi += 1u64
+    }
+    jobs
+}
+
+/// Flushes all worker rolling combiners, sums tight exact per-fine-bucket upper
+/// bounds (`sum_w(bucket_ub[b])`), applies exact `HAVING COUNT(*) >= having_count_min`
+/// fine-bucket pruning (engaged once `total_staged >= 65,536` records), drops dead
+/// coarse slabs immediately, and orders surviving jobs largest-first.
+/// Zero coordinator HH table merge (`< 1ms` wall time).
+@overflow(wrap)
+pub fn str_multi_prepare_merge(
+    spec: StrMultiSpec,
+    move stages: Vec<StrMultiStage>,
+    having_count_min: u64
+) -> StrMultiMergePrep {
+    let nw = stages.len()
+    let w = 0u64
+    while w < nw {
+        stages[w].flush_all()
+        w += 1u64
+    }
+    let (enable_prune, pre_pruned, pre_pruned_groups, _bytes, raw_jobs) =
+        sm_assemble_coarse_jobs(spec, move stages, having_count_min)
+    StrMultiMergePrep {
+        spec: spec
+        having_count_min: having_count_min
+        pruning_enabled: enable_prune
+        pre_pruned_buckets: pre_pruned
+        pre_pruned_hh_groups: pre_pruned_groups
+        jobs: sm_sort_jobs_desc(mut raw_jobs)
+    }
+}
+
+@overflow(wrap)
+priv fn sm_flush_stage_chunks_par(
+    move chunks: Vec<Vec<StrMultiStage>>
+) -> Vec<StrMultiStage> needs { std.tasks.Tasks } {
+    let n = chunks.len()
+    if n == 0u64 {
+        return []
+    }
+    let slots: Vec<Option<Vec<StrMultiStage>>> = Vec.with_capacity(n)
+    for ch in move chunks {
+        slots.push(.Some(move ch))
+    }
+    let sh = std.sync.Shared.new_mutex(move slots)
+    defer std.sync.Shared.release_mutex(move sh)
+    let per_shard: Vec<Vec<StrMultiStage>> = bh_storage.par_for_n_bounded<Vec<StrMultiStage>>(
+        n,
+        n,
+        |si: u64| -> Vec<StrMultiStage> {
+            let chunk_opt = std.sync.Shared.with_mutex<Vec<Option<Vec<StrMultiStage>>>, Option<Vec<StrMultiStage>>>(
+                sh,
+                |mut v: Vec<Option<Vec<StrMultiStage>>>| -> Option<Vec<StrMultiStage>> {
+                    std.mem.replace(mut v[si], .None)
+                }
+            )
+            match move chunk_opt {
+                .Some(only) => {
+                    let i = 0u64
+                    let len = only.len()
+                    while i < len {
+                        only[i].flush_all()
+                        i += 1u64
+                    }
+                    only
+                }
+                .None => [],
+            }
+        }
+    )
+    let out: Vec<StrMultiStage> = []
+    for batch in move per_shard {
+        for st in move batch {
+            out.push(move st)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sm_split_job_chunks_par(
+    spec: StrMultiSpec,
+    split_k: u64,
+    move chunks: Vec<Vec<StrMultiCoarseJob>>
+) -> Vec<StrMultiCoarseJob> needs { std.tasks.Tasks } {
+    let n = chunks.len()
+    if n == 0u64 {
+        return []
+    }
+    let slots: Vec<Option<Vec<StrMultiCoarseJob>>> = Vec.with_capacity(n)
+    for ch in move chunks {
+        slots.push(.Some(move ch))
+    }
+    let sh = std.sync.Shared.new_mutex(move slots)
+    defer std.sync.Shared.release_mutex(move sh)
+    let per_shard: Vec<Vec<StrMultiCoarseJob>> = bh_storage.par_for_n_bounded<Vec<StrMultiCoarseJob>>(
+        n,
+        n,
+        |si: u64| -> Vec<StrMultiCoarseJob> {
+            let chunk_opt = std.sync.Shared.with_mutex<Vec<Option<Vec<StrMultiCoarseJob>>>, Option<Vec<StrMultiCoarseJob>>>(
+                sh,
+                |mut v: Vec<Option<Vec<StrMultiCoarseJob>>>| -> Option<Vec<StrMultiCoarseJob>> {
+                    std.mem.replace(mut v[si], .None)
+                }
+            )
+            match move chunk_opt {
+                .Some(only) => {
+                    let out: Vec<StrMultiCoarseJob> = Vec.with_capacity(only.len() * split_k)
+                    for job in move only {
+                        let split_out = sm_split_coarse_job(spec, move job, split_k)
+                        for sj in move split_out {
+                            out.push(move sj)
+                        }
+                    }
+                    out
+                }
+                .None => [],
+            }
+        }
+    )
+    let out: Vec<StrMultiCoarseJob> = []
+    for batch in move per_shard {
+        for sj in move batch {
+            out.push(move sj)
+        }
+    }
+    out
+}
+
+/// Parallel Stage-2 preparation with sharded lock-free flushing and high-core
+/// sub-bucket fan-out:
+/// - Partitions `stages` into up to `min(max_g, 64)` contiguous shards and
+///   flushes each shard via a balanced binary `scope`/`fork` tree (zero mutex
+///   contention, zero dummy `StrMultiStage.new()` allocations).
+/// - When `split_k = str_multi_stage2_split_factor(threads) > 1` and total surviving
+///   slab bytes `>= 4 MiB`, partitions surviving coarse jobs into up to
+///   `min(max_g, 64)` shards when `total_bytes < 64 MiB` (or up to `max_g` above
+///   `64 MiB`) and splits them in parallel with zero mutexes and zero dummy job
+///   allocations.
+@overflow(wrap)
+pub fn str_multi_prepare_merge_with_threads(
+    spec: StrMultiSpec,
+    move stages: Vec<StrMultiStage>,
+    having_count_min: u64,
+    threads: u64
+) -> StrMultiMergePrep needs { std.tasks.Tasks } {
+    let nw = stages.len()
+    let max_g = if threads > 0u64 { threads } else { std.tasks.Tasks.width() }
+    if max_g < 1u64 { max_g = 1u64 }
+
+    let flush_cap = if max_g > SM_PREP_MAX_SHARDS { SM_PREP_MAX_SHARDS } else { max_g }
+    let flushed_stages: Vec<StrMultiStage> = if nw >= 2u64 && flush_cap >= 2u64 {
+        let n_shards = if nw < flush_cap { nw } else { flush_cap }
+        let base = nw / n_shards
+        let rem = nw % n_shards
+        let shards: Vec<Vec<StrMultiStage>> = Vec.with_capacity(n_shards)
+        let s = 0u64
+        while s < n_shards {
+            let cap = base + (if s < rem { 1u64 } else { 0u64 })
+            shards.push(Vec.with_capacity(cap))
+            s += 1u64
+        }
+        let cur_s = 0u64
+        let cur_need = base + (if 0u64 < rem { 1u64 } else { 0u64 })
+        for st in move stages {
+            if shards[cur_s].len() >= cur_need {
+                cur_s += 1u64
+                cur_need = base + (if cur_s < rem { 1u64 } else { 0u64 })
+            }
+            shards[cur_s].push(move st)
+        }
+        sm_flush_stage_chunks_par(move shards)
+    } else {
+        let w = 0u64
+        while w < nw {
+            stages[w].flush_all()
+            w += 1u64
+        }
+        stages
+    }
+
+    let (enable_prune, pre_pruned, pre_pruned_groups, total_bytes, raw_jobs) =
+        sm_assemble_coarse_jobs(spec, move flushed_stages, having_count_min)
+
+    let split_k = str_multi_stage2_split_factor(max_g)
+    let final_jobs: Vec<StrMultiCoarseJob> = if split_k > 1u64
+        && total_bytes >= SM_SPLIT_MIN_BYTES
+        && raw_jobs.len() > 0u64
+    {
+        let nj = raw_jobs.len()
+        let split_cap = if total_bytes < SM_SPLIT_FULL_CONC_BYTES && max_g > SM_PREP_MAX_SHARDS {
+            SM_PREP_MAX_SHARDS
+        } else {
+            max_g
+        }
+        if nj >= 2u64 && split_cap >= 2u64 {
+            let n_shards = if nj < split_cap { nj } else { split_cap }
+            let base = nj / n_shards
+            let rem = nj % n_shards
+            let job_shards: Vec<Vec<StrMultiCoarseJob>> = Vec.with_capacity(n_shards)
+            let s = 0u64
+            while s < n_shards {
+                let cap = base + (if s < rem { 1u64 } else { 0u64 })
+                job_shards.push(Vec.with_capacity(cap))
+                s += 1u64
+            }
+            let cur_s = 0u64
+            let cur_need = base + (if 0u64 < rem { 1u64 } else { 0u64 })
+            for job in move raw_jobs {
+                if job_shards[cur_s].len() >= cur_need {
+                    cur_s += 1u64
+                    cur_need = base + (if cur_s < rem { 1u64 } else { 0u64 })
+                }
+                job_shards[cur_s].push(move job)
+            }
+            sm_split_job_chunks_par(spec, split_k, move job_shards)
+        } else {
+            let out: Vec<StrMultiCoarseJob> = Vec.with_capacity(nj * split_k)
+            for job in move raw_jobs {
+                let split_out = sm_split_coarse_job(spec, move job, split_k)
+                for sj in move split_out {
+                    out.push(move sj)
+                }
+            }
+            out
+        }
+    } else {
+        raw_jobs
     }
 
     StrMultiMergePrep {
@@ -2477,7 +2969,7 @@ pub fn str_multi_prepare_merge(
         pruning_enabled: enable_prune
         pre_pruned_buckets: pre_pruned
         pre_pruned_hh_groups: pre_pruned_groups
-        jobs: jobs
+        jobs: sm_sort_jobs_desc(mut final_jobs)
     }
 }
 

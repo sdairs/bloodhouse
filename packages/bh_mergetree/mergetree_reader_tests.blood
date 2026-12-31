@@ -1702,3 +1702,401 @@ test "filter_wide_string_marks_selected skips empty compressed blocks and stitch
         assert stats2.events.block_cache_hits >= 4u64
     }
 }
+
+test "build_chunk_stripes scales past 768 on 192 workers" {
+    let big_192 = build_chunk_stripes(5000u64, [(0u64, 5000u64)], [], 192u64)
+    assert big_192.len() >= 900u64
+    assert big_192[big_192.len() - 1u64].end == 5000u64
+}
+
+test "FdPread sequential reads of 32 small 16 KiB blocks reuse ctx.io_bufs" {
+    provide { bh_codec.DefaultCodecs, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("bh_pread_seq")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let path = "$base/seq32.bin"
+
+        let n_blocks: u64 = 32u64
+        let raw_len: u64 = 16_384u64
+        let scratch = lz4.CompressScratch.new()
+        let file_bytes = std.bytes.Bytes.new()
+        let offsets: Vec<u64> = []
+        let bi: u64 = 0u64
+        while bi < n_blocks {
+            offsets.push(file_bytes.len())
+            // Pseudo-random bytes so each compressed block stays ~16 KiB (32 blocks ~ 512 KiB).
+            let raw = std.bytes.Bytes.with_capacity(raw_len)
+            let state: u64 = 0x9e3779b97f4a7c15u64 ^ ((bi + 1u64) * 1_000_003u64)
+            let k: u64 = 0u64
+            while k < raw_len {
+                state = state ^ (state << 13u64)
+                state = state ^ (state >> 7u64)
+                state = state ^ (state << 17u64)
+                raw.push_byte((state & 0xffu64).to_u8())
+                k += 1u64
+            }
+            try {
+                bh_codec.compress_block_with_scratch(raw.view_of(), .Lz4, mut scratch, mut file_bytes)?
+            } catch {
+                bh_codec.Error { msg } => fail codec_err(msg),
+            }
+            bi += 1u64
+        }
+        let file_size = file_bytes.len()
+        fs_write(path, file_bytes.view_of())?
+
+        let raw_fd = fs_open(path, .Read)?
+        let sfd = std.sync.Shared.new<bh_storage.TrackedFd>(bh_storage.TrackedFd.untracked(move raw_fd))
+        let src = BinSource.FdPread {
+            fd: move sfd
+            size: file_size
+            path: path.clone()
+            gen: 0u64
+            pooled: false
+        }
+        defer close_bin_source_quiet(move src)
+
+        let ctx = bh_storage.WorkerReadCtx.new()
+        defer bh_storage.WorkerReadCtx.close(move ctx)
+        let stats = GranuleReadStats.zero_traced(false)
+
+        let refills: u64 = 0u64
+        let prev_off: u64 = std.u64.MAX
+        let prev_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n_blocks {
+            let hint = if i + 1u64 < n_blocks { offsets[i + 1u64] } else { file_size }
+            let slot = ensure_decoded_block_opt_ctx(
+                src, "seq32.bin", offsets[i], hint, .None, mut ctx, mut stats,
+            )?
+            assert ctx.blocks[slot].data.len == raw_len
+            let (io_slot, io_hit) = ctx.acquire_io_buf("seq32.bin")
+            assert io_hit
+            let cur_off = ctx.io_bufs[io_slot].file_off
+            let cur_len = ctx.io_bufs[io_slot].buf.len()
+            if cur_off != prev_off || cur_len != prev_len {
+                refills += 1u64
+                prev_off = cur_off
+                prev_len = cur_len
+            }
+            i += 1u64
+        }
+        // 512 KiB sequential window covers ~32 x 16 KiB blocks in at most 2-3 refills (vs 32).
+        assert refills <= 3u64
+    }
+}
+
+priv fn mtr_write_random_lz4_blocks(
+    path: str,
+    n_blocks: u64,
+    raw_len: u64,
+) -> (Vec<u64>, Vec<u64>, u64) needs { bh_codec.Codecs, std.sys.Fs } fails { bh_storage.Error } {
+    let scratch = lz4.CompressScratch.new()
+    let file_bytes = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    let first_u64s: Vec<u64> = []
+    let bi: u64 = 0u64
+    while bi < n_blocks {
+        offsets.push(file_bytes.len())
+        let raw = std.bytes.Bytes.with_capacity(raw_len)
+        let state: u64 = 0x9e3779b97f4a7c15u64 ^ ((bi + 1u64) * 1_000_003u64)
+        let k: u64 = 0u64
+        let recorded_first = false
+        while k + 8u64 <= raw_len {
+            state = state ^ (state << 13u64)
+            state = state ^ (state >> 7u64)
+            state = state ^ (state << 17u64)
+            if !recorded_first {
+                first_u64s.push(state)
+                recorded_first = true
+            }
+            raw.push_u64_le(state)
+            k += 8u64
+        }
+        while k < raw_len {
+            state = state ^ (state << 13u64)
+            state = state ^ (state >> 7u64)
+            state = state ^ (state << 17u64)
+            raw.push_byte((state & 0xffu64).to_u8())
+            k += 1u64
+        }
+        try {
+            bh_codec.compress_block_with_scratch(raw.view_of(), .Lz4, mut scratch, mut file_bytes)?
+        } catch {
+            bh_codec.Error { msg } => fail codec_err(msg),
+        }
+        bi += 1u64
+    }
+    let file_size = file_bytes.len()
+    fs_write(path, file_bytes.view_of())?
+    (offsets, first_u64s, file_size)
+}
+
+test "sparse selected read of 1 row in granule 0 does not over-read" {
+    provide { bh_codec.DefaultCodecs, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("bh_sparse_exact")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/sparse32.bin"
+
+        let n_blocks: u64 = 32u64
+        let rows_per_mark: u64 = 4096u64
+        let raw_len: u64 = rows_per_mark * 8u64
+        let (offsets, first_u64s, file_size) = mtr_write_random_lz4_blocks(path, n_blocks, raw_len)?
+        let block0_len = offsets[1u64] - offsets[0u64]
+        assert block0_len < 40_960u64
+
+        let marks: Vec<bh_part_format.Mark> = []
+        let mi: u64 = 0u64
+        while mi < n_blocks {
+            marks.push(bh_part_format.Mark {
+                first: bh_part_format.MarkOffset {
+                    offset_in_compressed_file: offsets[mi]
+                    offset_in_decompressed_block: 0u64
+                }
+                has_first: true
+                extra_offsets: []
+                rows_in_granule: rows_per_mark
+            })
+            mi += 1u64
+        }
+        let ms = std.sync.Shared.new<Vec<bh_part_format.Mark>>(marks)
+        defer std.sync.Shared.release(move ms)
+
+        let raw_fd = fs_open(path, .Read)?
+        let sfd = std.sync.Shared.new<bh_storage.TrackedFd>(bh_storage.TrackedFd.untracked(move raw_fd))
+        let src = BinSource.FdPread {
+            fd: move sfd
+            size: file_size
+            path: path.clone()
+            gen: 0u64
+            pooled: false
+        }
+        defer close_bin_source_quiet(move src)
+
+        let ctx = bh_storage.WorkerReadCtx.new()
+        defer bh_storage.WorkerReadCtx.close(move ctx)
+        // Even if a stale dense stripe bound is set, selected reads MUST ignore it.
+        ctx.active_prefetch_mark_end = n_blocks
+        let stats = GranuleReadStats.zero_traced(false)
+
+        let active: Vec<ActiveMarkSel> = [ActiveMarkSel {
+            gi: 0u64
+            mark_row_base: 0u64
+            mark_rows: rows_per_mark
+            sel_start: 0u64
+            sel_end: 1u64
+            full_contiguous: false
+        }]
+        let row_sel: Vec<u32> = [0u32]
+        let (vals, rows_read, marks_read) = read_wide_fixed_u64_marks_selected(
+            src, "sparse32.bin", ms, active.view_of(), row_sel.view_of(), .None, mut ctx, mut stats,
+        )?
+        assert rows_read == 1u64
+        assert marks_read == 1u64
+        assert vals.len() == 1u64
+        assert vals[0u64] == first_u64s[0u64]
+
+        let (io_slot, io_hit) = ctx.acquire_io_buf("sparse32.bin")
+        assert io_hit
+        assert ctx.io_bufs[io_slot].file_off == 0u64
+        assert ctx.io_bufs[io_slot].buf.len() < 40_960u64
+        assert ctx.io_bufs[io_slot].buf.len() == block0_len
+    }
+}
+
+test "dense stripe-bounded read clamps strictly to block 4 offset" {
+    provide { bh_codec.DefaultCodecs, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("bh_stripe_bound")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/stripe32.bin"
+
+        let n_blocks: u64 = 32u64
+        let rows_per_mark: u64 = 4096u64
+        let raw_len: u64 = rows_per_mark * 8u64
+        let (offsets, first_u64s, file_size) = mtr_write_random_lz4_blocks(path, n_blocks, raw_len)?
+
+        let marks: Vec<bh_part_format.Mark> = []
+        let mi: u64 = 0u64
+        while mi < n_blocks {
+            marks.push(bh_part_format.Mark {
+                first: bh_part_format.MarkOffset {
+                    offset_in_compressed_file: offsets[mi]
+                    offset_in_decompressed_block: 0u64
+                }
+                has_first: true
+                extra_offsets: []
+                rows_in_granule: rows_per_mark
+            })
+            mi += 1u64
+        }
+        let ms = std.sync.Shared.new<Vec<bh_part_format.Mark>>(marks)
+        defer std.sync.Shared.release(move ms)
+
+        let raw_fd = fs_open(path, .Read)?
+        let sfd = std.sync.Shared.new<bh_storage.TrackedFd>(bh_storage.TrackedFd.untracked(move raw_fd))
+        let src = BinSource.FdPread {
+            fd: move sfd
+            size: file_size
+            path: path.clone()
+            gen: 0u64
+            pooled: false
+        }
+        defer close_bin_source_quiet(move src)
+
+        let ctx = bh_storage.WorkerReadCtx.new()
+        defer bh_storage.WorkerReadCtx.close(move ctx)
+        ctx.active_prefetch_mark_end = 4u64
+        let stats = GranuleReadStats.zero_traced(false)
+
+        let (vals0, rows0, marks0) = read_wide_fixed_u64_marks(
+            src, "stripe32.bin", ms, 0u64, 1u64, .None, mut ctx, mut stats,
+        )?
+        assert rows0 == rows_per_mark
+        assert marks0 == 1u64
+        assert vals0[0u64] == first_u64s[0u64]
+
+        let (io_slot, io_hit) = ctx.acquire_io_buf("stripe32.bin")
+        assert io_hit
+        assert ctx.io_bufs[io_slot].file_off == 0u64
+        assert ctx.io_bufs[io_slot].buf.len() == offsets[4u64]
+
+        let (vals, rows_read, marks_read) = read_wide_fixed_u64_marks(
+            src, "stripe32.bin", ms, 1u64, 4u64, .None, mut ctx, mut stats,
+        )?
+        assert rows_read == 3u64 * rows_per_mark
+        assert marks_read == 3u64
+        assert vals[0u64] == first_u64s[1u64]
+        assert vals[rows_per_mark] == first_u64s[2u64]
+        assert vals[2u64 * rows_per_mark] == first_u64s[3u64]
+        // Still the exact same stripe buffer — zero bytes read past offsets[4].
+        assert ctx.io_bufs[io_slot].file_off == 0u64
+        assert ctx.io_bufs[io_slot].buf.len() == offsets[4u64]
+    }
+}
+
+test "FdPread partial-tail compaction on 8 x 300 KiB blocks discards zero bytes" {
+    provide { bh_codec.DefaultCodecs, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("bh_tail_compact")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/tail8.bin"
+
+        let n_blocks: u64 = 8u64
+        let raw_len: u64 = 307_200u64
+        let (offsets, first_u64s, file_size) = mtr_write_random_lz4_blocks(path, n_blocks, raw_len)?
+
+        let raw_fd = fs_open(path, .Read)?
+        let sfd = std.sync.Shared.new<bh_storage.TrackedFd>(bh_storage.TrackedFd.untracked(move raw_fd))
+        let src = BinSource.FdPread {
+            fd: move sfd
+            size: file_size
+            path: path.clone()
+            gen: 0u64
+            pooled: false
+        }
+        defer close_bin_source_quiet(move src)
+
+        let ctx = bh_storage.WorkerReadCtx.new()
+        defer bh_storage.WorkerReadCtx.close(move ctx)
+        let stats = GranuleReadStats.zero_traced(false)
+
+        let max_end: u64 = 0u64
+        let total_pread_bytes: u64 = 0u64
+        let prev_off: u64 = std.u64.MAX
+        let prev_len: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < n_blocks {
+            let hint = if bi + 1u64 < n_blocks { offsets[bi + 1u64] } else { file_size }
+            let slot = ensure_decoded_block_opt_ctx_bounded(
+                src, "tail8.bin", offsets[bi], hint, file_size, .None, mut ctx, mut stats,
+            )?
+            assert ctx.blocks[slot].data.len == raw_len
+            let got_first = std.bytes.load_u64_le(ctx.blocks[slot].data.view(), 0u64)
+            assert got_first == first_u64s[bi]
+
+            let (io_slot, io_hit) = ctx.acquire_io_buf("tail8.bin")
+            assert io_hit
+            let cur_off = ctx.io_bufs[io_slot].file_off
+            let cur_len = ctx.io_bufs[io_slot].buf.len()
+            assert cur_len <= 921_600u64
+            if cur_off != prev_off || cur_len != prev_len {
+                let cur_end = cur_off + cur_len
+                assert cur_end > max_end
+                total_pread_bytes += cur_end - max_end
+                max_end = cur_end
+                prev_off = cur_off
+                prev_len = cur_len
+            }
+            bi += 1u64
+        }
+        assert max_end == file_size
+        assert total_pread_bytes == file_size
+    }
+}
+
+test "build_chunk_stripes cold mode caps stripes while preserving Wave 1 hot mode" {
+    let cold = build_chunk_stripes(1558u64, [(0u64, 1558u64)], [], 192u64, true)
+    assert cold.len() <= 120u64
+    assert cold.len() > 0u64
+    assert cold[0u64].start == 0u64
+    assert cold[cold.len() - 1u64].end == 1558u64
+    let ci: u64 = 1u64
+    while ci < cold.len() {
+        assert cold[ci].start == cold[ci - 1u64].end
+        assert cold[ci].end > cold[ci].start
+        ci += 1u64
+    }
+
+    let hot_1558 = build_chunk_stripes(1558u64, [(0u64, 1558u64)], [], 192u64, false)
+    let hot_1558_default = build_chunk_stripes(1558u64, [(0u64, 1558u64)], [], 192u64)
+    assert hot_1558.len() == hot_1558_default.len()
+    assert hot_1558.len() == 856u64
+
+    let hot_5000 = build_chunk_stripes(5000u64, [(0u64, 5000u64)], [], 192u64, false)
+    assert hot_5000.len() >= 900u64
+}
+
+test "detect_scan_is_cold handles disabled, empty, cold-miss, and warm-hit caches" {
+    provide { std.sys.SystemFs } {
+        let spec = mtr_spec("cold_detect", 8192u64)
+        let results: Vec<PartPlanResult> = [PartPlanResult {
+            name: "all_1_1_0"
+            num_g: 4u64
+            marks_selected: 4u64
+            runs: [(0u64, 4u64)]
+            mark_rows: [8192u64, 8192u64, 8192u64, 8192u64]
+            mark_block_offsets: [0u64, 1024u64, 2048u64, 3072u64]
+            lead_marks_cached: true
+        }]
+
+        let disabled_cache = PartCache.new_with_cap(0u64)
+        defer PartCache.release(move disabled_cache)
+        assert !detect_scan_is_cold(disabled_cache, "/data/default/cold_detect", "id", spec, results)
+
+        let enabled_cache = PartCache.new_with_cap(16u64 * 1024u64 * 1024u64)
+        defer PartCache.release(move enabled_cache)
+        assert detect_scan_is_cold(enabled_cache, "/data/default/cold_detect", "id", spec, results)
+
+        // Populate an unrelated key so total_cached_bytes() > 0 while lead granules still miss.
+        let unrelated = std.sync.Shared.new<Vec<u8>>(Vec.filled(128u64, 1u8))
+        assert enabled_cache.block_cache.insert(
+            "/data/default/other/all_1_1_0/x.bin",
+            0u64,
+            64u64,
+            move unrelated,
+            128u64,
+        )
+        assert detect_scan_is_cold(enabled_cache, "/data/default/cold_detect", "id", spec, results)
+
+        // Populate one sampled lead block -> warm!
+        let lead_blk = std.sync.Shared.new<Vec<u8>>(Vec.filled(128u64, 2u8))
+        assert enabled_cache.block_cache.insert(
+            "/data/default/cold_detect/all_1_1_0/id.bin",
+            0u64,
+            64u64,
+            move lead_blk,
+            128u64,
+        )
+        assert !detect_scan_is_cold(enabled_cache, "/data/default/cold_detect", "id", spec, results)
+    }
+}
+

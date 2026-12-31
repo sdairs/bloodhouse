@@ -412,8 +412,20 @@ priv fn lane_scan_stream_worker(
             break
         }
         let st = stripes[si]
+        defer ctx.clear_stripe_prefetch_bound()
+        let pref_part: str = ""
+        let pref_end = 0u64
         let ci = st.start
         while !done && ci < st.end && ci < n_chunks && !lane_is_stopped(stop_flag) {
+            if chunks[ci].part_name != pref_part || chunks[ci].mark_end > pref_end {
+                if pref_part != "" && chunks[ci].part_name != pref_part {
+                    ctx.clear_stripe_prefetch_bound()
+                }
+                let run_end = contiguous_stripe_run_end(chunks.view_of(), ci, st.end)
+                ctx.set_stripe_prefetch_bound(chunks[ci].part_name, run_end)
+                pref_part = chunks[ci].part_name.clone()
+                pref_end = run_end
+            }
             let ws = bh_storage.ScanStats.zero()
             let wt = bh_trace.TraceMetrics.zero()
             let read_cols: Vec<str> = []
@@ -758,6 +770,12 @@ priv fn lane_stream_coordinator(
     }
 }
 
+priv fn prepared_scan_has_var_width(prepared: PreparedScanPlan) -> bool {
+    cols_have_var_width(prepared.projected, prepared.var_width_cols)
+        || cols_have_var_width(prepared.where_cols, prepared.var_width_cols)
+        || cols_have_var_width(prepared.extra_cols, prepared.var_width_cols)
+}
+
 priv fn lane_run_streaming(
     source_kind: u64,
     prepared: PreparedScanPlan,
@@ -782,11 +800,12 @@ priv fn lane_run_streaming(
     }
     let threads = effective_threads()
     let workers = if source_kind == 0u64 {
-        work_proportional_workers(
-            threads,
-            scan_plan_selected_marks(prepared.scan_plan),
-            stripes.len()
-        )
+        let w = scan_workers_for_plan(threads, prepared.scan_plan, stripes.len())
+        if !prepared.scan_plan.is_cold && threads > 64u64 && !prepared_scan_has_var_width(prepared) {
+            min_u64(w, std.num.max<u64>(64u64, threads / 3u64))
+        } else {
+            w
+        }
     } else {
         min_u64(threads, total)
     }
@@ -801,7 +820,7 @@ priv fn lane_run_streaming(
     let outcome: std.Result<(), Error> = scope {
         let prod_task: std.tasks.Task<ScanCondAccumulator, std.tasks.NoError> = fork {
             defer std.sync.Channel.close<LaneMsg>(ch)
-            let wprofs = std.tasks.for_n_bounded<StreamWorkerProfile>(workers, workers, |wi: u64| -> StreamWorkerProfile {
+            let wprofs = bh_storage.par_for_n_bounded<StreamWorkerProfile>(workers, workers, |wi: u64| -> StreamWorkerProfile {
                 let _ = wi
                 let stop_child = std.sync.Shared.share<std.sync.Atomic<bool>>(stop_flag)
                 defer std.sync.Shared.release_atomic<bool>(move stop_child)
@@ -1624,6 +1643,7 @@ priv fn lane_agg_feed_selected_block(
     move work: bh_types.Block,
     sel: bh_types.Selection,
     tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    mut mem_batch: bh_storage.LocalMemBatcher,
     worker_count: u64,
     gate: std.sync.Shared<bh_agg.TopKKeyGate>,
     mut local_snap: bh_agg.TopKThresholdSnap,
@@ -1643,8 +1663,8 @@ priv fn lane_agg_feed_selected_block(
         return ()
     }
     let chunk_bytes = estimate_block_mem_bytes(work)
-    lane_agg_reserve_bytes(tracker, chunk_bytes)
-    defer lane_agg_release_bytes(tracker, chunk_bytes)
+    lane_agg_reserve_bytes_local(tracker, mut mem_batch, chunk_bytes)
+    defer lane_agg_release_bytes_local(tracker, mut mem_batch, chunk_bytes)
     let trace_on = bh_trace.QueryTracer.is_enabled()
     let effective_min_worker = min_worker_spill_bytes
     let n_w = if worker_count > 0u64 { worker_count } else { 1u64 }
@@ -1695,6 +1715,123 @@ priv fn lane_agg_release_bytes(
     }
 }
 
+priv fn lane_agg_reserve_bytes_local(
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    mut mem_batch: bh_storage.LocalMemBatcher,
+    bytes: u64
+) -> () {
+    if bytes > 0u64 {
+        let delta = mem_batch.try_reserve_local(bytes)
+        if delta > 0u64 {
+            tracker.with(|mt: bh_storage.MemoryTracker| -> () {
+                mt.reserve(delta)
+            })
+        }
+    }
+}
+
+priv fn lane_agg_release_bytes_local(
+    tracker: std.sync.Shared<bh_storage.MemoryTracker>,
+    mut mem_batch: bh_storage.LocalMemBatcher,
+    bytes: u64
+) -> () {
+    if bytes > 0u64 {
+        let delta = mem_batch.try_release_local(bytes)
+        if delta > 0u64 {
+            tracker.with(|mt: bh_storage.MemoryTracker| -> () {
+                mt.release(delta)
+            })
+        }
+    }
+}
+
+/// Returns the end mark of the contiguous same-part chunk run starting at `ci`
+/// within `[ci, st_end)`.
+pub fn contiguous_stripe_run_end(
+    chunks: [bh_storage.ScanChunkRef],
+    ci: u64,
+    st_end: u64
+) -> u64 {
+    let lim = min_u64(st_end, chunks.len())
+    if ci >= lim {
+        return 0u64
+    }
+    let part = chunks[ci].part_name.clone()
+    let cur_end = chunks[ci].mark_end
+    let j = ci + 1u64
+    while j < lim {
+        if chunks[j].part_name != part || chunks[j].mark_start != cur_end {
+            break
+        }
+        cur_end = chunks[j].mark_end
+        j += 1u64
+    }
+    cur_end
+}
+
+/// Returns the merge-thread cap for cold scans (`scan_workers`), or `0` (uncapped).
+pub fn compute_cold_merge_cap(is_cold: bool, scan_workers: u64) -> u64 {
+    if is_cold { scan_workers } else { 0u64 }
+}
+
+priv fn lane_release_slab_pool_opt(
+    move opt: Option<std.sync.Shared<bh_storage.AdaptiveSlabPool>>
+) {
+    match move opt {
+        .Some(p) => bh_storage.AdaptiveSlabPool.release_shared(move p),
+        .None => (),
+    }
+}
+
+priv fn lane_claim_slab_shard_hint(
+    opt: Option<std.sync.Shared<bh_storage.AdaptiveSlabPool>>
+) -> u64 {
+    match opt {
+        .Some(p) => std.sync.Shared.with<bh_storage.AdaptiveSlabPool, u64>(
+            p,
+            |pool: bh_storage.AdaptiveSlabPool| -> u64 {
+                pool.claim_shard_hint()
+            },
+        ),
+        .None => 0u64,
+    }
+}
+
+priv fn lane_refill_adaptive_slabs(
+    mut agg: bh_agg.Aggregator,
+    opt: Option<std.sync.Shared<bh_storage.AdaptiveSlabPool>>,
+    shard_hint: u64
+) {
+    match opt {
+        .Some(p) => {
+            if !agg.adaptive_needs_slab_refill(24u64) {
+                return
+            }
+            let batch = std.sync.Shared.with<bh_storage.AdaptiveSlabPool, Vec<Vec<u8>>>(
+                p,
+                |pool: bh_storage.AdaptiveSlabPool| -> Vec<Vec<u8>> {
+                    pool.acquire_batch(shard_hint, 32u64)
+                },
+            )
+            if batch.len() > 0u64 {
+                agg.refill_adaptive_slabs(move batch)
+            }
+        }
+        .None => (),
+    }
+}
+
+priv fn lane_drain_adaptive_slabs_opt(
+    mut agg: bh_agg.Aggregator,
+    opt: Option<std.sync.Shared<bh_storage.AdaptiveSlabPool>>,
+    shard_hint: u64
+) {
+    match opt {
+        .Some(p) => agg.drain_adaptive_slabs_to_pool(p, shard_hint),
+        .None => (),
+    }
+}
+
 priv fn lane_agg_worker_fail_cleanup(
     mut agg: bh_agg.Aggregator,
     tracker: std.sync.Shared<bh_storage.MemoryTracker>,
@@ -1734,6 +1871,21 @@ priv fn lane_scan_agg_worker(
     defer finish_worker_scope(wscope)
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer bh_agg.TopKKeyGate.release_shared(move gate_child)
+    let slab_pool_opt = ExecRuntime.slab_pool()
+    defer lane_release_slab_pool_opt(move slab_pool_opt)
+    let slab_shard = lane_claim_slab_shard_hint(slab_pool_opt)
+    let eff_limit = tracker_child.with(|mt: bh_storage.MemoryTracker| -> u64 {
+        mt.effective_limit()
+    })
+    let mem_batch = bh_storage.LocalMemBatcher.new_for_limit(eff_limit)
+    defer {
+        let d = mem_batch.take_flush_delta()
+        if d > 0u64 {
+            tracker_child.with(|mt: bh_storage.MemoryTracker| -> () {
+                mt.release(d)
+            })
+        }
+    }
     let ctx = bh_storage.WorkerReadCtx.new()
     defer {
         bh_storage.TableStore.return_read_ctx(mut ctx)
@@ -1747,6 +1899,7 @@ priv fn lane_scan_agg_worker(
     let prefix = "agg_u${op_uid}_w${worker_idx}"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers, trace_on)
     let agg = new_bound_agg_instance(agg_plan, cfg)?
+    errdefer lane_drain_adaptive_slabs_opt(mut agg, slab_pool_opt, slab_shard)
     let local_snap = bh_agg.TopKThresholdSnap.empty()
     let output_cols_opt: Option<Vec<str>> = if empty_output {
         .Some([])
@@ -1783,10 +1936,22 @@ priv fn lane_scan_agg_worker(
                 break
             }
             let st = stripes[si]
+            defer ctx.clear_stripe_prefetch_bound()
+            let pref_part: str = ""
+            let pref_end = 0u64
             let next_ci = st.start
             while next_ci < st.end && next_ci < n_chunks {
                 let idx = next_ci
                 next_ci += 1u64
+                if chunks[idx].part_name != pref_part || chunks[idx].mark_end > pref_end {
+                    if pref_part != "" && chunks[idx].part_name != pref_part {
+                        ctx.clear_stripe_prefetch_bound()
+                    }
+                    let run_end = contiguous_stripe_run_end(chunks.view_of(), idx, st.end)
+                    ctx.set_stripe_prefetch_bound(chunks[idx].part_name, run_end)
+                    pref_part = chunks[idx].part_name.clone()
+                    pref_end = run_end
+                }
                 let out: bh_types.Block = bh_types.Block.empty()
                 let used_prefilter = false
                 match pk_prefilter_col {
@@ -1970,6 +2135,7 @@ priv fn lane_scan_agg_worker(
                                     }
                                     let sp_before: u64 = if trace_on { agg.spill_ns() } else { 0u64 }
                                     let agg_t0: u64 = if trace_on { bh_trace.now_ns() } else { 0u64 }
+                                    lane_refill_adaptive_slabs(mut agg, slab_pool_opt, slab_shard)
                                     let raw_rows_opt: Option<u64> = try {
                                         bh_storage.TableStore.scan_wide_string_chunk_raw_with_ctx(
                                             prepared.db, prepared.table, ck_raw, raw_col, mut ctx,
@@ -2085,8 +2251,9 @@ priv fn lane_scan_agg_worker(
                             if agg_in_rows > 0u64 {
                                 let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(blk) } else { 0u64 }
                                 let agg_snap = op_perf_begin(agg_node_id)
+                                lane_refill_adaptive_slabs(mut agg, slab_pool_opt, slab_shard)
                                 lane_agg_feed_selected_block(
-                                    mut agg, agg_plan, move blk, sel, tracker_child, workers,
+                                    mut agg, agg_plan, move blk, sel, tracker_child, mut mem_batch, workers,
                                     gate_child, mut local_snap,
                                     high_water_pct, low_water_pct, min_worker_spill_bytes,
                                     mut pressure, mut span_starts, mut span_lens, spill_dir,
@@ -2133,11 +2300,12 @@ priv fn lane_scan_agg_worker(
                     }
                 }
                 let chunk_bytes = estimate_block_mem_bytes(out)
-                lane_agg_reserve_bytes(tracker_child, chunk_bytes)
-                defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+                lane_agg_reserve_bytes_local(tracker_child, mut mem_batch, chunk_bytes)
+                defer lane_agg_release_bytes_local(tracker_child, mut mem_batch, chunk_bytes)
                 let agg_in_rows = out.rows
                 let agg_in_bytes: u64 = if agg_node_id > 0u64 { bh_types.Block.approx_bytes(out) } else { 0u64 }
                 let agg_snap = op_perf_begin(agg_node_id)
+                lane_refill_adaptive_slabs(mut agg, slab_pool_opt, slab_shard)
                 lane_agg_feed_block_with_pressure(
                     mut agg, agg_plan, move out, tracker_child, workers,
                     gate_child, mut local_snap,
@@ -2447,6 +2615,7 @@ priv fn lane_finish_agg_results(
     granules_total: u64,
     key_prune_ns: u64,
     opt_prepared: Option<PreparedScanPlan> = .None,
+    merge_threads_cap: u64 = 0u64,
 ) -> BoundAggFinalizeResult
     needs { bh_storage.TableStore, bh_funcs.Functions, bh_formats.Formats, ExternalFiles, ExecRuntime, std.tasks.Tasks, std.sys.Fs, ExecGuard, QueryRegistry, bh_trace.QueryTracer }
     fails { Error } {
@@ -2497,7 +2666,8 @@ priv fn lane_finish_agg_results(
     let spill_ns_before = trace.spill_ns
     let fin_snap = op_perf_begin(agg_node_id)
     let out = finalize_bound_aggs(
-        agg_plan, mut aggs, shared_tracker, fusion, mut stats, mut trace
+        agg_plan, mut aggs, shared_tracker, fusion, mut stats, mut trace,
+        merge_threads_cap
     )?
     stats.parts_read += parts_seen.len()
     trace.parts_read += parts_seen.len()
@@ -2563,9 +2733,22 @@ pub fn exec_parallel_scan_to_agg(
     let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))?
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
-    let workers = work_proportional_workers(
-        threads, scan_plan_selected_marks(prepared.scan_plan), stripes.len()
-    )
+    let workers = if prepared.scan_plan.is_cold {
+        scan_workers_for_plan(threads, prepared.scan_plan, stripes.len())
+    } else {
+        let has_var_width = prepared_scan_has_var_width(prepared)
+        let has_filter = prepared.combined_filter.is_some() || prepared.prewhere_stages.len() > 0u64
+        let has_heavy_expr = false
+        work_proportional_agg_workers(
+            threads,
+            scan_plan_selected_marks(prepared.scan_plan),
+            stripes.len(),
+            agg_plan.key_exprs.len(),
+            has_var_width,
+            has_filter,
+            has_heavy_expr
+        )
+    }
     let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
         ExecRuntime.max_bytes_before_external_group_by()
     )
@@ -2578,7 +2761,7 @@ pub fn exec_parallel_scan_to_agg(
     defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
-        std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
+        bh_storage.par_for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
             workers,
             workers,
             |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
@@ -2598,11 +2781,12 @@ pub fn exec_parallel_scan_to_agg(
                 }
             }
         )
+    let merge_cap = workers
     lane_finish_agg_results(
         agg_plan, fusion, move raw_results, shared_tracker, mut stats, mut trace,
         ops, leaf_node_id, agg_node_id,
         prepared.scan_plan.marks_selected, prepared.scan_plan.marks_total, key_prune_ns,
-        .Some(prepared.clone())
+        .Some(prepared.clone()), merge_cap
     )?
 }
 
@@ -2843,6 +3027,21 @@ priv fn lane_scan_join_agg_worker(
     defer bh_storage.MemoryTracker.release_shared(move tracker_child)
     defer bh_agg.TopKKeyGate.release_shared(move gate_child)
     defer release_shared_hts(move my_hts)
+    let slab_pool_opt = ExecRuntime.slab_pool()
+    defer lane_release_slab_pool_opt(move slab_pool_opt)
+    let slab_shard = lane_claim_slab_shard_hint(slab_pool_opt)
+    let eff_limit = tracker_child.with(|mt: bh_storage.MemoryTracker| -> u64 {
+        mt.effective_limit()
+    })
+    let mem_batch = bh_storage.LocalMemBatcher.new_for_limit(eff_limit)
+    defer {
+        let d = mem_batch.take_flush_delta()
+        if d > 0u64 {
+            tracker_child.with(|mt: bh_storage.MemoryTracker| -> () {
+                mt.release(d)
+            })
+        }
+    }
     let ctx = bh_storage.WorkerReadCtx.new()
     defer {
         bh_storage.TableStore.return_read_ctx(mut ctx)
@@ -2858,6 +3057,7 @@ priv fn lane_scan_join_agg_worker(
     let prefix = "agg_u${op_uid}_w${worker_idx}"
     let cfg = agg_config_for_worker(total_budget, spill_dir, prefix, worker_idx, workers, trace_on)
     let agg = new_bound_agg_instance(agg_plan, cfg)?
+    errdefer lane_drain_adaptive_slabs_opt(mut agg, slab_pool_opt, slab_shard)
     let local_snap = bh_agg.TopKThresholdSnap.empty()
     let stats = bh_storage.ScanStats.zero()
     let trace = bh_trace.TraceMetrics.zero()
@@ -2875,10 +3075,22 @@ priv fn lane_scan_join_agg_worker(
                 break
             }
             let st = stripes[si]
+            defer ctx.clear_stripe_prefetch_bound()
+            let pref_part: str = ""
+            let pref_end = 0u64
             let next_ci = st.start
             while next_ci < st.end && next_ci < n_chunks {
                 let idx = next_ci
                 next_ci += 1u64
+                if chunks[idx].part_name != pref_part || chunks[idx].mark_end > pref_end {
+                    if pref_part != "" && chunks[idx].part_name != pref_part {
+                        ctx.clear_stripe_prefetch_bound()
+                    }
+                    let run_end = contiguous_stripe_run_end(chunks.view_of(), idx, st.end)
+                    ctx.set_stripe_prefetch_bound(chunks[idx].part_name, run_end)
+                    pref_part = chunks[idx].part_name.clone()
+                    pref_end = run_end
+                }
                 let ws = bh_storage.ScanStats.zero()
                 let wt = bh_trace.TraceMetrics.zero()
                 let scan_snap = op_perf_begin(scan_node_id)
@@ -2962,8 +3174,8 @@ priv fn lane_scan_join_agg_worker(
                 }
                 if cur.rows > 0u64 {
                     let chunk_bytes = estimate_block_mem_bytes(cur)
-                    lane_agg_reserve_bytes(tracker_child, chunk_bytes)
-                    defer lane_agg_release_bytes(tracker_child, chunk_bytes)
+                    lane_agg_reserve_bytes_local(tracker_child, mut mem_batch, chunk_bytes)
+                    defer lane_agg_release_bytes_local(tracker_child, mut mem_batch, chunk_bytes)
                     let agg_in_rows = cur.rows
                     let agg_in_bytes: u64 = if agg_node_id > 0u64 {
                         bh_types.Block.approx_bytes(cur)
@@ -2971,6 +3183,7 @@ priv fn lane_scan_join_agg_worker(
                         0u64
                     }
                     let agg_snap = op_perf_begin(agg_node_id)
+                    lane_refill_adaptive_slabs(mut agg, slab_pool_opt, slab_shard)
                     lane_agg_feed_block_with_pressure(
                         mut agg, agg_plan, move cur, tracker_child, workers,
                         gate_child, mut local_snap,
@@ -3062,9 +3275,7 @@ pub fn exec_parallel_scan_join_to_agg(
     let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))?
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
-    let workers = work_proportional_workers(
-        threads, scan_plan_selected_marks(prepared.scan_plan), stripes.len()
-    )
+    let workers = scan_workers_for_plan(threads, prepared.scan_plan, stripes.len())
     let total_budget = ExecGuard.effective_max_bytes_before_external_group_by(
         ExecRuntime.max_bytes_before_external_group_by()
     )
@@ -3095,7 +3306,7 @@ pub fn exec_parallel_scan_join_to_agg(
     if total > 0u64 {
         let next_stripe = std.sync.Atomic.new<u64>(0u64)
         let raw_results: Vec<std.Result<LaneJoinAggWorkerResult, Error>> =
-            std.tasks.for_n_bounded<std.Result<LaneJoinAggWorkerResult, Error>>(
+            bh_storage.par_for_n_bounded<std.Result<LaneJoinAggWorkerResult, Error>>(
                 workers,
                 workers,
                 |wi: u64| -> std.Result<LaneJoinAggWorkerResult, Error> {
@@ -3352,8 +3563,10 @@ pub fn exec_parallel_scan_join_to_agg(
     let spill_b_before = trace.spill_bytes
     let spill_ns_before = trace.spill_ns
     let fin_snap = op_perf_begin(agg_node_id)
+    let merge_cap = compute_cold_merge_cap(prepared.scan_plan.is_cold, workers)
     let out = finalize_bound_aggs(
-        agg_plan, mut aggs, shared_tracker, fusion, mut stats, mut trace
+        agg_plan, mut aggs, shared_tracker, fusion, mut stats, mut trace,
+        merge_cap
     )?
     stats.parts_read += parts_seen.len()
     trace.parts_read += parts_seen.len()
@@ -3536,6 +3749,9 @@ priv fn lane_scan_probe_scatter_worker(
                 break
             }
             let st = stripes[si]
+            defer ctx.clear_stripe_prefetch_bound()
+            let pref_part: str = ""
+            let pref_end = 0u64
             let next_ci = st.start
             while next_ci < st.end && next_ci < n_chunks {
                 if gj_is_stopped(stop_child) {
@@ -3544,6 +3760,15 @@ priv fn lane_scan_probe_scatter_worker(
                 ExecGuard.check_cancelled_or_timeout()?
                 let idx = next_ci
                 next_ci += 1u64
+                if chunks[idx].part_name != pref_part || chunks[idx].mark_end > pref_end {
+                    if pref_part != "" && chunks[idx].part_name != pref_part {
+                        ctx.clear_stripe_prefetch_bound()
+                    }
+                    let run_end = contiguous_stripe_run_end(chunks.view_of(), idx, st.end)
+                    ctx.set_stripe_prefetch_bound(chunks[idx].part_name, run_end)
+                    pref_part = chunks[idx].part_name.clone()
+                    pref_end = run_end
+                }
                 let ws = bh_storage.ScanStats.zero()
                 let wt = bh_trace.TraceMetrics.zero()
                 let scan_snap = op_perf_begin(scan_node_id)
@@ -3739,9 +3964,14 @@ pub fn exec_parallel_scan_spilled_join_to_agg(
     let heavy_slot = maybe_enter_heavy_query_slot(scan_plan_selected_marks(prepared.scan_plan))?
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
-    let workers = work_proportional_workers(
-        threads, scan_plan_selected_marks(prepared.scan_plan), stripes.len()
-    )
+    let workers = {
+        let w = scan_workers_for_plan(threads, prepared.scan_plan, stripes.len())
+        if !prepared.scan_plan.is_cold && threads > 64u64 && !prepared_scan_has_var_width(prepared) {
+            min_u64(w, std.num.max<u64>(64u64, threads / 3u64))
+        } else {
+            w
+        }
+    }
     let cfg_snap = op.cfg.clone()
     let key_kind = op.key_kind
     let out_cols_snap = op.out_cols.clone()
@@ -3769,7 +3999,7 @@ pub fn exec_parallel_scan_spilled_join_to_agg(
         defer std.sync.Shared.release_atomic<bool>(move stop_flag)
         let next_stripe = std.sync.Atomic.new<u64>(0u64)
         let raw_results: Vec<std.Result<LaneProbeScatterWorkerResult, Error>> =
-            std.tasks.for_n_bounded<std.Result<LaneProbeScatterWorkerResult, Error>>(
+            bh_storage.par_for_n_bounded<std.Result<LaneProbeScatterWorkerResult, Error>>(
                 workers,
                 workers,
                 |wi: u64| -> std.Result<LaneProbeScatterWorkerResult, Error> {
@@ -3923,7 +4153,7 @@ pub fn exec_parallel_numbers_to_agg(
     defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
-        std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
+        bh_storage.par_for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
             workers,
             workers,
             |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
@@ -3981,7 +4211,7 @@ pub fn exec_parallel_parquet_to_agg(
     defer bh_agg.TopKKeyGate.release_shared(move shared_gate)
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneAggWorkerResult, Error>> =
-        std.tasks.for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
+        bh_storage.par_for_n_bounded<std.Result<LaneAggWorkerResult, Error>>(
             workers,
             workers,
             |wi: u64| -> std.Result<LaneAggWorkerResult, Error> {
@@ -4367,12 +4597,28 @@ priv fn lane_sort_worker(
             }
             let r_start = if source_kind == 0u64 { stripes[unit].start } else { unit }
             let r_end = if source_kind == 0u64 { stripes[unit].end } else { unit + 1u64 }
+            defer {
+                if source_kind == 0u64 {
+                    ctx.clear_stripe_prefetch_bound()
+                }
+            }
+            let pref_part: str = ""
+            let pref_end = 0u64
             let next_ci = r_start
             while next_ci < r_end && next_ci < total {
                 let idx = next_ci
                 next_ci += 1u64
                 ExecGuard.check_cancelled_or_timeout()?
                 let raw: bh_types.Block = if source_kind == 0u64 {
+                    if chunks[idx].part_name != pref_part || chunks[idx].mark_end > pref_end {
+                        if pref_part != "" && chunks[idx].part_name != pref_part {
+                            ctx.clear_stripe_prefetch_bound()
+                        }
+                        let run_end = contiguous_stripe_run_end(chunks.view_of(), idx, r_end)
+                        ctx.set_stripe_prefetch_bound(chunks[idx].part_name, run_end)
+                        pref_part = chunks[idx].part_name.clone()
+                        pref_end = run_end
+                    }
                     let ws = bh_storage.ScanStats.zero()
                     let wt = bh_trace.TraceMetrics.zero()
                     let scan_snap = op_perf_begin(leaf_node_id)
@@ -4905,9 +5151,14 @@ pub fn exec_parallel_scan_to_sort(
     defer leave_heavy_query_slot(move heavy_slot)
     let threads = effective_threads()
     let bs = effective_block_size()
-    let workers = work_proportional_workers(
-        threads, scan_plan_selected_marks(prepared.scan_plan), stripes.len()
-    )
+    let workers = {
+        let w = scan_workers_for_plan(threads, prepared.scan_plan, stripes.len())
+        if !prepared.scan_plan.is_cold && threads > 64u64 && !prepared_scan_has_var_width(prepared) {
+            min_u64(w, std.num.max<u64>(64u64, threads / 3u64))
+        } else {
+            w
+        }
+    }
     let sort_budget = spill_budget_for_sort()
     let shared_arena = SpillArena.new("lane_sort_scan")
     let spill_base = shared_arena.dir.clone()
@@ -4916,7 +5167,7 @@ pub fn exec_parallel_scan_to_sort(
     )?
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneSortWorkerResult, Error>> =
-        std.tasks.for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
+        bh_storage.par_for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
             workers,
             workers,
             |wi: u64| -> std.Result<LaneSortWorkerResult, Error> {
@@ -4982,7 +5233,7 @@ pub fn exec_parallel_numbers_to_sort(
     let empty_fallback = lane_sort_empty_fallback_for_ops(move empty_raw, ops)?
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneSortWorkerResult, Error>> =
-        std.tasks.for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
+        bh_storage.par_for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
             workers,
             workers,
             |wi: u64| -> std.Result<LaneSortWorkerResult, Error> {
@@ -5040,7 +5291,7 @@ pub fn exec_parallel_parquet_to_sort(
     let empty_fallback = lane_sort_empty_fallback_for_ops(move empty_raw, ops)?
     let next_chunk = std.sync.Atomic.new<u64>(0u64)
     let raw_results: Vec<std.Result<LaneSortWorkerResult, Error>> =
-        std.tasks.for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
+        bh_storage.par_for_n_bounded<std.Result<LaneSortWorkerResult, Error>>(
             workers,
             workers,
             |wi: u64| -> std.Result<LaneSortWorkerResult, Error> {

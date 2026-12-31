@@ -845,6 +845,7 @@ priv struct PartPlanResult {
     pub runs: Vec<(u64, u64)>
     pub mark_rows: Vec<u64>
     pub mark_block_offsets: Vec<u64> = []
+    pub lead_marks_cached: bool = false
     pub cache_events: bh_trace.ProfileCounters = bh_trace.ProfileCounters.zero()
 }
 
@@ -1060,10 +1061,12 @@ priv fn plan_one_part(
     if open {
         runs.push((r_start, r_end))
     }
+    let lead_marks_cached = false
     let mark_block_offsets: Vec<u64> = if plan_is_wide && lead_stream.len() > 0u64 {
         let lead_key = "$part_dir/${lead_stream}.cmrk2"
         match lookup_cached_marks_sharded(cache.marks_cache, lead_key) {
             .Some(ms) => {
+                lead_marks_cached = true
                 let offs = std.sync.Shared.with<Vec<bh_part_format.Mark>, Vec<u64>>(
                     ms,
                     |m: Vec<bh_part_format.Mark>| -> Vec<u64> {
@@ -1095,6 +1098,7 @@ priv fn plan_one_part(
         runs
         mark_rows: all_mark_rows
         mark_block_offsets
+        lead_marks_cached
         cache_events: events
     }
 }
@@ -1129,12 +1133,15 @@ priv fn chunk_granule_layout(all_mark_rows: Vec<u64>, cur: u64, next: u64) -> (u
 
 /// Builds contiguous compressed-block-aligned worker stripes over `chunks`, staying
 /// strictly within each part's `[p_start, p_end)` range and tapering stripe width in
-/// the final ~15% tail to avoid straggler skew.
+/// the final tail to avoid straggler skew.
+/// When `is_cold` is true, caps concurrency to `bh_storage.COLD_SCAN_MAX_WORKERS` and
+/// emits fewer, larger contiguous stripes so cold `pread()` calls stay sequential.
 priv fn build_chunk_stripes(
     total_chunks: u64,
     part_ranges: Vec<(u64, u64)>,
     chunk_block_offs: Vec<u64>,
     pool_workers: u64,
+    is_cold: bool = false,
 ) -> Vec<bh_storage.ChunkStripe> {
     let stripes: Vec<bh_storage.ChunkStripe> = []
     if total_chunks == 0u64 {
@@ -1148,25 +1155,41 @@ priv fn build_chunk_stripes(
         }
         return stripes
     }
-    let w = if pool_workers == 0u64 { 16u64 } else { pool_workers }
-    let mult: u64 = if w > 32u64 { 6u64 } else { 12u64 }
-    let raw_target = w * mult
-    let target_stripes = if w > 32u64 && raw_target > 768u64 {
-        768u64
+    let raw_w = if pool_workers == 0u64 { 16u64 } else { pool_workers }
+    let w = if is_cold { std.num.min<u64>(raw_w, bh_storage.COLD_SCAN_MAX_WORKERS) } else { raw_w }
+    let target_stripes = if is_cold {
+        w * 4u64
     } else {
-        raw_target
+        let mult: u64 = if w > 32u64 { 6u64 } else { 12u64 }
+        let raw_target = w * mult
+        let target_cap = std.num.min<u64>(2048u64, std.num.max<u64>(768u64, w * 6u64))
+        if w > 32u64 && raw_target > target_cap {
+            target_cap
+        } else {
+            raw_target
+        }
     }
     let min_stripe: u64 = if total_chunks < w * 4u64 { 1u64 } else { 2u64 }
     let raw_base = total_chunks / target_stripes
     let base_stripe_unclamped = if raw_base < min_stripe { min_stripe } else { raw_base }
-    let base_stripe = if base_stripe_unclamped > 16u64 { 16u64 } else { base_stripe_unclamped }
+    let base_cap: u64 = if is_cold { 32u64 } else { 16u64 }
+    let base_stripe = if base_stripe_unclamped > base_cap { base_cap } else { base_stripe_unclamped }
     let per_worker = total_chunks / w
-    let max_stripe_chunks = if per_worker > 16u64 { per_worker } else { 16u64 }
-    let tail_chunks = (total_chunks * 25u64) / 100u64
+    let max_stripe_chunks = if per_worker > base_cap { per_worker } else { base_cap }
+    let tail_chunks = if is_cold {
+        (total_chunks * 15u64) / 100u64
+    } else {
+        (total_chunks * 25u64) / 100u64
+    }
     let tail_start = if total_chunks > tail_chunks { total_chunks - tail_chunks } else { 0u64 }
     let tail_step = if base_stripe / 3u64 >= min_stripe { base_stripe / 3u64 } else { min_stripe }
-    let last_10pct = (total_chunks * 10u64) / 100u64
+    let last_10pct = if is_cold {
+        (total_chunks * 5u64) / 100u64
+    } else {
+        (total_chunks * 10u64) / 100u64
+    }
     let fine_tail_start = if total_chunks > last_10pct { total_chunks - last_10pct } else { tail_start }
+    let fine_tail_desired: u64 = if is_cold { min_stripe } else { 1u64 }
 
     let pri: u64 = 0u64
     while pri < part_ranges.len() {
@@ -1175,7 +1198,7 @@ priv fn build_chunk_stripes(
         let cur = p_start
         while cur < p_end {
             let desired: u64 = if cur >= fine_tail_start {
-                1u64
+                fine_tail_desired
             } else if cur >= tail_start {
                 tail_step
             } else {
@@ -1236,11 +1259,116 @@ priv fn build_chunk_stripes(
     stripes
 }
 
+priv fn is_plain_single_bin_dtype(dt: bh_types.DataType) -> bool {
+    match dt {
+        .String | .Nullable(_) | .Array(_) | .Tuple(_) | .Map { .. } | .LowCardinality(_) | .Nothing | .Interval(_) => false,
+        _ => true,
+    }
+}
+
+priv fn detect_scan_is_cold(
+    cache: PartCache,
+    dir: str,
+    lead_stream: str,
+    spec: bh_storage.TableSpec,
+    results: Vec<PartPlanResult>,
+) -> bool {
+    if !cache.block_cache.is_enabled() {
+        return false
+    }
+    if cache.block_cache.total_cached_bytes() == 0u64 {
+        return true
+    }
+    if cache.block_cache.is_large_tier_paused() {
+        return false
+    }
+    if lead_stream.len() == 0u64 {
+        return false
+    }
+    let is_plain = false
+    let ci: u64 = 0u64
+    while ci < spec.columns.len() {
+        if bh_part_format.escape_stream_name(spec.columns[ci].name.clone()) == lead_stream {
+            is_plain = is_plain_single_bin_dtype(spec.columns[ci].dtype)
+            break
+        }
+        ci += 1u64
+    }
+    let non_empty: Vec<u64> = []
+    let ri: u64 = 0u64
+    while ri < results.len() {
+        if results[ri].marks_selected > 0u64 && results[ri].runs.len() > 0u64 {
+            non_empty.push(ri)
+        }
+        ri += 1u64
+    }
+    if non_empty.len() == 0u64 {
+        return false
+    }
+    let probes: Vec<(u64, u64)> = []
+    if non_empty.len() == 1u64 {
+        let r0 = results[non_empty[0u64]]
+        let g_first = r0.runs[0u64].0
+        let last_run = r0.runs[r0.runs.len() - 1u64]
+        let g_last = if last_run.1 > last_run.0 { last_run.1 - 1u64 } else { last_run.0 }
+        let g_mid = g_first + (g_last - g_first) / 2u64
+        probes.push((non_empty[0u64], g_first))
+        if g_mid != g_first && g_mid != g_last {
+            probes.push((non_empty[0u64], g_mid))
+        }
+        if g_last != g_first {
+            probes.push((non_empty[0u64], g_last))
+        }
+    } else if non_empty.len() == 2u64 {
+        let r0 = results[non_empty[0u64]]
+        let r1 = results[non_empty[1u64]]
+        probes.push((non_empty[0u64], r0.runs[0u64].0))
+        probes.push((non_empty[1u64], r1.runs[0u64].0))
+    } else {
+        let i0 = non_empty[0u64]
+        let im = non_empty[non_empty.len() / 2u64]
+        let il = non_empty[non_empty.len() - 1u64]
+        probes.push((i0, results[i0].runs[0u64].0))
+        probes.push((im, results[im].runs[0u64].0))
+        probes.push((il, results[il].runs[0u64].0))
+    }
+    let probed: u64 = 0u64
+    let hits: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < probes.len() {
+        let r = results[probes[pi].0]
+        let g = probes[pi].1
+        let can_probe = false
+        let off: u64 = 0u64
+        if r.lead_marks_cached && g < r.mark_block_offsets.len() {
+            off = r.mark_block_offsets[g]
+            can_probe = true
+        } else if g == 0u64 && is_plain {
+            off = 0u64
+            can_probe = true
+        }
+        if can_probe {
+            probed += 1u64
+            let bin_key = "$dir/${r.name}/${lead_stream}.bin"
+            match cache.block_cache.peek_meta(bin_key, off) {
+                .Some(_) => {
+                    hits += 1u64
+                    return false
+                },
+                .None => (),
+            }
+        }
+        pi += 1u64
+    }
+    probed > 0u64 && hits == 0u64
+}
+
 priv fn finish_plan(
     results: Vec<PartPlanResult>,
     projected_dtypes: Vec<bh_types.DataType>,
     trace_on: bool,
     pool_workers: u64,
+    is_cold: bool = false,
 ) -> bh_storage.ScanPlan {
     let parts_total = results.len()
     let marks_selected: u64 = 0
@@ -1320,7 +1448,7 @@ priv fn finish_plan(
         }
         ri2 += 1u64
     }
-    let stripes = build_chunk_stripes(chunks.len(), part_ranges, chunk_block_offs, pool_workers)
+    let stripes = build_chunk_stripes(chunks.len(), part_ranges, chunk_block_offs, pool_workers, is_cold)
     bh_storage.ScanPlan {
         chunks
         parts_total
@@ -1329,6 +1457,7 @@ priv fn finish_plan(
         parts_selected
         cache_events
         stripes
+        is_cold
     }
 }
 
@@ -1430,7 +1559,8 @@ priv fn plan_scan_impl(
                 trace_on,
             )?)
         }
-        .Ok(finish_plan(results, projected_dtypes, trace_on, 16u64))
+        let is_cold = detect_scan_is_cold(cache, dir, lead_stream, spec, results)
+        .Ok(finish_plan(results, projected_dtypes, trace_on, 16u64, is_cold))
     } catch {
         bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
@@ -1535,9 +1665,16 @@ priv fn plan_scan_pooled_impl(
     let plan_worker_traces: Vec<bh_trace.WorkerTrace> = []
     let plan_res: std.Result<bh_storage.ScanPlan, bh_storage.Error> = try {
         let results: Vec<PartPlanResult> = if names.len() >= 4u64 {
+            let cold_hint = cache.block_cache.is_enabled()
+                && cache.block_cache.total_cached_bytes() == 0u64
             let pool_width = if raw_pool_w == 0u64 { 1u64 } else { raw_pool_w }
-            let workers = if pool_width < names.len() { pool_width } else { names.len() }
-            let raw = std.tasks.for_n_bounded<(std.Result<Vec<PartPlanResult>, bh_storage.Error>, bh_trace.WorkerTrace)>(
+            let capped_pool_w = if cold_hint && pool_width > bh_storage.COLD_SCAN_MAX_WORKERS {
+                bh_storage.COLD_SCAN_MAX_WORKERS
+            } else {
+                pool_width
+            }
+            let workers = if capped_pool_w < names.len() { capped_pool_w } else { names.len() }
+            let raw = bh_storage.par_for_n_bounded<(std.Result<Vec<PartPlanResult>, bh_storage.Error>, bh_trace.WorkerTrace)>(
                 workers,
                 workers,
                 |w: u64| -> (std.Result<Vec<PartPlanResult>, bh_storage.Error>, bh_trace.WorkerTrace) {
@@ -1625,7 +1762,8 @@ priv fn plan_scan_pooled_impl(
             }
             out
         }
-        .Ok(finish_plan(results, projected_dtypes, trace_on, stripe_workers))
+        let is_cold = detect_scan_is_cold(cache, dir, lead_stream, spec, results)
+        .Ok(finish_plan(results, projected_dtypes, trace_on, stripe_workers, is_cold))
     } catch {
         bh_storage.Error { code, msg } => .Err(bh_storage.Error { code, msg }),
     }
@@ -1655,6 +1793,8 @@ priv fn read_chunk_impl_with_ctx(
     projected_columns: Vec<str>,
     mut ctx: bh_storage.WorkerReadCtx,
 ) -> bh_storage.ScanResult needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    ctx.active_prefetch_mark_end = ctx.effective_prefetch_mark_end(chunk.part_name, chunk.mark_end)
+    defer { ctx.active_prefetch_mark_end = 0u64 }
     let tkey = "$db/$table"
     let cur_gen = load_cache_gen(cache.cache_gen)
     let engine = match ctx.get_engine_cache(tkey, cur_gen) {
@@ -1783,6 +1923,8 @@ priv fn filter_wide_string_chunk_count_impl_with_ctx(
     pred: bh_storage.WideStringPred,
     mut ctx: bh_storage.WorkerReadCtx,
 ) -> Option<u64> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    ctx.active_prefetch_mark_end = ctx.effective_prefetch_mark_end(chunk.part_name, chunk.mark_end)
+    defer { ctx.active_prefetch_mark_end = 0u64 }
     let tkey = "$db/$table"
     let cur_gen = load_cache_gen(cache.cache_gen)
     let engine = match ctx.get_engine_cache(tkey, cur_gen) {
@@ -1859,6 +2001,8 @@ priv fn scan_wide_string_chunk_raw_impl_with_ctx(
     mut ctx: bh_storage.WorkerReadCtx,
     on_mark: ([u8], [u64], u64) -> std.Result<(), bh_storage.Error>,
 ) -> Option<u64> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    ctx.active_prefetch_mark_end = ctx.effective_prefetch_mark_end(chunk.part_name, chunk.mark_end)
+    defer { ctx.active_prefetch_mark_end = 0u64 }
     let tkey = "$db/$table"
     let cur_gen = load_cache_gen(cache.cache_gen)
     let engine = match ctx.get_engine_cache(tkey, cur_gen) {
@@ -1937,6 +2081,7 @@ priv fn filter_wide_string_chunk_selected_impl_with_ctx(
     keep_col: bool,
     mut ctx: bh_storage.WorkerReadCtx,
 ) -> Option<(Vec<u32>, Option<bh_types.ColumnData>)> needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    ctx.active_prefetch_mark_end = 0u64
     let tkey = "$db/$table"
     let cur_gen = load_cache_gen(cache.cache_gen)
     let engine = match ctx.get_engine_cache(tkey, cur_gen) {
@@ -2019,6 +2164,8 @@ priv fn filter_wide_string_chunk_full_impl_with_ctx(
     if pred.lit_len != 0u8 || !(pred.kind is .Exact) {
         return .None
     }
+    ctx.active_prefetch_mark_end = ctx.effective_prefetch_mark_end(chunk.part_name, chunk.mark_end)
+    defer { ctx.active_prefetch_mark_end = 0u64 }
     let tkey = "$db/$table"
     let cur_gen = load_cache_gen(cache.cache_gen)
     let engine = match ctx.get_engine_cache(tkey, cur_gen) {
@@ -2146,6 +2293,7 @@ priv fn read_chunk_selected_impl_with_ctx(
     row_sel: [u32],
     mut ctx: bh_storage.WorkerReadCtx,
 ) -> bh_storage.ScanResult needs { std.sys.Fs, bh_codec.Codecs } fails { bh_storage.Error } {
+    ctx.active_prefetch_mark_end = 0u64
     let tkey = "$db/$table"
     let cur_gen = load_cache_gen(cache.cache_gen)
     let engine = match ctx.get_engine_cache(tkey, cur_gen) {
@@ -3482,7 +3630,7 @@ priv fn count_rows_pooled_impl(
         return total
     }
     let max_conc = if misses.len() < 16u64 { misses.len() } else { 16u64 }
-    let raw = std.tasks.for_n_bounded<std.Result<u64, bh_storage.Error>>(
+    let raw = bh_storage.par_for_n_bounded<std.Result<u64, bh_storage.Error>>(
         misses.len(),
         max_conc,
         |i: u64| -> std.Result<u64, bh_storage.Error> {
@@ -4521,7 +4669,7 @@ priv fn check_table_impl_pooled(
         let workers = if pool_width < names.len() { pool_width } else { names.len() }
         let failed = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic<bool>(move failed)
-        let raw = std.tasks.for_n_bounded<bool>(
+        let raw = bh_storage.par_for_n_bounded<bool>(
             names.len(),
             workers,
             |i: u64| -> bool {
