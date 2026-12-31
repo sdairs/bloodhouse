@@ -111,3 +111,14 @@
 - ClickBench 100M 3 GiB Spill-Subset parity (`13/13`): **PASS** (peak RSS `< 2.67 GiB` across all 13 sentinel queries)
 - `CHECK TABLE hits`: **`1`** verified on fresh 100M EC2 ingest (`153.15 s`, `99,997,497` rows, `9.82 GB` L0)
 - ClickHouse `0_stateless` v1 (`165/173`) & v2 (`170/181`): **0 regressions** vs `oracle/compat_score.json`
+
+---
+
+## Post-High-Core Campaign Re-Verification (`ee8a6e1`, 2026-12-31)
+
+Re-verified on the same real **`c6a.4xlarge`** (`clickbench-ec2`, default flags, `ulimit -n = 1024`, settled 2-part ZSTD+Sparse `data_r2_final`) after landing the 192-vCPU & 4-NUMA scaling pass (`ee8a6e1`):
+
+- **Cold 43q (exact `drop_caches` + restart):** **`52.900 s`** (`-3.97 s` faster than Round 4 `56.874 s`, **`0.592×` ClickHouse `89.297 s`**, **`42 / 43` wins**, `16.82 GB` exact `1.00×` `rchar`)
+- **Hot 43q (fresh server, 3 tries):** **`8.774 s` `min(R2, R3)` / `8.869 s` `R3`** (down from Round 4 fresh `8.937 s / 9.208 s`, `22 / 43` wins)
+- **Hot 43q (5 tries):** **`8.529 s` min / `8.605 s` `min(R2, R3)` / `8.731 s` `R3`** (`25 / 43` min wins, `24 / 43` `min(R2, R3)` wins; `Q32 = 0.632 s`, `Q36 = 0.026 s`, `Q39 = 0.093 s`, `0` spills)
+- **Concurrent 10-conn (`300 s`, `seed=clickbench`, `ulimit -n = 1024`):** **`3.847 QPS` cold-start 300 s** (`1,154` ok / `0` err, `0` restarts, `19.14 GiB` `VmHWM`, `0` spill leaks) · **`4.113 QPS` steady-state (`[30..300 s]`, `102.5%` of ClickHouse `4.012 QPS`)**
