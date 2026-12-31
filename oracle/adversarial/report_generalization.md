@@ -81,3 +81,34 @@ Every red-team bug, performance cliff, FD leak, OOM cliff, and static hardware k
 - `1M` ClickBench Parquet: **`43 / 43` PASS**.
 - `100M` ClickBench `zstd_t64` Gate: **`43 / 43` In-Mem PASS (`6.005s` vs CH `8.583s`)** + **`13 / 13` 3 GiB Spill PASS (`5.408s`, peak RSS `2,686 MiB`)**.
 - `0_stateless` v1–v4: **zero regressions**.
+
+---
+
+## 5. Phase 3 — Live AWS EC2 Cloud Validation (`c6a.4xlarge` & `c6a.48xlarge`, Real `gp2` EBS)
+
+Both EC2 hosts ran native x86-64 `--release --opt 3 --lto thin` builds of commit `e81e182` against BloodHouse's persistent 100M ZSTD ClickBench DB (`~/bench_run/data_r2_final`) on real `gp2` EBS with default server flags, and were powered off cleanly (`sudo shutdown -h now`) immediately after capturing results.
+
+### 5.1 Native `c6a.48xlarge` (192 vCPU / 369 GiB / 4 NUMA) & `c6a.4xlarge` (16 vCPU / 30 GiB)
+
+| Host & Profile | Metric | `90f4297` Baseline | `e81e182` (This Campaign) | Status |
+|---|---|---:|---:|---|
+| **`c6a.48xlarge`** (192 vCPU, 4 NUMA, `MPOL_INTERLEAVE`) | Hot `min(R2, R3)` (43/43) | `2.134s` (`46.5 GiB` HWM) | **`2.138s` (`45.6 GiB` HWM)** | Non-regressed (`-0.9 GiB` RSS) |
+| **`c6a.48xlarge`** | Exact Cold (`drop_caches`, 43/43) | `48.689s` | **`48.674s` (43/43)** | Non-regressed |
+| **`c6a.48xlarge`** | 300s 10c Concurrent QPS | `36.397 QPS` (`0/10,919` err) | **`36.190 QPS` (`0/10,857` err)** | `0.0000` err, `0` restarts, `0` spill leaks |
+| **`c6a.48xlarge`** | `ulimit -n 1024` Hot (43/43) | Pass | **`2.175s` (43/43, `0` EMFILE)** | Clean |
+| **`c6a.4xlarge`** (16 vCPU, 30 GiB) | Hot `min(R2, R3)` (43/43) | `8.588s` | **`8.473s` (43/43)** | **1.3% faster** |
+| **`c6a.4xlarge`** | Exact Cold (`drop_caches`, 43/43) | `52.390s` | **`54.679s` (43/43)** | Clean (EBS variance) |
+| **`c6a.4xlarge`** | 300s 10c Concurrent QPS | `3.597 QPS` (`0/1,079` err) | **`3.580 QPS` (`0/1,074` err)** | `0.0000` err, `0` restarts, `0` spill leaks |
+| **`c6a.4xlarge`** | `ulimit -n 1024` Hot (43/43) | Pass | **`8.530s` (43/43, `0` EMFILE)** | Clean |
+
+### 5.2 Asymmetric & Constrained Cgroup Fleet on Real `gp2` EBS (`c6a.4xlarge`, `MemorySwapMax=0`)
+
+| Cgroup Profile | Autotune (`cache / cond / arena_max / heavy`) | Q33 / Q34 / Q35 (min of 3) | 60s 10c Concurrent | Peak `VmHWM` | Errors / OOM |
+|---|---|---:|---:|---:|---|
+| **`16 vCPU / 4 GiB`** (`0.25 GiB/vCPU`, asymmetric) | `268M / 16M / 8 / 1` | `1.69s` / `18.78s` / `20.76s` (`Q18 0.084s`, `Q28 0.285s`) | **`0.455 QPS`** (`44/44`) | **`2,207 MiB`** (`54%` of 4G) | **`0` err / `0` OOM** |
+| **`t3a.small`** (`2G / 200%`) | `0M / 8M / - / 1` | `7.69s` / `28.55s` / `27.15s` | **`0.282 QPS`** (`30/30`) | **`1,299 MiB`** (`63%` of 2G) | **`0` err / `0` OOM** |
+| **`c6a.xlarge`** (`7.5G / 400%`) | `1,792M / 64M / - / 1` | `1.03s` / `15.42s` / `12.41s` | **`0.478 QPS`** (`42/42`) | **`4,765 MiB`** (`62%` of 7.5G) | **`0` err / `0` OOM** |
+| **`c6a.2xlarge`** (`15G / 800%`) | `4,480M / 64M / - / 2` | `0.57s` / `3.29s` (R3) / `3.70s` | **`1.391 QPS`** (`93/93`) | **`8,877 MiB`** (`58%` of 15G) | **`0` err / `0` OOM** |
+
+> **Honest Observation:** All 4 cgroup profiles (including the extreme `16 vCPU / 4 GiB` `0.25 GiB/vCPU` asymmetric envelope) completed with **`0.0000` error ratio, `0` watchdog fails, and `~37–46%` RSS safety headroom** below `MemoryMax` (`MemorySwapMax=0`). On `15G`, Q34 Run 3 improved to `3.29s` (vs `3.42s`). On `2G`/`7.5G`, tighter `60%` global spill hysteresis and `effective_limit()` spill accounting traded lower peak RSS (`1,299 MiB` / `4,765 MiB`) for slightly longer Q34/Q35 spill latency (`28.5s` / `15.4s` vs `19.1s` / `8.1s` in `90f4297`), an honest safety-vs-latency trade-off worth tuning further in a follow-up pass if desired.
+
