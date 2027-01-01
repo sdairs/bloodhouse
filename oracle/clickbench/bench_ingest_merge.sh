@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh Parquet ingest & compaction benchmark comparing ClickHouse 27.1 and
+# Fresh Parquet ingest & compaction benchmark comparing ClickHouse and
 # BloodHouse on the remote rust-worker VM.
 #
 # Safety: ~/data/clickbench/ch_100m_db and ~/data/clickbench/bh_100m_db are
@@ -34,8 +34,8 @@ Options:
   --remote-dir PATH   Work/build dir (default: \$HOME/builds/bloodhouse/p5_w5a)
   --scale SCALE       10m or 100m Parquet dataset (default: 100m)
   --skip-build        Reuse the existing remote bloodhouse-local binary
-  --skip-ch           Never run ClickHouse 27.1 live (use cached baseline if present)
-  --refresh-ch        Re-run ClickHouse 27.1 ingest live and refresh cached baseline
+  --skip-ch           Never run ClickHouse ingest live (use cached baseline if present)
+  --refresh-ch        Re-run ClickHouse ingest even if the baseline version matches
   --bh-args ARGS      Extra arguments passed to bloodhouse-local
   --out LOCAL_JSON    Fetch the remote JSON report to this local path
   --lto MODE          Blood LTO mode: off, thin, or full (default: ${LTO_MODE})
@@ -280,16 +280,19 @@ if [[ ! -x "$SUT_BIN" ]]; then
     echo "error: bloodhouse-local not found/executable: $SUT_BIN" >&2
     exit 1
 fi
-CH_BASELINE="${SHARED_BASELINES_DIR}/ch_ingest_${SCALE}.json"
-if [[ "$REFRESH_CH" -eq 1 || ( "$SKIP_CH" -eq 0 && ! -f "$CH_BASELINE" ) ]]; then
-    if [[ ! -x "$ORACLE_BIN" ]]; then
-        echo "error: clickhouse binary not found/executable: $ORACLE_BIN" >&2
+ORACLE_VERSION=""
+if [[ ! -x "$ORACLE_BIN" ]] ||
+    ! ORACLE_VERSION="$("$ORACLE_BIN" local -q "SELECT version()")" ||
+    [[ -z "$ORACLE_VERSION" ]]; then
+    if [[ "$SKIP_CH" -eq 0 ]]; then
+        echo "error: could not determine ClickHouse version from $ORACLE_BIN" >&2
         exit 1
     fi
+    ORACLE_VERSION=""
 fi
 
 python3 - "$REMOTE_ROOT" "$SUT_BIN" "$ORACLE_BIN" "$DATA_DIR" "$SCALE" \
-    "$SKIP_CH" "$REFRESH_CH" "$BH_ARGS" "$REPORT_PATH" "$SHARED_BASELINES_DIR" <<'PY'
+    "$SKIP_CH" "$REFRESH_CH" "$BH_ARGS" "$REPORT_PATH" "$SHARED_BASELINES_DIR" "$ORACLE_VERSION" <<'PY'
 import datetime
 import glob
 import json
@@ -313,9 +316,11 @@ import time
     bh_args_raw,
     report_path,
     shared_baselines_dir,
-) = sys.argv[1:11]
+    oracle_version_raw,
+) = sys.argv[1:]
 skip_ch = skip_ch_raw == "1"
 refresh_ch = refresh_ch_raw == "1"
+oracle_version = oracle_version_raw or None
 baseline_path = os.path.join(shared_baselines_dir, f"ch_ingest_{scale}.json")
 repo_dir = remote_root
 create_sql_path = os.path.join(repo_dir, "oracle", "clickbench", "create.sql")
@@ -571,22 +576,38 @@ if not bh_check_ok:
         f"{bh_check_res.get('stderr', '')[-1000:]}"
     )
 
-# --- ClickHouse 27.1 ingest: cached baseline by default, live when needed ---
+# --- ClickHouse ingest: reuse matching timing baselines ---
 ch_entry = None
 clickhouse_cached = False
+baseline_stale = False
 if not refresh_ch and os.path.isfile(baseline_path):
     try:
         with open(baseline_path, "r", encoding="utf-8") as fh:
             cached_entry = json.load(fh)
         if isinstance(cached_entry, dict) and "ingest_ms" in cached_entry:
-            ch_entry = dict(cached_entry)
-            ch_entry["cached"] = True
-            clickhouse_cached = True
-            print(
-                f"[{scale}] ClickHouse 27.1: reusing cached ingest baseline "
-                f"{baseline_path} (ingest={ch_entry.get('ingest_seconds')}s)",
-                flush=True,
+            cached_version = cached_entry.get("oracle_version")
+            baseline_stale = not cached_version or (
+                oracle_version is not None and cached_version != oracle_version
             )
+            if baseline_stale or oracle_version is None:
+                status = "stale" if baseline_stale else "unverified"
+                action = "not refreshing (--skip-ch)" if skip_ch else "running ClickHouse live"
+                print(
+                    f"[{scale}] warning: {status} ClickHouse timing baseline {baseline_path} "
+                    f"(cached version={cached_version or 'unknown'}, "
+                    f"current version={oracle_version or 'unknown'}); {action}",
+                    file=sys.stderr,
+                )
+            if not baseline_stale or skip_ch:
+                ch_entry = dict(cached_entry)
+                ch_entry["cached"] = True
+                clickhouse_cached = True
+                print(
+                    f"[{scale}] ClickHouse {cached_version or 'unknown version'}: "
+                    f"reusing cached ingest baseline {baseline_path} "
+                    f"(ingest={ch_entry.get('ingest_seconds')}s)",
+                    flush=True,
+                )
     except (OSError, json.JSONDecodeError) as exc:
         print(
             f"[{scale}] warning: ignoring unreadable ClickHouse baseline "
@@ -598,7 +619,7 @@ if not refresh_ch and os.path.isfile(baseline_path):
 
 run_live_ch = refresh_ch or (ch_entry is None and not skip_ch)
 if run_live_ch:
-    print(f"[{scale}] ClickHouse 27.1: preparing fresh DB {ch_db}", flush=True)
+    print(f"[{scale}] ClickHouse {oracle_version}: preparing fresh DB {ch_db}", flush=True)
     shutil.rmtree(ch_db, ignore_errors=True)
     os.makedirs(ch_db, exist_ok=True)
     ch_base = [oracle_bin, "local", "--path", ch_db]
@@ -610,7 +631,7 @@ if run_live_ch:
             f"ClickHouse create failed: {ch_create.get('stderr', '')[-2000:]}"
         )
     print(
-        f"[{scale}] ClickHouse 27.1: create {ch_create['ms']}ms; ingesting {parquet_glob}",
+        f"[{scale}] ClickHouse {oracle_version}: create {ch_create['ms']}ms; ingesting {parquet_glob}",
         flush=True,
     )
     ch_insert = run_measured(ch_base + ["-q", insert_sql], timeout=14400.0)
@@ -630,6 +651,7 @@ if run_live_ch:
     ch_entry = {
         "db_dir": ch_db,
         "cached": False,
+        "oracle_version": oracle_version,
         "create_ms": ch_create["ms"],
         "create_peak_rss_mib": round(ch_create["peak_rss_kb"] / 1024.0, 3),
         "ingest_ms": ch_insert["ms"],
@@ -645,7 +667,7 @@ if run_live_ch:
         else None,
     }
     print(
-        f"[{scale}] ClickHouse 27.1: ingest={ch_entry['ingest_seconds']}s "
+        f"[{scale}] ClickHouse {oracle_version}: ingest={ch_entry['ingest_seconds']}s "
         f"peak_rss={ch_entry['ingest_peak_rss_mib']}MiB rows={ch_rows} "
         f"active_parts={ch_parts['active_part_count']} "
         f"total_part_dirs={ch_parts['total_part_dirs']} "
@@ -661,7 +683,7 @@ if run_live_ch:
         json.dump(ch_entry, fh, indent=2)
         fh.write("\n")
     print(
-        f"[{scale}] Saved ClickHouse 27.1 ingest baseline to {baseline_path}",
+        f"[{scale}] Saved ClickHouse {oracle_version} ingest baseline to {baseline_path}",
         flush=True,
     )
 
@@ -707,6 +729,11 @@ report = {
     "bloodhouse": bh_entry,
     "clickhouse": ch_entry,
     "clickhouse_cached": clickhouse_cached,
+    "current_oracle_version": oracle_version,
+    "clickhouse_baseline_stale": (
+        None if clickhouse_cached and oracle_version is None and not baseline_stale
+        else baseline_stale and clickhouse_cached
+    ),
     "comparison": comparison,
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
@@ -727,7 +754,9 @@ print(
     f"active_gib={bh_entry['active_gib']:.3f} check=1"
 )
 if ch_entry is not None:
-    ch_label = "ClickHouse 27.1 (cached baseline)" if clickhouse_cached else "ClickHouse 27.1"
+    ch_label = f"ClickHouse {ch_entry.get('oracle_version') or 'unknown version'}"
+    if clickhouse_cached:
+        ch_label += " (stale cached baseline)" if baseline_stale else " (cached baseline)"
     print(
         f"{ch_label}: ingest={ch_entry['ingest_seconds']}s "
         f"peak_rss={ch_entry['ingest_peak_rss_mib']}MiB "

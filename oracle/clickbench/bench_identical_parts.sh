@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Benchmark ClickBench 100M queries on byte-for-byte identical ClickHouse parts
-# attached to BOTH ClickHouse 27.1 and BloodHouse via btrfs reflink.
+# attached to BOTH ClickHouse and BloodHouse via btrfs reflink.
 #
 # Safety: ~/data/clickbench/ch_100m_db and ~/data/clickbench/bh_100m_db are
 # treated as strictly read-only. All scratch databases live under --remote-dir.
@@ -60,8 +60,8 @@ Options:
   --ch-tcp-port PORT  Preferred ClickHouse TCP port (default: ${CH_TCP_PORT}; auto-fallback if busy)
   --ch-interserver-port PORT  Preferred ClickHouse interserver port (default: ${CH_INTERSERVER_PORT})
   --skip-build        Reuse existing bloodhouse binary (local mode checks dist/bloodhouse-server)
-  --refresh-ch        Run ClickHouse 27.1 live and refresh cached baseline
-  --skip-ch           Never run ClickHouse live (still show cached baseline)
+  --refresh-ch        Run ClickHouse live even if the baseline version matches
+  --skip-ch           Skip live ClickHouse timing (still show cached baseline)
   --no-ch-baseline    Do not show a cached ClickHouse baseline
   --reuse-db          Reuse existing valid BH/CH scratch DBs
   --skip-check-table  Skip CHECK TABLE hits on fresh BloodHouse setup
@@ -521,6 +521,10 @@ if [[ ! -d "$SRC_CH_DB/data/default/hits" ]]; then
     echo "error: source ch_100m_db hits table not found: $SRC_CH_DB" >&2
     exit 1
 fi
+if ! ORACLE_VERSION="$("$ORACLE_BIN" local -q "SELECT version()")" || [[ -z "$ORACLE_VERSION" ]]; then
+    echo "error: could not determine ClickHouse version from $ORACLE_BIN" >&2
+    exit 1
+fi
 
 select_active_parts() {
     local hits_dir="$1"
@@ -906,6 +910,12 @@ report = {
     "metric": metric,
     "runs": len(runs),
     "report_files": run_files,
+    "oracle_version": runs[0].get("oracle_version"),
+    **{
+        key: runs[0][key]
+        for key in ("oracle_cache_stale", "cached_oracle_version", "current_oracle_version")
+        if key in runs[0]
+    },
     "summary": summary,
     "timings": {("sut" if metric == "sut_ms" else "oracle"): timings} if timings else {},
     "results": results,
@@ -1300,7 +1310,7 @@ for mode in "${MODES[@]}"; do
     fi
 done
 
-# --- ClickHouse 27.1: cached baseline by default, live only when needed ---
+# --- ClickHouse: reuse matching timing baselines ---
 if [[ "$ENGINE" == "server" ]]; then
     CH_BASELINE="${SHARED_BASELINES_DIR}/ch_server_identical_${CODEC}.json"
 else
@@ -1309,18 +1319,50 @@ fi
 CH_SOURCE="none"
 CH_LIVE_S=0
 RUN_CH_LIVE=0
+CH_BASELINE_STALE=0
+CACHED_CH_VERSION=""
+CH_BASELINE_READABLE=0
+if [[ -f "$CH_BASELINE" ]]; then
+    if CACHED_CH_VERSION="$(python3 - "$CH_BASELINE" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        report = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(1)
+if not isinstance(report, dict) or "summary" not in report:
+    sys.exit("invalid ClickHouse timing baseline")
+print(report.get("oracle_version") or "")
+PY
+    )"; then
+        CH_BASELINE_READABLE=1
+        if [[ "$CACHED_CH_VERSION" != "$ORACLE_VERSION" ]]; then
+            CH_BASELINE_STALE=1
+            if [[ "$SKIP_CH" -eq 1 ]]; then
+                action="not refreshing (--skip-ch)"
+            else
+                action="running ClickHouse live"
+            fi
+            echo "warning: stale ClickHouse timing baseline $CH_BASELINE (cached version=${CACHED_CH_VERSION:-unknown}, current version=$ORACLE_VERSION); $action" >&2
+        fi
+    else
+        echo "warning: ignoring unreadable ClickHouse timing baseline $CH_BASELINE" >&2
+    fi
+fi
 if [[ "$REFRESH_CH" -eq 1 ]]; then
     RUN_CH_LIVE=1
 elif [[ "$SKIP_CH" -eq 1 ]]; then
     RUN_CH_LIVE=0
-elif [[ ! -f "$CH_BASELINE" ]]; then
+elif [[ "$CH_BASELINE_READABLE" -eq 0 || "$CH_BASELINE_STALE" -eq 1 ]]; then
     RUN_CH_LIVE=1
 fi
 
 if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
     CH_LIVE_T0="$(date +%s)"
     if [[ "$ENGINE" == "server" ]]; then
-        echo "==> ClickHouse 27.1 server ${CODEC} live identical-parts queries=${QUERIES} runs=${RUNS} (HTTP keep-alive)"
+        echo "==> ClickHouse $ORACLE_VERSION server ${CODEC} live identical-parts queries=${QUERIES} runs=${RUNS} (HTTP keep-alive)"
         cmd=(
             python3 "$HTTP_SERVER_PY"
             --role clickhouse
@@ -1357,7 +1399,7 @@ if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
             if [[ "$CH_SUMMARY_OK" -eq 1 && "$QUERIES" == "all" ]]; then
                 mkdir -p "$SHARED_BASELINES_DIR"
                 cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
-                echo "==> Saved ClickHouse 27.1 server baseline to ${CH_BASELINE}"
+                echo "==> Saved ClickHouse $ORACLE_VERSION server baseline to ${CH_BASELINE}"
             fi
         else
             echo "error: missing ClickHouse report $REPORT_DIR/ch_combined.json" >&2
@@ -1367,7 +1409,7 @@ if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
         CH_RUN_FILES=()
         for ((r = 1; r <= RUNS; r++)); do
             ch_out="$REPORT_DIR/ch_run${r}.json"
-            echo "==> ClickHouse 27.1 ${CODEC} live identical-parts run ${r}/${RUNS}"
+            echo "==> ClickHouse $ORACLE_VERSION ${CODEC} live identical-parts run ${r}/${RUNS}"
             cmd=(
                 python3 "$RUN_CB_PY"
                 --sut "$SUT_BIN"
@@ -1406,17 +1448,17 @@ if [[ "$RUN_CH_LIVE" -eq 1 ]]; then
             if [[ "$CH_SUMMARY_OK" -eq 1 && "$QUERIES" == "all" ]]; then
                 mkdir -p "$SHARED_BASELINES_DIR"
                 cp "$REPORT_DIR/ch_combined.json" "$CH_BASELINE"
-                echo "==> Saved ClickHouse 27.1 baseline to ${CH_BASELINE}"
+                echo "==> Saved ClickHouse $ORACLE_VERSION baseline to ${CH_BASELINE}"
             fi
         fi
     fi
     CH_SOURCE="live"
     CH_LIVE_S=$(( $(date +%s) - CH_LIVE_T0 ))
 else
-    if [[ "$NO_CH_BASELINE" -eq 0 && -f "$CH_BASELINE" ]]; then
+    if [[ "$NO_CH_BASELINE" -eq 0 && "$CH_BASELINE_READABLE" -eq 1 ]]; then
         cp "$CH_BASELINE" "$REPORT_DIR/ch_combined.json"
         CH_SOURCE="cached"
-        echo "==> Using cached ClickHouse 27.1 baseline ${CH_BASELINE}"
+        echo "==> Using cached ClickHouse ${CACHED_CH_VERSION:-unknown version} baseline ${CH_BASELINE}"
     else
         CH_SOURCE="none"
     fi
@@ -1428,7 +1470,7 @@ TOTAL_S=$(( SYNC_BUILD_S + REMOTE_ELAPSED_S ))
 # --- Side-by-side summary + summary.json ---
 python3 - "$REPORT_DIR" "$META_PATH" "$CODEC" "$CH_SOURCE" "$ENGINE" \
     "$SYNC_BUILD_S" "$SETUP_AND_CHECK_TABLE_S" "$BH_INMEM_S" "$BH_SPILL_S" \
-    "$CH_LIVE_S" "$TOTAL_S" "${MODES[@]}" <<'PY'
+    "$CH_LIVE_S" "$TOTAL_S" "$ORACLE_VERSION" "$CH_BASELINE_STALE" "${MODES[@]}" <<'PY'
 import datetime
 import json
 import os
@@ -1443,7 +1485,9 @@ stage_timings = {
     "ch_live_s": int(sys.argv[10]),
     "total_s": int(sys.argv[11]),
 }
-modes = sys.argv[12:]
+oracle_version, baseline_stale = sys.argv[12:14]
+baseline_stale = baseline_stale == "1" and ch_source != "live"
+modes = sys.argv[14:]
 with open(meta_path, "r", encoding="utf-8") as fh:
     meta = json.load(fh)
 
@@ -1496,8 +1540,14 @@ for mode in modes:
 if ch_report is not None:
     s = ch_report["summary"]
     t = ch_report.get("timings", {}).get("oracle", {})
+    ch_label = f"ClickHouse {ch_report.get('oracle_version') or 'unknown version'}"
     if engine_mode == "server":
-        ch_label = "ClickHouse 27.1 server (cached baseline)" if ch_source == "cached" else "ClickHouse 27.1 server (live)"
+        ch_label += " server"
+    if ch_source == "cached":
+        ch_label += " (stale cached baseline)" if baseline_stale else " (cached baseline)"
+    else:
+        ch_label += " (live)"
+    if engine_mode == "server":
         print(
             f"{ch_label}: passed={s['passed']}/{s['total']} "
             f"total_min_ms={t.get('total_min_ms')} total_med_ms={t.get('total_ms')} "
@@ -1505,7 +1555,6 @@ if ch_report is not None:
             f"VmHWM={ch_report.get('peak_rss_mib')}MiB runs={ch_report.get('runs')}"
         )
     else:
-        ch_label = "ClickHouse 27.1 (cached baseline)" if ch_source == "cached" else "ClickHouse live"
         print(
             f"{ch_label}: passed={s['passed']}/{s['total']} "
             f"total_median_ms={t.get('total_ms')} median_ms={t.get('median_ms')} "
@@ -1679,6 +1728,8 @@ else:
 
 summary = {
     "engine": engine_mode,
+    "current_oracle_version": oracle_version,
+    "clickhouse_baseline_stale": baseline_stale,
     "codec": codec_label,
     "active_parts": meta["active_count"],
     "active_gib": meta["active_gib"],
@@ -1691,6 +1742,11 @@ summary = {
             "timings": report.get("timings"),
             "peak_rss_mib": report.get("peak_rss_mib"),
             "startup_ms": report.get("startup_ms"),
+            **{
+                key: report[key]
+                for key in ("oracle_cache_stale", "cached_oracle_version", "current_oracle_version")
+                if key in report
+            },
         }
         for mode, report in bh_reports.items()
         if report is not None
@@ -1698,6 +1754,7 @@ summary = {
     "clickhouse": None if ch_report is None else {
         "report": "ch_combined.json",
         "source": ch_source,
+        "oracle_version": ch_report.get("oracle_version"),
         "summary": ch_report.get("summary"),
         "timings": ch_report.get("timings"),
         "peak_rss_mib": ch_report.get("peak_rss_mib"),
