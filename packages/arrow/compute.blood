@@ -665,30 +665,311 @@ priv fn effective_selection_bitmap(mask: BoolView) -> (std.bytes.Bytes, u64) {
     (move vals, count)
 }
 
-/// Fast non-null 8-byte primitive filter: 64-bit word skip + direct slice stores (zero COW checks).
+/// Lazy word-level validity bitmap builder for SIMD filter compaction.
+/// Allocates ZERO bytes until the first null (0-bit) is actually appended.
+priv struct WordNullBuilder {
+    data: std.bytes.Bytes
+    cur_word: u64
+    cur_bits: u64
+    len: u64
+    set_count: u64
+    initial_cap: u64
+    active: bool
+}
+
+@inline
+priv fn WordNullBuilder.with_capacity(bit_cap: u64) -> WordNullBuilder {
+    WordNullBuilder {
+        data: std.bytes.Bytes.new(),
+        cur_word: 0u64,
+        cur_bits: 0u64,
+        len: 0u64,
+        set_count: 0u64,
+        initial_cap: bit_cap,
+        active: false,
+    }
+}
+
+/// Append the low `cnt` bits (`0 <= cnt <= 64`, upper bits MUST be 0) with exact popcount `set_cnt`.
+@inline
+@overflow(wrap)
+priv fn WordNullBuilder.push_word(mut b: WordNullBuilder, bits: u64, cnt: u64, set_cnt: u64) {
+    if cnt == 0u64 {
+        return
+    }
+    if !b.active {
+        if set_cnt == cnt {
+            b.len += cnt
+            b.set_count += cnt
+            return
+        }
+        let target: u64 = if b.initial_cap > b.len + cnt { b.initial_cap } else { b.len + cnt }
+        b.data = std.bytes.Bytes.with_capacity(bit_ceil_bytes(target))
+        let full_words: u64 = b.len >> 6u64
+        if full_words > 0u64 {
+            b.data.resize(full_words * 8u64, 0xffu8)
+        }
+        let rem: u64 = b.len & 63u64
+        b.cur_word = if rem == 0u64 { 0u64 } else { (1u64 << rem) - 1u64 }
+        b.cur_bits = rem
+        b.active = true
+    }
+    b.cur_word = b.cur_word | (bits << b.cur_bits)
+    let total: u64 = b.cur_bits + cnt
+    if total < 64u64 {
+        b.cur_bits = total
+    } else {
+        b.data.push_u64_le(b.cur_word)
+        b.cur_word = if b.cur_bits == 0u64 { 0u64 } else { bits >> (64u64 - b.cur_bits) }
+        b.cur_bits = total - 64u64
+    }
+    b.len += cnt
+    b.set_count += set_cnt
+}
+
+@inline
+priv fn WordNullBuilder.push_bit(mut b: WordNullBuilder, valid: bool) {
+    let v: u64 = if valid { 1u64 } else { 0u64 }
+    b.push_word(v, 1u64, v)
+}
+
+priv fn WordNullBuilder.finish(move b: WordNullBuilder) -> NullBuffer {
+    if !b.active || b.set_count == b.len {
+        return NullBuffer.none(b.len)
+    }
+    let rem: u64 = b.cur_bits
+    let w: u64 = b.cur_word
+    while rem > 0u64 {
+        b.data.push_byte((w & 0xffu64).to_u8())
+        w = w >> 8u64
+        rem = if rem >= 8u64 { rem - 8u64 } else { 0u64 }
+    }
+    NullBuffer {
+        has_bitmap: true,
+        buf: Buffer.from_bytes(move b.data),
+        bit_offset: 0u64,
+        bit_len: b.len,
+        null_count: b.len - b.set_count,
+    }
+}
+
+/// Load 64 validity bits starting at `(nb_idx * 8 + nb_shift)` (`nb_shift` in `0..7`).
+@inline(always)
+@overflow(wrap)
+priv fn load_validity_word_64(nb: [u8], nb_idx: u64, nb_shift: u64) -> u64 {
+    if nb_shift == 0u64 {
+        std.bytes.load_u64_le(nb, nb_idx)
+    } else {
+        (std.bytes.load_u64_le(nb, nb_idx) >> nb_shift)
+            | (nb[nb_idx + 8u64].to_u64() << (64u64 - nb_shift))
+    }
+}
+
+/// Pack validity bits `vw` selected by `sw` (`cnt = sw.popcount()`).
+/// Uses `trailing_zeros` for sparse masks (`cnt <= 12`) and `std.simd.u8x32.compress`
+/// (fast NEON `TBL` on AArch64, `vpcompressb` on AVX-512) for denser masks.
+@inline
+@overflow(wrap)
+priv fn pack_validity_bits_64(vw: u64, sw: u64, cnt: u64) -> u64 {
+    if (sw & vw) == sw {
+        return if cnt == 64u64 { std.u64.MAX } else { (1u64 << cnt) - 1u64 }
+    }
+    if (sw & vw) == 0u64 {
+        return 0u64
+    }
+    if sw == std.u64.MAX {
+        return vw
+    }
+    if cnt <= 12u64 {
+        let w: u64 = sw
+        let out: u64 = 0u64
+        let k: u64 = 0u64
+        while w != 0u64 {
+            let tz: u64 = w.trailing_zeros()
+            out = out | (((vw >> tz) & 1u64) << k)
+            k += 1u64
+            w = w & (w - 1u64)
+        }
+        return out
+    }
+    let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let out: u64 = 0u64
+    let k: u64 = 0u64
+    let sm0: u32 = (sw & 0xffffffffu64).to_u32()
+    if sm0 != 0u32 {
+        let vm0: u32 = (vw & 0xffffffffu64).to_u32()
+        let sb0: simd<bool, 32> = std.simd.boolx32.from_bitmask(sm0)
+        let vb0: simd<bool, 32> = std.simd.boolx32.from_bitmask(vm0)
+        let cb0: simd<u8, 32> = std.simd.u8x32.compress(std.simd.boolx32.select_u8(vb0, 1u8, 0u8), sb0)
+        out = (cb0 != z).bitmask().to_u64()
+        k = sm0.popcount().to_u64()
+    }
+    let sm1: u32 = (sw >> 32u64).to_u32()
+    if sm1 != 0u32 {
+        let vm1: u32 = (vw >> 32u64).to_u32()
+        let sb1: simd<bool, 32> = std.simd.boolx32.from_bitmask(sm1)
+        let vb1: simd<bool, 32> = std.simd.boolx32.from_bitmask(vm1)
+        let cb1: simd<u8, 32> = std.simd.u8x32.compress(std.simd.boolx32.select_u8(vb1, 1u8, 0u8), sb1)
+        out = out | ((cb1 != z).bitmask().to_u64() << k)
+    }
+    out
+}
+
+/// Compact 64 8-byte values selected by `w` (`w != 0 && w != MAX`) into `dst[out_off..]`
+/// (requires at least 16 bytes of tail slack in `dst`).
+@inline
+@overflow(wrap)
+priv fn compact_u64_block(
+    blk: [u8],
+    w: u64,
+    cnt: u64,
+    mut dst: [u8],
+    out_off: u64,
+    tbl: [simd<u8, 16>; 4],
+    pop: [u64; 4],
+) -> u64 {
+    let off: u64 = out_off
+    if cnt <= 24u64 {
+        let m: u64 = w
+        while m != 0u64 {
+            let tz: u64 = m.trailing_zeros()
+            std.bytes.store_u64_le_slice(mut dst, off, std.bytes.load_u64_le(blk, tz * 8u64))
+            off += 8u64
+            m = m & (m - 1u64)
+        }
+    } else {
+        let sw: u64 = w
+        for p in 0u64..32u64 {
+            let m2: u64 = sw & 3u64
+            let v: simd<u8, 16> = std.simd.u8x16.load(blk, p * 16u64)
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, tbl[m2]), mut dst, off)
+            off += pop[m2]
+            sw = sw >> 2u64
+        }
+    }
+    off
+}
+
+@inline(always)
+priv fn u64_swizzle_table() -> [simd<u8, 16>; 4] {
+    let t0: simd<u8, 16> = std.simd.u8x16.from_array([0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8, 8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8])
+    let t2: simd<u8, 16> = std.simd.u8x16.from_array([8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8])
+    [t0, t0, t2, t0]
+}
+
+@inline(always)
+priv fn u32_swizzle_table() -> [simd<u8, 16>; 16] {
+    [
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([4u8,5u8,6u8,7u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 4u8,5u8,6u8,7u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([8u8,9u8,10u8,11u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 8u8,9u8,10u8,11u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([4u8,5u8,6u8,7u8, 8u8,9u8,10u8,11u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 4u8,5u8,6u8,7u8, 8u8,9u8,10u8,11u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([4u8,5u8,6u8,7u8, 12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 4u8,5u8,6u8,7u8, 12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([8u8,9u8,10u8,11u8, 12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 8u8,9u8,10u8,11u8, 12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([4u8,5u8,6u8,7u8, 8u8,9u8,10u8,11u8, 12u8,13u8,14u8,15u8, 0u8,1u8,2u8,3u8]),
+        std.simd.u8x16.from_array([0u8,1u8,2u8,3u8, 4u8,5u8,6u8,7u8, 8u8,9u8,10u8,11u8, 12u8,13u8,14u8,15u8]),
+    ]
+}
+
+/// Compact 64 4-byte values selected by `w` (`w != 0 && w != MAX`) into `dst[out_off..]`
+/// (requires at least 16 bytes of tail slack in `dst`).
+@inline
+@overflow(wrap)
+priv fn compact_u32_block(
+    blk: [u8],
+    w: u64,
+    cnt: u64,
+    mut dst: [u8],
+    out_off: u64,
+    tbl: [simd<u8, 16>; 16],
+    pop: [u64; 16],
+) -> u64 {
+    let off: u64 = out_off
+    if cnt <= 12u64 {
+        let m: u64 = w
+        while m != 0u64 {
+            let tz: u64 = m.trailing_zeros()
+            std.bytes.store_u32_le_slice(mut dst, off, std.bytes.load_u32_le(blk, tz * 4u64))
+            off += 4u64
+            m = m & (m - 1u64)
+        }
+    } else {
+        let sw: u64 = w
+        for q in 0u64..16u64 {
+            let m4: u64 = sw & 15u64
+            let v: simd<u8, 16> = std.simd.u8x16.load(blk, q * 16u64)
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, tbl[m4]), mut dst, off)
+            off += pop[m4]
+            sw = sw >> 4u64
+        }
+    }
+    off
+}
+
+/// Compact 64 1-byte values selected by `w` (`w != 0 && w != MAX`) into `dst[out_off..]`
+/// (requires at least 32 bytes of tail slack in `dst`).
+@inline(always)
+@overflow(wrap)
+priv fn compact_u8_block(blk: [u8], w: u64, cnt: u64, mut dst: [u8], out_off: u64) -> u64 {
+    let off: u64 = out_off
+    if cnt <= 8u64 {
+        let m: u64 = w
+        while m != 0u64 {
+            let tz: u64 = m.trailing_zeros()
+            dst[off] = blk[tz]
+            off += 1u64
+            m = m & (m - 1u64)
+        }
+    } else {
+        let m0: u32 = (w & 0xffffffffu64).to_u32()
+        if m0 != 0u32 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(blk, 0u64)
+            let c0: simd<u8, 32> = std.simd.u8x32.compress(v0, std.simd.boolx32.from_bitmask(m0))
+            std.simd.u8x32.store(c0, mut dst, off)
+            off += m0.popcount().to_u64()
+        }
+        let m1: u32 = (w >> 32u64).to_u32()
+        if m1 != 0u32 {
+            let v1: simd<u8, 32> = std.simd.u8x32.load(blk, 32u64)
+            let c1: simd<u8, 32> = std.simd.u8x32.compress(v1, std.simd.boolx32.from_bitmask(m1))
+            std.simd.u8x32.store(c1, mut dst, off)
+            off += m1.popcount().to_u64()
+        }
+    }
+    off
+}
+
+/// Fast non-null 8-byte primitive filter: 64-bit word skip + sparse `trailing_zeros` +
+/// branchless NEON `u8x16.swizzle` compaction for dense blocks.
 @overflow(wrap)
 priv fn filter_u64_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> std.bytes.Bytes {
     let out_bytes: u64 = out_len * 8u64
-    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
-    let dst: [u8] = out.slice_mut(0u64, out_bytes)
+    let slack: u64 = if n >= 64u64 { 16u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes + slack)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes + slack)
+    let tbl: [simd<u8, 16>; 4] = u64_swizzle_table()
+    let pop: [u64; 4] = [0u64, 8u64, 8u64, 16u64]
     let out_off: u64 = 0u64
     let i: u64 = 0u64
     let sel_len: u64 = sel_bytes.len()
     let raw_len: u64 = raw.len()
     while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 8u64 <= raw_len {
         let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
-        if w == std.u64.MAX && out_bytes - out_off >= 512u64 {
+        if w == std.u64.MAX {
             let s0: u64 = i * 8u64
             let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 512u64], raw[s0..s0 + 512u64])
             out_off += 512u64
         } else if w != 0u64 {
             let blk: [u8] = raw[i * 8u64..(i + 64u64) * 8u64]
-            while w != 0u64 && out_bytes - out_off >= 8u64 {
-                let tz: u64 = w.trailing_zeros()
-                std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
-                out_off += 8u64
-                w = w & (w - 1u64)
-            }
+            out_off = compact_u64_block(blk, w, w.popcount(), mut dst, out_off, tbl, pop)
         }
         i += 64u64
     }
@@ -699,11 +980,13 @@ priv fn filter_u64_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> 
         }
         i += 1u64
     }
+    out.truncate(out_bytes)
     out
 }
 
-/// Fast word-level nullable 8-byte primitive filter: direct slice stores + block validity shortcut
-/// (`(sel_w & val_w) == sel_w` avoids per-row null checks and allocates 0 null bytes if no null survives).
+/// Fast word-level nullable 8-byte primitive filter: handles aligned & unaligned validity bitmaps,
+/// compacts values via `compact_u64_block`, and packs validity bits directly via `pack_validity_bits_64`
+/// into lazy `WordNullBuilder` (0 null bytes allocated if no nulls survive).
 @overflow(wrap)
 priv fn filter_u64_nullable(
     raw: [u8],
@@ -713,116 +996,80 @@ priv fn filter_u64_nullable(
     out_len: u64
 ) -> (std.bytes.Bytes, NullBuffer) {
     let out_bytes: u64 = out_len * 8u64
-    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
-    let dst: [u8] = out.slice_mut(0u64, out_bytes)
-    let null_bld: NullBuilder = NullBuilder.with_capacity(out_len)
+    let slack: u64 = if n >= 64u64 { 16u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes + slack)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes + slack)
+    let null_bld: WordNullBuilder = WordNullBuilder.with_capacity(out_len)
+    let tbl: [simd<u8, 16>; 4] = u64_swizzle_table()
+    let pop: [u64; 4] = [0u64, 8u64, 8u64, 16u64]
     let out_off: u64 = 0u64
     let i: u64 = 0u64
     let sel_len: u64 = sel_bytes.len()
     let raw_len: u64 = raw.len()
     let nb: [u8] = nv.raw_bytes()
     let nb_len: u64 = nb.len()
-    let aligned_nulls: bool = (nv.bit_offset() & 7u64) == 0u64
-    let null_base_byte: u64 = nv.bit_offset() >> 3u64
-
-    if aligned_nulls {
-        while n - i >= 64u64
-            && (i >> 3u64) + 8u64 <= sel_len
-            && null_base_byte + (i >> 3u64) + 8u64 <= nb_len
-            && (i + 64u64) * 8u64 <= raw_len
-        {
-            let bi: u64 = i >> 3u64
-            let sw: u64 = std.bytes.load_u64_le(sel_bytes, bi)
-            if sw == 0u64 {
-                i += 64u64
-                continue
-            }
-            let vw: u64 = std.bytes.load_u64_le(nb, null_base_byte + bi)
+    let bit_off: u64 = nv.bit_offset()
+    while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 8u64 <= raw_len {
+        let bit_base: u64 = bit_off + i
+        let nb_idx: u64 = bit_base >> 3u64
+        let nb_shift: u64 = bit_base & 7u64
+        let need_nb: u64 = if nb_shift == 0u64 { 8u64 } else { 9u64 }
+        if nb_idx + need_nb > nb_len {
+            break
+        }
+        let bi: u64 = i >> 3u64
+        let sw: u64 = std.bytes.load_u64_le(sel_bytes, bi)
+        if sw != 0u64 {
+            let vw: u64 = load_validity_word_64(nb, nb_idx, nb_shift)
             let blk: [u8] = raw[i * 8u64..(i + 64u64) * 8u64]
-            if (sw & vw) == sw {
-                // Every selected row in this 64-row block is valid!
-                let cnt: u64 = sw.popcount()
-                if sw == std.u64.MAX && out_bytes - out_off >= 512u64 {
-                    let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 512u64], blk)
-                    out_off += 512u64
-                } else {
-                    let w: u64 = sw
-                    while w != 0u64 && out_bytes - out_off >= 8u64 {
-                        let tz: u64 = w.trailing_zeros()
-                        std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
-                        out_off += 8u64
-                        w = w & (w - 1u64)
-                    }
-                }
-                null_bld.append_n_valid(cnt)
+            if sw == std.u64.MAX {
+                let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 512u64], blk)
+                out_off += 512u64
+                null_bld.push_word(vw, 64u64, vw.popcount())
             } else {
-                let w: u64 = sw
-                while w != 0u64 && out_bytes - out_off >= 8u64 {
-                    let tz: u64 = w.trailing_zeros()
-                    std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
-                    out_off += 8u64
-                    if ((vw >> tz) & 1u64) != 0u64 {
-                        null_bld.append_valid()
-                    } else {
-                        null_bld.append_null()
-                    }
-                    w = w & (w - 1u64)
-                }
+                let cnt: u64 = sw.popcount()
+                out_off = compact_u64_block(blk, sw, cnt, mut dst, out_off, tbl, pop)
+                let packed: u64 = pack_validity_bits_64(vw, sw, cnt)
+                null_bld.push_word(packed, cnt, (sw & vw).popcount())
             }
-            i += 64u64
         }
-    } else {
-        while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 8u64 <= raw_len {
-            let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
-            if w != 0u64 {
-                let blk: [u8] = raw[i * 8u64..(i + 64u64) * 8u64]
-                while w != 0u64 && out_bytes - out_off >= 8u64 {
-                    let tz: u64 = w.trailing_zeros()
-                    std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
-                    out_off += 8u64
-                    if nv.is_valid(i + tz) { null_bld.append_valid() } else { null_bld.append_null() }
-                    w = w & (w - 1u64)
-                }
-            }
-            i += 64u64
-        }
+        i += 64u64
     }
-
     while i < n && out_bytes - out_off >= 8u64 {
         if get_bit(sel_bytes, i) {
             std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(raw, i * 8u64))
             out_off += 8u64
-            if nv.is_valid(i) { null_bld.append_valid() } else { null_bld.append_null() }
+            null_bld.push_bit(nv.is_valid(i))
         }
         i += 1u64
     }
+    out.truncate(out_bytes)
     (move out, null_bld.finish())
 }
 
-/// Fast non-null 4-byte primitive filter: 256-row zero-skip + direct slice stores.
+/// Fast non-null 4-byte primitive filter: 64-bit word skip + sparse `trailing_zeros` +
+/// branchless NEON `u8x16.swizzle` 4-element compaction for dense blocks.
 @overflow(wrap)
 priv fn filter_u32_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> std.bytes.Bytes {
     let out_bytes: u64 = out_len * 4u64
-    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
-    let dst: [u8] = out.slice_mut(0u64, out_bytes)
+    let slack: u64 = if n >= 64u64 { 16u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes + slack)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes + slack)
+    let tbl: [simd<u8, 16>; 16] = u32_swizzle_table()
+    let pop: [u64; 16] = [0u64,4u64,4u64,8u64,4u64,8u64,8u64,12u64,4u64,8u64,8u64,12u64,8u64,12u64,12u64,16u64]
     let out_off: u64 = 0u64
     let i: u64 = 0u64
     let sel_len: u64 = sel_bytes.len()
     let raw_len: u64 = raw.len()
     while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 4u64 <= raw_len {
         let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
-        if w == std.u64.MAX && out_bytes - out_off >= 256u64 {
+        if w == std.u64.MAX {
             let s0: u64 = i * 4u64
             let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 256u64], raw[s0..s0 + 256u64])
             out_off += 256u64
         } else if w != 0u64 {
             let blk: [u8] = raw[i * 4u64..(i + 64u64) * 4u64]
-            while w != 0u64 && out_bytes - out_off >= 4u64 {
-                let tz: u64 = w.trailing_zeros()
-                std.bytes.store_u32_le_slice(mut dst, out_off, std.bytes.load_u32_le(blk, tz * 4u64))
-                out_off += 4u64
-                w = w & (w - 1u64)
-            }
+            out_off = compact_u32_block(blk, w, w.popcount(), mut dst, out_off, tbl, pop)
         }
         i += 64u64
     }
@@ -833,7 +1080,162 @@ priv fn filter_u32_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> 
         }
         i += 1u64
     }
+    out.truncate(out_bytes)
     out
+}
+
+/// Fast word-level nullable 4-byte primitive filter: aligned & unaligned validity bitmaps,
+/// `compact_u32_block`, and `pack_validity_bits_64` into lazy `WordNullBuilder`.
+@overflow(wrap)
+priv fn filter_u32_nullable(
+    raw: [u8],
+    nv: NullView,
+    sel_bytes: [u8],
+    n: u64,
+    out_len: u64
+) -> (std.bytes.Bytes, NullBuffer) {
+    let out_bytes: u64 = out_len * 4u64
+    let slack: u64 = if n >= 64u64 { 16u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes + slack)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes + slack)
+    let null_bld: WordNullBuilder = WordNullBuilder.with_capacity(out_len)
+    let tbl: [simd<u8, 16>; 16] = u32_swizzle_table()
+    let pop: [u64; 16] = [0u64,4u64,4u64,8u64,4u64,8u64,8u64,12u64,4u64,8u64,8u64,12u64,8u64,12u64,12u64,16u64]
+    let out_off: u64 = 0u64
+    let i: u64 = 0u64
+    let sel_len: u64 = sel_bytes.len()
+    let raw_len: u64 = raw.len()
+    let nb: [u8] = nv.raw_bytes()
+    let nb_len: u64 = nb.len()
+    let bit_off: u64 = nv.bit_offset()
+    while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 4u64 <= raw_len {
+        let bit_base: u64 = bit_off + i
+        let nb_idx: u64 = bit_base >> 3u64
+        let nb_shift: u64 = bit_base & 7u64
+        let need_nb: u64 = if nb_shift == 0u64 { 8u64 } else { 9u64 }
+        if nb_idx + need_nb > nb_len {
+            break
+        }
+        let bi: u64 = i >> 3u64
+        let sw: u64 = std.bytes.load_u64_le(sel_bytes, bi)
+        if sw != 0u64 {
+            let vw: u64 = load_validity_word_64(nb, nb_idx, nb_shift)
+            let blk: [u8] = raw[i * 4u64..(i + 64u64) * 4u64]
+            if sw == std.u64.MAX {
+                let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 256u64], blk)
+                out_off += 256u64
+                null_bld.push_word(vw, 64u64, vw.popcount())
+            } else {
+                let cnt: u64 = sw.popcount()
+                out_off = compact_u32_block(blk, sw, cnt, mut dst, out_off, tbl, pop)
+                let packed: u64 = pack_validity_bits_64(vw, sw, cnt)
+                null_bld.push_word(packed, cnt, (sw & vw).popcount())
+            }
+        }
+        i += 64u64
+    }
+    while i < n && out_bytes - out_off >= 4u64 {
+        if get_bit(sel_bytes, i) {
+            std.bytes.store_u32_le_slice(mut dst, out_off, std.bytes.load_u32_le(raw, i * 4u64))
+            out_off += 4u64
+            null_bld.push_bit(nv.is_valid(i))
+        }
+        i += 1u64
+    }
+    out.truncate(out_bytes)
+    (move out, null_bld.finish())
+}
+
+/// Fast non-null 1-byte primitive filter: 64-bit word skip + sparse `trailing_zeros` +
+/// `std.simd.u8x32.compress` (fast NEON `TBL` on AArch64, `vpcompressb` on AVX-512).
+@overflow(wrap)
+priv fn filter_u8_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> std.bytes.Bytes {
+    let slack: u64 = if n >= 64u64 { 32u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_len + slack)
+    let dst: [u8] = out.slice_mut(0u64, out_len + slack)
+    let out_off: u64 = 0u64
+    let i: u64 = 0u64
+    let sel_len: u64 = sel_bytes.len()
+    let raw_len: u64 = raw.len()
+    while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && i + 64u64 <= raw_len {
+        let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
+        if w == std.u64.MAX {
+            let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 64u64], raw[i..i + 64u64])
+            out_off += 64u64
+        } else if w != 0u64 {
+            let blk: [u8] = raw[i..i + 64u64]
+            out_off = compact_u8_block(blk, w, w.popcount(), mut dst, out_off)
+        }
+        i += 64u64
+    }
+    while i < n && out_off < out_len {
+        if get_bit(sel_bytes, i) {
+            dst[out_off] = raw[i]
+            out_off += 1u64
+        }
+        i += 1u64
+    }
+    out.truncate(out_len)
+    out
+}
+
+/// Fast word-level nullable 1-byte primitive filter: aligned & unaligned validity bitmaps,
+/// `std.simd.u8x32.compress`, and `pack_validity_bits_64` into lazy `WordNullBuilder`.
+@overflow(wrap)
+priv fn filter_u8_nullable(
+    raw: [u8],
+    nv: NullView,
+    sel_bytes: [u8],
+    n: u64,
+    out_len: u64
+) -> (std.bytes.Bytes, NullBuffer) {
+    let slack: u64 = if n >= 64u64 { 32u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_len + slack)
+    let dst: [u8] = out.slice_mut(0u64, out_len + slack)
+    let null_bld: WordNullBuilder = WordNullBuilder.with_capacity(out_len)
+    let out_off: u64 = 0u64
+    let i: u64 = 0u64
+    let sel_len: u64 = sel_bytes.len()
+    let raw_len: u64 = raw.len()
+    let nb: [u8] = nv.raw_bytes()
+    let nb_len: u64 = nb.len()
+    let bit_off: u64 = nv.bit_offset()
+    while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && i + 64u64 <= raw_len {
+        let bit_base: u64 = bit_off + i
+        let nb_idx: u64 = bit_base >> 3u64
+        let nb_shift: u64 = bit_base & 7u64
+        let need_nb: u64 = if nb_shift == 0u64 { 8u64 } else { 9u64 }
+        if nb_idx + need_nb > nb_len {
+            break
+        }
+        let bi: u64 = i >> 3u64
+        let sw: u64 = std.bytes.load_u64_le(sel_bytes, bi)
+        if sw != 0u64 {
+            let vw: u64 = load_validity_word_64(nb, nb_idx, nb_shift)
+            let blk: [u8] = raw[i..i + 64u64]
+            if sw == std.u64.MAX {
+                let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 64u64], blk)
+                out_off += 64u64
+                null_bld.push_word(vw, 64u64, vw.popcount())
+            } else {
+                let cnt: u64 = sw.popcount()
+                out_off = compact_u8_block(blk, sw, cnt, mut dst, out_off)
+                let packed: u64 = pack_validity_bits_64(vw, sw, cnt)
+                null_bld.push_word(packed, cnt, (sw & vw).popcount())
+            }
+        }
+        i += 64u64
+    }
+    while i < n && out_off < out_len {
+        if get_bit(sel_bytes, i) {
+            dst[out_off] = raw[i]
+            out_off += 1u64
+            null_bld.push_bit(nv.is_valid(i))
+        }
+        i += 1u64
+    }
+    out.truncate(out_len)
+    (move out, null_bld.finish())
 }
 
 /// Filter a `PrimitiveArray` by a `BoolView` mask (null mask entries are treated as false).
@@ -846,7 +1248,7 @@ pub fn filter_primitive(a: PrimitiveArray, mask: BoolView) -> PrimitiveArray fai
 
     // Fast path: 0-offset non-null mask skips copying the mask bitmap entirely!
     let fast_mask: bool = mask.bit_offset() == 0u64 && mask.null_count() == 0u64
-    if fast_mask && (bw == 8u64 || bw == 4u64) {
+    if fast_mask && (bw == 8u64 || bw == 4u64 || bw == 1u64) {
         let sel_bytes: [u8] = mask.raw_values()
         let out_len: u64 = count_set_bits(sel_bytes, 0u64, n)
         if out_len == 0u64 {
@@ -858,12 +1260,20 @@ pub fn filter_primitive(a: PrimitiveArray, mask: BoolView) -> PrimitiveArray fai
         if a.null_count() == 0u64 {
             let out_bytes: std.bytes.Bytes = if bw == 8u64 {
                 filter_u64_nonnull(raw, sel_bytes, n, out_len)
-            } else {
+            } else if bw == 4u64 {
                 filter_u32_nonnull(raw, sel_bytes, n, out_len)
+            } else {
+                filter_u8_nonnull(raw, sel_bytes, n, out_len)
             }
             return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), NullBuffer.none(out_len), 0u64, out_len)?
-        } else if bw == 8u64 {
-            let (out_bytes, out_nulls): (std.bytes.Bytes, NullBuffer) = filter_u64_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+        } else {
+            let (out_bytes, out_nulls): (std.bytes.Bytes, NullBuffer) = if bw == 8u64 {
+                filter_u64_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+            } else if bw == 4u64 {
+                filter_u32_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+            } else {
+                filter_u8_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+            }
             return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), move out_nulls, 0u64, out_len)?
         }
     }
@@ -877,17 +1287,25 @@ pub fn filter_primitive(a: PrimitiveArray, mask: BoolView) -> PrimitiveArray fai
     }
     let sel_bytes: [u8] = sel.view_of()
     let has_nulls: bool = a.null_count() > 0u64
-    if !has_nulls && bw == 8u64 {
-        let out_bytes: std.bytes.Bytes = filter_u64_nonnull(raw, sel_bytes, n, out_len)
+    if !has_nulls && (bw == 8u64 || bw == 4u64 || bw == 1u64) {
+        let out_bytes: std.bytes.Bytes = if bw == 8u64 {
+            filter_u64_nonnull(raw, sel_bytes, n, out_len)
+        } else if bw == 4u64 {
+            filter_u32_nonnull(raw, sel_bytes, n, out_len)
+        } else {
+            filter_u8_nonnull(raw, sel_bytes, n, out_len)
+        }
         return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), NullBuffer.none(out_len), 0u64, out_len)?
     }
-    if has_nulls && bw == 8u64 {
-        let (out_bytes, out_nulls): (std.bytes.Bytes, NullBuffer) = filter_u64_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+    if has_nulls && (bw == 8u64 || bw == 4u64 || bw == 1u64) {
+        let (out_bytes, out_nulls): (std.bytes.Bytes, NullBuffer) = if bw == 8u64 {
+            filter_u64_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+        } else if bw == 4u64 {
+            filter_u32_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+        } else {
+            filter_u8_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+        }
         return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), move out_nulls, 0u64, out_len)?
-    }
-    if !has_nulls && bw == 4u64 {
-        let out_bytes: std.bytes.Bytes = filter_u32_nonnull(raw, sel_bytes, n, out_len)
-        return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), NullBuffer.none(out_len), 0u64, out_len)?
     }
 
     let out_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out_len * bw)

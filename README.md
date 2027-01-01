@@ -201,7 +201,7 @@ Because it's easy for autonomous agents to accidentally overfit to a fixed bench
 
 ## Quick Start
 
-Requires **[Blood `0.0.28`](https://github.com/anomalyco/blood)** and **Clang 16+**.
+Requires **[Blood `0.0.30`](https://github.com/anomalyco/blood)** and **Clang 16+** (**Clang 18+** / **Apple Clang 17+** on non-Windows arm64).
 
 ### Build & Test
 

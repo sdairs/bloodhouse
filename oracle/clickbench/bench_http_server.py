@@ -254,6 +254,8 @@ class PersistentHttpClient:
         for attempt in range(2):
             conn = self._ensure_conn()
             conn.timeout = req_timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(req_timeout)
             t0 = time.perf_counter()
             try:
                 conn.request("POST", target, body=body, headers=headers)
