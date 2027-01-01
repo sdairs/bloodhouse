@@ -4,7 +4,7 @@ description: >-
   BloodHouse engineering, verification, and benchmarking decision guide. Use when
   working on `~/bloodhouse` on `rust-worker` — planning waves, choosing which
   unit, parity, or 100M tests/benchmarks to run, or evaluating performance and
-  ClickHouse 27.1 parity without wasted work.
+  ClickHouse master parity without wasted work.
 ---
 
 # BloodHouse Development & Verification Playbook
@@ -31,16 +31,16 @@ Development runs **directly on `rust-worker`** (18 cores / 47 GiB RAM / 1.2 TB d
 | `blood check && blood lint packages apps` | ~10–15 s | Workspace type-safety & lint cleanliness |
 | `blood test --all-reaching --format=compact` | ~25–35 s | Full 1,540+ unit/integration suite |
 | `blood build --release --opt 3 --lto thin` (local + server) | ~40–55 s | Release binaries (`dist/`) |
-| 1M ClickBench (`run_clickbench.py --scale 1m --format parquet`) | ~15–20 s | 43/43 query parity against ClickHouse 27.1 |
+| 1M ClickBench (`run_clickbench.py --scale 1m --format parquet`) | ~15–20 s | 43/43 query parity against the ClickHouse master oracle |
 | `run_stateless.py` (v1 + v2) | ~10–12 s | ClickHouse `0_stateless` SQL parity |
 | `fuzz_diff.py --seeds 1000` + `fuzz_clickbench_mutants.py --count 200` | ~50–60 s | Differential SQL & anti-cheating mutant parity |
 | Targeted 100M probe (`--queries 33,34 --runs 1 --skip-build --reuse-db`) | ~5–10 s | Fast 100M latency / RSS spot-check |
-| 100M Identical-Parts Gate (`bench_identical_parts.sh --codec zstd_t64`) | ~1.5–2 min | 43/43 100M In-Mem parity + 13-query 3 GiB Spill sentinel/RSS check (default `--mode gate`, cached CH 27.1 baseline) |
+| 100M Identical-Parts Gate (`bench_identical_parts.sh --codec zstd_t64`) | ~1.5–2 min | 43/43 100M In-Mem parity + 13-query 3 GiB Spill sentinel/RSS check (default `--mode gate`, matching cached ClickHouse baseline) |
 | 100M Fresh Ingest & Merge (`bench_ingest_merge.sh --scale 100m`) | ~11–12 min | 100 Parquet files -> MergeTree compaction & peak RSS |
 
 **All fast gates combined take ~2 minutes.** Run them freely. The expensive checks are multi-codec 100M runs and 100M fresh ingest — be deliberate about *when* those add value.
 
-> **PGO Policy (Parked):** Do **not** develop, maintain, run, or benchmark `--pgo` or `scripts/build_pgo.sh` during feature or performance phases. Stock ClickHouse `27.1` does not ship with PGO (it uses `-O3 -flto=thin`), and small synthetic PGO training regressed 100M ClickBench (`12.54 s → 13.59 s`) due to unprofiled hot paths. Always build and benchmark standard `--release --opt 3 --lto thin`. PGO is deferred to post-Arc-4 release tuning.
+> **PGO Policy (Parked):** Do **not** develop, maintain, run, or benchmark `--pgo` or `scripts/build_pgo.sh` during feature or performance phases. Small synthetic PGO training regressed 100M ClickBench (`12.54 s → 13.59 s`) due to unprofiled hot paths. Always build and benchmark standard `--release --opt 3 --lto thin`. PGO is deferred to post-Arc-4 release tuning.
 
 ---
 
@@ -49,26 +49,28 @@ Development runs **directly on `rust-worker`** (18 cores / 47 GiB RAM / 1.2 TB d
 | Change Type | Intermediate Wave Gate | Final Phase / Release Gate |
 |---|---|---|
 | **SQL / Types / Functions / Planner feature** (e.g., `JOIN`, CTEs, window functions, new types, functions) | Fast gates (~2 min): `blood check`, `blood test`, `blood lint`, `0_stateless`, `fuzz_diff`, 1M ClickBench (`43/43`), plus targeted bidirectional ClickHouse tests for the new feature | Fast gates + **1×** 100M `zstd_t64` regression check (`--mode gate --runs 1`, cached CH baseline). **Skip** `--pgo`, **skip** `--mode both`, **skip** `lz4` rewrite, **skip** 100M ingest unless storage/ingest code changed. |
-| **Storage / Codec / MergeTree / Partition change** | Fast gates + targeted bidirectional ClickHouse 27.1 `ATTACH PART` + `CHECK TABLE = 1` + stress test | Fast gates + 100M `zstd_t64` identical-parts (`--mode gate`, `CHECK TABLE = 1`) + `bench_ingest_merge.sh` (**10m** during iteration, **100m** once at phase end if ingest/merge changed). |
+| **Storage / Codec / MergeTree / Partition change** | Fast gates + targeted bidirectional ClickHouse `ATTACH PART` + `CHECK TABLE = 1` + stress test | Fast gates + 100M `zstd_t64` identical-parts (`--mode gate`, `CHECK TABLE = 1`) + `bench_ingest_merge.sh` (**10m** during iteration, **100m** once at phase end if ingest/merge changed). |
 | **Query / Spill Performance Optimization** | Fast gates + targeted 100M probe (`--mode spill-subset --runs 1 --reuse-db` or `--queries <affected>`) | Full 100M `zstd_t64` (`--mode both --runs 3`, cached CH baseline, standard `--release --opt 3 --lto thin` — **never `--pgo`**; add `--codec lz4` only if testing codec-vs-engine isolation). |
 | **Connectivity / Formats / HTTP / CLI** | Fast gates + protocol/format interop tests against `clickhouse` / Arrow / Parquet clients | Fast gates + smoke 100M query check only if execution paths were touched. |
 
 ---
 
-## 3. ClickHouse 27.1 Baseline Policy (Don't Re-Benchmark a Constant)
+## 3. ClickHouse Oracle Cache Policy
 
-Stock **ClickHouse `27.1.1.1793`** on `rust-worker` is a fixed oracle. Its timings on the unchanged 100M datasets do not move when BloodHouse code changes.
+The oracle tracks latest upstream ClickHouse master. The machine blueprint refreshes the oracle and matching `0_stateless` suite on each snapshot build. Timing baselines and saved ClickBench answers record the ClickHouse version that produced them.
 
-- **Shared read-only assets (`~/data/clickbench/`):**
+- **Shared assets (`~/data/clickbench/`):**
   - `ch_100m_db/` & `bh_100m_db/` — strictly read-only source DBs (always `cp -a --reflink=auto` into scratch dirs).
   - `oracle_100m_ref/` — cached ClickHouse `q00.tsv`..`q42.tsv` reference outputs.
   - `src_parts_lz4/` — pre-built ClickHouse LZ4 100M part set (reused across all phases; never rebuild unless `--rebuild-lz4-parts`).
-  - `baselines/` — cached ClickHouse 27.1 timing baselines:
+  - `baselines/` — cached ClickHouse timing baselines:
     - `ch_identical_zstd_t64.json`
     - `ch_identical_lz4.json`
-    - `ch_ingest_100m.json`
-- **Default behavior:** `bench_identical_parts.sh` and `bench_ingest_merge.sh` automatically detect local execution on `rust-worker` (no SSH/rsync overhead) and reuse `~/data/clickbench/baselines/` without re-running ClickHouse 27.1.
-- **When to pass `--refresh-ch`:** ONLY if we upgrade ClickHouse, change the ClickBench dataset/active part set, or move to different hardware.
+    - `ch_server_identical_<codec>.json`
+    - `ch_ingest_<scale>.json`
+- **Default behavior:** `bench_identical_parts.sh` and `bench_ingest_merge.sh` automatically detect local execution on `rust-worker` (no SSH/rsync overhead) and reuse matching baselines in `~/data/clickbench/baselines/`. Missing or stale baselines trigger live runs unless `--skip-ch` is set, in which case stale baselines are flagged.
+- **When to pass `--refresh-ch`:** Force a refresh if the ClickBench dataset/active part set or benchmark hardware changes.
+- **Saved ClickBench answers:** The CLI falls back to live ClickHouse on version mismatch; HTTP parity warns and flags the cache. See `oracle/README.md` for the cache generation command.
 - **When to invoke `oracle/bin/clickhouse` directly:** Only to verify **new** behavior (new SQL syntax, new types/functions, new codec wire bytes, new partition layouts, or differential fuzzing) — not to re-time already-baselined queries.
 
 ---
@@ -89,7 +91,7 @@ bash oracle/clickbench/bench_identical_parts.sh \
   --remote-dir ~/builds/bloodhouse/<phase> \
   --codec zstd_t64 --mode gate --runs 1 --reuse-db
 
-# 3. Full milestone 3-run scoreboard (43/43 In-Mem + 43/43 Spill, fresh CHECK TABLE + cached CH 27.1: ~2.5–3 min)
+# 3. Full milestone 3-run scoreboard (43/43 In-Mem + 43/43 Spill, fresh CHECK TABLE + matching cached baseline: ~2.5–3 min)
 bash oracle/clickbench/bench_identical_parts.sh \
   --remote-dir ~/builds/bloodhouse/<phase> \
   --codec zstd_t64 --mode both --runs 3

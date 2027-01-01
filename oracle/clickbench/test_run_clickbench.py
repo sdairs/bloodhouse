@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Unit tests for bounded tie-window verification in run_clickbench.py."""
+"""Unit tests for ClickBench oracle caches and query comparisons."""
 
+import contextlib
+import io
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -17,6 +23,95 @@ SCHEMA = [
     "EventDate",
     "URLHash",
 ]
+
+
+class OracleCacheTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        (self.root / "hits_10k.tsv").write_text("dataset", encoding="utf-8")
+        queries = self.root / "queries.sql"
+        queries.write_text("SELECT 1;\n", encoding="utf-8")
+        self.report = self.root / "report.json"
+        self.cache = self.root / "cache"
+        self.args = [
+            "--oracle-only", "--oracle", sys.executable,
+            "--data-dir", str(self.root), "--queries-sql", str(queries),
+            "--out", str(self.report),
+        ]
+
+    def run_oracle(self, *extra, status="ok"):
+        query_result = {"status": status, "ms": 3.2, "stdout": "1\n"}
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(rc, "get_oracle_version", return_value="27.5.1.1"),
+            mock.patch.object(rc, "load_dataset", return_value={"status": "ok"}) as load,
+            mock.patch.object(rc, "execute_query", return_value=query_result) as query,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            exit_code = rc.main([*self.args, *extra])
+        return exit_code, json.loads(self.report.read_text()), stderr.getvalue(), load, query
+
+    def test_version_probe(self):
+        with mock.patch.object(rc.subprocess, "check_output", return_value="27.5.1.1\n") as run:
+            self.assertEqual(rc.get_oracle_version("/bin/clickhouse", 2), "27.5.1.1")
+        run.assert_called_once_with(
+            ["/bin/clickhouse", "local", "-q", "SELECT version()"], text=True, timeout=2
+        )
+
+    def test_version_probe_rejects_empty_or_failed_command(self):
+        with mock.patch.object(rc.subprocess, "check_output", return_value="\n"):
+            with self.assertRaisesRegex(ValueError, "empty ClickHouse version"):
+                rc.get_oracle_version("/bin/clickhouse", 2)
+        with mock.patch.object(
+            rc.subprocess, "check_output", side_effect=subprocess.TimeoutExpired("clickhouse", 2)
+        ):
+            with self.assertRaisesRegex(ValueError, "could not determine ClickHouse version"):
+                rc.get_oracle_version("/bin/clickhouse", 2)
+
+    def test_write_and_reuse_matching_cache(self):
+        code, report, _, _, _ = self.run_oracle("--write-oracle-cache", str(self.cache))
+        self.assertEqual(code, 0)
+        answers, metadata, _ = rc.load_oracle_cache(str(self.cache), "10k")
+        self.assertEqual(answers[0]["stdout"], "1\n")
+        self.assertEqual(answers[0]["timing_ms"], 3.2)
+        self.assertEqual(metadata["oracle_version"], report["oracle_version"])
+        code, report, stderr, load, query = self.run_oracle("--oracle-cache-dir", str(self.cache))
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertFalse(report["oracle_cache_stale"])
+        self.assertTrue(report["results"][0]["oracle_cached"])
+        load.assert_not_called()
+        query.assert_not_called()
+
+    def test_missing_and_mismatched_versions_use_live_answers(self):
+        self.cache.mkdir()
+        (self.cache / "q00.tsv").write_text("stale\n", encoding="utf-8")
+        for version in (None, "27.1.1.1793"):
+            with self.subTest(cached_version=version):
+                metadata = {"oracle_version": version} if version else {}
+                (self.cache / "oracle_10k_summary.json").write_text(
+                    json.dumps(metadata), encoding="utf-8"
+                )
+                code, report, stderr, load, query = self.run_oracle(
+                    "--oracle-cache-dir", str(self.cache)
+                )
+                self.assertEqual(code, 0)
+                self.assertIn("stale ClickHouse answer cache", stderr)
+                self.assertTrue(report["oracle_cache_stale"])
+                self.assertEqual(report["cached_oracle_version"], version)
+                self.assertEqual(report["current_oracle_version"], "27.5.1.1")
+                self.assertFalse(report["results"][0]["oracle_cached"])
+                self.assertEqual(report["results"][0]["oracle"]["stdout"], "1\n")
+                load.assert_called_once()
+                query.assert_called_once()
+
+    def test_failed_queries_do_not_publish_cache(self):
+        code, _, _, _, _ = self.run_oracle("--write-oracle-cache", str(self.cache), status="error")
+        self.assertEqual(code, 1)
+        self.assertFalse(self.cache.exists())
 
 
 class BoundedOrderWindowPlanTests(unittest.TestCase):

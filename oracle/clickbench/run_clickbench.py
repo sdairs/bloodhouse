@@ -38,9 +38,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SUT = "/home/al/bloodhouse/dist/bloodhouse-local"
-DEFAULT_ORACLE = "/home/al/bloodhouse/oracle/bin/clickhouse"
-DEFAULT_DATA_DIR = "/home/al/bloodhouse/oracle/clickbench/data"
+DEFAULT_SUT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "dist", "bloodhouse-local"))
+DEFAULT_ORACLE = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "bin", "clickhouse"))
+DEFAULT_DATA_DIR = os.path.join(SCRIPT_DIR, "data")
 DEFAULT_CREATE_SQL = os.path.join(SCRIPT_DIR, "create.sql")
 DEFAULT_QUERIES_SQL = os.path.join(SCRIPT_DIR, "queries.sql")
 
@@ -1524,6 +1524,39 @@ def _attach_trace(result: dict[str, Any], trace_path: str | None) -> dict[str, A
     return result
 
 
+def get_oracle_version(binary: str, timeout: float) -> str:
+    try:
+        version = subprocess.check_output(
+            [binary, "local", "-q", "SELECT version()"], text=True, timeout=timeout
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"could not determine ClickHouse version from {binary}: {exc}") from exc
+    if not version:
+        raise ValueError(f"empty ClickHouse version from {binary}")
+    return version
+
+
+def oracle_cache_version_info(
+    cache_dir: str, cache_meta: dict[str, Any], current_version: str | None
+) -> dict[str, Any]:
+    cached_version = cache_meta.get("oracle_version")
+    stale = not cached_version or (
+        current_version is not None and cached_version != current_version
+    )
+    if stale or current_version is None:
+        print(
+            f"warning: {'stale' if stale else 'unverified'} ClickHouse answer cache "
+            f"{cache_dir}: cached version={cached_version or 'unknown'}, "
+            f"current version={current_version or 'unknown'}",
+            file=sys.stderr,
+        )
+    return {
+        "oracle_cache_stale": stale if stale or current_version is not None else None,
+        "cached_oracle_version": cached_version,
+        "current_oracle_version": current_version,
+    }
+
+
 def _find_oracle_summary(cache_dir: str, scale: str) -> str | None:
     candidates = [
         f"oracle_{scale}_summary.json",
@@ -1793,7 +1826,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--oracle-cache-dir",
         default=None,
-        help="precomputed oracle cache dir with oracle_<scale>_summary.json and qNN.tsv files",
+        help="precomputed oracle answers; stale answers fall back to live ClickHouse",
+    )
+    p.add_argument(
+        "--write-oracle-cache",
+        default=None,
+        metavar="DIR",
+        help="with --oracle-only, save all live answers and version metadata to a new DIR",
     )
     p.add_argument("--out", default=None, help="write structured JSON report to PATH")
     p.add_argument(
@@ -1835,6 +1874,18 @@ def main(argv: list[str] | None = None) -> int:
         args.oracle_state_dir = os.path.expanduser(args.oracle_state_dir)
     if args.oracle_cache_dir:
         args.oracle_cache_dir = os.path.expanduser(args.oracle_cache_dir)
+    if args.write_oracle_cache:
+        args.write_oracle_cache = os.path.abspath(os.path.expanduser(args.write_oracle_cache))
+        if not args.oracle_only or args.oracle_cache_dir or args.queries != "all":
+            print(
+                "error: --write-oracle-cache requires --oracle-only and --queries all "
+                "without --oracle-cache-dir",
+                file=sys.stderr,
+            )
+            return 2
+        if os.path.lexists(args.write_oracle_cache):
+            print(f"error: oracle cache destination already exists: {args.write_oracle_cache}", file=sys.stderr)
+            return 2
     if args.trace_dir:
         args.trace_dir = os.path.expanduser(args.trace_dir)
         args.trace = True
@@ -1859,7 +1910,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: queries.sql not found: {args.queries_sql}", file=sys.stderr)
         return 2
 
-    create_sql_text = open(args.create_sql, "r", encoding="utf-8").read()
+    with open(args.create_sql, "r", encoding="utf-8") as fh:
+        create_sql_text = fh.read()
     schema_pairs = parse_schema_columns(create_sql_text)
     schema_cols = [name for name, _ in schema_pairs]
 
@@ -1924,6 +1976,12 @@ def main(argv: list[str] | None = None) -> int:
     oracle_cache: dict[int, dict[str, Any]] = {}
     oracle_cache_meta: dict[str, Any] = {}
     oracle_cache_summary: str | None = None
+    cache_version_info: dict[str, Any] = {}
+    try:
+        oracle_version = get_oracle_version(args.oracle, args.timeout)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.oracle_cache_dir:
         if not os.path.isdir(args.oracle_cache_dir):
             print(
@@ -1951,6 +2009,12 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        cache_version_info = oracle_cache_version_info(
+            args.oracle_cache_dir, oracle_cache_meta, oracle_version
+        )
+        if cache_version_info["oracle_cache_stale"]:
+            print("Using live ClickHouse answers instead of the stale cache", file=sys.stderr)
+            oracle_cache.clear()
 
     tmp_root = tempfile.mkdtemp(prefix="clickbench_run_")
     oracle_state = args.oracle_state_dir or os.path.join(tmp_root, "oracle_state")
@@ -1968,6 +2032,8 @@ def main(argv: list[str] | None = None) -> int:
         "format": args.format,
         "sut": args.sut,
         "oracle": args.oracle,
+        "oracle_version": oracle_version,
+        **cache_version_info,
         "data_file": data_file,
         "data_files": data_files,
         "create_sql": args.create_sql,
@@ -2047,8 +2113,9 @@ def main(argv: list[str] | None = None) -> int:
         return res
 
     results: list[dict[str, Any]] = []
+    cache_answers: dict[int, str] = {}
     try:
-        if not args.oracle_cache_dir:
+        if not oracle_cache:
             oracle_load = ensure_oracle_state()
             if oracle_load["status"] != "ok":
                 print(
@@ -2189,6 +2256,8 @@ def main(argv: list[str] | None = None) -> int:
                 if oracle_res["status"] == "ok":
                     entry["status"] = "pass"
                     entry["verdict"] = "oracle_only"
+                    if args.write_oracle_cache:
+                        cache_answers[idx] = oracle_res["stdout"]
                 elif oracle_res["status"] == "timeout":
                     entry["status"] = "timeout"
                     entry["verdict"] = "timeout"
@@ -2356,6 +2425,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         _write_report(args.out, report)
 
+    if args.write_oracle_cache and passed == len(selected) and selected:
+        try:
+            write_oracle_cache(args.write_oracle_cache, report, cache_answers)
+        except OSError as exc:
+            print(f"error: could not save oracle answers: {exc}", file=sys.stderr)
+            return 1
+
     vc = report["summary"]["verdicts"]
     vc_str = ", ".join(f"{k}={v}" for k, v in vc.items())
     if args.oracle_only:
@@ -2370,6 +2446,33 @@ def main(argv: list[str] | None = None) -> int:
             + (f" ({vc_str})" if vc_str else "")
         )
     return 0 if passed == len(results) and len(results) > 0 else 1
+
+
+def write_oracle_cache(path: str, report: dict[str, Any], answers: dict[int, str]) -> None:
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".oracle-cache-", dir=parent) as staging:
+        cache = os.path.join(staging, "cache")
+        os.mkdir(cache)
+        for idx, answer in answers.items():
+            with open(os.path.join(cache, f"q{idx:02d}.tsv"), "w", encoding="utf-8", newline="") as fh:
+                fh.write(answer)
+        _write_report(
+            os.path.join(cache, f"oracle_{report['scale']}_summary.json"),
+            {
+                "scale": report["scale"],
+                "oracle_version": report["oracle_version"],
+                "queries": [
+                    {
+                        "query_index": result["query_index"],
+                        "ms": result["oracle_ms"],
+                        "peak_rss_mib": result["oracle_peak_rss_mib"],
+                    }
+                    for result in report["results"]
+                ],
+            },
+        )
+        os.rename(cache, path)
 
 
 def _write_report(path: str, report: dict[str, Any]) -> None:

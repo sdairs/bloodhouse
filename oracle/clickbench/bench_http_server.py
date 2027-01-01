@@ -586,6 +586,16 @@ def main(argv: list[str] | None = None) -> int:
 
     oracle_cache: dict[int, dict[str, Any]] = {}
     oracle_cache_summary: str | None = None
+    oracle_version = None
+    oracle_version_info: dict[str, Any] = {}
+    if not args.init_sql_file:
+        oracle_binary = args.binary if args.role == "clickhouse" else args.oracle_bin
+        if oracle_binary:
+            try:
+                oracle_version = rc.get_oracle_version(oracle_binary, args.timeout)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
     if args.oracle_cache_dir and not args.init_sql_file:
         if not os.path.isdir(args.oracle_cache_dir):
             print(f"error: oracle cache dir not found: {args.oracle_cache_dir}", file=sys.stderr)
@@ -601,6 +611,9 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        oracle_version_info = rc.oracle_cache_version_info(
+            args.oracle_cache_dir, oracle_meta, oracle_version
+        )
 
     http_port = pick_free_port(args.port)
     tcp_port = pick_free_port(args.tcp_port) if args.role == "clickhouse" else 0
@@ -936,6 +949,8 @@ def main(argv: list[str] | None = None) -> int:
         "peak_rss_mib": peak_rss_mib,
         "oracle_cache_dir": args.oracle_cache_dir if args.role == "bloodhouse" else None,
         "oracle_cache_summary": oracle_cache_summary if args.role == "bloodhouse" else None,
+        "oracle_version": oracle_version,
+        **oracle_version_info,
         "summary": summary,
         "timings": {prefix: timing_stats} if timing_stats else {},
         "results": results,

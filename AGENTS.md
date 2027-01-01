@@ -1,6 +1,6 @@
 # BloodHouse — Agent Instructions
 
-BloodHouse is a pure-Blood ClickHouse-compatible OLAP database engine targeting **ClickHouse `27.1.1.1793`** parity.
+BloodHouse is a pure-Blood ClickHouse-compatible OLAP database engine targeting parity with **latest upstream ClickHouse master**.
 
 ## Environment (`rust-worker` Local + Optional `clickbench-ec2` Remote)
 
@@ -9,8 +9,8 @@ Day-to-day development runs **directly on `rust-worker`** (Ubuntu 26.04 aarch64,
 For **ClickBench-faithful performance validation and x86-64 profiling** (real `gp2` EBS cold/hot runs, persistent `bloodhouse-server` HTTP + 10-connection concurrency, native x86-64 `perf`/`strace`), use the dedicated remote **`c6a.4xlarge` EC2 benchmark host** (`ssh clickbench-ec2`; see personal skill `~/.cursor/skills/clickbench-ec2/SKILL.md` for access, wake-up, and shutdown instructions).
 
 - **Blood toolchain:** `blood` (`0.0.30`) is on `PATH` at `~/.blood/bin/blood`.
-- **ClickHouse 27.1 oracle:** `oracle/bin/clickhouse` (symlinked to `~/data/clickbench/bin/clickhouse`).
-- **ClickHouse `0_stateless` suite:** `~/ClickHouse/tests/queries/0_stateless` (symlinked to `~/data/ch_queries/0_stateless`).
+- **ClickHouse master oracle:** `oracle/bin/clickhouse` (also available at `~/data/clickbench/bin/clickhouse` on snapshots).
+- **ClickHouse `0_stateless` suite:** `~/ClickHouse/tests/queries/0_stateless` (also available at `~/data/ch_queries/0_stateless` on snapshots). The machine blueprint refreshes both the oracle and matching tests when building a snapshot.
 - **Shared 100M ClickBench assets (`~/data/clickbench/`):** **Strictly read-only.** Never modify `ch_100m_db/` or `bh_100m_db/`. Scratch DBs go under `~/builds/bloodhouse/<name>` via `cp -a --reflink=auto` (handled automatically by the bench scripts).
 - **Skills:** Read `.agents/skills/bloodhouse-dev/SKILL.md` for the full verification/benchmarking playbook, `~/.cursor/skills/clickbench-ec2/SKILL.md` for the EC2 benchmark host, and `~/.cursor/skills/blood/SKILL.md` for Blood `0.0.30` language/stdlib/CLI guidance.
 
@@ -27,8 +27,9 @@ For **ClickBench-faithful performance validation and x86-64 profiling** (real `g
    - If an honesty fix exposes previously misclassified tests in `oracle/in_scope_v*.txt`, update `oracle/classify_stateless.py` and re-baseline transparently in the same change.
 2. **PGO Policy (Parked):**
    - Always build and benchmark standard `--release --opt 3 --lto thin`. Do **not** use `--pgo` or `scripts/build_pgo.sh` during feature or performance phases.
-3. **ClickHouse 27.1 Baseline Policy:**
-   - `oracle/clickbench/bench_identical_parts.sh` and `bench_ingest_merge.sh` automatically detect local execution on `rust-worker` (no SSH) and reuse cached ClickHouse `27.1.1.1793` baselines in `~/data/clickbench/baselines/`. Only pass `--refresh-ch` if ClickHouse or the dataset changes.
+3. **ClickHouse Oracle Cache Policy:**
+   - `oracle/clickbench/bench_identical_parts.sh` and `bench_ingest_merge.sh` auto-detect local execution on `rust-worker` (pass `--local` on other local hosts). Missing, unversioned, or mismatched timing baselines in `~/data/clickbench/baselines/` trigger a live run; `--skip-ch` warns and marks stale baselines instead. Use `--refresh-ch` to force a refresh after dataset, part set, or hardware changes.
+   - Saved ClickBench answers also record the ClickHouse version. The CLI falls back to live answers when the cache is stale; HTTP parity flags stale answers in its report. See `oracle/README.md` for rebuilding an answer cache.
 
 ## Common Commands
 
@@ -48,8 +49,8 @@ blood build apps/bloodhouse_server --release --opt 3 --lto thin -o dist/bloodhou
 python3 oracle/clickbench/run_clickbench.py --scale 1m --format parquet --sut dist/bloodhouse-local
 
 # ClickHouse 0_stateless parity (v1 & v2)
-python3 oracle/run_stateless.py --sut dist/bloodhouse-local --list oracle/in_scope_v1.txt
-python3 oracle/run_stateless.py --sut dist/bloodhouse-local --list oracle/in_scope_v2.txt
+python3 oracle/run_stateless.py --sut dist/bloodhouse-local --tests-dir ~/ClickHouse/tests/queries/0_stateless --subset oracle/in_scope_v1.txt
+python3 oracle/run_stateless.py --sut dist/bloodhouse-local --tests-dir ~/ClickHouse/tests/queries/0_stateless --subset oracle/in_scope_v2.txt
 
 # HTTP :8123 parity
 python3 oracle/http/test_http_phase11.py
