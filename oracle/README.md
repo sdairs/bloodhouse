@@ -1,6 +1,6 @@
 # BloodHouse Oracle Harness
 
-This directory holds the verification harness against latest upstream ClickHouse master (`clickhouse local`). The machine blueprint refreshes the binary and matching `0_stateless` suite on every snapshot build.
+This directory holds the verification harness for the active ClickHouse oracle (`clickhouse local`), whether latest upstream master or a pinned local build such as `27.1.1.1793`. Use a `0_stateless` checkout that matches the oracle.
 
 - `fetch_clickhouse.sh`: Downloads the current prebuilt master binary into `oracle/bin/clickhouse` (gitignored) if an executable is not already present.
 - `gen_fixtures.sh`: Generates real ClickHouse `MergeTree` Compact parts and exact `CityHash64` / `CityHash128` / `CityHash128WithSeed` / `HashingWriteBuffer` / ClickHouse non-reference `SipHash128` golden test vectors under `oracle/fixtures/`.
@@ -12,7 +12,7 @@ This directory holds the verification harness against latest upstream ClickHouse
 
 Timing baselines record `oracle_version` and are automatically rerun when missing, unversioned, or made by a different ClickHouse version. With `--skip-ch`, stale baselines are warned about and marked in the summary instead. Use `--refresh-ch` to force a refresh if the dataset, parts, or benchmark hardware changed.
 
-Saved answers consist of `qNN.tsv` files and `oracle_<scale>_summary.json`. The CLI reports the cached and current versions and uses live ClickHouse answers if the cache version is missing or mismatched. The HTTP benchmark keeps using the saved answers and flags a stale cache in stderr and JSON; pass `--oracle-bin` to enable the version comparison. To rebuild a complete cache, write it to a new directory and point `--oracle-cache-dir` at it (or replace the old cache after the command succeeds):
+Saved answers consist of `qNN.tsv` files and `oracle_<scale>_summary.json`. If `oracle_version` is absent, the harness checks for a version in the legacy `oracle` banner. The CLI reports the cached and current versions and uses live ClickHouse answers if the cache version is missing or mismatched. The HTTP benchmark keeps using the saved answers and flags a stale cache in stderr and JSON; pass `--oracle-bin` to enable the version comparison. To rebuild a complete cache, write it to a new directory and point `--oracle-cache-dir` at it (or replace the old cache after the command succeeds):
 
 ```bash
 python3 oracle/clickbench/run_clickbench.py --scale 100m --format parquet \

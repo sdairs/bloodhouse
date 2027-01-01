@@ -1,6 +1,6 @@
 # BloodHouse — Agent Instructions
 
-BloodHouse is a pure-Blood ClickHouse-compatible OLAP database engine targeting parity with **latest upstream ClickHouse master**.
+BloodHouse is a pure-Blood ClickHouse-compatible OLAP database engine that checks parity against the active ClickHouse oracle, whether latest upstream master or a pinned local build.
 
 ## Environment (`rust-worker` Local + Optional `clickbench-ec2` Remote)
 
@@ -9,8 +9,8 @@ Day-to-day development runs **directly on `rust-worker`** (Ubuntu 26.04 aarch64,
 For **ClickBench-faithful performance validation and x86-64 profiling** (real `gp2` EBS cold/hot runs, persistent `bloodhouse-server` HTTP + 10-connection concurrency, native x86-64 `perf`/`strace`), use the dedicated remote **`c6a.4xlarge` EC2 benchmark host** (`ssh clickbench-ec2`; see personal skill `~/.cursor/skills/clickbench-ec2/SKILL.md` for access, wake-up, and shutdown instructions).
 
 - **Blood toolchain:** `blood` (`0.0.30`) is on `PATH` at `~/.blood/bin/blood`.
-- **ClickHouse master oracle:** `oracle/bin/clickhouse` (also available at `~/data/clickbench/bin/clickhouse` on snapshots).
-- **ClickHouse `0_stateless` suite:** `~/ClickHouse/tests/queries/0_stateless` (also available at `~/data/ch_queries/0_stateless` on snapshots). The machine blueprint refreshes both the oracle and matching tests when building a snapshot.
+- **ClickHouse oracle:** `oracle/bin/clickhouse` for the parity harness and `~/data/clickbench/bin/clickhouse` for benchmark scripts. The active binary may be a pinned build (such as `27.1.1.1793` on `rust-worker`) or latest upstream master.
+- **ClickHouse `0_stateless` suite:** Use `~/ClickHouse/tests/queries/0_stateless` or another checkout that matches the active oracle.
 - **Shared 100M ClickBench assets (`~/data/clickbench/`):** **Strictly read-only.** Never modify `ch_100m_db/` or `bh_100m_db/`. Scratch DBs go under `~/builds/bloodhouse/<name>` via `cp -a --reflink=auto` (handled automatically by the bench scripts).
 - **Skills:** Read `.agents/skills/bloodhouse-dev/SKILL.md` for the full verification/benchmarking playbook, `~/.cursor/skills/clickbench-ec2/SKILL.md` for the EC2 benchmark host, and `~/.cursor/skills/blood/SKILL.md` for Blood `0.0.30` language/stdlib/CLI guidance.
 

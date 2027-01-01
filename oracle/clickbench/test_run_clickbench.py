@@ -41,11 +41,11 @@ class OracleCacheTests(unittest.TestCase):
             "--out", str(self.report),
         ]
 
-    def run_oracle(self, *extra, status="ok"):
+    def run_oracle(self, *extra, status="ok", version="27.5.1.1"):
         query_result = {"status": status, "ms": 3.2, "stdout": "1\n"}
         stderr = io.StringIO()
         with (
-            mock.patch.object(rc, "get_oracle_version", return_value="27.5.1.1"),
+            mock.patch.object(rc, "get_oracle_version", return_value=version),
             mock.patch.object(rc, "load_dataset", return_value={"status": "ok"}) as load,
             mock.patch.object(rc, "execute_query", return_value=query_result) as query,
             contextlib.redirect_stdout(io.StringIO()),
@@ -107,6 +107,55 @@ class OracleCacheTests(unittest.TestCase):
                 self.assertEqual(report["results"][0]["oracle"]["stdout"], "1\n")
                 load.assert_called_once()
                 query.assert_called_once()
+
+    def test_legacy_oracle_version_controls_cache_reuse(self):
+        self.cache.mkdir()
+        (self.cache / "q00.tsv").write_text("cached\n", encoding="utf-8")
+        summary = self.cache / "oracle_10k_summary.json"
+        summary.write_text(
+            json.dumps({"oracle": "ClickHouse local version 27.1.1.1793 (official build)."}),
+            encoding="utf-8",
+        )
+        for version, stale in (("27.1.1.1793", False), ("27.1.1.3066", True)):
+            with self.subTest(current_version=version):
+                code, report, stderr, load, query = self.run_oracle(
+                    "--oracle-cache-dir", str(self.cache), version=version
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(report["cached_oracle_version"], "27.1.1.1793")
+                self.assertEqual(report["current_oracle_version"], version)
+                self.assertIs(report["oracle_cache_stale"], stale)
+                self.assertIs(report["results"][0]["oracle_cached"], not stale)
+                if stale:
+                    self.assertIn("stale ClickHouse answer cache", stderr)
+                    load.assert_called_once()
+                    query.assert_called_once()
+                else:
+                    self.assertEqual(stderr, "")
+                    load.assert_not_called()
+                    query.assert_not_called()
+
+    def test_unparseable_legacy_oracle_is_unversioned(self):
+        for legacy_oracle in ("", "ClickHouse local version unknown", 1793):
+            with self.subTest(legacy_oracle=legacy_oracle):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    info = rc.oracle_cache_version_info(
+                        str(self.cache), {"oracle": legacy_oracle}, "27.1.1.1793"
+                    )
+                self.assertIsNone(info["cached_oracle_version"])
+                self.assertTrue(info["oracle_cache_stale"])
+
+    def test_explicit_cache_version_takes_precedence(self):
+        info = rc.oracle_cache_version_info(
+            str(self.cache),
+            {
+                "oracle": "ClickHouse server version 27.1.1.1793 (official build).",
+                "oracle_version": "27.1.1.3066",
+            },
+            "27.1.1.3066",
+        )
+        self.assertEqual(info["cached_oracle_version"], "27.1.1.3066")
+        self.assertFalse(info["oracle_cache_stale"])
 
     def test_failed_queries_do_not_publish_cache(self):
         code, _, _, _, _ = self.run_oracle("--write-oracle-cache", str(self.cache), status="error")

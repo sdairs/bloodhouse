@@ -1540,6 +1540,16 @@ def oracle_cache_version_info(
     cache_dir: str, cache_meta: dict[str, Any], current_version: str | None
 ) -> dict[str, Any]:
     cached_version = cache_meta.get("oracle_version")
+    if "oracle_version" not in cache_meta:
+        legacy_oracle = cache_meta.get("oracle")
+        if isinstance(legacy_oracle, str):
+            match = re.match(
+                r"\s*ClickHouse\b[^\r\n]*?\bversion\s+(\d+(?:\.\d+)+)\b",
+                legacy_oracle,
+                re.IGNORECASE,
+            )
+            if match:
+                cached_version = match.group(1)
     stale = not cached_version or (
         current_version is not None and cached_version != current_version
     )

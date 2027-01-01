@@ -4,7 +4,7 @@ description: >-
   BloodHouse engineering, verification, and benchmarking decision guide. Use when
   working on `~/bloodhouse` on `rust-worker` — planning waves, choosing which
   unit, parity, or 100M tests/benchmarks to run, or evaluating performance and
-  ClickHouse master parity without wasted work.
+  parity with the active ClickHouse oracle without wasted work.
 ---
 
 # BloodHouse Development & Verification Playbook
@@ -31,7 +31,7 @@ Development runs **directly on `rust-worker`** (18 cores / 47 GiB RAM / 1.2 TB d
 | `blood check && blood lint packages apps` | ~10–15 s | Workspace type-safety & lint cleanliness |
 | `blood test --all-reaching --format=compact` | ~25–35 s | Full 1,540+ unit/integration suite |
 | `blood build --release --opt 3 --lto thin` (local + server) | ~40–55 s | Release binaries (`dist/`) |
-| 1M ClickBench (`run_clickbench.py --scale 1m --format parquet`) | ~15–20 s | 43/43 query parity against the ClickHouse master oracle |
+| 1M ClickBench (`run_clickbench.py --scale 1m --format parquet`) | ~15–20 s | 43/43 query parity against the active ClickHouse oracle |
 | `run_stateless.py` (v1 + v2) | ~10–12 s | ClickHouse `0_stateless` SQL parity |
 | `fuzz_diff.py --seeds 1000` + `fuzz_clickbench_mutants.py --count 200` | ~50–60 s | Differential SQL & anti-cheating mutant parity |
 | Targeted 100M probe (`--queries 33,34 --runs 1 --skip-build --reuse-db`) | ~5–10 s | Fast 100M latency / RSS spot-check |
@@ -57,7 +57,7 @@ Development runs **directly on `rust-worker`** (18 cores / 47 GiB RAM / 1.2 TB d
 
 ## 3. ClickHouse Oracle Cache Policy
 
-The oracle tracks latest upstream ClickHouse master. The machine blueprint refreshes the oracle and matching `0_stateless` suite on each snapshot build. Timing baselines and saved ClickBench answers record the ClickHouse version that produced them.
+The active ClickHouse oracle can be a pinned local build (such as `27.1.1.1793` on `rust-worker`) or latest upstream master. Use the matching `0_stateless` suite. Timing baselines and saved ClickBench answers are checked against the active oracle version.
 
 - **Shared assets (`~/data/clickbench/`):**
   - `ch_100m_db/` & `bh_100m_db/` — strictly read-only source DBs (always `cp -a --reflink=auto` into scratch dirs).
